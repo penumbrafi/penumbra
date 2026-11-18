@@ -16,6 +16,7 @@ use tendermint_light_client_verifier::{
 };
 
 use crate::component::{
+    bnb,
     client::{
         ConsensusStateWriteExt as _, Ics2ClientExt as _, StateReadExt as _, StateWriteExt as _,
     },
@@ -25,12 +26,19 @@ use crate::component::{
 #[async_trait]
 impl MsgHandler for MsgUpdateClient {
     async fn check_stateless<AH>(&self) -> Result<()> {
+        // brinance: BNB Chain headers are verified statefully (bnb::execute_update_client).
+        if bnb::is_bnb_header(&self.client_message) {
+            return Ok(());
+        }
         header_is_tendermint(self)?;
 
         Ok(())
     }
 
     async fn try_execute<S: StateWrite, AH, HI: HostInterface>(&self, mut state: S) -> Result<()> {
+        if bnb::is_bnb_header(&self.client_message) {
+            return bnb::execute_update_client::<S, HI>(state, self).await;
+        }
         // Optimization: no-op if the update is already committed.  We no-op
         // to Ok(()) rather than erroring to avoid having two "racing" relay
         // transactions fail just because they both contain the same client

@@ -14,6 +14,7 @@ use tendermint_light_client_verifier::{
 
 use super::update_client::verify_header_validator_set;
 use super::MsgHandler;
+use crate::component::bnb;
 use crate::component::client::StateWriteExt as _;
 use crate::component::HostInterface;
 use crate::component::{ics02_validation, ClientStateReadExt as _};
@@ -21,6 +22,10 @@ use crate::component::{ics02_validation, ClientStateReadExt as _};
 #[async_trait]
 impl MsgHandler for MsgSubmitMisbehaviour {
     async fn check_stateless<H>(&self) -> Result<()> {
+        // brinance: BNB Chain misbehaviour is verified statefully (bnb::execute_misbehaviour).
+        if bnb::is_bnb_misbehaviour(&self.misbehaviour) {
+            return Ok(());
+        }
         misbehavior_is_tendermint(self)?;
         let untrusted_misbehavior =
             ics02_validation::get_tendermint_misbehavior(self.misbehaviour.clone())?;
@@ -38,6 +43,9 @@ impl MsgHandler for MsgSubmitMisbehaviour {
 
     async fn try_execute<S: StateWrite, H, HI: HostInterface>(&self, mut state: S) -> Result<()> {
         tracing::debug!(msg = ?self);
+        if bnb::is_bnb_misbehaviour(&self.misbehaviour) {
+            return bnb::execute_misbehaviour::<S, HI>(state, self).await;
+        }
 
         let untrusted_misbehavior =
             ics02_validation::get_tendermint_misbehavior(self.misbehaviour.clone())?;

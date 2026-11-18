@@ -19,6 +19,7 @@ use ibc_types::lightclients::tendermint::{
 };
 use penumbra_sdk_proto::{StateReadProto, StateWriteProto};
 
+use crate::component::bnb::{BnbStateReadExt as _, ClientKindRead as _};
 use crate::component::client_counter::{ClientCounter, VerifiedHeights};
 use crate::prefix::MerklePrefixExt;
 use crate::IBC_COMMITMENT_PREFIX;
@@ -154,7 +155,21 @@ pub trait ConsensusStateWriteExt: StateWrite + Sized {
         client_id: ClientId,
         consensus_state: TendermintConsensusState,
     ) -> Result<()> {
-        self.put(
+        // brinance: the bookkeeping below is shared by every client type; the stored bytes are
+        // the same `Any` that `self.put(.., consensus_state)` writes.
+        self.put_verified_consensus_state_any::<HI>(height, client_id, consensus_state.into())
+            .await
+    }
+
+    /// Store a verified consensus state (any client type, as protobuf `Any`) and record the
+    /// processed time, processed height and verified height.
+    async fn put_verified_consensus_state_any<HI: HostInterface>(
+        &mut self,
+        height: Height,
+        client_id: ClientId,
+        consensus_state: ibc_proto::google::protobuf::Any,
+    ) -> Result<()> {
+        self.put_proto(
             IBC_COMMITMENT_PREFIX
                 .apply_string(ClientConsensusStatePath::new(&client_id, &height).to_string()),
             consensus_state,
@@ -278,6 +293,11 @@ pub trait StateReadExt: StateRead {
             return ClientStatus::Unknown;
         }
 
+        // brinance: BNB Chain clients have their own status rule.
+        if let Ok(crate::component::bnb::LightClientKind::Bnb) = self.client_kind(client_id).await {
+            return self.bnb_client_status(client_id, current_block_time).await;
+        }
+
         // let _client_type = client_type.expect("client type is Ok");
         // IBC-Go has a check here to see if the client type is allowed.
         // We don't have a similar allowlist in Penumbra, so we skip that check.
@@ -359,6 +379,33 @@ pub trait StateReadExt: StateRead {
                 "counterparty consensus state not found for client {client_id} at height {height}"
             )
         })
+    }
+
+    /// The stored consensus state at `height` as protobuf `Any`, whatever the client type.
+    async fn get_verified_consensus_state_any(
+        &self,
+        height: &Height,
+        client_id: &ClientId,
+    ) -> Result<ibc_proto::google::protobuf::Any> {
+        self.get_verified_consensus_state_any_opt(height, client_id)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "counterparty consensus state not found for client {client_id} at height {height}"
+                )
+            })
+    }
+
+    async fn get_verified_consensus_state_any_opt(
+        &self,
+        height: &Height,
+        client_id: &ClientId,
+    ) -> Result<Option<ibc_proto::google::protobuf::Any>> {
+        self.get_proto(
+            &IBC_COMMITMENT_PREFIX
+                .apply_string(ClientConsensusStatePath::new(client_id, height).to_string()),
+        )
+        .await
     }
 
     async fn get_client_update_height(
