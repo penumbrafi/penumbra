@@ -8,6 +8,7 @@ use ibc_types::{
     path::ConnectionPath,
 };
 
+use crate::component::bnb::{self, ClientKindRead as _};
 use crate::{
     component::{
         client::StateReadExt as _,
@@ -55,36 +56,55 @@ impl MsgHandler for MsgConnectionOpenConfirm {
             delay_period: connection.delay_period,
         };
 
-        // get the trusted client state for the counterparty
-        let trusted_client_state = state.get_client_state(&connection.client_id).await?;
-
-        // check if the client is frozen
-        // TODO: should we also check if the client is expired here?
-        if trusted_client_state.is_frozen() {
-            anyhow::bail!("client is frozen");
-        }
-
-        // get the stored consensus state for the counterparty
-        let trusted_consensus_state = state
-            .get_verified_consensus_state(&self.proof_height_on_a, &connection.client_id)
+        if state.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            // brinance: BNB Chain client (I4 slot of `connections/{id}`).
+            bnb::verify_connection_end(
+                &state,
+                &connection,
+                &self.proof_height_on_a,
+                &self.proof_conn_end_on_a,
+                connection
+                    .counterparty
+                    .connection_id
+                    .as_ref()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing counterparty in connection open confirm")
+                    })?,
+                &expected_conn,
+            )
             .await?;
+        } else {
+            // get the trusted client state for the counterparty
+            let trusted_client_state = state.get_client_state(&connection.client_id).await?;
 
-        // PROOF VERIFICATION
-        // in connectionOpenConfirm, only the inclusion of the connection state must be
-        // verified, not the client or consensus states.
+            // check if the client is frozen
+            // TODO: should we also check if the client is expired here?
+            if trusted_client_state.is_frozen() {
+                anyhow::bail!("client is frozen");
+            }
 
-        let proof_conn_end_on_a = self.proof_conn_end_on_a.clone();
-        proof_verification::verify_connection_state(
-            &trusted_client_state,
-            self.proof_height_on_a,
-            &connection.counterparty.prefix,
-            &proof_conn_end_on_a,
-            &trusted_consensus_state.root,
-            &ConnectionPath::new(connection.counterparty.connection_id.as_ref().ok_or_else(
-                || anyhow::anyhow!("missing counterparty in connection open confirm"),
-            )?),
-            &expected_conn,
-        )?;
+            // get the stored consensus state for the counterparty
+            let trusted_consensus_state = state
+                .get_verified_consensus_state(&self.proof_height_on_a, &connection.client_id)
+                .await?;
+
+            // PROOF VERIFICATION
+            // in connectionOpenConfirm, only the inclusion of the connection state must be
+            // verified, not the client or consensus states.
+
+            let proof_conn_end_on_a = self.proof_conn_end_on_a.clone();
+            proof_verification::verify_connection_state(
+                &trusted_client_state,
+                self.proof_height_on_a,
+                &connection.counterparty.prefix,
+                &proof_conn_end_on_a,
+                &trusted_consensus_state.root,
+                &ConnectionPath::new(connection.counterparty.connection_id.as_ref().ok_or_else(
+                    || anyhow::anyhow!("missing counterparty in connection open confirm"),
+                )?),
+                &expected_conn,
+            )?;
+        }
 
         // VERIFICATION SUCCESSFUL. now execute
         let mut connection = state

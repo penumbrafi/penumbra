@@ -606,6 +606,31 @@ pub async fn verify_proof_without_delay<S: StateRead + ?Sized>(
     .with_context(|| format!("BNB proof for {path} at height {h}"))
 }
 
+/// ConnOpenTry/Ack/Confirm against a BNB client: the counterparty stored `expected` at
+/// `connections/{counterparty_connection_id}` (I4; value = the protobuf `ConnectionEnd` bytes
+/// Penumbra computes for Tendermint counterparties too). UNVERIFIED: yui stores
+/// keccak256 of byte-identical encoding.
+pub async fn verify_connection_end<S: StateRead + ?Sized>(
+    state: &S,
+    local: &ConnectionEnd,
+    proof_height: &Height,
+    proof: &MerkleProof,
+    counterparty_connection_id: &ibc_types::core::connection::ConnectionId,
+    expected: &ConnectionEnd,
+) -> Result<()> {
+    // same encoding as proof_verification::verify_connection_state (Tendermint path)
+    use ibc_proto::Protobuf as _;
+    verify_proof_without_delay(
+        state,
+        local,
+        proof_height,
+        proof,
+        ibc_types::path::ConnectionPath::new(counterparty_connection_id).to_string(),
+        Expected::Member(expected.clone().encode_vec()),
+    )
+    .await
+}
+
 /// Latest height and latest consensus timestamp (ns) of a BNB client, for packet timeouts.
 pub async fn latest_height_and_time_ns<S: StateRead + ?Sized>(
     state: &S,

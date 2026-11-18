@@ -1,3 +1,4 @@
+use crate::component::bnb::{self, ClientKindRead as _};
 use crate::component::{proof_verification, HostInterface};
 use crate::version::pick_connection_version;
 use crate::IBC_COMMITMENT_PREFIX;
@@ -53,7 +54,14 @@ impl MsgHandler for MsgConnectionOpenTry {
 
         // verify that the client state (which is a Penumbra client) is well-formed for a
         // penumbra client.
-        penumbra_sdk_client_state_is_well_formed::<&S, HI>(&mut state, self).await?;
+        //
+        // brinance: for a BNB Chain client, the counterparty's client of Penumbra is Agent 1's
+        // SP1 client, not a Tendermint client state. It is not validated or proven (trust
+        // assumption, mirrors I6 on BNB; docs/brinance-bnb-client.md).
+        let kind = state.client_kind(&self.client_id_on_b).await?;
+        if kind != bnb::LightClientKind::Bnb {
+            penumbra_sdk_client_state_is_well_formed::<&S, HI>(&mut state, self).await?;
+        }
 
         // TODO(erwan): how to handle this with ibc-rs@0.23.0?
         // if this msg provides a previous_connection_id to resume from, then check that the
@@ -82,77 +90,101 @@ impl MsgHandler for MsgConnectionOpenTry {
             delay_period: self.delay_period,
         };
 
-        // get the stored client state for the counterparty
-        let trusted_client_state = state.get_client_state(&self.client_id_on_b).await?;
-
-        // check if the client is frozen
-        // TODO: should we also check if the client is expired here?
-        if trusted_client_state.is_frozen() {
-            anyhow::bail!("client is frozen");
-        }
-
-        // get the stored consensus state for the counterparty
-        let trusted_consensus_state = state
-            .get_verified_consensus_state(&self.proofs_height_on_a, &self.client_id_on_b)
-            .await?;
-
-        // PROOF VERIFICATION
-        // 1. verify that the counterparty chain committed the expected_conn to its state
-        let proof_conn_end_on_a = self.proof_conn_end_on_a.clone();
-        proof_verification::verify_connection_state(
-            &trusted_client_state,
-            self.proofs_height_on_a,
-            &self.counterparty.prefix,
-            &proof_conn_end_on_a,
-            &trusted_consensus_state.root,
-            &ConnectionPath::new(
+        if kind == bnb::LightClientKind::Bnb {
+            // brinance: only the connection end is proven (I4 slot of `connections/{id}`).
+            let local = ConnectionEnd {
+                state: ConnectionState::Init,
+                client_id: self.client_id_on_b.clone(),
+                counterparty: self.counterparty.clone(),
+                versions: vec![],
+                delay_period: self.delay_period,
+            };
+            bnb::verify_connection_end(
+                &state,
+                &local,
+                &self.proofs_height_on_a,
+                &self.proof_conn_end_on_a,
                 self.counterparty
                     .connection_id
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("counterparty connection id is not set"))?,
-            ),
-            &expected_conn,
-        )
-        .context("failed to verify connection state")?;
+                &expected_conn,
+            )
+            .await
+            .context("failed to verify connection state")?;
+        } else {
+            // get the stored client state for the counterparty
+            let trusted_client_state = state.get_client_state(&self.client_id_on_b).await?;
 
-        // 2. verify that the counterparty chain committed the correct ClientState (that was
-        //    provided in the msg)
-        let proof_client_state_of_b_on_a = self.proof_client_state_of_b_on_a.clone();
+            // check if the client is frozen
+            // TODO: should we also check if the client is expired here?
+            if trusted_client_state.is_frozen() {
+                anyhow::bail!("client is frozen");
+            }
 
-        let client_state_of_b_on_a: TendermintClientState =
-            self.client_state_of_b_on_a.clone().try_into()?;
+            // get the stored consensus state for the counterparty
+            let trusted_consensus_state = state
+                .get_verified_consensus_state(&self.proofs_height_on_a, &self.client_id_on_b)
+                .await?;
 
-        proof_verification::verify_client_full_state(
-            &trusted_client_state,
-            self.proofs_height_on_a,
-            &self.counterparty.prefix,
-            &proof_client_state_of_b_on_a,
-            &trusted_consensus_state.root,
-            &ClientStatePath::new(&self.counterparty.client_id),
-            client_state_of_b_on_a,
-        )
-        .context("couldn't verify client state")?;
+            // PROOF VERIFICATION
+            // 1. verify that the counterparty chain committed the expected_conn to its state
+            let proof_conn_end_on_a = self.proof_conn_end_on_a.clone();
+            proof_verification::verify_connection_state(
+                &trusted_client_state,
+                self.proofs_height_on_a,
+                &self.counterparty.prefix,
+                &proof_conn_end_on_a,
+                &trusted_consensus_state.root,
+                &ConnectionPath::new(
+                    self.counterparty
+                        .connection_id
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("counterparty connection id is not set"))?,
+                ),
+                &expected_conn,
+            )
+            .context("failed to verify connection state")?;
 
-        let expected_consensus = state
-            .get_penumbra_sdk_consensus_state(self.consensus_height_of_b_on_a)
-            .await?;
+            // 2. verify that the counterparty chain committed the correct ClientState (that was
+            //    provided in the msg)
+            let proof_client_state_of_b_on_a = self.proof_client_state_of_b_on_a.clone();
 
-        // 3. verify that the counterparty chain stored the correct consensus state of Penumbra at
-        //    the given consensus height
-        let proof_consensus_state_of_b_on_a = self.proof_consensus_state_of_b_on_a.clone();
-        proof_verification::verify_client_consensus_state(
-            &trusted_client_state,
-            self.proofs_height_on_a,
-            &self.counterparty.prefix,
-            &proof_consensus_state_of_b_on_a,
-            &trusted_consensus_state.root,
-            &ClientConsensusStatePath::new(
-                &self.counterparty.client_id,
-                &self.consensus_height_of_b_on_a,
-            ),
-            expected_consensus,
-        )
-        .context("couldn't verify client consensus state")?;
+            let client_state_of_b_on_a: TendermintClientState =
+                self.client_state_of_b_on_a.clone().try_into()?;
+
+            proof_verification::verify_client_full_state(
+                &trusted_client_state,
+                self.proofs_height_on_a,
+                &self.counterparty.prefix,
+                &proof_client_state_of_b_on_a,
+                &trusted_consensus_state.root,
+                &ClientStatePath::new(&self.counterparty.client_id),
+                client_state_of_b_on_a,
+            )
+            .context("couldn't verify client state")?;
+
+            let expected_consensus = state
+                .get_penumbra_sdk_consensus_state(self.consensus_height_of_b_on_a)
+                .await?;
+
+            // 3. verify that the counterparty chain stored the correct consensus state of Penumbra at
+            //    the given consensus height
+            let proof_consensus_state_of_b_on_a = self.proof_consensus_state_of_b_on_a.clone();
+            proof_verification::verify_client_consensus_state(
+                &trusted_client_state,
+                self.proofs_height_on_a,
+                &self.counterparty.prefix,
+                &proof_consensus_state_of_b_on_a,
+                &trusted_consensus_state.root,
+                &ClientConsensusStatePath::new(
+                    &self.counterparty.client_id,
+                    &self.consensus_height_of_b_on_a,
+                ),
+                expected_consensus,
+            )
+            .context("couldn't verify client consensus state")?;
+        }
 
         // VALIDATION SUCCESSFUL, now execute
         //

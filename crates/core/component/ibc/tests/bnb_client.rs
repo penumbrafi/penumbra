@@ -801,3 +801,89 @@ async fn bnb_send_packet_checks() -> Result<()> {
         .await?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// connection handshake (SYNTHETIC trie)
+
+#[allow(deprecated)] // previous_connection_id is a required field in ibc-types 0.15.1
+fn conn_try_msg(
+    client_id: &ClientId,
+    proof: &bnb::BnbMembershipProof,
+    prefix: &[u8],
+) -> ibc_types::core::connection::msgs::MsgConnectionOpenTry {
+    let merkle = bnb::merkle_from_membership_proof(proof).unwrap();
+    ibc_types::core::connection::msgs::MsgConnectionOpenTry {
+        client_id_on_b: client_id.clone(),
+        // Agent 1's client of Penumbra on BNB: not validated for BNB connections
+        client_state_of_b_on_a: ibc_proto::google::protobuf::Any {
+            type_url: "/brinance.placeholder.PenumbraClientState".to_string(),
+            value: vec![],
+        },
+        counterparty: ConnCounterparty {
+            client_id: "xx-penumbra-0".parse().unwrap(),
+            connection_id: Some(ConnectionId::new(7)),
+            prefix: MerklePrefix {
+                key_prefix: prefix.to_vec(),
+            },
+        },
+        versions_on_a: vec![ConnectionVersion::default()],
+        proof_conn_end_on_a: merkle.clone(),
+        proof_client_state_of_b_on_a: merkle.clone(),
+        proof_consensus_state_of_b_on_a: merkle,
+        proofs_height_on_a: h(SYN_HEIGHT),
+        consensus_height_of_b_on_a: Height::new(1, 5).unwrap(),
+        delay_period: std::time::Duration::from_secs(0),
+        signer: "relayer".to_string(),
+        proof_consensus_state_of_b: None,
+        previous_connection_id: String::new(),
+    }
+}
+
+/// ConnOpenTry on Penumbra for a BNB-initiated connection: the INIT connection end stored by
+/// the BNB handler at `connections/connection-7` is proven with the BNB client.
+#[tokio::test]
+async fn bnb_connection_open_try_proves_connection_end() -> Result<()> {
+    use ibc_proto::Protobuf as _;
+    use penumbra_sdk_ibc::component::ConnectionStateReadExt as _;
+    let c = Chapel::load();
+    let mut state = new_state(c.now_ms());
+    let id = create(&mut state, &c, HANDLER).await?;
+
+    // what the counterparty must have stored (computed here, independently of the handler)
+    let expected = ConnectionEnd {
+        state: ConnectionState::Init,
+        client_id: "xx-penumbra-0".parse().unwrap(),
+        counterparty: ConnCounterparty {
+            client_id: id.clone(),
+            connection_id: None,
+            prefix: penumbra_sdk_ibc::IBC_COMMITMENT_PREFIX.clone(),
+        },
+        versions: vec![ConnectionVersion::default()],
+        delay_period: std::time::Duration::from_secs(0),
+    };
+    let slot = client_bnb::membership::commitment_slot(b"connections/connection-7");
+    let (root, proof) = synthetic_state(&HANDLER, &slot, &word_of(&expected.clone().encode_vec()));
+    put_synthetic_root(&mut state, &id, root, c.ts_ms(TRUSTED) - 450).await;
+
+    // counterparty prefix other than yui's "ibc" is rejected
+    let err = exec(
+        &mut state,
+        IbcRelay::ConnectionOpenTry(conn_try_msg(&id, &proof, b"ibc-data")),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("prefix"), "{err:#}");
+
+    exec(
+        &mut state,
+        IbcRelay::ConnectionOpenTry(conn_try_msg(&id, &proof, b"ibc")),
+    )
+    .await?;
+    let conn = state
+        .get_connection(&ConnectionId::new(0))
+        .await?
+        .expect("connection stored");
+    assert_eq!(conn.state, ConnectionState::TryOpen);
+    assert_eq!(conn.client_id, id);
+    Ok(())
+}
