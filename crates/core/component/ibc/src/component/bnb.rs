@@ -631,6 +631,18 @@ pub async fn verify_connection_end<S: StateRead + ?Sized>(
     .await
 }
 
+/// BNB time (ns) of the verified consensus state at `height`.
+pub async fn consensus_time_ns<S: StateRead + ?Sized>(
+    state: &S,
+    client_id: &ClientId,
+    height: &Height,
+) -> Result<u64> {
+    let cons = state.get_bnb_consensus_state(client_id, height).await?;
+    cons.timestamp_ms
+        .checked_mul(1_000_000)
+        .context("timestamp overflow")
+}
+
 /// Latest height and latest consensus timestamp (ns) of a BNB client, for packet timeouts.
 pub async fn latest_height_and_time_ns<S: StateRead + ?Sized>(
     state: &S,

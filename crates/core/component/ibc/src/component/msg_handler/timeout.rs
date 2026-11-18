@@ -63,16 +63,14 @@ impl MsgHandler for MsgTimeout {
             .ok_or_else(|| anyhow::anyhow!("connection not found for channel"))?;
 
         let proof_update_height = self.proof_height_on_b;
-        // brinance: BNB Chain client: latest BNB consensus time (ms -> ns), like the Tendermint
-        // branch below.
+        // brinance: BNB Chain client. ICS-04: the timeout is judged at the proof height, with
+        // the BNB time of the consensus state at that height (not the latest one): an absence
+        // proof at a height before the timeout must not refund a packet BNB may receive later.
         if state.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
-            let (_, _, latest_ns) =
-                bnb::latest_height_and_time_ns(&state, &connection.client_id).await?;
-            let last_update_time = ibc_types::timestamp::Timestamp::from_nanoseconds(latest_ns)?;
-            if !self
-                .packet
-                .timed_out(&last_update_time, proof_update_height)
-            {
+            let proof_ts_ns =
+                bnb::consensus_time_ns(&state, &connection.client_id, &proof_update_height).await?;
+            let proof_time = ibc_types::timestamp::Timestamp::from_nanoseconds(proof_ts_ns)?;
+            if !self.packet.timed_out(&proof_time, proof_update_height) {
                 anyhow::bail!("packet has not timed out on the counterparty chain");
             }
         } else {

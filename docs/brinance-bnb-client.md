@@ -135,8 +135,11 @@ the trait.** The BNB client is a module of free async functions with the trait's
 
 - Send (`packet.rs`): frozen / expired / `timeout_height` and `timeout_timestamp` checked against
   the BNB client's latest height and `timestamp_ms × 10^6` ns.
-- Timeout handler: "has the packet timed out" uses the latest BNB consensus state's timestamp,
-  as the Tendermint branch does.
+- Timeout handler: "has the packet timed out" is judged at `proof_height` with the BNB time of
+  the consensus state at that height (ICS-04). The Tendermint branch upstream uses the *latest*
+  consensus state's time with the proof height (`msg_handler/timeout.rs`, pre-existing, left
+  unchanged): an absence proof at an old height plus a newer latest time can refund a packet the
+  counterparty later receives. Reported, not changed here.
 
 ### Connection handshake (counterparty's view of Penumbra)
 

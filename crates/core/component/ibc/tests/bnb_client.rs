@@ -887,3 +887,40 @@ async fn bnb_connection_open_try_proves_connection_end() -> Result<()> {
     assert_eq!(conn.client_id, id);
     Ok(())
 }
+
+/// ICS-04: "timed out" is judged at the proof height, not at the latest height. A receipt
+/// absence proven at a height whose BNB time is before the packet's timeout must not refund,
+/// even if the client's latest BNB time is past it (the packet may have been received later).
+#[tokio::test]
+async fn bnb_timeout_judged_at_proof_height() -> Result<()> {
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    let id = packet_setup(&mut state, &c).await?;
+    let proof_ts = c.ts_ms(TRUSTED) - 450; // time of the (synthetic) proof-height state
+    let latest_ts = c.ts_ms(TRUSTED); // client's latest consensus state
+    let timeout_ms = proof_ts + 200;
+    assert!(proof_ts < timeout_ms && timeout_ms < latest_ts);
+    let p = outbound_committed(&mut state, timeout_ms * 1_000_000).await;
+    let other_slot = client_bnb::membership::commitment_slot(b"unrelated");
+    let (root, proof) = synthetic_state(&HANDLER, &other_slot, &word_of(&[1]));
+    put_synthetic_root(&mut state, &id, root, proof_ts).await;
+    let err = exec(
+        &mut state,
+        IbcRelay::Timeout(MsgTimeout {
+            packet: p.clone(),
+            next_seq_recv_on_b: Sequence(1),
+            proof_unreceived_on_b: bnb::merkle_from_membership_proof(&proof)?,
+            proof_height_on_b: h(SYN_HEIGHT),
+            signer: "relayer".to_string(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("has not timed out"), "{err:#}");
+    assert!(
+        state.get_packet_commitment(&p).await?.is_some(),
+        "commitment kept"
+    );
+    Ok(())
+}
