@@ -159,3 +159,30 @@ ConnOpenTry/Ack cannot accept it. For a connection whose local client is BNB:
 - I4 with a bytes32 mapping key (the IBC case): the recorded storage proof is the WBNB
   `balanceOf` mapping (address key, slot 3). The pd test verifies that slot through pd storage
   and dispatch, but no real IBC commitment slot exists on Chapel yet.
+
+## 5. Status (M2) and known gaps
+
+Implemented: create, update (partial catch-up), misbehaviour, status, packet recv / ack /
+unordered timeout, send-packet checks, timeout handler, channel and connection handshake proofs,
+`client_states` / `consensus_states` queries for BNB clients.
+
+Tests: `crates/core/component/ibc/tests/bnb_client.rs` (handlers on a `StateDelta`) and
+`crates/core/app-tests/tests/bnb_client_e2e.rs` (real Penumbra transactions on the
+mock-consensus node). Fixtures: `crates/core/component/ibc/tests/data/bnb_chapel/`.
+
+Penumbra transaction size of a `MsgUpdateClient` on real Chapel headers (measured in
+`bnb_client_e2e_chapel`, both executed): **1 epoch segment = 4180 B, 7 epoch segments =
+24039 B**; `MAX_TRANSACTION_SIZE_BYTES` = 98304, the old-mempool 30 KiB figure is 30720.
+
+Not supported for BNB clients (all fail closed):
+- `MsgUpgradeClient`, governance client recovery (`client_recovery.rs`, `07-tendermint` regex).
+- Governance `FreezeIbcClient` / `UnfreezeIbcClient` proposals (`governance/src/component/view.rs:916-935`,
+  `app/src/action_handler/actions/submit.rs:210-225` decode Tendermint): there is no
+  governance freeze for a BNB client yet.
+- Ordered channels (timeout via next-sequence-recv).
+- `pcli` IBC queries and the withdrawal path that reads the channel's client state
+  (`pcli/src/command/tx.rs:1257`) decode Tendermint; a pcli withdrawal over a BNB channel needs
+  that changed (M3).
+
+Build note: `crates/bin/pmonitor` is excluded from the workspace (its dependency
+`process-compose-openapi-client` 1.40.1 does not resolve from crates.io).
