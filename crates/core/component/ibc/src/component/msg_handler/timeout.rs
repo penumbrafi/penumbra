@@ -8,6 +8,7 @@ use ibc_types::core::channel::{
     PortId,
 };
 
+use crate::component::bnb::{self, ClientKindRead as _};
 use crate::component::{
     app_handler::{AppHandlerCheck, AppHandlerExecute},
     channel::{StateReadExt as _, StateWriteExt},
@@ -61,19 +62,33 @@ impl MsgHandler for MsgTimeout {
             .context("failed to get connection")?
             .ok_or_else(|| anyhow::anyhow!("connection not found for channel"))?;
 
-        let client_state = state.get_client_state(&connection.client_id).await?;
-        let last_consensus_state = state
-            .get_verified_consensus_state(&client_state.latest_height(), &connection.client_id)
-            .await?;
-        let last_update_time = last_consensus_state.timestamp;
         let proof_update_height = self.proof_height_on_b;
+        // brinance: BNB Chain client: latest BNB consensus time (ms -> ns), like the Tendermint
+        // branch below.
+        if state.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            let (_, _, latest_ns) =
+                bnb::latest_height_and_time_ns(&state, &connection.client_id).await?;
+            let last_update_time = ibc_types::timestamp::Timestamp::from_nanoseconds(latest_ns)?;
+            if !self
+                .packet
+                .timed_out(&last_update_time, proof_update_height)
+            {
+                anyhow::bail!("packet has not timed out on the counterparty chain");
+            }
+        } else {
+            let client_state = state.get_client_state(&connection.client_id).await?;
+            let last_consensus_state = state
+                .get_verified_consensus_state(&client_state.latest_height(), &connection.client_id)
+                .await?;
+            let last_update_time = last_consensus_state.timestamp;
 
-        // check that timeout height or timeout timestamp has passed on the other end
-        if !self
-            .packet
-            .timed_out(&last_update_time.into(), proof_update_height)
-        {
-            anyhow::bail!("packet has not timed out on the counterparty chain");
+            // check that timeout height or timeout timestamp has passed on the other end
+            if !self
+                .packet
+                .timed_out(&last_update_time.into(), proof_update_height)
+            {
+                anyhow::bail!("packet has not timed out on the counterparty chain");
+            }
         }
 
         // verify that we actually sent this packet

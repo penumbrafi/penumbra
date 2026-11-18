@@ -7,6 +7,8 @@ use ibc_types::core::{
 };
 use tendermint::Time;
 
+use crate::component::bnb::{self, BnbStateReadExt as _, ClientKindRead as _};
+use crate::component::ClientStatus;
 use crate::component::{
     channel::{StateReadExt as _, StateWriteExt as _},
     client::StateReadExt as _,
@@ -127,6 +129,42 @@ pub trait SendPacketRead: StateRead {
             .ok_or_else(|| {
                 anyhow::anyhow!("connection {} does not exist", channel.connection_hops[0])
             })?;
+
+        // brinance: BNB Chain client. Same checks; heights are BSC blocks (revision 0) and a zero
+        // timeout height means "no height timeout" (ICS-04; I5 sets it to 0 towards BNB).
+        if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            let client_id = &connection.client_id;
+            match self.bnb_client_status(client_id, current_block_time).await {
+                ClientStatus::Active => {}
+                status => anyhow::bail!("client {client_id} is {status}"),
+            }
+            let (_, latest_height, latest_ns) =
+                bnb::latest_height_and_time_ns(self, client_id).await?;
+            let no_height_timeout = packet.timeout_height.revision_number == 0
+                && packet.timeout_height.revision_height == 0;
+            if !no_height_timeout && packet.timeout_height <= latest_height {
+                anyhow::bail!(
+                    "timeout height {} is less than the latest height on the counterparty {}",
+                    packet.timeout_height,
+                    latest_height,
+                );
+            }
+            if packet.timeout_timestamp <= latest_ns {
+                anyhow::bail!(
+                    "timeout timestamp {} is less than the latest timestamp on the counterparty {}",
+                    packet.timeout_timestamp,
+                    latest_ns,
+                );
+            }
+            return Ok(IBCPacket::<Checked> {
+                source_port: packet.source_port.clone(),
+                source_channel: packet.source_channel,
+                timeout_height: packet.timeout_height,
+                timeout_timestamp: packet.timeout_timestamp,
+                data: packet.data,
+                m: std::marker::PhantomData,
+            });
+        }
 
         // check that the client state is active so we don't do accidental sends on frozen clients.
         let client_state = self.get_client_state(&connection.client_id).await?;

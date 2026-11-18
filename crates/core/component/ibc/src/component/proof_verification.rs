@@ -30,6 +30,7 @@ use cnidarium::StateRead;
 use num_traits::float::FloatCore;
 use sha2::{Digest, Sha256};
 
+use super::bnb::{self, ClientKindRead as _};
 use super::HostInterface;
 
 // NOTE: this is underspecified.
@@ -189,6 +190,18 @@ pub trait ChannelProofVerifier: StateReadExt {
         port_id: &PortId,
         expected_channel: &ChannelEnd,
     ) -> anyhow::Result<()> {
+        // brinance: BNB Chain client (I4 slot of `channelEnds/ports/{p}/channels/{c}`)
+        if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            return bnb::verify_proof_without_delay(
+                self,
+                connection,
+                proof_height,
+                proof,
+                ChannelEndPath::new(port_id, channel_id).to_string(),
+                bnb::Expected::Member(expected_channel.clone().encode_vec()),
+            )
+            .await;
+        }
         // get the stored client state for the counterparty
         let trusted_client_state = self.get_client_state(&connection.client_id).await?;
 
@@ -306,6 +319,22 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgRecvPacket,
     ) -> anyhow::Result<()> {
+        if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            let path = CommitmentPath {
+                port_id: msg.packet.port_on_a.clone(),
+                channel_id: msg.packet.chan_on_a.clone(),
+                sequence: msg.packet.sequence,
+            };
+            return bnb::verify_proof::<_, HI>(
+                self,
+                connection,
+                &msg.proof_height_on_a,
+                &msg.proof_commitment_on_a,
+                path.to_string(),
+                bnb::Expected::Member(commit_packet(&msg.packet)),
+            )
+            .await;
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,
@@ -339,6 +368,22 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgAcknowledgement,
     ) -> anyhow::Result<()> {
+        if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            let path = AckPath {
+                port_id: msg.packet.port_on_b.clone(),
+                channel_id: msg.packet.chan_on_b.clone(),
+                sequence: msg.packet.sequence,
+            };
+            return bnb::verify_proof::<_, HI>(
+                self,
+                connection,
+                &msg.proof_height_on_b,
+                &msg.proof_acked_on_b,
+                path.to_string(),
+                bnb::Expected::Member(commit_acknowledgement(&msg.acknowledgement)),
+            )
+            .await;
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,
@@ -372,6 +417,11 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgTimeout,
     ) -> anyhow::Result<()> {
+        // brinance: ordered channels are not supported with BNB (I6: one unordered channel;
+        // yui's next-sequence-recv layout is not part of I4).
+        if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            anyhow::bail!("ordered-channel timeouts are not supported for BNB clients");
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,
@@ -400,6 +450,22 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgTimeout,
     ) -> anyhow::Result<()> {
+        if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
+            let path = ReceiptPath {
+                port_id: msg.packet.port_on_b.clone(),
+                channel_id: msg.packet.chan_on_b.clone(),
+                sequence: msg.packet.sequence,
+            };
+            return bnb::verify_proof::<_, HI>(
+                self,
+                connection,
+                &msg.proof_height_on_b,
+                &msg.proof_unreceived_on_b,
+                path.to_string(),
+                bnb::Expected::Absent,
+            )
+            .await;
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,
