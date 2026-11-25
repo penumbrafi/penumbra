@@ -12,10 +12,12 @@
 //!   verify_non_membership}` unchanged.
 //! - [`CounterpartyPath::EurekaV2`]: IBC v2 against a solidity-ibc-eureka v3.0.2 `ICS26Router`
 //!   (plan step 2, I4 v2, owned by the client-bnb-rs agent). The path is
-//!   `build_merkle_path(counterparty_merkle_prefix, clientId ‖ 0x0{1,2,3} ‖ u64_be(seq))`.
-//!   **Not implemented: fails closed.** Fill in [`verify_eureka_v2`] (slot from
-//!   `IBCStoreUpgradeable` ERC-7201 storage `commitments[keccak256(path)]`, word = the 32-byte
-//!   commitment itself, not its keccak) once client-bnb exposes it.
+//!   `build_merkle_path([""], clientId ‖ 0x0{1,2,3} ‖ u64_be(seq))` = one element, the bare key
+//!   (a BNB client can only register the prefix [`eureka_merkle_prefix`] `[""]`). Slot from
+//!   `IBCStoreUpgradeable` ERC-7201 storage `commitments[keccak256(key)]`, word = the 32-byte
+//!   commitment itself, not its keccak: [`verify_eureka_v2`] ->
+//!   `client_bnb::membership::*_with(CommitmentLayout::EurekaV2)`. Any other element count is
+//!   rejected (`client_bnb::membership::single_key`).
 //!
 //! Classification is by shape: an ICS-24 v1 path starts with one of [`V1_ROOTS`] (`word/`).
 //! A v2 key starts with a client identifier, which cannot contain `/`, followed by a 0x01..0x03
@@ -114,18 +116,36 @@ pub fn verify(
     }
 }
 
-/// IBC v2 (Eureka) membership. Plan step 2 replaces this body.
+/// The counterparty merkle prefix of a solidity-ibc-eureka router: one empty element (I4 v2).
+/// With it, `build_merkle_path` yields the one-element path `[clientId ‖ kind ‖ u64_be(seq)]`.
+/// It is the only prefix a BNB client may register for IBC v2 (`RegisterCounterparty`).
+pub fn eureka_merkle_prefix() -> Vec<Vec<u8>> {
+    vec![Vec::new()]
+}
+
+/// IBC v2 (Eureka v3.0.2) membership, I4 v2: the path must be exactly one element (the bare
+/// ICS-24 v2 key, from the registered prefix `[""]`); slot
+/// `keccak256(keccak256(key) ‖ IBCSTORE_STORAGE_SLOT)` in the router proxy's storage; the stored
+/// word is the 32-byte commitment itself (non-zero). Delegates to
+/// `client_bnb::membership::verify_{,non_}membership_with(CommitmentLayout::EurekaV2, ..)`.
 pub fn verify_eureka_v2(
-    _cs: &BnbClientState,
-    _cons: &BnbConsensusState,
-    _mp: &BnbMembershipProof,
-    _path: &[Vec<u8>],
-    _expected: Expected<'_>,
+    cs: &BnbClientState,
+    cons: &BnbConsensusState,
+    mp: &BnbMembershipProof,
+    path: &[Vec<u8>],
+    expected: Expected<'_>,
 ) -> Result<()> {
-    anyhow::bail!(
-        "BNB client: the Eureka (IBC v2) commitment layout is not implemented yet (plan step 2); \
-         v2 proofs against a BNB client are rejected"
-    )
+    use client_bnb::membership::{
+        single_key, verify_membership_with, verify_non_membership_with, CommitmentLayout,
+    };
+    let key = single_key(path).map_err(bnb_err)?;
+    match expected {
+        Expected::Member(value) => {
+            verify_membership_with(CommitmentLayout::EurekaV2, cs, cons, mp, key, value)
+        }
+        Expected::Absent => verify_non_membership_with(CommitmentLayout::EurekaV2, cs, cons, mp, key),
+    }
+    .map_err(bnb_err)
 }
 
 #[cfg(test)]
@@ -146,6 +166,40 @@ mod tests {
         let p = b"connections/connection-0".to_vec();
         let err = resolve(&[b"xyz".to_vec(), p]).unwrap_err();
         assert!(format!("{err:#}").contains("prefix"), "{err:#}");
+    }
+
+    #[test]
+    fn eureka_prefix_yields_a_one_element_eureka_path() {
+        let key = crate::v2::commitment::packet_commitment_key("client-0", 2);
+        let path = crate::v2::commitment::build_merkle_path(&[Vec::new()], &key).unwrap();
+        assert_eq!(resolve(&path).unwrap(), CounterpartyPath::EurekaV2(vec![key]));
+    }
+
+    #[test]
+    fn eureka_path_with_more_than_one_element_is_rejected() {
+        let key = crate::v2::commitment::packet_commitment_key("client-0", 2);
+        let path =
+            crate::v2::commitment::build_merkle_path(&[b"ibc".to_vec(), Vec::new()], &key).unwrap();
+        let cs = BnbClientState {
+            ibc_handler_address: vec![1u8; 20],
+            ..Default::default()
+        };
+        let cons = BnbConsensusState {
+            state_root: vec![2u8; 32],
+            ..Default::default()
+        };
+        let mp = BnbMembershipProof::default();
+        let err = verify(&cs, &cons, &mp, &resolve(&path).unwrap(), Expected::Absent).unwrap_err();
+        assert!(format!("{err:#}").contains("exactly one element"), "{err:#}");
+        let err = verify(
+            &cs,
+            &cons,
+            &mp,
+            &resolve(&path).unwrap(),
+            Expected::Member(&[7u8; 32]),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("exactly one element"), "{err:#}");
     }
 
     #[test]

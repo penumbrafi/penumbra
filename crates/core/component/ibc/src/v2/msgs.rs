@@ -184,8 +184,12 @@ impl MsgRegisterCounterparty {
             !self.counterparty_merkle_prefix.is_empty(),
             "counterparty merkle prefix must not be empty"
         );
+        // `[""]` is the prefix of a solidity-ibc-eureka router (its store is flat: the path is
+        // the bare ICS-24 v2 key); ibc-go accepts it (Eureka v3.0.2
+        // `e2e/interchaintestv8/ibc_eureka_test.go:481`). A longer prefix must name a store.
         anyhow::ensure!(
-            !self.counterparty_merkle_prefix[0].is_empty(),
+            self.counterparty_merkle_prefix.len() == 1
+                || !self.counterparty_merkle_prefix[0].is_empty(),
             "first element of counterparty merkle prefix must not be empty"
         );
         Ok(())
@@ -397,6 +401,30 @@ impl From<MsgRegisterCounterparty> for proto::MsgRegisterCounterparty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn register(prefix: Vec<Vec<u8>>) -> MsgRegisterCounterparty {
+        MsgRegisterCounterparty {
+            client_id: "xx-bnbchain-0".parse().unwrap(),
+            counterparty_merkle_prefix: prefix,
+            counterparty_client_id: "client-0".into(),
+            signer: String::new(),
+        }
+    }
+
+    /// A solidity-ibc-eureka router's merkle prefix is `[""]`; ibc-go accepts it
+    /// (solidity-ibc-eureka v3.0.2 `e2e/interchaintestv8/ibc_eureka_test.go:481` registers it
+    /// on a Cosmos chain), so Penumbra must too.
+    #[test]
+    fn eureka_merkle_prefix_is_accepted() {
+        register(vec![Vec::new()]).validate_basic().unwrap();
+        register(vec![b"ibc".to_vec(), Vec::new()])
+            .validate_basic()
+            .unwrap();
+        assert!(register(vec![]).validate_basic().is_err());
+        assert!(register(vec![Vec::new(), b"x".to_vec()])
+            .validate_basic()
+            .is_err());
+    }
 
     #[test]
     fn eureka_style_client_ids_are_accepted() {

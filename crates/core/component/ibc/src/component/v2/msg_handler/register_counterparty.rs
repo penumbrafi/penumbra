@@ -39,7 +39,18 @@ impl MsgHandler for MsgRegisterCounterparty {
 
         // The client must exist and be of a compiled-in kind (`LightClientKind::ALL`:
         // Tendermint and BNB Chain `xx-bnbchain`); unknown client types are rejected.
-        state.client_kind(&self.client_id).await?;
+        let kind = state.client_kind(&self.client_id).await?;
+        // brinance: a BNB Chain client proves EVM storage; the only IBC v2 store it can pair
+        // with is a solidity-ibc-eureka ICS26Router, whose merkle prefix is `[""]` (I4 v2).
+        // Any other prefix would yield paths the commitment-layout seam cannot map to a slot.
+        if kind == crate::component::LightClientKind::Bnb {
+            anyhow::ensure!(
+                self.counterparty_merkle_prefix == crate::component::bnb::commitment_layout::eureka_merkle_prefix(),
+                "a BNB Chain client pairs only with an IBC v2 Eureka router (solidity-ibc-eureka): counterparty \
+                 merkle prefix must be [\"\"], got {:?}",
+                self.counterparty_merkle_prefix
+            );
+        }
 
         anyhow::ensure!(
             state.get_counterparty(client_id).await?.is_none(),

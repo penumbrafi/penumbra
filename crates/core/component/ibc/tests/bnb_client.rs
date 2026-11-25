@@ -170,6 +170,7 @@ fn new_state(now_ms: u64) -> State {
         ibc_enabled: true,
         inbound_ics20_transfers_enabled: true,
         outbound_ics20_transfers_enabled: true,
+        ..Default::default()
     });
     tx.apply();
     state
@@ -1004,6 +1005,290 @@ fn register_v2(client: &ClientId, prefix: Vec<Vec<u8>>) -> IbcRelay {
     })
 }
 
+/// The counterparty merkle prefix of a solidity-ibc-eureka router: one empty element (I4 v2;
+/// Eureka's e2e registers `[][]byte{[]byte("")}`, `e2e/interchaintestv8/ibc_eureka_test.go:481`).
+fn eureka_prefix() -> Vec<Vec<u8>> {
+    vec![Vec::new()]
+}
+
+/// A BNB client pairs only with a Eureka router: the registered prefix must be `[""]`, and
+/// the prefixed v2 paths it yields are classified as the Eureka layout by the seam.
+#[tokio::test]
+async fn bnb_v2_pairing_requires_the_eureka_prefix() -> Result<()> {
+    use bnb::commitment_layout::{resolve, CounterpartyPath};
+    use penumbra_sdk_ibc::component::v2::V2StateReadExt as _;
+    use penumbra_sdk_ibc::v2::commitment::{build_merkle_path, packet_commitment_key};
+    let c = Chapel::load();
+    // (`["", ""]` is already rejected statelessly by `validate_basic`.)
+    for bad in [
+        vec![b"ibc".to_vec()],
+        vec![b"ibc-data".to_vec(), Vec::new()],
+        vec![b"ibc".to_vec(), b"x".to_vec()],
+    ] {
+        let mut state = new_state(c.now_ms());
+        let err = exec_tx(
+            &mut state,
+            vec![
+                create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
+                register_v2(&client0(), bad.clone()),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Eureka"), "{bad:?}: {err:#}");
+    }
+    let mut state = new_state(c.now_ms());
+    exec_tx(
+        &mut state,
+        vec![
+            create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
+            register_v2(&client0(), eureka_prefix()),
+        ],
+    )
+    .await?;
+    let cp = state
+        .get_counterparty(client0().as_str())
+        .await?
+        .expect("registered");
+    assert_eq!(cp.merkle_prefix, eureka_prefix());
+    let key = packet_commitment_key("client-0", 2);
+    let path = build_merkle_path(&cp.merkle_prefix, &key)?;
+    assert_eq!(path, vec![key.clone()]);
+    assert_eq!(resolve(&path)?, CounterpartyPath::EurekaV2(vec![key]));
+    Ok(())
+}
+
+/// Client + consensus state for the anvil router vector: a Chapel client (created through
+/// `CreateClient` from the real Chapel trust root) whose `ibc_handler_address` is the anvil
+/// router proxy, with a consensus state at TRUSTED-1 holding the anvil block's state root
+/// written straight to storage. SYNTHETIC trust: the block is anvil's (no Parlia), so header
+/// verification is not applicable; only the membership half is tested, as client-bnb-rs does.
+async fn anvil_router_client(v: &serde_json::Value) -> Result<(State, ClientId, Height)> {
+    let c = Chapel::load();
+    let mut state = new_state(c.now_ms());
+    let router: [u8; 20] = hb(&v["router_proxy"]).try_into().unwrap();
+    exec_tx(
+        &mut state,
+        vec![
+            create_msg(&c.client_state(router), &c.bootstrap_consensus_state()),
+            register_v2(&client0(), eureka_prefix()),
+        ],
+    )
+    .await?;
+    let raw = hb(&v["raw_header"]);
+    assert_eq!(client_bnb::keccak256(&raw).to_vec(), hb(&v["header"]["hash"]));
+    let cons = bnb::BnbConsensusState {
+        state_root: hb(&v["header"]["stateRoot"]),
+        ..c.bootstrap_consensus_state()
+    };
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_bnb_consensus_state::<MockHost>(&client0(), TRUSTED - 1, &cons)
+        .await?;
+    tx.apply();
+    Ok((state, client0(), h(TRUSTED - 1)))
+}
+
+/// I4 v2 through pd: the recorded anvil solidity-ibc-eureka v3.0.2 router vector
+/// (`tests/data/eureka_v3.0.2`, = brinance `vectors/eureka-v3.0.2`), verified by the IBC v2
+/// proof verifier -> `BnbLightClient` -> commitment-layout seam -> client-bnb, with the paths
+/// built from the registered prefix `[""]`. pd's own `commit_packet` reproduces the router's
+/// stored packet commitment.
+#[tokio::test]
+async fn bnb_v2_anvil_router_vector_through_pd() -> Result<()> {
+    use penumbra_sdk_ibc::component::v2::proof::ProofVerifierV2 as _;
+    use penumbra_sdk_ibc::v2::commitment::{
+        build_merkle_path, commit_acknowledgement, commit_packet, packet_acknowledgement_key,
+        packet_commitment_key, packet_receipt_key,
+    };
+    let v = anvil_router_vector();
+    let (state, id, height) = anvil_router_client(&v).await?;
+    let item = |kind: &str| -> serde_json::Value {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == kind)
+            .unwrap()
+            .clone()
+    };
+    let slot = |i: &serde_json::Value| -> [u8; 32] { hb(&i["slot"]).try_into().unwrap() };
+    let merkle = |i: &serde_json::Value| bnb::merkle_from_membership_proof(&anvil_proof_for(&v, &slot(i)));
+    let path = |key: Vec<u8>| build_merkle_path(&eureka_prefix(), &key).unwrap();
+
+    // packet commitment: pd's commit_packet over the emitted packet == the stored word
+    let pc = item("packet_commitment");
+    let packet = json_packet(&v["send_packet_event"]["packet"]);
+    let commitment = commit_packet(&packet);
+    assert_eq!(commitment.to_vec(), hb(&pc["eth_getStorageAt"]));
+    let key = packet_commitment_key(&packet.source_client, packet.sequence);
+    assert_eq!(key, hb(&pc["path"]));
+    state
+        .verify_membership_v2(&id, &height, &merkle(&pc)?, &path(key.clone()), &commitment)
+        .await?;
+
+    // receipt and ack (router as receiver of seq 1); the ack is the ICS-20 success ack
+    let rc = item("receipt");
+    state
+        .verify_membership_v2(
+            &id,
+            &height,
+            &merkle(&rc)?,
+            &path(packet_receipt_key("client-0", 1)),
+            &hb(&rc["eth_getStorageAt"]),
+        )
+        .await?;
+    let ack = item("ack");
+    let ack_commitment = commit_acknowledgement(&[br#"{"result":"AQ=="}"#.to_vec()]);
+    assert_eq!(ack_commitment.to_vec(), hb(&ack["eth_getStorageAt"]));
+    state
+        .verify_membership_v2(
+            &id,
+            &height,
+            &merkle(&ack)?,
+            &path(packet_acknowledgement_key("client-0", 1)),
+            &ack_commitment,
+        )
+        .await?;
+
+    // absent packet commitment seq 2: non-membership holds, membership does not
+    let ab = item("packet_commitment_absent");
+    let absent_path = path(packet_commitment_key("client-0", 2));
+    state
+        .verify_non_membership_v2(&id, &height, &merkle(&ab)?, &absent_path)
+        .await?;
+    assert!(state
+        .verify_membership_v2(&id, &height, &merkle(&ab)?, &absent_path, &[0u8; 32])
+        .await
+        .is_err());
+    assert!(state
+        .verify_membership_v2(&id, &height, &merkle(&ab)?, &absent_path, &commitment)
+        .await
+        .is_err());
+
+    // negatives on the present commitment
+    let pc_path = path(key.clone());
+    assert!(state
+        .verify_non_membership_v2(&id, &height, &merkle(&pc)?, &pc_path)
+        .await
+        .is_err());
+    let mut wrong = commitment;
+    wrong[0] ^= 1;
+    assert!(state
+        .verify_membership_v2(&id, &height, &merkle(&pc)?, &pc_path, &wrong)
+        .await
+        .is_err());
+    // the yui word rule (keccak256(value)) does not hold here
+    assert!(state
+        .verify_membership_v2(
+            &id,
+            &height,
+            &merkle(&pc)?,
+            &pc_path,
+            &client_bnb::keccak256(&commitment)
+        )
+        .await
+        .is_err());
+    // the same key under any other prefix shape is rejected
+    for prefix in [vec![b"ibc".to_vec()], vec![b"ibc-data".to_vec(), Vec::new()]] {
+        let p = build_merkle_path(&prefix, &key)?;
+        assert!(
+            state
+                .verify_membership_v2(&id, &height, &merkle(&pc)?, &p, &commitment)
+                .await
+                .is_err(),
+            "{prefix:?}"
+        );
+    }
+    // a proof at a height without a consensus state is rejected
+    assert!(state
+        .verify_membership_v2(&id, &h(TRUSTED - 2), &merkle(&pc)?, &pc_path, &commitment)
+        .await
+        .is_err());
+    Ok(())
+}
+
+/// The REAL Chapel packet: solidity-ibc-eureka v3.0.2 router `0x38A4…4771` (`client-0`) sent
+/// ICS-20 seq 2 to `xx-bnbchain-0` in block 144767382. A BNB client is created from a Chapel
+/// trust root before that block, paired with `client-0` under `[""]`, updated through
+/// Parlia/BLS verification across every epoch block to the proof block, and `RecvPacketV2`
+/// proves the packet commitment against that Parlia-verified state root. (The mock app here
+/// has no ICS-20 handler, so the ack is the universal error ack; the mint is tested in
+/// `app-tests/tests/bnb_eureka_chapel_e2e.rs`.)
+#[tokio::test]
+async fn bnb_v2_chapel_eureka_seq2_recv_packet() -> Result<()> {
+    use penumbra_sdk_ibc::component::v2::V2StateReadExt as _;
+    use penumbra_sdk_ibc::v2::commitment::{
+        commit_acknowledgement, commit_packet, universal_error_acknowledgement,
+    };
+    let e = EurekaSeq2::load();
+    assert!(e.trusted() < e.packet_block() && e.packet_block() <= e.proof_block());
+    let mut state = new_state(e.now_ms());
+    exec_tx(
+        &mut state,
+        vec![
+            create_msg(&e.client_state(), &e.bootstrap_consensus_state()),
+            register_v2(&client0(), eureka_prefix()),
+        ],
+    )
+    .await?;
+    let id = client0();
+    exec(&mut state, update_msg(&id, &e.update())).await?;
+    assert_eq!(
+        state.get_bnb_client_state(&id).await?.latest_height,
+        e.proof_block()
+    );
+    let cons = state
+        .get_bnb_consensus_state(&id, &h(e.proof_block()))
+        .await?;
+    assert_eq!(cons.state_root, e.state_root());
+
+    let packet = e.v2_packet();
+    assert_eq!(packet.sequence, 2);
+    assert_eq!(packet.destination_client, id.to_string());
+    let (slot, word, proof) = e.commitment_entry();
+    assert_eq!(commit_packet(&packet).to_vec(), word);
+    assert_eq!(
+        slot.to_vec(),
+        hb(&e.chapel.getproof["slot"]),
+        "proof is for the I4 v2 slot of client-0/1/seq 2"
+    );
+    let recv = |packet: penumbra_sdk_ibc::v2::Packet| {
+        IbcRelay::RecvPacketV2(penumbra_sdk_ibc::v2::MsgRecvPacket {
+            packet,
+            proof_commitment: bnb::merkle_from_membership_proof(&proof).unwrap(),
+            proof_height: h(e.proof_block()),
+            signer: String::new(),
+        })
+    };
+
+    // a tampered packet (amount byte changed) does not match the proven commitment
+    let mut tampered = packet.clone();
+    let n = tampered.payloads[0].value.len();
+    tampered.payloads[0].value[n - 200] ^= 1;
+    let err = exec_tx(&mut state, vec![recv(tampered)]).await.unwrap_err();
+    assert!(format!("{err:#}").contains("packet commitment proof failed"), "{err:#}");
+
+    exec_tx(&mut state, vec![recv(packet.clone())]).await?;
+    assert!(
+        state
+            .has_packet_receipt_v2(id.as_str(), packet.sequence)
+            .await?
+    );
+    // replay is rejected
+    let err = exec_tx(&mut state, vec![recv(packet.clone())]).await.unwrap_err();
+    assert!(format!("{err:#}").contains("already been received"), "{err:#}");
+    // no ICS-20 app in this harness: universal error ack
+    assert_eq!(
+        state
+            .get_packet_acknowledgement_v2(id.as_str(), packet.sequence)
+            .await?
+            .expect("ack written")
+            .to_vec(),
+        commit_acknowledgement(&[universal_error_acknowledgement().to_vec()]).to_vec()
+    );
+    Ok(())
+}
+
 /// A BNB client can be paired for IBC v2 in its `CreateClient` transaction, and a v2 send
 /// through it is checked against the BNB client's status and latest consensus time.
 #[tokio::test]
@@ -1018,7 +1303,7 @@ async fn bnb_v2_register_counterparty_and_send() -> Result<()> {
         &mut state,
         vec![
             create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
-            register_v2(&client0(), vec![b"ibc".to_vec()]),
+            register_v2(&client0(), eureka_prefix()),
         ],
     )
     .await?;
@@ -1034,7 +1319,7 @@ async fn bnb_v2_register_counterparty_and_send() -> Result<()> {
     assert_eq!(state.get_next_sequence_send_v2(id.as_str()).await?, 1);
 
     // A second registration in a later transaction is rejected.
-    let err = exec_tx(&mut state, vec![register_v2(&id, vec![b"ibc".to_vec()])])
+    let err = exec_tx(&mut state, vec![register_v2(&id, eureka_prefix())])
         .await
         .unwrap_err();
     assert!(format!("{err:#}").contains("already"), "{err:#}");
@@ -1091,9 +1376,9 @@ async fn bnb_v2_register_counterparty_and_send() -> Result<()> {
 }
 
 /// IBC v2 membership against a BNB client goes through `BnbLightClient` and the commitment
-/// layout seam, which fails closed until the Eureka layout lands (plan step 2).
+/// layout seam (I4 v2): a proof that does not open the packet commitment slot is rejected.
 #[tokio::test]
-async fn bnb_v2_recv_packet_fails_closed_until_eureka_layout() -> Result<()> {
+async fn bnb_v2_recv_packet_rejects_a_bogus_proof() -> Result<()> {
     let c = Chapel::load();
     let now = c.now_ms();
     let mut state = new_state(now);
@@ -1101,7 +1386,7 @@ async fn bnb_v2_recv_packet_fails_closed_until_eureka_layout() -> Result<()> {
         &mut state,
         vec![
             create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
-            register_v2(&client0(), vec![b"ibc".to_vec()]),
+            register_v2(&client0(), eureka_prefix()),
         ],
     )
     .await?;
@@ -1135,7 +1420,9 @@ async fn bnb_v2_recv_packet_fails_closed_until_eureka_layout() -> Result<()> {
     )
     .await
     .unwrap_err();
-    assert!(format!("{err:#}").contains("Eureka"), "{err:#}");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("packet commitment proof failed"), "{msg}");
+    assert!(!msg.contains("not implemented"), "{msg}");
     Ok(())
 }
 

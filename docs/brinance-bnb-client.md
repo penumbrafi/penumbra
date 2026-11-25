@@ -49,8 +49,11 @@ the classic BNB arms in the channel/connection/packet handlers call `BnbLightCli
 methods with the merkle path `[counterparty prefix, ICS-24 path]`. To fit the BNB update rules,
 `verify_header` returns `UpdateOutcome { Update, Duplicate, Freeze }` instead of
 `VerifiedUpdate`. The counterparty path → EVM storage slot mapping lives only in
-`component/bnb/commitment_layout.rs` (yui I4 v1 for classic paths; Eureka v2 fails closed until
-plan step 2). The ICS-23 envelope (point 1 below) carries the BNB proof on both paths.
+`component/bnb/commitment_layout.rs` (yui I4 v1 for classic paths; Eureka v2 = I4 v2 via
+`client_bnb::membership::{single_key, verify_*_with(CommitmentLayout::EurekaV2)}`: a BNB client
+pairs only under the prefix `[""]`, so a v2 path is the one-element bare key; checked against the
+anvil router vector and the real Chapel router packet seq 2, see `tests/bnb_client.rs` and
+`app-tests/tests/bnb_eureka_chapel_e2e.rs`). The ICS-23 envelope (point 1 below) carries the BNB proof on both paths.
 
 Original decision (bnb-client branch): port the kind enum and the type-URL dispatch
 (`LightClientKind`, `client_kind`), not the trait. The BNB client is a module of free async functions with the trait's method set
