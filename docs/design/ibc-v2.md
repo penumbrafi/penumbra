@@ -96,6 +96,12 @@ Ethereum has no classic IBC to reach them. The client store's typed
 accessors (`get_client_state` returning the Tendermint type) remain for
 those callers; a second kind reads its own state through the `Any`.
 
+brinance (`brinance/ibc-v2`): a second kind, `LightClientKind::Bnb` (`xx-bnbchain`, BNB Chain
+Parlia), is implemented as `BnbLightClient` in `component/bnb.rs`. `verify_header` returns
+`UpdateOutcome` (`Update`, `Duplicate`, `Freeze`) so a client can freeze itself without storing a
+consensus state; `latest_height` was added for the v2 send check. All dispatch goes through
+`light_client::Dispatch`.
+
 Adding the Eureka Ethereum client in phase 2 means: a `LightClientKind`
 variant, a `LightClient` impl over the `ethereum-light-client` crate, an arm
 in `CreateClient` for its client id prefix and state validation, and an arm

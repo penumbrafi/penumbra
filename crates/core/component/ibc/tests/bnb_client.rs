@@ -954,3 +954,255 @@ async fn bnb_timeout_judged_at_proof_height() -> Result<()> {
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------
+// IBC v2 and the `LightClient` trait (brinance/ibc-v2: spike/ibc-v2 merged into bnb-client)
+
+/// `xx-bnbchain` is a compiled-in light client kind, so it is an allowed IBC v2 client type.
+#[test]
+fn bnb_is_an_allowed_v2_client_kind() {
+    use penumbra_sdk_ibc::component::LightClientKind;
+    assert_eq!(
+        LightClientKind::from_client_type(bnb::BNB_CLIENT_TYPE).unwrap(),
+        LightClientKind::Bnb
+    );
+    assert!(LightClientKind::ALL.contains(&LightClientKind::Bnb));
+    assert_eq!(
+        LightClientKind::from_client_state_type_url(bnb::BNB_CLIENT_STATE_TYPE_URL).unwrap(),
+        LightClientKind::Bnb
+    );
+    assert_eq!(
+        LightClientKind::from_header_type_url(bnb::BNB_HEADER_TYPE_URL).unwrap(),
+        LightClientKind::Bnb
+    );
+    assert_eq!(
+        LightClientKind::from_misbehaviour_type_url(bnb::BNB_MISBEHAVIOUR_TYPE_URL).unwrap(),
+        LightClientKind::Bnb
+    );
+}
+
+/// Run several relay actions in ONE transaction, as `pd` does for one Penumbra transaction.
+async fn exec_tx(state: &mut State, relays: Vec<IbcRelay>) -> Result<()> {
+    use penumbra_sdk_ibc::component::v2::V2StateWriteExt as _;
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.reset_clients_created_in_tx();
+    for relay in relays {
+        let a = IbcRelayWithHandlers::<MockApp, MockHost>::new(relay);
+        a.check_stateless(()).await?;
+        a.check_and_execute(&mut tx).await?;
+    }
+    tx.apply();
+    Ok(())
+}
+
+fn register_v2(client: &ClientId, prefix: Vec<Vec<u8>>) -> IbcRelay {
+    IbcRelay::RegisterCounterparty(penumbra_sdk_ibc::v2::MsgRegisterCounterparty {
+        client_id: client.clone(),
+        counterparty_merkle_prefix: prefix,
+        counterparty_client_id: "client-0".into(),
+        signer: String::new(),
+    })
+}
+
+/// A BNB client can be paired for IBC v2 in its `CreateClient` transaction, and a v2 send
+/// through it is checked against the BNB client's status and latest consensus time.
+#[tokio::test]
+async fn bnb_v2_register_counterparty_and_send() -> Result<()> {
+    use penumbra_sdk_ibc::component::v2::{
+        SendPacketV2Read as _, SendPacketV2Write as _, V2StateReadExt as _,
+    };
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    exec_tx(
+        &mut state,
+        vec![
+            create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
+            register_v2(&client0(), vec![b"ibc".to_vec()]),
+        ],
+    )
+    .await?;
+    let id = client0();
+    assert_eq!(
+        state
+            .get_counterparty(id.as_str())
+            .await?
+            .expect("registered")
+            .client_id,
+        "client-0"
+    );
+    assert_eq!(state.get_next_sequence_send_v2(id.as_str()).await?, 1);
+
+    // A second registration in a later transaction is rejected.
+    let err = exec_tx(&mut state, vec![register_v2(&id, vec![b"ibc".to_vec()])])
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("already"), "{err:#}");
+
+    // Send: the timeout must be after the BNB client's latest consensus time (seconds).
+    let payload = penumbra_sdk_ibc::v2::Payload {
+        source_port: "transfer".into(),
+        destination_port: "transfer".into(),
+        version: "ics20-1".into(),
+        encoding: "application/json".into(),
+        value: b"{}".to_vec(),
+    };
+    let now_t = tm_time(now);
+    let now_secs = now / 1000;
+    let bnb_latest_secs = c.ts_ms(TRUSTED) / 1000;
+    let err = state
+        .send_packet_v2_check(&id, bnb_latest_secs, &payload, now_t)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not after"), "{err:#}");
+    let timeout = now_secs + 600;
+    state
+        .send_packet_v2_check(&id, timeout, &payload, now_t)
+        .await?;
+    let mut tx = state.try_begin_transaction().unwrap();
+    let packet = tx.send_packet_v2_execute(&id, timeout, payload).await?;
+    tx.apply();
+    assert_eq!(packet.sequence, 1);
+    assert_eq!(packet.destination_client, "client-0");
+
+    // Frozen client: no send.
+    let mut tx = state.try_begin_transaction().unwrap();
+    let mut cs = tx.get_bnb_client_state(&id).await?;
+    cs.frozen = true;
+    tx.put_bnb_client(&id, &cs);
+    tx.apply();
+    let err = state
+        .send_packet_v2_check(
+            &id,
+            timeout,
+            &penumbra_sdk_ibc::v2::Payload {
+                source_port: "transfer".into(),
+                destination_port: "transfer".into(),
+                version: "ics20-1".into(),
+                encoding: "application/json".into(),
+                value: b"{}".to_vec(),
+            },
+            now_t,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("frozen"), "{err:#}");
+    Ok(())
+}
+
+/// IBC v2 membership against a BNB client goes through `BnbLightClient` and the commitment
+/// layout seam, which fails closed until the Eureka layout lands (plan step 2).
+#[tokio::test]
+async fn bnb_v2_recv_packet_fails_closed_until_eureka_layout() -> Result<()> {
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    exec_tx(
+        &mut state,
+        vec![
+            create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
+            register_v2(&client0(), vec![b"ibc".to_vec()]),
+        ],
+    )
+    .await?;
+    let packet = penumbra_sdk_ibc::v2::Packet {
+        sequence: 1,
+        source_client: "client-0".into(),
+        destination_client: client0().to_string(),
+        timeout_timestamp: now / 1000 + 600,
+        payloads: vec![penumbra_sdk_ibc::v2::Payload {
+            source_port: "transfer".into(),
+            destination_port: "transfer".into(),
+            version: "ics20-1".into(),
+            encoding: "application/x-solidity-abi".into(),
+            value: vec![0u8; 32],
+        }],
+    };
+    let proof = bnb::merkle_from_membership_proof(&bnb::BnbMembershipProof {
+        account_proof: vec![vec![0xc0]],
+        storage_proof: vec![vec![0xc0]],
+    })?;
+    let err = exec_tx(
+        &mut state,
+        vec![IbcRelay::RecvPacketV2(
+            penumbra_sdk_ibc::v2::MsgRecvPacket {
+                packet,
+                proof_commitment: proof,
+                proof_height: h(TRUSTED),
+                signer: String::new(),
+            },
+        )],
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("Eureka"), "{err:#}");
+    Ok(())
+}
+
+/// The `LightClient` trait agrees with the `MsgUpdateClient` handler for a BNB client (the
+/// same pin the spike has for Tendermint), and status dispatches to it.
+#[tokio::test]
+async fn bnb_light_client_trait_matches_update_handler() -> Result<()> {
+    use penumbra_sdk_ibc::component::{
+        bnb::BnbLightClient, ClientKindRead as _, Dispatch, LightClient as _, UpdateOutcome,
+    };
+    let c = Chapel::load();
+    let mut state = new_state(c.now_ms());
+    let id = create(&mut state, &c, c.wbnb()).await?;
+    let msg = bnb::to_any(bnb::BNB_HEADER_TYPE_URL, &c.step1());
+
+    let UpdateOutcome::Update(verified) =
+        BnbLightClient::verify_header::<_, MockHost>(&*state, &id, msg.clone()).await?
+    else {
+        panic!("a fresh BNB header must verify to an update");
+    };
+    assert_eq!(verified.height, h(E1));
+    let now = state.get_current_block_timestamp().await?;
+    assert_eq!(
+        Dispatch::status(&*state, &id, now).await?,
+        ClientStatus::Active
+    );
+
+    exec(&mut state, update_msg(&id, &c.step1())).await?;
+    assert_eq!(
+        state.get_client_state_any(&id).await?,
+        verified.client_state
+    );
+    assert_eq!(
+        state
+            .get_verified_consensus_state_any(&verified.height, &id)
+            .await?,
+        verified.consensus_state
+    );
+    assert_eq!(Dispatch::latest_height(&*state, &id).await?, h(E1));
+    assert_eq!(
+        Dispatch::consensus_timestamp(&*state, &id, &h(E1)).await?,
+        tm_time(c.ts_ms(E1))
+    );
+
+    // the same header again: the trait reports a duplicate, the handler is a no-op
+    assert!(matches!(
+        BnbLightClient::verify_header::<_, MockHost>(&*state, &id, msg).await?,
+        UpdateOutcome::Duplicate
+    ));
+    exec(&mut state, update_msg(&id, &c.step1())).await?;
+    assert_eq!(status(&state, &id).await, ClientStatus::Active);
+
+    // a Tendermint header against a BNB client is rejected before verification
+    let tm_header = ibc_proto::google::protobuf::Any {
+        type_url: "/ibc.lightclients.tendermint.v1.Header".into(),
+        value: vec![],
+    };
+    let err = exec(
+        &mut state,
+        IbcRelay::UpdateClient(MsgUpdateClient {
+            client_id: id.clone(),
+            client_message: tm_header,
+            signer: "relayer".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("xx-bnbchain"), "{err:#}");
+    Ok(())
+}

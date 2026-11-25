@@ -41,8 +41,19 @@ verify_non_membership; consensus_timestamp }` with static async methods generic 
 handlers. Only the v2 handlers and v2 proof checks go through it; the classic connection and
 channel handlers stay Tendermint-only.
 
-**Decision: port the kind enum and the type-URL dispatch (`LightClientKind`, `client_kind`), not
-the trait.** The BNB client is a module of free async functions with the trait's method set
+**Superseded on `brinance/ibc-v2` (spike merged):** the BNB client is now `BnbLightClient`, a
+second implementation of the spike's `LightClient` trait (`component/bnb.rs`), and there is one
+`LightClientKind` / `ClientKindRead` (`component/light_client.rs`). `UpdateClient`,
+`SubmitMisbehaviour`, client status and IBC v2 proofs dispatch through `light_client::Dispatch`;
+the classic BNB arms in the channel/connection/packet handlers call `BnbLightClient`'s trait
+methods with the merkle path `[counterparty prefix, ICS-24 path]`. To fit the BNB update rules,
+`verify_header` returns `UpdateOutcome { Update, Duplicate, Freeze }` instead of
+`VerifiedUpdate`. The counterparty path → EVM storage slot mapping lives only in
+`component/bnb/commitment_layout.rs` (yui I4 v1 for classic paths; Eureka v2 fails closed until
+plan step 2). The ICS-23 envelope (point 1 below) carries the BNB proof on both paths.
+
+Original decision (bnb-client branch): port the kind enum and the type-URL dispatch
+(`LightClientKind`, `client_kind`), not the trait. The BNB client is a module of free async functions with the trait's method set
 (`component/bnb.rs`). Reasons:
 
 1. The trait's membership signature is ICS-23 shaped: an ICS-23 `MerkleProof` and a path that
