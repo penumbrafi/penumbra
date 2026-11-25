@@ -263,14 +263,65 @@ applies the writes and re-records the application's events on the parent
 no router callback: the value-carrying action builds the payload itself.
 
 ICS-20 v2 (`shielded-pool/src/component/transfer_v2.rs`): port `transfer`,
-version `ics20-1`, outbound encoding `application/x-protobuf` of
-`ibc.applications.transfer.v2.FungibleTokenPacketData` (the ibc-go type,
-from `ibc-proto`); `application/json` is accepted on receive;
-`application/x-solidity-abi` (what Eureka's `ICS20Transfer.sol` emits) is
-rejected with the error ack until phase 2 adds the ABI codec. Success ack is
-ibc-go's `{"result":"AQ=="}`. On acknowledgement, the universal error ack
-refunds; otherwise the bytes must parse as an ICS-20 JSON ack and an error
-result refunds.
+version `ics20-1`, v1 `FungibleTokenPacketData` fields. Outbound encoding
+is `application/x-solidity-abi`: Solidity's
+`abi.encode(IICS20TransferMsgs.FungibleTokenPacketData)` (`denom, sender,
+receiver` strings, `uint256 amount`, `memo` string), byte-identical with
+what Eureka's `ICS20Transfer.sol` writes. On receive pd accepts
+`application/x-solidity-abi`, `application/x-protobuf` and
+`application/json`; acknowledgements and timeouts decode the payload by the
+encoding it carries, so packets sent before the switch still refund.
+
+Why one outbound encoding, and why ABI. The encoding is a property of what
+the receiving *application* can decode, not of the client or the
+counterparty registration:
+
+- Eureka `ICS20Transfer.onRecvPacket` (solidity-v3.0.2, `ICS20Transfer.sol:312`)
+  requires `application/x-solidity-abi` and reverts on anything else, which
+  the router turns into the universal error ack.
+- ibc-go v10 (`modules/apps/transfer/types/packet.go`, `UnmarshalPacketData`,
+  checked at v10.0.0 and v10.4.0 `ed3b125c7`) decodes JSON, protobuf and ABI
+  for `ics20-1` alike (ABI via `types/solidity_abi.go`, go-ethereum
+  `abi.Arguments`); the encoding is chosen per `MsgTransfer.encoding` by the
+  sender, and Eureka's own Cosmos→EVM e2e tests set `EncodingABI`.
+- pd decodes all three.
+
+So ABI is the one encoding every v2 ICS-20 receiver we pair with accepts,
+and a fixed choice needs no state, no governance, and cannot be set wrong.
+The alternatives were rejected: an encoding field on the counterparty
+registry would put an application setting into ibc-go's
+`ibc.core.client.v2.CounterpartyInfo` wire type and could be set wrong by
+whoever registers; mirroring the encoding last received over a client makes
+outbound bytes depend on inbound history and has no answer for the first
+send. If a counterparty appears that cannot decode ABI (for example a
+non-EVM Eureka deployment), add an optional per-withdrawal encoding as
+ibc-go's `MsgTransfer.encoding` does, defaulting to ABI.
+
+The codec (`transfer_v2/abi.rs`) is hand-written for this one struct
+(four strings and a `uint256`), about 150 lines, rather than
+`alloy-sol-types`: alloy is not in `Cargo.lock`, current releases need
+rustc 1.85 (pd pins 1.83), and it would pull `alloy-primitives`, the
+`sol!` proc-macro stack and their dependencies into a consensus crate for a
+fixed layout that the Solidity vectors pin byte for byte. Decoding is strict: only the
+canonical encoding Solidity's `abi.encode` produces is accepted
+(re-encoding must reproduce the input), strings must be UTF-8. `amount` is
+decoded as the full `uint256` decimal; amounts above `u128::MAX`, Penumbra's
+`Amount` range, fail the packet with the universal error ack (the
+application returns an error, nothing is minted or truncated). Outbound
+amounts are `u128` and always fit. Vectors come from Solidity itself
+(`brinance/contracts-eureka-vectors`, compiled against solidity-v3.0.2) and
+are checked byte for byte in both directions.
+
+Acknowledgements match Eureka: pd's success ack is `{"result":"AQ=="}`,
+equal to `ICS20Lib.SUCCESSFUL_ACKNOWLEDGEMENT_JSON` which
+`ICS20Transfer.onRecvPacket` returns; a failing application on either side
+yields the universal error ack (`ICS26Router` writes `UNIVERSAL_ERROR_ACK`
+when the app reverts). Eureka refunds only on the universal error ack and
+treats any other ack as success, so pd's error path must never write a JSON
+error ack toward Eureka, and it does not. On acknowledgement pd refunds on
+the universal error ack; otherwise the bytes must parse as an ICS-20 JSON ack
+and an error result refunds (ibc-go v10 instead rejects a JSON error ack
+over v2; Eureka never sends one).
 
 Escrow: value-balance key `ics20_value_balance::by_client_id(client_id,
 asset_id)` beside the channel-keyed one, keyed by the *local* client id the
@@ -358,6 +409,8 @@ Done on `spike/ibc-v2`:
 
 7. `LightClient` trait with the Tendermint implementation and dispatch in
    the client lifecycle handlers and v2 proofs (§1).
+8. `application/x-solidity-abi` ICS-20 codec, both directions, ABI as the
+   outbound encoding (§4), with Solidity-generated cross-encoding vectors.
 
 Not done:
 
@@ -366,7 +419,6 @@ Not done:
 - Genesis/params (`MAX_TIMEOUT_DELTA` is a constant, allowed client types
   are still Tendermint-only), rpc queries for v2 state, `pcli view` of
   client-routed withdrawals.
-- ABI codec for `application/x-solidity-abi` transfer payloads (phase 2).
 
 Open until phase 2: which Ethereum client to pair first (attestation vs
 SP1), prover hosting, and §6.
