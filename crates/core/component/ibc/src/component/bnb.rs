@@ -10,24 +10,28 @@
 //! - Heights are BSC block numbers, IBC revision number 0. The consensus state at `h` holds
 //!   `stateRoot` of block `h`; proofs at `proof_height = h` are `eth_getProof` at block `h`.
 //! - Host time: the Penumbra block timestamp, truncated to milliseconds.
+//! - [`BnbLightClient`] is the `LightClient` trait implementation (`component/light_client.rs`);
+//!   update, misbehaviour, status and proofs on both the classic and the IBC v2 path go through
+//!   it. The counterparty path → EVM storage slot mapping lives in [`commitment_layout`] only.
+
+pub mod commitment_layout;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use cnidarium::{StateRead, StateWrite};
 use ibc_proto::google::protobuf::Any;
 use ibc_types::core::client::{
-    events::{ClientMisbehaviour, CreateClient, UpdateClient},
-    msgs::{MsgCreateClient, MsgSubmitMisbehaviour, MsgUpdateClient},
+    events::CreateClient,
+    msgs::MsgCreateClient,
     ClientId, ClientType, Height,
 };
 use ibc_types::core::commitment::MerkleProof;
 use ibc_types::core::connection::ConnectionEnd;
 use ibc_types::lightclients::tendermint::{
-    client_state::{ClientState as TendermintClientState, TENDERMINT_CLIENT_STATE_TYPE_URL},
-    TENDERMINT_CLIENT_TYPE,
+    client_state::ClientState as TendermintClientState,
 };
 use ibc_types::path::{ClientStatePath, ClientTypePath};
-use penumbra_sdk_proto::{StateReadProto as _, StateWriteProto as _};
+use penumbra_sdk_proto::StateWriteProto as _;
 use prost::Message;
 
 pub use client_bnb::types::{
@@ -41,6 +45,8 @@ pub use client_bnb::types::{
 };
 
 use crate::component::client::StateWriteExt as _;
+use crate::component::light_client::{LightClient, UpdateOutcome, VerifiedUpdate};
+use crate::component::v2::V2StateWriteExt as _;
 use crate::component::client::{ClientStatus, ConsensusStateWriteExt as _, StateReadExt as _};
 use crate::component::client_counter::ClientCounter;
 use crate::component::proof_verification::calculate_block_delay;
@@ -48,61 +54,14 @@ use crate::component::HostInterface;
 use crate::prefix::MerklePrefixExt as _;
 use crate::IBC_COMMITMENT_PREFIX;
 
-/// Commitment prefix the counterparty (yui-ibc-solidity) reports for its store. It is not part
-/// of the I4 slot; a connection whose counterparty prefix differs is rejected (fail closed).
-/// UNVERIFIED: yui v0.3.40 `getCommitmentPrefix()` returns `"ibc"` (Agent 3 to confirm).
-pub const BNB_COUNTERPARTY_COMMITMENT_PREFIX: &[u8] = b"ibc";
-
-/// Light client implementations compiled into `pd` (ported from the ibcv2 spike's
-/// `LightClientKind`, `component/light_client.rs` at `6afcc4183`, plus the BNB variant).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LightClientKind {
-    Tendermint,
-    Bnb,
-}
-
-impl LightClientKind {
-    pub fn from_client_state_type_url(type_url: &str) -> Result<Self> {
-        match type_url {
-            TENDERMINT_CLIENT_STATE_TYPE_URL => Ok(Self::Tendermint),
-            BNB_CLIENT_STATE_TYPE_URL => Ok(Self::Bnb),
-            _ => anyhow::bail!("unsupported light client type {type_url:?}"),
-        }
-    }
-
-    pub fn client_type(self) -> ClientType {
-        match self {
-            Self::Tendermint => ClientType::new(TENDERMINT_CLIENT_TYPE.to_string()),
-            Self::Bnb => ClientType::new(BNB_CLIENT_TYPE.to_string()),
-        }
-    }
-}
-
-/// Read the kind of a stored client from the type URL of its stored client state.
-#[async_trait]
-pub trait ClientKindRead: StateRead {
-    async fn client_kind(&self, client_id: &ClientId) -> Result<LightClientKind> {
-        let any = self.get_client_state_any(client_id).await?;
-        LightClientKind::from_client_state_type_url(&any.type_url)
-    }
-
-    /// The stored client state as `Any`, whatever its type.
-    async fn get_client_state_any(&self, client_id: &ClientId) -> Result<Any> {
-        self.get_proto::<Any>(
-            &IBC_COMMITMENT_PREFIX.apply_string(ClientStatePath(client_id.clone()).to_string()),
-        )
-        .await?
-        .with_context(|| format!("could not find client state for {client_id}"))
-    }
-}
-
-impl<T: StateRead + ?Sized> ClientKindRead for T {}
+pub use crate::component::light_client::{ClientKindRead, LightClientKind};
+pub use commitment_layout::YUI_COMMITMENT_PREFIX as BNB_COUNTERPARTY_COMMITMENT_PREFIX;
 
 /// The client id with counter `index`: the client counter is shared by all client types, so
 /// look for a stored client type under each known prefix (Tendermint first). Falls back to the
 /// Tendermint id when none exists (the old behaviour of the callers).
 pub async fn client_id_at_index<S: StateRead + ?Sized>(state: &S, index: u64) -> Result<ClientId> {
-    for kind in [LightClientKind::Tendermint, LightClientKind::Bnb] {
+    for kind in LightClientKind::ALL {
         let id = ClientId::new(kind.client_type(), index)?;
         if state.get_client_type(&id).await.is_ok() {
             return Ok(id);
@@ -167,7 +126,7 @@ pub fn time_ms(t: tendermint::Time) -> Result<u64> {
     u64::try_from(ns / 1_000_000).context("block time out of range")
 }
 
-fn bnb_err(e: client_bnb::Error) -> anyhow::Error {
+pub(crate) fn bnb_err(e: client_bnb::Error) -> anyhow::Error {
     anyhow::anyhow!("BNB client: {e}")
 }
 
@@ -374,6 +333,8 @@ pub async fn execute_create_client<S: StateWrite, HI: HostInterface>(
         .await
         .context("unable to put verified consensus state")?;
     state.put_client_counter(ClientCounter(counter.0 + 1));
+    // Allow an IBC v2 `RegisterCounterparty` later in this same transaction.
+    state.mark_client_created_in_tx(client_id.clone());
 
     state.record(
         CreateClient {
@@ -386,118 +347,20 @@ pub async fn execute_create_client<S: StateWrite, HI: HostInterface>(
     Ok(())
 }
 
-fn record_freeze<S: StateWrite>(state: &mut S, client_id: &ClientId, cs: &BnbClientState) {
-    state.put_bnb_client(client_id, &client_bnb::misbehaviour::freeze(cs));
-    state.record(
-        ClientMisbehaviour {
-            client_id: client_id.clone(),
-            client_type: bnb_client_type(),
-        }
-        .into(),
-    );
+fn freeze_any(cs: &BnbClientState) -> Any {
+    to_any(
+        BNB_CLIENT_STATE_TYPE_URL,
+        &client_bnb::misbehaviour::freeze(cs),
+    )
 }
 
-pub async fn execute_update_client<S: StateWrite, HI: HostInterface>(
-    mut state: S,
-    msg: &MsgUpdateClient,
-) -> Result<()> {
-    let client_id = &msg.client_id;
+fn ensure_bnb_client<'a>(kind: LightClientKind, client_id: &'a ClientId) -> Result<()> {
     anyhow::ensure!(
-        state.client_kind(client_id).await? == LightClientKind::Bnb,
+        kind == LightClientKind::Bnb,
         "client {client_id} is not a BNB client"
-    );
-    let header: BnbHeader = decode_any(&msg.client_message, BNB_HEADER_TYPE_URL)?;
-    let cs = state.get_bnb_client_state(client_id).await?;
-    let now_ms = time_ms(HI::get_block_timestamp(&state).await?)?;
-
-    let latest = state.bnb_latest_consensus_state(client_id, &cs).await?;
-    match status_at(&cs, &latest, now_ms) {
-        ClientStatus::Active => {}
-        s => anyhow::bail!("client {client_id} is {s}"),
-    }
-
-    let trusted = state
-        .get_bnb_consensus_state(client_id, &bnb_height(header.trusted_height)?)
-        .await
-        .context("no consensus state at the header's trusted height")?;
-    let out = client_bnb::verify::verify_header(&cs, &trusted, &header, now_ms).map_err(bnb_err)?;
-    let height = bnb_height(out.height)?;
-
-    // A consensus state already stored at this height: same → no-op, different → freeze.
-    if let Some(stored) = state
-        .get_bnb_consensus_state_opt(client_id, &height)
-        .await?
-    {
-        match client_bnb::misbehaviour::on_existing_height(&stored, &out.consensus_state) {
-            client_bnb::misbehaviour::ExistingHeight::Duplicate => {
-                tracing::debug!(%client_id, %height, "duplicate BNB update");
-                return Ok(());
-            }
-            client_bnb::misbehaviour::ExistingHeight::Conflict => {
-                tracing::warn!(%client_id, %height, "conflicting BNB consensus state: freezing client");
-                record_freeze(&mut state, client_id, &cs);
-                return Ok(());
-            }
-        }
-    }
-    // Out-of-order updates must keep BSC time strictly monotonic against stored neighbours.
-    let (prev, next) = state.bnb_neighbours(client_id, &height).await?;
-    let ts = out.consensus_state.timestamp_ms;
-    if prev.map_or(false, |p| p.timestamp_ms >= ts) || next.map_or(false, |n| n.timestamp_ms <= ts)
-    {
-        tracing::warn!(%client_id, %height, "non-monotonic BNB timestamps: freezing client");
-        record_freeze(&mut state, client_id, &cs);
-        return Ok(());
-    }
-
-    let new_cs = client_bnb::verify::apply_update(&cs, &out);
-    state.put_bnb_client(client_id, &new_cs);
-    state
-        .put_bnb_consensus_state::<HI>(client_id, out.height, &out.consensus_state)
-        .await?;
-    state.record(
-        UpdateClient {
-            client_id: client_id.clone(),
-            client_type: bnb_client_type(),
-            consensus_height: height,
-            header: msg.client_message.value.clone(),
-        }
-        .into(),
     );
     Ok(())
 }
-
-pub async fn execute_misbehaviour<S: StateWrite, HI: HostInterface>(
-    mut state: S,
-    msg: &MsgSubmitMisbehaviour,
-) -> Result<()> {
-    let client_id = &msg.client_id;
-    anyhow::ensure!(
-        state.client_kind(client_id).await? == LightClientKind::Bnb,
-        "client {client_id} is not a BNB client"
-    );
-    let m: BnbMisbehaviour = decode_any(&msg.misbehaviour, BNB_MISBEHAVIOUR_TYPE_URL)?;
-    let cs = state.get_bnb_client_state(client_id).await?;
-    // Expired clients may still be frozen (same policy as the Tendermint handler).
-    anyhow::ensure!(!cs.frozen, "client {client_id} is frozen");
-    let h1 = m.header_1.as_ref().context("header_1 missing")?;
-    let h2 = m.header_2.as_ref().context("header_2 missing")?;
-    let t1 = state
-        .get_bnb_consensus_state(client_id, &bnb_height(h1.trusted_height)?)
-        .await?;
-    let t2 = state
-        .get_bnb_consensus_state(client_id, &bnb_height(h2.trusted_height)?)
-        .await?;
-    let now_ms = time_ms(HI::get_block_timestamp(&state).await?)?;
-    let height = client_bnb::misbehaviour::verify_misbehaviour(&cs, &t1, &t2, &m, now_ms)
-        .map_err(bnb_err)?;
-    tracing::warn!(%client_id, height, "valid BNB misbehaviour: freezing client");
-    record_freeze(&mut state, client_id, &cs);
-    Ok(())
-}
-
-// ------------------------------------------------------------------------------------------
-// Proofs (I3, I4)
 
 /// Unwrap a BNB `MembershipProof` from the ICS-23 envelope classic IBC messages carry
 /// (`client-bnb-rs/src/envelope.rs`).
@@ -522,6 +385,217 @@ pub fn merkle_from_membership_proof(p: &BnbMembershipProof) -> Result<MerkleProo
         .context("envelope does not decode as MerkleProof")
 }
 
+/// Client and consensus state a proof at `height` is checked against: client not frozen,
+/// revision 0, height <= latest height, a verified consensus state at that height.
+async fn proof_states<S: StateRead + ?Sized>(
+    state: &S,
+    client_id: &ClientId,
+    height: &Height,
+) -> Result<(BnbClientState, BnbConsensusState)> {
+    let cs = state.get_bnb_client_state(client_id).await?;
+    anyhow::ensure!(!cs.frozen, "client is frozen");
+    let h = bsc_number(height)?;
+    anyhow::ensure!(
+        h <= cs.latest_height,
+        "proof height {h} is above the client's latest height {}",
+        cs.latest_height
+    );
+    let cons = state.get_bnb_consensus_state(client_id, height).await?;
+    Ok((cs, cons))
+}
+
+async fn verify_path<S: StateRead + ?Sized>(
+    state: &S,
+    client_id: &ClientId,
+    height: &Height,
+    proof: &MerkleProof,
+    path: &[Vec<u8>],
+    expected: commitment_layout::Expected<'_>,
+) -> Result<()> {
+    ensure_bnb_client(state.client_kind(client_id).await?, client_id)?;
+    // Resolve the path first: a wrong counterparty prefix is reported as such.
+    let resolved = commitment_layout::resolve(path)?;
+    let (cs, cons) = proof_states(state, client_id, height).await?;
+    let mp = membership_proof_from_merkle(proof)?;
+    commitment_layout::verify(&cs, &cons, &mp, &resolved, expected).with_context(|| {
+        format!(
+            "BNB proof for {} at height {}",
+            resolved.display(),
+            height.revision_height
+        )
+    })
+}
+
+/// The BNB Chain Parlia client behind the `LightClient` trait.
+pub struct BnbLightClient;
+
+#[async_trait]
+impl LightClient for BnbLightClient {
+    const KIND: LightClientKind = LightClientKind::Bnb;
+
+    async fn verify_header<S: StateRead, HI: HostInterface>(
+        state: &S,
+        client_id: &ClientId,
+        client_message: Any,
+    ) -> Result<UpdateOutcome> {
+        ensure_bnb_client(state.client_kind(client_id).await?, client_id)?;
+        let header: BnbHeader = decode_any(&client_message, BNB_HEADER_TYPE_URL)?;
+        let cs = state.get_bnb_client_state(client_id).await?;
+        let now_ms = time_ms(HI::get_block_timestamp(state).await?)?;
+
+        let latest = state.bnb_latest_consensus_state(client_id, &cs).await?;
+        match status_at(&cs, &latest, now_ms) {
+            ClientStatus::Active => {}
+            s => anyhow::bail!("client {client_id} is {s}"),
+        }
+
+        let trusted = state
+            .get_bnb_consensus_state(client_id, &bnb_height(header.trusted_height)?)
+            .await
+            .context("no consensus state at the header's trusted height")?;
+        let out =
+            client_bnb::verify::verify_header(&cs, &trusted, &header, now_ms).map_err(bnb_err)?;
+        let height = bnb_height(out.height)?;
+
+        // A consensus state already stored at this height: same → no-op, different → freeze.
+        if let Some(stored) = state
+            .get_bnb_consensus_state_opt(client_id, &height)
+            .await?
+        {
+            match client_bnb::misbehaviour::on_existing_height(&stored, &out.consensus_state) {
+                client_bnb::misbehaviour::ExistingHeight::Duplicate => {
+                    tracing::debug!(%client_id, %height, "duplicate BNB update");
+                    return Ok(UpdateOutcome::Duplicate);
+                }
+                client_bnb::misbehaviour::ExistingHeight::Conflict => {
+                    tracing::warn!(%client_id, %height, "conflicting BNB consensus state: freezing client");
+                    return Ok(UpdateOutcome::Freeze {
+                        client_state: freeze_any(&cs),
+                    });
+                }
+            }
+        }
+        // Out-of-order updates must keep BSC time strictly monotonic against stored neighbours.
+        let (prev, next) = state.bnb_neighbours(client_id, &height).await?;
+        let ts = out.consensus_state.timestamp_ms;
+        if prev.map_or(false, |p| p.timestamp_ms >= ts)
+            || next.map_or(false, |n| n.timestamp_ms <= ts)
+        {
+            tracing::warn!(%client_id, %height, "non-monotonic BNB timestamps: freezing client");
+            return Ok(UpdateOutcome::Freeze {
+                client_state: freeze_any(&cs),
+            });
+        }
+
+        let new_cs = client_bnb::verify::apply_update(&cs, &out);
+        Ok(UpdateOutcome::Update(VerifiedUpdate {
+            height,
+            client_state: to_any(BNB_CLIENT_STATE_TYPE_URL, &new_cs),
+            consensus_state: to_any(BNB_CONSENSUS_STATE_TYPE_URL, &out.consensus_state),
+            header_bytes: client_message.value,
+        }))
+    }
+
+    async fn check_misbehaviour<S: StateRead, HI: HostInterface>(
+        state: &S,
+        client_id: &ClientId,
+        misbehaviour: Any,
+    ) -> Result<Any> {
+        ensure_bnb_client(state.client_kind(client_id).await?, client_id)?;
+        let m: BnbMisbehaviour = decode_any(&misbehaviour, BNB_MISBEHAVIOUR_TYPE_URL)?;
+        let cs = state.get_bnb_client_state(client_id).await?;
+        // Expired clients may still be frozen (same policy as the Tendermint handler).
+        anyhow::ensure!(!cs.frozen, "client {client_id} is frozen");
+        let h1 = m.header_1.as_ref().context("header_1 missing")?;
+        let h2 = m.header_2.as_ref().context("header_2 missing")?;
+        let t1 = state
+            .get_bnb_consensus_state(client_id, &bnb_height(h1.trusted_height)?)
+            .await?;
+        let t2 = state
+            .get_bnb_consensus_state(client_id, &bnb_height(h2.trusted_height)?)
+            .await?;
+        let now_ms = time_ms(HI::get_block_timestamp(state).await?)?;
+        let height = client_bnb::misbehaviour::verify_misbehaviour(&cs, &t1, &t2, &m, now_ms)
+            .map_err(bnb_err)?;
+        tracing::warn!(%client_id, height, "valid BNB misbehaviour: freezing client");
+        Ok(freeze_any(&cs))
+    }
+
+    async fn status<S: StateRead + ?Sized>(
+        state: &S,
+        client_id: &ClientId,
+        now: tendermint::Time,
+    ) -> Result<ClientStatus> {
+        let cs = state.get_bnb_client_state(client_id).await?;
+        if cs.frozen {
+            return Ok(ClientStatus::Frozen);
+        }
+        let Ok(latest) = state.bnb_latest_consensus_state(client_id, &cs).await else {
+            // no consensus state at the latest height: expired (as for Tendermint)
+            return Ok(ClientStatus::Expired);
+        };
+        Ok(status_at(&cs, &latest, time_ms(now)?))
+    }
+
+    async fn verify_membership<S: StateRead + ?Sized>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+        value: &[u8],
+    ) -> Result<()> {
+        verify_path(
+            state,
+            client_id,
+            height,
+            proof,
+            path,
+            commitment_layout::Expected::Member(value),
+        )
+        .await
+    }
+
+    async fn verify_non_membership<S: StateRead + ?Sized>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+        proof: &MerkleProof,
+        path: &[Vec<u8>],
+    ) -> Result<()> {
+        verify_path(
+            state,
+            client_id,
+            height,
+            proof,
+            path,
+            commitment_layout::Expected::Absent,
+        )
+        .await
+    }
+
+    async fn consensus_timestamp<S: StateRead + ?Sized>(
+        state: &S,
+        client_id: &ClientId,
+        height: &Height,
+    ) -> Result<tendermint::Time> {
+        let ns = consensus_time_ns(state, client_id, height).await?;
+        tendermint::Time::from_unix_timestamp(
+            i64::try_from(ns / 1_000_000_000).context("timestamp overflow")?,
+            (ns % 1_000_000_000) as u32,
+        )
+        .context("invalid BNB consensus timestamp")
+    }
+
+    async fn latest_height<S: StateRead + ?Sized>(state: &S, client_id: &ClientId) -> Result<Height> {
+        bnb_height(state.get_bnb_client_state(client_id).await?.latest_height)
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// Classic IBC (ICS-03/04) entry points. Both go through `BnbLightClient`'s trait methods with
+// the merkle path `[connection counterparty prefix, ICS-24 path]`.
+
 /// What a BNB proof must show at `path`.
 pub enum Expected {
     /// stored word = keccak256(value) (I4)
@@ -533,9 +607,8 @@ pub enum Expected {
 /// Verify a counterparty-state proof against the BNB client of `connection`, including the
 /// connection delay (ICS-03; used for packet proofs, as for Tendermint clients).
 ///
-/// `path` is the bare ICS-24 path (no prefix). Checks: client not frozen, proof height
-/// revision 0 and <= latest height, a verified consensus state at that height, the
-/// counterparty commitment prefix, the connection delay, then the account + storage proof.
+/// `path` is the bare ICS-24 path (no prefix). Checks: the connection delay, then
+/// [`BnbLightClient`] membership / non-membership.
 pub async fn verify_proof<S: StateRead, HI: HostInterface>(
     state: &S,
     connection: &ConnectionEnd,
@@ -577,33 +650,33 @@ pub async fn verify_proof_without_delay<S: StateRead + ?Sized>(
     expected: Expected,
 ) -> Result<()> {
     let client_id = &connection.client_id;
-    let cs = state.get_bnb_client_state(client_id).await?;
-    anyhow::ensure!(!cs.frozen, "client is frozen");
-    let h = bsc_number(proof_height)?;
-    anyhow::ensure!(
-        h <= cs.latest_height,
-        "proof height {h} is above the client's latest height {}",
-        cs.latest_height
-    );
-    anyhow::ensure!(
-        connection.counterparty.prefix.key_prefix.as_slice() == BNB_COUNTERPARTY_COMMITMENT_PREFIX,
-        "counterparty commitment prefix must be {:?}",
-        String::from_utf8_lossy(BNB_COUNTERPARTY_COMMITMENT_PREFIX)
-    );
-    let cons = state
-        .get_bnb_consensus_state(client_id, proof_height)
-        .await?;
-    let mp = membership_proof_from_merkle(proof)?;
+    let merkle_path = vec![
+        connection.counterparty.prefix.key_prefix.clone(),
+        path.into_bytes(),
+    ];
     match expected {
         Expected::Member(value) => {
-            client_bnb::membership::verify_membership(&cs, &cons, &mp, path.as_bytes(), &value)
+            BnbLightClient::verify_membership(
+                state,
+                client_id,
+                proof_height,
+                proof,
+                &merkle_path,
+                &value,
+            )
+            .await
         }
         Expected::Absent => {
-            client_bnb::membership::verify_non_membership(&cs, &cons, &mp, path.as_bytes())
+            BnbLightClient::verify_non_membership(
+                state,
+                client_id,
+                proof_height,
+                proof,
+                &merkle_path,
+            )
+            .await
         }
     }
-    .map_err(bnb_err)
-    .with_context(|| format!("BNB proof for {path} at height {h}"))
 }
 
 /// ConnOpenTry/Ack/Confirm against a BNB client: the counterparty stored `expected` at

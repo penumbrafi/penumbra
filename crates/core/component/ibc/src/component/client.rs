@@ -19,7 +19,7 @@ use ibc_types::lightclients::tendermint::{
 };
 use penumbra_sdk_proto::{StateReadProto, StateWriteProto};
 
-use crate::component::bnb::{BnbStateReadExt as _, ClientKindRead as _};
+use crate::component::light_client::ClientKindRead as _;
 use crate::component::client_counter::{ClientCounter, VerifiedHeights};
 use crate::prefix::MerklePrefixExt;
 use crate::IBC_COMMITMENT_PREFIX;
@@ -57,7 +57,7 @@ impl Display for ClientStatus {
 }
 
 #[async_trait]
-pub(crate) trait Ics2ClientExt: StateWrite {
+pub(crate) trait Ics2ClientExt: StateRead {
     // given an already verified tendermint header, and a trusted tendermint client state, compute
     // the next client and consensus states.
     async fn next_tendermint_state(
@@ -145,7 +145,7 @@ pub(crate) trait Ics2ClientExt: StateWrite {
     }
 }
 
-impl<T: StateWrite + ?Sized> Ics2ClientExt for T {}
+impl<T: StateRead + ?Sized> Ics2ClientExt for T {}
 
 #[async_trait]
 pub trait ConsensusStateWriteExt: StateWrite + Sized {
@@ -227,6 +227,25 @@ pub trait StateWriteExt: StateWrite + StateReadExt {
         );
     }
 
+    /// Store a client state of any kind (as protobuf `Any`) and its client type. For a
+    /// Tendermint client this writes the same bytes as [`Self::put_client`].
+    fn put_client_state_any(
+        &mut self,
+        client_id: &ClientId,
+        kind: crate::component::light_client::LightClientKind,
+        client_state: ibc_proto::google::protobuf::Any,
+    ) {
+        self.put_proto(
+            IBC_COMMITMENT_PREFIX
+                .apply_string(ibc_types::path::ClientTypePath(client_id.clone()).to_string()),
+            kind.client_type().to_string(),
+        );
+        self.put_proto(
+            IBC_COMMITMENT_PREFIX.apply_string(ClientStatePath(client_id.clone()).to_string()),
+            client_state,
+        );
+    }
+
     fn put_verified_heights(&mut self, client_id: &ClientId, verified_heights: VerifiedHeights) {
         self.put(
             format!(
@@ -293,9 +312,20 @@ pub trait StateReadExt: StateRead {
             return ClientStatus::Unknown;
         }
 
-        // brinance: BNB Chain clients have their own status rule.
-        if let Ok(crate::component::bnb::LightClientKind::Bnb) = self.client_kind(client_id).await {
-            return self.bnb_client_status(client_id, current_block_time).await;
+        // brinance: non-Tendermint kinds go through the `LightClient` trait. The Tendermint
+        // rule below is the upstream code, unchanged (it maps read errors to Unknown/Expired).
+        match self.client_kind(client_id).await {
+            Ok(crate::component::light_client::LightClientKind::Tendermint) => {}
+            Ok(_) => {
+                return crate::component::light_client::Dispatch::status(
+                    self,
+                    client_id,
+                    current_block_time,
+                )
+                .await
+                .unwrap_or(ClientStatus::Unknown);
+            }
+            Err(_) => return ClientStatus::Unknown,
         }
 
         // let _client_type = client_type.expect("client type is Ok");
@@ -631,6 +661,35 @@ mod tests {
     }
 
     #[async_trait]
+    impl crate::component::v2::AppHandlerV2 for MockAppHandler {
+        fn handles_port_v2(_port: &str) -> bool {
+            false
+        }
+        async fn recv_payload_v2<S: StateWrite>(
+            _state: S,
+            _packet: &crate::v2::Packet,
+            _payload: &crate::v2::Payload,
+        ) -> Result<Vec<u8>> {
+            anyhow::bail!("no v2 app")
+        }
+        async fn acknowledge_payload_v2<S: StateWrite>(
+            _state: S,
+            _packet: &crate::v2::Packet,
+            _payload: &crate::v2::Payload,
+            _ack: &[u8],
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn timeout_payload_v2<S: StateWrite>(
+            _state: S,
+            _packet: &crate::v2::Packet,
+            _payload: &crate::v2::Payload,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
     impl AppHandler for MockAppHandler {}
 
     // test that we can create and update a light client.
@@ -739,6 +798,28 @@ mod tests {
 
         let mut second_update = MsgUpdateClient::decode(msg_update_second.as_slice()).unwrap();
         second_update.client_id = ClientId::from_str("07-tendermint-0").unwrap();
+
+        // The `LightClient` trait must agree with the handler: verify the
+        // same header through the trait first (read-only), then run the
+        // handler and compare what it stored.
+        use crate::component::light_client::{
+            LightClient as _, TendermintLightClient, UpdateOutcome,
+        };
+        let client_id = second_update.client_id.clone();
+        let UpdateOutcome::Update(verified) = TendermintLightClient::verify_header::<_, MockHost>(
+            &*state,
+            &client_id,
+            second_update.client_message.clone(),
+        )
+        .await?
+        else {
+            panic!("a fresh Tendermint header must verify to an update");
+        };
+        assert_eq!(
+            TendermintLightClient::status(&*state, &client_id, timestamp).await?,
+            ClientStatus::Active
+        );
+
         let second_update_client_action = IbcRelayWithHandlers::<MockAppHandler, MockHost>::new(
             IbcRelay::UpdateClient(second_update),
         );
@@ -752,6 +833,22 @@ mod tests {
             .check_and_execute(&mut state_tx)
             .await?;
         state_tx.apply();
+
+        let stored = state
+            .get_verified_consensus_state(&verified.height, &client_id)
+            .await?;
+        let via_trait =
+            ibc_types::lightclients::tendermint::consensus_state::ConsensusState::try_from(
+                verified.consensus_state,
+            )?;
+        assert_eq!(stored, via_trait);
+        let stored_client = state.get_client_state(&client_id).await?;
+        let via_trait_client =
+            ibc_types::lightclients::tendermint::client_state::ClientState::try_from(
+                verified.client_state,
+            )?;
+        assert_eq!(stored_client, via_trait_client);
+        assert_eq!(stored_client.latest_height(), verified.height);
 
         Ok(())
     }

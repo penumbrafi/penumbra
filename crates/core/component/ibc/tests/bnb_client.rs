@@ -121,6 +121,36 @@ impl AppHandlerExecute for MockApp {
     }
 }
 
+/// No IBC v2 application: v2 packets are acknowledged with the universal error ack.
+#[async_trait]
+impl penumbra_sdk_ibc::component::v2::AppHandlerV2 for MockApp {
+    fn handles_port_v2(_port: &str) -> bool {
+        false
+    }
+    async fn recv_payload_v2<S: StateWrite>(
+        _: S,
+        _: &penumbra_sdk_ibc::v2::Packet,
+        _: &penumbra_sdk_ibc::v2::Payload,
+    ) -> Result<Vec<u8>> {
+        anyhow::bail!("no v2 application")
+    }
+    async fn acknowledge_payload_v2<S: StateWrite>(
+        _: S,
+        _: &penumbra_sdk_ibc::v2::Packet,
+        _: &penumbra_sdk_ibc::v2::Payload,
+        _: &[u8],
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn timeout_payload_v2<S: StateWrite>(
+        _: S,
+        _: &penumbra_sdk_ibc::v2::Packet,
+        _: &penumbra_sdk_ibc::v2::Payload,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl AppHandler for MockApp {}
 

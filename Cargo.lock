@@ -1347,8 +1347,7 @@ dependencies = [
 [[package]]
 name = "cnidarium"
 version = "0.83.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2caa1090700cdec4305df871194280f800f8c74e1fed4031697d436a31811af5"
+source = "git+https://github.com/penumbrafi/cnidarium?branch=feat/byte-keys-0.83#dcfe3827ba8407d86450cbabda87d581ad7e99ff"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5711,6 +5710,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.8",
+ "tempfile",
  "tendermint 0.40.3",
  "tendermint-light-client-verifier",
  "time",

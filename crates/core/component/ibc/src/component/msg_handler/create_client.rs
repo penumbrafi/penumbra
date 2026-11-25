@@ -10,18 +10,23 @@ use crate::component::{
     bnb,
     client::{ConsensusStateWriteExt as _, StateReadExt as _, StateWriteExt as _},
     client_counter::ClientCounter,
-    ics02_validation, HostInterface, MsgHandler,
+    ics02_validation,
+    light_client::LightClientKind,
+    v2::V2StateWriteExt as _,
+    HostInterface, MsgHandler,
 };
 
 #[async_trait]
 impl MsgHandler for MsgCreateClient {
     async fn check_stateless<H>(&self) -> Result<()> {
-        // brinance: BNB Chain client (client and consensus state must both be BNB).
-        if bnb::is_bnb_client_state(&self.client_state) {
-            return bnb::check_create_stateless(self);
+        match LightClientKind::from_client_state_type_url(&self.client_state.type_url)? {
+            LightClientKind::Tendermint => {
+                client_state_is_tendermint(self)?;
+                consensus_state_is_tendermint(self)?;
+            }
+            // brinance: BNB Chain client (client and consensus state must both be BNB).
+            LightClientKind::Bnb => bnb::check_create_stateless(self)?,
         }
-        client_state_is_tendermint(self)?;
-        consensus_state_is_tendermint(self)?;
 
         Ok(())
     }
@@ -35,8 +40,11 @@ impl MsgHandler for MsgCreateClient {
     // - processed time and height
     async fn try_execute<S: StateWrite, AH, HI: HostInterface>(&self, mut state: S) -> Result<()> {
         tracing::debug!(msg = ?self);
-        if bnb::is_bnb_client_state(&self.client_state) {
-            return bnb::execute_create_client::<S, HI>(state, self).await;
+        match LightClientKind::from_client_state_type_url(&self.client_state.type_url)? {
+            LightClientKind::Tendermint => {}
+            // Its own client id prefix, state validation and storage; marks the client as
+            // created in this transaction for an IBC v2 `RegisterCounterparty`.
+            LightClientKind::Bnb => return bnb::execute_create_client::<S, HI>(state, self).await,
         }
         let client_state =
             ics02_validation::get_tendermint_client_state(self.client_state.clone())?;
@@ -66,6 +74,9 @@ impl MsgHandler for MsgCreateClient {
         // increment client counter
         let counter = state.client_counter().await.unwrap_or(ClientCounter(0));
         state.put_client_counter(ClientCounter(counter.0 + 1));
+
+        // Allow an IBC v2 `RegisterCounterparty` later in this same transaction.
+        state.mark_client_created_in_tx(client_id.clone());
 
         state.record(
             CreateClient {
