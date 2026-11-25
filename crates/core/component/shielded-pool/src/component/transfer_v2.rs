@@ -1,10 +1,11 @@
 //! ICS-20 fungible token transfer over IBC v2 (client-routed packets).
 //!
 //! Wire compatibility with ibc-go v10 and the Eureka `ICS20Transfer` contract:
-//! port `transfer`, version `ics20-1`, payload encoding `application/x-protobuf`
-//! of `ibc.applications.transfer.v2.FungibleTokenPacketData` (JSON accepted on
-//! receive), success acknowledgement `{"result":"AQ=="}`, refunds on the
-//! universal error acknowledgement. Escrow is keyed by the *local* client id
+//! port `transfer`, version `ics20-1`, outbound payload encoding
+//! `application/x-solidity-abi` (the one encoding both decode; see
+//! `docs/design/ibc-v2.md` §4), `application/x-protobuf` and `application/json`
+//! also accepted on receive, success acknowledgement `{"result":"AQ=="}`,
+//! refunds on the universal error acknowledgement. Escrow is keyed by the *local* client id
 //! the transfer was routed over, and the denomination hop prefix is
 //! `transfer/{client_id}/`.
 
@@ -43,9 +44,14 @@ pub const PORT: &str = "transfer";
 pub const VERSION: &str = "ics20-1";
 pub const ENCODING_PROTOBUF: &str = "application/x-protobuf";
 pub const ENCODING_JSON: &str = "application/json";
+/// Eureka `ICS20Lib.ICS20_ENCODING`; what pd sends.
+pub const ENCODING_SOLIDITY_ABI: &str = "application/x-solidity-abi";
+
+mod abi;
 
 type RawFungibleTokenPacketData = ibc_proto::ibc::applications::transfer::v2::FungibleTokenPacketData;
 
+#[cfg(test)]
 fn encode_packet_data(data: &FungibleTokenPacketData) -> Vec<u8> {
     RawFungibleTokenPacketData {
         denom: data.denom.clone(),
@@ -73,6 +79,9 @@ fn decode_packet_data(payload: &Payload) -> Result<FungibleTokenPacketData> {
         ENCODING_JSON => {
             serde_json::from_slice(&payload.value).context("invalid JSON FungibleTokenPacketData")
         }
+        ENCODING_SOLIDITY_ABI => {
+            abi::decode(&payload.value).context("invalid ABI FungibleTokenPacketData")
+        }
         other => anyhow::bail!("unsupported ICS-20 payload encoding {other:?}"),
     }
 }
@@ -82,16 +91,31 @@ fn hop_prefix(port: &str, client_id: &str) -> String {
     format!("{port}/{client_id}/")
 }
 
-/// The v2 payload for a withdrawal.
-pub fn payload_for(withdrawal: &Ics20Withdrawal) -> Payload {
+/// The v2 payload for a withdrawal, ABI-encoded as Eureka's `ICS20Transfer`
+/// requires and ibc-go v10 accepts.
+pub fn payload_for(withdrawal: &Ics20Withdrawal) -> Result<Payload> {
     let data: FungibleTokenPacketData = withdrawal.clone().into();
-    Payload {
+    Ok(Payload {
         source_port: PORT.into(),
         destination_port: PORT.into(),
         version: VERSION.into(),
-        encoding: ENCODING_PROTOBUF.into(),
-        value: encode_packet_data(&data),
-    }
+        encoding: ENCODING_SOLIDITY_ABI.into(),
+        value: abi::encode(&data)?,
+    })
+}
+
+/// Decodes an inbound transfer payload and parses its amount and receiver.
+/// An amount above `u128::MAX` (possible with a Solidity `uint256`) is an
+/// error, so the packet is acknowledged with the error acknowledgement.
+fn parse_inbound(payload: &Payload) -> Result<(FungibleTokenPacketData, Amount, Address)> {
+    let data = decode_packet_data(payload)?;
+    let amount: Amount = data
+        .amount
+        .clone()
+        .try_into()
+        .context("couldnt decode amount in ICS20 transfer")?;
+    let receiver = Address::from_str(&data.receiver).context("invalid receiver address")?;
+    Ok((data, amount, receiver))
 }
 
 pub(super) async fn withdrawal_check_v2<S: StateRead + ?Sized>(
@@ -100,7 +124,7 @@ pub(super) async fn withdrawal_check_v2<S: StateRead + ?Sized>(
     source_client: &ClientId,
     now: Time,
 ) -> Result<()> {
-    let payload = payload_for(withdrawal);
+    let payload = payload_for(withdrawal)?;
     state
         .send_packet_v2_check(
             source_client,
@@ -142,7 +166,7 @@ pub(super) async fn withdrawal_execute_v2<S: StateWrite + ?Sized>(
         .send_packet_v2_execute(
             source_client,
             withdrawal.timeout_time_seconds(),
-            payload_for(withdrawal),
+            payload_for(withdrawal)?,
         )
         .await?;
 
@@ -176,13 +200,7 @@ async fn recv_transfer_v2<S: StateWrite>(
         "unexpected destination port {:?}",
         payload.destination_port
     );
-    let data = decode_packet_data(payload)?;
-    let amount: Amount = data
-        .amount
-        .clone()
-        .try_into()
-        .context("couldnt decode amount in ICS20 transfer")?;
-    let receiver = Address::from_str(&data.receiver).context("invalid receiver address")?;
+    let (data, amount, receiver) = parse_inbound(payload)?;
     // Escrow is keyed by our own client id.
     let our_client = packet.destination_client.as_str();
     let source_prefix = hop_prefix(&payload.source_port, &packet.source_client);
@@ -452,8 +470,86 @@ mod tests {
             value: json.to_vec(),
         };
         assert_eq!(decode_packet_data(&payload).unwrap(), data());
-        payload.encoding = "application/x-solidity-abi".into();
+        payload.encoding = "application/octet-stream".into();
         assert!(decode_packet_data(&payload).is_err());
+    }
+
+    fn eureka_payload(value: Vec<u8>) -> Payload {
+        Payload {
+            source_port: PORT.into(),
+            destination_port: PORT.into(),
+            version: VERSION.into(),
+            encoding: "application/x-solidity-abi".into(),
+            value,
+        }
+    }
+
+    #[test]
+    fn solidity_abi_payload_from_eureka_is_accepted() {
+        for v in abi::tests::packet_vectors() {
+            let payload = eureka_payload(v.encoded.clone());
+            assert_eq!(decode_packet_data(&payload).unwrap(), v.data, "{}", v.name);
+        }
+    }
+
+    #[test]
+    fn inbound_amount_above_u128_is_an_error_not_a_truncation() {
+        for v in abi::tests::packet_vectors() {
+            let payload = eureka_payload(v.encoded.clone());
+            let parsed = parse_inbound(&payload);
+            match v.name.as_str() {
+                "amount_u128_max_plus_one" | "amount_u256_max" => {
+                    let err = parsed.unwrap_err();
+                    assert!(format!("{err:#}").contains("amount"), "{err:#}");
+                }
+                "evm_to_penumbra_empty_memo" | "long_memo_quotes_unicode" | "amount_u128_max" => {
+                    let (_, amount, _) = parsed.unwrap();
+                    assert_eq!(amount.to_string(), v.data.amount);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn withdrawal_payload_is_what_eureka_decodes() {
+        use crate::Ics20WithdrawalSource;
+        use ibc_types::core::client::Height;
+
+        let v = abi::tests::packet_vectors()
+            .into_iter()
+            .find(|v| v.name == "penumbra_to_evm_0x_receiver")
+            .unwrap();
+        let withdrawal = Ics20Withdrawal {
+            amount: Amount::from(42u64),
+            denom: "upenumbra".try_into().unwrap(),
+            destination_chain_address: v.data.receiver.clone(),
+            return_address: v.data.sender.parse().unwrap(),
+            timeout_height: Height::new(0, 1).unwrap(),
+            timeout_time: 1_700_000_000_000_000_000,
+            source: Ics20WithdrawalSource::Client("07-tendermint-0".parse().unwrap()),
+            use_compat_address: false,
+            ics20_memo: String::new(),
+            use_transparent_address: false,
+        };
+        let payload = payload_for(&withdrawal).unwrap();
+        assert_eq!(payload.encoding, ENCODING_SOLIDITY_ABI);
+        assert_eq!(payload.version, "ics20-1");
+        assert_eq!(payload.source_port, "transfer");
+        assert_eq!(payload.destination_port, "transfer");
+        assert_eq!(hex::encode(&payload.value), hex::encode(&v.encoded));
+    }
+
+    #[test]
+    fn acks_match_eureka() {
+        // ICS20Lib.SUCCESSFUL_ACKNOWLEDGEMENT_JSON, what ICS20Transfer.onRecvPacket returns.
+        let ack: Vec<u8> = TokenTransferAcknowledgement::success().into();
+        assert_eq!(ack, abi::tests::ack_vector("success"));
+        // ICS24Host.UNIVERSAL_ERROR_ACK, what ICS26Router writes when the app reverts.
+        assert_eq!(
+            universal_error_acknowledgement().as_slice(),
+            abi::tests::ack_vector("universal_error").as_slice()
+        );
     }
 
     #[test]
