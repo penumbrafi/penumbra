@@ -93,6 +93,8 @@ impl AppParameters {
                     ibc_enabled: _,
                     inbound_ics20_transfers_enabled: _,
                     outbound_ics20_transfers_enabled: _,
+                    allowed_client_types: _,
+                    max_timeout_delta_secs: _,
                 },
             sct_params: SctParameters { epoch_duration },
             shielded_pool_params: ShieldedPoolParameters { fmd_meta_params: _ },
@@ -193,6 +195,8 @@ impl AppParameters {
                     ibc_enabled,
                     inbound_ics20_transfers_enabled,
                     outbound_ics20_transfers_enabled,
+                    allowed_client_types,
+                    max_timeout_delta_secs,
                 },
             sct_params: SctParameters { epoch_duration },
             shielded_pool_params: ShieldedPoolParameters { fmd_meta_params: _ },
@@ -261,6 +265,24 @@ impl AppParameters {
                 "IBC must be enabled if either inbound or outbound ICS20 transfers are enabled",
             ),
             (
+                *max_timeout_delta_secs >= 1,
+                "IBC max timeout delta must be at least 1 second",
+            ),
+            (
+                allowed_client_types.iter().all(|t| {
+                    penumbra_sdk_ibc::component::LightClientKind::from_client_type(t).is_ok()
+                }),
+                "IBC allowed client types must be compiled-in light client types",
+            ),
+            (
+                allowed_client_types
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == allowed_client_types.len(),
+                "IBC allowed client types must not repeat",
+            ),
+            (
                 *proposal_voting_blocks >= 1,
                 "proposal voting blocks must be at least 1",
             ),
@@ -319,4 +341,45 @@ fn check_invariant<'a, T: Eq + 'a>(
             .into_iter()
             .map(|(old, new, name)| ((*old == *new), format!("{name} can't be changed"))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> AppParameters {
+        AppParameters {
+            chain_id: "penumbra-testnet-brinance-1".into(),
+            ..Default::default()
+        }
+    }
+
+    /// brinance: the IBC v2 params `allowed_client_types` and `max_timeout_delta_secs`.
+    #[test]
+    fn ibc_params_are_validated() {
+        let base = params();
+        base.check_valid().unwrap();
+
+        let mut p = params();
+        p.ibc_params.max_timeout_delta_secs = 0;
+        let err = p.check_valid().unwrap_err();
+        assert!(format!("{err:#}").contains("max timeout delta"), "{err:#}");
+
+        let mut p = params();
+        p.ibc_params.allowed_client_types = vec!["08-wasm".into()];
+        let err = p.check_valid().unwrap_err();
+        assert!(format!("{err:#}").contains("allowed client types"), "{err:#}");
+
+        let mut p = params();
+        p.ibc_params.allowed_client_types = vec!["xx-bnbchain".into(), "xx-bnbchain".into()];
+        assert!(p.check_valid().is_err());
+
+        // governance may narrow the list (even to none) and change the timeout bound
+        let mut p = params();
+        p.ibc_params.allowed_client_types = vec!["xx-bnbchain".into()];
+        p.ibc_params.max_timeout_delta_secs = 3600;
+        base.check_valid_update(&p).unwrap();
+        p.ibc_params.allowed_client_types = vec![];
+        base.check_valid_update(&p).unwrap();
+    }
 }

@@ -105,6 +105,12 @@ message IbcParameters {
   bool inbound_ics20_transfers_enabled = 2;
   // Whether outbound ICS-20 transfers are enabled
   bool outbound_ics20_transfers_enabled = 3;
+  // Client types that may be created and used (ibc-go `AllowedClients`), e.g. "07-tendermint",
+  // "xx-bnbchain". A client of a type not listed reports status Unauthorized. Empty: none.
+  repeated string allowed_client_types = 4;
+  // Longest an outbound IBC v2 packet may live, in seconds: a send requires
+  // `timeout_timestamp <= block_time + max_timeout_delta_secs` (ibc-go `MaxTimeoutDelta`). Must be > 0.
+  uint64 max_timeout_delta_secs = 5;
 }
 
 // IBC genesis state.

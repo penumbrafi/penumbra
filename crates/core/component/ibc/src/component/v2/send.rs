@@ -13,7 +13,7 @@ use tendermint::Time;
 use crate::{
     component::{client::ClientStatus, light_client::Dispatch},
     v2::{
-        commitment::{commit_packet, MAX_TIMEOUT_DELTA_SECS},
+        commitment::commit_packet,
         Packet, Payload,
     },
 };
@@ -67,9 +67,14 @@ pub trait SendPacketV2Read: StateRead {
             timeout_timestamp > now_secs,
             "timeout {timeout_timestamp} is not after the current block time {now_secs}"
         );
+        // brinance: IBC parameter `max_timeout_delta_secs` (was a compiled-in one day).
+        let max_delta = {
+            use crate::component::view::StateReadExt as _;
+            self.get_ibc_params().await?.max_timeout_delta_secs
+        };
         anyhow::ensure!(
-            timeout_timestamp <= now_secs + MAX_TIMEOUT_DELTA_SECS,
-            "timeout {timeout_timestamp} is more than {MAX_TIMEOUT_DELTA_SECS}s after the current block time {now_secs}"
+            timeout_timestamp <= now_secs.saturating_add(max_delta),
+            "timeout {timeout_timestamp} is more than {max_delta}s after the current block time {now_secs}"
         );
         let counterparty_secs = unix_seconds(latest_consensus_timestamp);
         anyhow::ensure!(

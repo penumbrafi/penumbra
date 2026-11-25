@@ -238,6 +238,7 @@ impl Chain {
             ibc_enabled: true,
             inbound_ics20_transfers_enabled: true,
             outbound_ics20_transfers_enabled: true,
+            ..Default::default()
         });
         chain.commit(state).await?;
         Ok(chain)

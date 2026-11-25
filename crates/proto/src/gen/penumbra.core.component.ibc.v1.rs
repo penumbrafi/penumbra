@@ -201,7 +201,7 @@ impl ::prost::Name for ClientConnections {
     }
 }
 /// IBC configuration data.
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct IbcParameters {
     /// Whether IBC (forming connections, processing IBC packets) is enabled.
     #[prost(bool, tag = "1")]
@@ -212,6 +212,14 @@ pub struct IbcParameters {
     /// Whether outbound ICS-20 transfers are enabled
     #[prost(bool, tag = "3")]
     pub outbound_ics20_transfers_enabled: bool,
+    /// Client types that may be created and used (ibc-go `AllowedClients`), e.g. "07-tendermint",
+    /// "xx-bnbchain". A client of a type not listed reports status Unauthorized. Empty: none.
+    #[prost(string, repeated, tag = "4")]
+    pub allowed_client_types: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Longest an outbound IBC v2 packet may live, in seconds: a send requires
+    /// `timeout_timestamp <= block_time + max_timeout_delta_secs` (ibc-go `MaxTimeoutDelta`). Must be > 0.
+    #[prost(uint64, tag = "5")]
+    pub max_timeout_delta_secs: u64,
 }
 impl ::prost::Name for IbcParameters {
     const NAME: &'static str = "IbcParameters";
@@ -224,7 +232,7 @@ impl ::prost::Name for IbcParameters {
     }
 }
 /// IBC genesis state.
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenesisContent {
     /// IBC parameters.
     #[prost(message, optional, tag = "1")]

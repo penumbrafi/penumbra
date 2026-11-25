@@ -46,6 +46,7 @@ impl MsgHandler for MsgUpdateClient {
             kind.client_type(),
             message_kind.client_type()
         );
+        crate::component::light_client::ensure_client_kind_allowed(&state, kind).await?;
         // Optimization: no-op if the update is already committed.  We no-op
         // to Ok(()) rather than erroring to avoid having two "racing" relay
         // transactions fail just because they both contain the same client

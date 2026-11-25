@@ -40,7 +40,9 @@ impl MsgHandler for MsgCreateClient {
     // - processed time and height
     async fn try_execute<S: StateWrite, AH, HI: HostInterface>(&self, mut state: S) -> Result<()> {
         tracing::debug!(msg = ?self);
-        match LightClientKind::from_client_state_type_url(&self.client_state.type_url)? {
+        let kind = LightClientKind::from_client_state_type_url(&self.client_state.type_url)?;
+        crate::component::light_client::ensure_client_kind_allowed(&state, kind).await?;
+        match kind {
             LightClientKind::Tendermint => {}
             // Its own client id prefix, state validation and storage; marks the client as
             // created in this transaction for an IBC v2 `RegisterCounterparty`.

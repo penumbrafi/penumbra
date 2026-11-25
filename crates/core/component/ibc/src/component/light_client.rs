@@ -348,6 +348,32 @@ impl LightClient for TendermintLightClient {
     }
 }
 
+/// brinance: IBC parameter `allowed_client_types` (ibc-go `AllowedClients`): a client of a kind
+/// not listed cannot be created, updated or used for proofs, and reports `Unauthorized`.
+pub async fn client_kind_allowed<S: StateRead + ?Sized>(
+    state: &S,
+    kind: LightClientKind,
+) -> Result<bool> {
+    use crate::component::view::StateReadExt as _;
+    Ok(state
+        .get_ibc_params()
+        .await?
+        .is_client_type_allowed(kind.client_type().as_str()))
+}
+
+/// [`client_kind_allowed`] as an error.
+pub async fn ensure_client_kind_allowed<S: StateRead + ?Sized>(
+    state: &S,
+    kind: LightClientKind,
+) -> Result<()> {
+    anyhow::ensure!(
+        client_kind_allowed(state, kind).await?,
+        "client type {} is not allowed (IBC parameter allowed_client_types): unauthorized",
+        kind.client_type()
+    );
+    Ok(())
+}
+
 /// Dispatch on the stored client's kind. Every method reads the kind from
 /// the stored client state, so a message can only reach the implementation
 /// of the client it targets; each implementation rejects foreign message
@@ -396,7 +422,11 @@ impl Dispatch {
         client_id: &ClientId,
         now: Time,
     ) -> Result<ClientStatus> {
-        match state.client_kind(client_id).await? {
+        let kind = state.client_kind(client_id).await?;
+        if !client_kind_allowed(state, kind).await? {
+            return Ok(ClientStatus::Unauthorized);
+        }
+        match kind {
             LightClientKind::Tendermint => {
                 TendermintLightClient::status(state, client_id, now).await
             }
@@ -412,7 +442,9 @@ impl Dispatch {
         path: &[Vec<u8>],
         value: &[u8],
     ) -> Result<()> {
-        match state.client_kind(client_id).await? {
+        let kind = state.client_kind(client_id).await?;
+        ensure_client_kind_allowed(state, kind).await?;
+        match kind {
             LightClientKind::Tendermint => {
                 TendermintLightClient::verify_membership(
                     state, client_id, height, proof, path, value,
@@ -433,7 +465,9 @@ impl Dispatch {
         proof: &MerkleProof,
         path: &[Vec<u8>],
     ) -> Result<()> {
-        match state.client_kind(client_id).await? {
+        let kind = state.client_kind(client_id).await?;
+        ensure_client_kind_allowed(state, kind).await?;
+        match kind {
             LightClientKind::Tendermint => {
                 TendermintLightClient::verify_non_membership(state, client_id, height, proof, path)
                     .await

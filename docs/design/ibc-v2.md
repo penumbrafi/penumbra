@@ -174,7 +174,7 @@ packet is then acked as failed and no app state change persists.
 Timeouts are **seconds** (Eureka compares `timeoutTimestamp` to
 `block.timestamp`; ibc-go v2 `MsgSendPacket.timeout_timestamp` is seconds).
 Classic Penumbra uses nanoseconds; do not share the helper. Send-side rule (ibc-go `sendPacket`):
-`now < timeout ≤ now + MAX_TIMEOUT_DELTA` (Eureka: 1 day), and the
+`now < timeout ≤ now + max_timeout_delta_secs` (IBC parameter, default 1 day as Eureka), and the
 counterparty client's latest consensus timestamp must be `< timeout`, so a
 packet cannot be born already timed out on the other side. Recv-side rule:
 reject if `block_time_seconds ≥ timeout`. Timeout proof rule: counterparty
@@ -416,9 +416,22 @@ Not done:
 
 - Hermes fork `RelayPathV2` for a Penumbra endpoint, and the two-pd devnet
   self-pairing run; then Penumbra ↔ a local ibc-go v10 simapp.
-- Genesis/params (`MAX_TIMEOUT_DELTA` is a constant, allowed client types
-  are still Tendermint-only), rpc queries for v2 state, `pcli view` of
-  client-routed withdrawals.
+- rpc queries for v2 state, `pcli view` of client-routed withdrawals.
+
+Done on `brinance/ibc-v2` after the merge:
+
+- Genesis/params: `IbcParameters.allowed_client_types` (default
+  `["07-tendermint", "xx-bnbchain"]`; a type not listed cannot be created,
+  updated or used for proofs and reports `Unauthorized`, as ibc-go
+  `AllowedClients`) and `IbcParameters.max_timeout_delta_secs` (default
+  86400, must be > 0) bound v2 sends. Both are governance-changeable through
+  the app parameter path and validated in `AppParameters::check_valid`.
+  Upgrading a chain whose stored params predate these fields needs a
+  migration (proto3 zero = 0 s is rejected on decode).
+- `MsgRegisterCounterparty` accepts the one-element prefix `[""]` (a
+  solidity-ibc-eureka router; ibc-go accepts it, Eureka v3.0.2
+  `e2e/interchaintestv8/ibc_eureka_test.go:481`). A BNB Chain client may
+  register only that prefix.
 
 Open until phase 2: which Ethereum client to pair first (attestation vs
 SP1), prover hosting, and §6.

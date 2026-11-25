@@ -314,9 +314,19 @@ pub trait StateReadExt: StateRead {
 
         // brinance: non-Tendermint kinds go through the `LightClient` trait. The Tendermint
         // rule below is the upstream code, unchanged (it maps read errors to Unknown/Expired).
-        match self.client_kind(client_id).await {
-            Ok(crate::component::light_client::LightClientKind::Tendermint) => {}
-            Ok(_) => {
+        let kind = match self.client_kind(client_id).await {
+            Ok(kind) => kind,
+            Err(_) => return ClientStatus::Unknown,
+        };
+        // brinance: IBC parameter `allowed_client_types` (the ibc-go check noted below).
+        match crate::component::light_client::client_kind_allowed(self, kind).await {
+            Ok(true) => {}
+            Ok(false) => return ClientStatus::Unauthorized,
+            Err(_) => return ClientStatus::Unknown,
+        }
+        match kind {
+            crate::component::light_client::LightClientKind::Tendermint => {}
+            _ => {
                 return crate::component::light_client::Dispatch::status(
                     self,
                     client_id,
@@ -325,13 +335,11 @@ pub trait StateReadExt: StateRead {
                 .await
                 .unwrap_or(ClientStatus::Unknown);
             }
-            Err(_) => return ClientStatus::Unknown,
         }
 
-        // let _client_type = client_type.expect("client type is Ok");
-        // IBC-Go has a check here to see if the client type is allowed.
-        // We don't have a similar allowlist in Penumbra, so we skip that check.
-        // https://github.com/cosmos/ibc-go/blob/main/modules/core/02-client/types/params.go#L34
+        // IBC-Go checks here whether the client type is allowed
+        // (https://github.com/cosmos/ibc-go/blob/main/modules/core/02-client/types/params.go#L34);
+        // brinance does that above, from the IBC parameter `allowed_client_types`.
 
         let client_state = self.get_client_state(client_id).await;
 
@@ -734,6 +742,7 @@ mod tests {
             ibc_enabled: true,
             inbound_ics20_transfers_enabled: true,
             outbound_ics20_transfers_enabled: true,
+            ..Default::default()
         });
         state_tx.put_epoch_by_height(
             1,
@@ -862,6 +871,7 @@ mod tests {
             ibc_enabled: false,
             inbound_ics20_transfers_enabled: true,
             outbound_ics20_transfers_enabled: true,
+            ..Default::default()
         });
 
         let msg_create_client_stargaze_raw = BASE64_STANDARD

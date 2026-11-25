@@ -1426,6 +1426,115 @@ async fn bnb_v2_recv_packet_rejects_a_bogus_proof() -> Result<()> {
     Ok(())
 }
 
+fn set_ibc_params(state: &mut State, f: impl FnOnce(&mut penumbra_sdk_ibc::params::IBCParameters)) {
+    let mut p = penumbra_sdk_ibc::params::IBCParameters::default();
+    f(&mut p);
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_ibc_params(p);
+    tx.apply();
+}
+
+/// Param `allowed_client_types`: a BNB client cannot be created when `xx-bnbchain` is not
+/// allowed, and an existing one reports Unauthorized (no updates, no v2 sends) once it is
+/// removed; allowing it again restores it.
+#[tokio::test]
+async fn bnb_client_type_must_be_allowed_by_params() -> Result<()> {
+    use penumbra_sdk_ibc::component::v2::SendPacketV2Read as _;
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    set_ibc_params(&mut state, |p| {
+        p.allowed_client_types = vec!["07-tendermint".into()]
+    });
+    let err = exec(
+        &mut state,
+        create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("not allowed"), "{err:#}");
+
+    let mut state = new_state(now);
+    exec_tx(
+        &mut state,
+        vec![
+            create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
+            register_v2(&client0(), eureka_prefix()),
+        ],
+    )
+    .await?;
+    let id = client0();
+    assert_eq!(status(&state, &id).await, ClientStatus::Active);
+    set_ibc_params(&mut state, |p| {
+        p.allowed_client_types = vec!["07-tendermint".into()]
+    });
+    assert_eq!(status(&state, &id).await, ClientStatus::Unauthorized);
+    let err = exec(&mut state, update_msg(&id, &c.step1())).await.unwrap_err();
+    assert!(format!("{err:#}").to_lowercase().contains("unauthorized") || format!("{err:#}").contains("not allowed"), "{err:#}");
+    let payload = penumbra_sdk_ibc::v2::Payload {
+        source_port: "transfer".into(),
+        destination_port: "transfer".into(),
+        version: "ics20-1".into(),
+        encoding: "application/json".into(),
+        value: b"{}".to_vec(),
+    };
+    let err = state
+        .send_packet_v2_check(&id, now / 1000 + 600, &payload, tm_time(now))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").to_lowercase().contains("unauthorized"), "{err:#}");
+    set_ibc_params(&mut state, |_| {});
+    assert_eq!(status(&state, &id).await, ClientStatus::Active);
+    exec(&mut state, update_msg(&id, &c.step1())).await?;
+    Ok(())
+}
+
+/// Param `max_timeout_delta_secs` bounds IBC v2 send timeouts (default one day).
+#[tokio::test]
+async fn bnb_v2_send_timeout_bounded_by_param() -> Result<()> {
+    use penumbra_sdk_ibc::component::v2::SendPacketV2Read as _;
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    exec_tx(
+        &mut state,
+        vec![
+            create_msg(&c.client_state(c.wbnb()), &c.bootstrap_consensus_state()),
+            register_v2(&client0(), eureka_prefix()),
+        ],
+    )
+    .await?;
+    let id = client0();
+    let payload = penumbra_sdk_ibc::v2::Payload {
+        source_port: "transfer".into(),
+        destination_port: "transfer".into(),
+        version: "ics20-1".into(),
+        encoding: "application/json".into(),
+        value: b"{}".to_vec(),
+    };
+    let now_secs = now / 1000;
+    // default: one day
+    state
+        .send_packet_v2_check(&id, now_secs + 86_400, &payload, tm_time(now))
+        .await?;
+    let err = state
+        .send_packet_v2_check(&id, now_secs + 86_401, &payload, tm_time(now))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("more than 86400s"), "{err:#}");
+    // governance lowers it to 10 minutes
+    set_ibc_params(&mut state, |p| p.max_timeout_delta_secs = 600);
+    state
+        .send_packet_v2_check(&id, now_secs + 600, &payload, tm_time(now))
+        .await?;
+    let err = state
+        .send_packet_v2_check(&id, now_secs + 601, &payload, tm_time(now))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("more than 600s"), "{err:#}");
+    Ok(())
+}
+
 /// The `LightClient` trait agrees with the `MsgUpdateClient` handler for a BNB client (the
 /// same pin the spike has for Tendermint), and status dispatches to it.
 #[tokio::test]

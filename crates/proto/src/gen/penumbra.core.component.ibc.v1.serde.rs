@@ -817,6 +817,12 @@ impl serde::Serialize for IbcParameters {
         if self.outbound_ics20_transfers_enabled {
             len += 1;
         }
+        if !self.allowed_client_types.is_empty() {
+            len += 1;
+        }
+        if self.max_timeout_delta_secs != 0 {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("penumbra.core.component.ibc.v1.IbcParameters", len)?;
         if self.ibc_enabled {
             struct_ser.serialize_field("ibcEnabled", &self.ibc_enabled)?;
@@ -826,6 +832,14 @@ impl serde::Serialize for IbcParameters {
         }
         if self.outbound_ics20_transfers_enabled {
             struct_ser.serialize_field("outboundIcs20TransfersEnabled", &self.outbound_ics20_transfers_enabled)?;
+        }
+        if !self.allowed_client_types.is_empty() {
+            struct_ser.serialize_field("allowedClientTypes", &self.allowed_client_types)?;
+        }
+        if self.max_timeout_delta_secs != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("maxTimeoutDeltaSecs", ToString::to_string(&self.max_timeout_delta_secs).as_str())?;
         }
         struct_ser.end()
     }
@@ -843,6 +857,10 @@ impl<'de> serde::Deserialize<'de> for IbcParameters {
             "inboundIcs20TransfersEnabled",
             "outbound_ics20_transfers_enabled",
             "outboundIcs20TransfersEnabled",
+            "allowed_client_types",
+            "allowedClientTypes",
+            "max_timeout_delta_secs",
+            "maxTimeoutDeltaSecs",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -850,6 +868,8 @@ impl<'de> serde::Deserialize<'de> for IbcParameters {
             IbcEnabled,
             InboundIcs20TransfersEnabled,
             OutboundIcs20TransfersEnabled,
+            AllowedClientTypes,
+            MaxTimeoutDeltaSecs,
             __SkipField__,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
@@ -875,6 +895,8 @@ impl<'de> serde::Deserialize<'de> for IbcParameters {
                             "ibcEnabled" | "ibc_enabled" => Ok(GeneratedField::IbcEnabled),
                             "inboundIcs20TransfersEnabled" | "inbound_ics20_transfers_enabled" => Ok(GeneratedField::InboundIcs20TransfersEnabled),
                             "outboundIcs20TransfersEnabled" | "outbound_ics20_transfers_enabled" => Ok(GeneratedField::OutboundIcs20TransfersEnabled),
+                            "allowedClientTypes" | "allowed_client_types" => Ok(GeneratedField::AllowedClientTypes),
+                            "maxTimeoutDeltaSecs" | "max_timeout_delta_secs" => Ok(GeneratedField::MaxTimeoutDeltaSecs),
                             _ => Ok(GeneratedField::__SkipField__),
                         }
                     }
@@ -897,6 +919,8 @@ impl<'de> serde::Deserialize<'de> for IbcParameters {
                 let mut ibc_enabled__ = None;
                 let mut inbound_ics20_transfers_enabled__ = None;
                 let mut outbound_ics20_transfers_enabled__ = None;
+                let mut allowed_client_types__ = None;
+                let mut max_timeout_delta_secs__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::IbcEnabled => {
@@ -917,6 +941,20 @@ impl<'de> serde::Deserialize<'de> for IbcParameters {
                             }
                             outbound_ics20_transfers_enabled__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::AllowedClientTypes => {
+                            if allowed_client_types__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("allowedClientTypes"));
+                            }
+                            allowed_client_types__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::MaxTimeoutDeltaSecs => {
+                            if max_timeout_delta_secs__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("maxTimeoutDeltaSecs"));
+                            }
+                            max_timeout_delta_secs__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
                         GeneratedField::__SkipField__ => {
                             let _ = map_.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -926,6 +964,8 @@ impl<'de> serde::Deserialize<'de> for IbcParameters {
                     ibc_enabled: ibc_enabled__.unwrap_or_default(),
                     inbound_ics20_transfers_enabled: inbound_ics20_transfers_enabled__.unwrap_or_default(),
                     outbound_ics20_transfers_enabled: outbound_ics20_transfers_enabled__.unwrap_or_default(),
+                    allowed_client_types: allowed_client_types__.unwrap_or_default(),
+                    max_timeout_delta_secs: max_timeout_delta_secs__.unwrap_or_default(),
                 })
             }
         }

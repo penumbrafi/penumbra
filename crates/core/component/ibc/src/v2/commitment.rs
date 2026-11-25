@@ -19,9 +19,10 @@ pub const PACKET_RECEIPT_SEPARATOR: u8 = 0x02;
 /// Key separator for acknowledgements: `clientId || 0x03 || u64_be(seq)`.
 pub const PACKET_ACKNOWLEDGEMENT_SEPARATOR: u8 = 0x03;
 
-/// Longest a v2 packet may live: sender rejects `timeout > now + MAX_TIMEOUT_DELTA_SECS`
-/// (ibc-go `MaxTimeoutDelta`, Eureka `MAX_TIMEOUT_DURATION`, both one day).
-pub const MAX_TIMEOUT_DELTA_SECS: u64 = 24 * 60 * 60;
+/// Default longest a v2 packet may live (ibc-go `MaxTimeoutDelta`, Eureka
+/// `MAX_TIMEOUT_DURATION`, both one day). The value in force is the IBC parameter
+/// `max_timeout_delta_secs` (`crate::params::IBCParameters`).
+pub const MAX_TIMEOUT_DELTA_SECS: u64 = crate::params::DEFAULT_MAX_TIMEOUT_DELTA_SECS;
 
 /// `sha256("UNIVERSAL_ERROR_ACKNOWLEDGEMENT")`: the single app acknowledgement
 /// written when any payload's application fails on receive.
