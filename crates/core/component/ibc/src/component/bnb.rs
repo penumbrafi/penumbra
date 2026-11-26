@@ -301,6 +301,29 @@ pub fn validate_new_client(cs: &BnbClientState, cons: &BnbConsensusState) -> Res
     Ok(())
 }
 
+/// audit M-2: a packet sent over a BNB client can live up to `max_timeout_delta_secs` (IBC v2
+/// send rule; classic withdrawals are bounded the same way in practice), and its timeout needs
+/// a consensus state at or past its timeout. The client must not expire within one packet
+/// lifetime of its last update, so its trusting period must be at least that long. Checked at
+/// creation and on recovery; a client's trusting period never changes on update. If governance
+/// later raises `max_timeout_delta_secs`, existing clients keep working: relayers must then
+/// update them within their own trusting period (client recovery revives one that expired).
+pub async fn ensure_trusting_period_covers_timeouts<S: StateRead + ?Sized>(
+    state: &S,
+    cs: &BnbClientState,
+) -> Result<()> {
+    use crate::component::view::StateReadExt as _;
+    let max_timeout_delta_secs = state.get_ibc_params().await?.max_timeout_delta_secs;
+    anyhow::ensure!(
+        cs.trusting_period_secs >= max_timeout_delta_secs,
+        "trusting period {}s is shorter than the maximum packet lifetime {}s \
+         (IBC parameter max_timeout_delta_secs)",
+        cs.trusting_period_secs,
+        max_timeout_delta_secs
+    );
+    Ok(())
+}
+
 pub async fn execute_create_client<S: StateWrite, HI: HostInterface>(
     mut state: S,
     msg: &MsgCreateClient,
@@ -308,6 +331,7 @@ pub async fn execute_create_client<S: StateWrite, HI: HostInterface>(
     let cs: BnbClientState = decode_any(&msg.client_state, BNB_CLIENT_STATE_TYPE_URL)?;
     let cons: BnbConsensusState = decode_any(&msg.consensus_state, BNB_CONSENSUS_STATE_TYPE_URL)?;
     validate_new_client(&cs, &cons)?;
+    ensure_trusting_period_covers_timeouts(&state, &cs).await?;
 
     let now_ms = time_ms(HI::get_block_timestamp(&state).await?)?;
     anyhow::ensure!(

@@ -456,6 +456,111 @@ async fn audit_m1_disallowed_tendermint_client_verifies_no_classic_proofs() -> R
     Ok(())
 }
 
+/// M-2 (fix): a BNB client whose trusting period is shorter than the longest packet lifetime
+/// (`max_timeout_delta_secs`) cannot be created: it could expire with packets in flight that
+/// then never time out.
+#[tokio::test]
+async fn audit_m2_bnb_trusting_period_must_cover_packet_lifetime() -> Result<()> {
+    let c = Chapel::load();
+    let mut state = new_state(c.now_ms());
+    let create = |trusting_period_secs: u64| {
+        let mut cs = c.client_state(HANDLER);
+        cs.trusting_period_secs = trusting_period_secs;
+        IbcRelay::CreateClient(MsgCreateClient {
+            client_state: bnb::to_any(bnb::BNB_CLIENT_STATE_TYPE_URL, &cs),
+            consensus_state: bnb::to_any(
+                bnb::BNB_CONSENSUS_STATE_TYPE_URL,
+                &c.bootstrap_consensus_state(),
+            ),
+            signer: "relayer".to_string(),
+        })
+    };
+    let max = penumbra_sdk_ibc::params::DEFAULT_MAX_TIMEOUT_DELTA_SECS;
+    let err = exec(&mut state, create(max - 1)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("max_timeout_delta_secs"), "{err:#}");
+    exec(&mut state, create(max)).await?;
+    Ok(())
+}
+
+/// M-2 (fix): a frozen BNB client is recovered from an Active substitute tracking the same
+/// chain and contract, keeping its id; mismatched substitutes are refused.
+#[tokio::test]
+async fn audit_m2_frozen_bnb_client_is_recovered_from_a_substitute() -> Result<()> {
+    use penumbra_sdk_ibc::component::ClientRecoveryExt as _;
+    let c = Chapel::load();
+    let mut state = new_state(c.now_ms());
+    let subject = packet_setup(&mut state, &c).await?;
+    let now = state.get_current_block_timestamp().await?;
+
+    // A substitute (any id of the same kind) one block ahead, with a fresh consensus state.
+    let put_substitute = |state: &mut State, n: u64, handler: [u8; 20]| {
+        let id = ClientId::new(bnb::LightClientKind::Bnb.client_type(), n).unwrap();
+        let mut cs = c.client_state(handler);
+        cs.latest_height = TRUSTED + 1;
+        let cons = bnb::BnbConsensusState {
+            state_root: vec![7; 32],
+            timestamp_ms: c.ts_ms(TRUSTED) + 450,
+            active_validator_set_hash: vec![0; 32],
+            announced_validator_set_hash: vec![0; 32],
+        };
+        let mut tx = state.try_begin_transaction().unwrap();
+        tx.put_bnb_client(&id, &cs);
+        futures::executor::block_on(tx.put_bnb_consensus_state::<MockHost>(
+            &id,
+            TRUSTED + 1,
+            &cons,
+        ))
+        .unwrap();
+        tx.apply();
+        id
+    };
+    let substitute = put_substitute(&mut state, 5, HANDLER);
+    let other_contract = put_substitute(&mut state, 6, [0x43; 20]);
+    assert_eq!(state.get_client_status(&substitute, now).await, ClientStatus::Active);
+
+    // an Active subject is not recovered
+    let mut tx = state.try_begin_transaction().unwrap();
+    let err = tx
+        .recover_client::<MockHost>(&subject, &substitute)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("must not be Active"), "{err:#}");
+    drop(tx);
+
+    // freeze the subject
+    let mut tx = state.try_begin_transaction().unwrap();
+    let mut frozen = tx.get_bnb_client_state(&subject).await?;
+    frozen.frozen = true;
+    tx.put_bnb_client(&subject, &frozen);
+    tx.apply();
+    assert_eq!(state.get_client_status(&subject, now).await, ClientStatus::Frozen);
+
+    // a substitute for another IBC handler contract is refused
+    let mut tx = state.try_begin_transaction().unwrap();
+    let err = tx
+        .recover_client::<MockHost>(&subject, &other_contract)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("IBC handler addresses must match"), "{err:#}");
+    drop(tx);
+
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.recover_client::<MockHost>(&subject, &substitute).await?;
+    tx.apply();
+    assert_eq!(state.get_client_status(&subject, now).await, ClientStatus::Active);
+    let recovered = state.get_bnb_client_state(&subject).await?;
+    assert!(!recovered.frozen);
+    assert_eq!(recovered.latest_height, TRUSTED + 1);
+    assert_eq!(
+        state
+            .get_bnb_consensus_state(&subject, &bnb::bnb_height(TRUSTED + 1)?)
+            .await?
+            .state_root,
+        vec![7; 32]
+    );
+    Ok(())
+}
+
 /// L-2 (fix): a BNB client past its trusting period (host time >= latest consensus time +
 /// trusting period) verifies no proof, classic or v2 (ibc-go requires `Active`). The same
 /// genuine classic `RecvPacket` is accepted while the client is Active.

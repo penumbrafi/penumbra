@@ -4,6 +4,8 @@ use cnidarium::StateWrite;
 use ibc_types::core::client::{ClientId, Height};
 use penumbra_sdk_sct::component::clock::EpochRead;
 
+use crate::component::bnb::{self, BnbStateReadExt as _, BnbStateWriteExt as _};
+use crate::component::light_client::{ClientKindRead as _, LightClientKind};
 use crate::component::{ConsensusStateWriteExt, HostInterface};
 
 use super::client::{
@@ -29,26 +31,32 @@ pub trait ClientRecoveryExt: StateWrite + ConsensusStateWriteExt {
             "validating ibc client recovery"
         );
 
+        // brinance (audit M-2): Tendermint and BNB clients can be recovered; subject and
+        // substitute must be of the same kind.
+        let kind = self
+            .client_kind(subject_client_id)
+            .await
+            .context("subject client not found")?;
+        let substitute_kind = self
+            .client_kind(substitute_client_id)
+            .await
+            .context("substitute client not found")?;
+        ensure!(
+            kind == substitute_kind,
+            "subject client is a {} client, substitute is a {} client",
+            kind.client_type(),
+            substitute_kind.client_type()
+        );
+
         // 1. Check that the clients are well-formed (regex validation)
-        validate_client_id_format_ics07(subject_client_id)?;
-        validate_client_id_format_ics07(substitute_client_id)?;
+        validate_client_id_format(subject_client_id, kind)?;
+        validate_client_id_format(substitute_client_id, kind)?;
 
         // Needed for status checks
         let local_chain_current_time = self
             .get_current_block_timestamp()
             .await
             .context("failed to get current block timestamp")?;
-
-        // 2. Check that the clients are found
-        let subject_client_state = self
-            .get_client_state(subject_client_id)
-            .await
-            .context("subject client not found")?;
-
-        let substitute_client_state = self
-            .get_client_state(substitute_client_id)
-            .await
-            .context("substitute client not found")?;
 
         // 3. Check that the subject client is NOT Active
         let subject_status = self
@@ -70,19 +78,53 @@ pub trait ClientRecoveryExt: StateWrite + ConsensusStateWriteExt {
             substitute_status
         );
 
-        // 5. Check that all client parameters must match except
-        // for the frozen height, latest height, trust period, and proof specs
-        check_field_consistency(&subject_client_state, &substitute_client_state)?;
+        match kind {
+            LightClientKind::Tendermint => {
+                // 2. Check that the clients are found
+                let subject_client_state = self
+                    .get_client_state(subject_client_id)
+                    .await
+                    .context("subject client not found")?;
 
-        // 6. Check that the substitute client height is greater than subject's latest height
-        let subject_height = get_client_latest_height(&subject_client_state)?;
-        let substitute_height = get_client_latest_height(&substitute_client_state)?;
-        ensure!(
-            substitute_height > subject_height,
-            "substitute client height ({}) must be greater than subject client height ({})",
-            substitute_height,
-            subject_height
-        );
+                let substitute_client_state = self
+                    .get_client_state(substitute_client_id)
+                    .await
+                    .context("substitute client not found")?;
+
+                // 5. Check that all client parameters must match except
+                // for the frozen height, latest height, trust period, and proof specs
+                check_field_consistency(&subject_client_state, &substitute_client_state)?;
+
+                // 6. Check that the substitute client height is greater than subject's latest height
+                let subject_height = get_client_latest_height(&subject_client_state)?;
+                let substitute_height = get_client_latest_height(&substitute_client_state)?;
+                ensure!(
+                    substitute_height > subject_height,
+                    "substitute client height ({}) must be greater than subject client height ({})",
+                    substitute_height,
+                    subject_height
+                );
+            }
+            LightClientKind::Bnb => {
+                let subject = self
+                    .get_bnb_client_state(subject_client_id)
+                    .await
+                    .context("subject client not found")?;
+                let substitute = self
+                    .get_bnb_client_state(substitute_client_id)
+                    .await
+                    .context("substitute client not found")?;
+                check_bnb_field_consistency(&subject, &substitute)?;
+                ensure!(
+                    substitute.latest_height > subject.latest_height,
+                    "substitute client height ({}) must be greater than subject client height ({})",
+                    substitute.latest_height,
+                    subject.latest_height
+                );
+                // the recovered client must still cover the packet lifetime (as at creation)
+                bnb::ensure_trusting_period_covers_timeouts(self, &substitute).await?;
+            }
+        }
 
         // 7. Perform the recovery: copy substitute client state to subject client
         tracing::debug!("overwriting client state");
@@ -111,6 +153,29 @@ pub trait ClientRecoveryExt: StateWrite + ConsensusStateWriteExt {
         );
         self.validate_recover_client::<HI>(&subject_client_id, &substitute_client_id)
             .await?;
+
+        // brinance (audit M-2): a BNB subject takes the substitute's client state and its
+        // latest consensus state, under the subject's id (so its v2 counterparty pairing,
+        // connections and escrow stay where they are).
+        if self.client_kind(subject_client_id).await? == LightClientKind::Bnb {
+            let substitute = self.get_bnb_client_state(substitute_client_id).await?;
+            let consensus = self
+                .bnb_latest_consensus_state(substitute_client_id, &substitute)
+                .await?;
+            self.put_bnb_consensus_state::<HI>(
+                subject_client_id,
+                substitute.latest_height,
+                &consensus,
+            )
+            .await?;
+            self.put_bnb_client(subject_client_id, &substitute);
+            tracing::info!(
+                subject = %subject_client_id,
+                substitute = %substitute_client_id,
+                "BNB client recovery completed successfully"
+            );
+            return Ok(());
+        }
 
         let substitute_client_state = self
             .get_client_state(substitute_client_id)
@@ -145,6 +210,64 @@ pub trait ClientRecoveryExt: StateWrite + ConsensusStateWriteExt {
 }
 
 impl<T: StateWrite + ConsensusStateWriteExt> ClientRecoveryExt for T {}
+
+/// `{client type}-{n}`, `n` without leading zeros, for the given kind.
+pub fn validate_client_id_format(client_id: &ClientId, kind: LightClientKind) -> Result<()> {
+    match kind {
+        LightClientKind::Tendermint => validate_client_id_format_ics07(client_id),
+        LightClientKind::Bnb => {
+            let prefix = format!("{}-", kind.client_type());
+            let num = client_id
+                .as_str()
+                .strip_prefix(&prefix)
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .with_context(|| {
+                    format!("invalid client ID format: '{client_id}'. Expected {prefix}<NUM>")
+                })?;
+            ensure!(
+                !(num.len() > 1 && num.starts_with('0')),
+                "invalid client ID: '{client_id}'. Number part cannot have leading zeros"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// BNB subject and substitute must track the same chain through the same contract with the
+/// same clock drift, the substitute under the same or newer fork rules; latest height,
+/// trusting period and frozen flag may differ.
+pub fn check_bnb_field_consistency(
+    subject: &bnb::BnbClientState,
+    substitute: &bnb::BnbClientState,
+) -> Result<()> {
+    ensure!(
+        subject.chain_id == substitute.chain_id,
+        "chain IDs must match: subject has {}, substitute has {}",
+        subject.chain_id,
+        substitute.chain_id
+    );
+    ensure!(
+        subject.ibc_handler_address == substitute.ibc_handler_address,
+        "IBC handler addresses must match: subject has 0x{}, substitute has 0x{}",
+        hex::encode(&subject.ibc_handler_address),
+        hex::encode(&substitute.ibc_handler_address)
+    );
+    // `client_bnb::verify::apply_update` moves a client's fork rules version forward, so a
+    // stuck subject may be older than its substitute, never newer.
+    ensure!(
+        substitute.fork_rules_version >= subject.fork_rules_version,
+        "substitute fork rules version must not be older: subject has {}, substitute has {}",
+        subject.fork_rules_version,
+        substitute.fork_rules_version
+    );
+    ensure!(
+        subject.max_clock_drift_secs == substitute.max_clock_drift_secs,
+        "max clock drifts must match: subject has {}s, substitute has {}s",
+        subject.max_clock_drift_secs,
+        substitute.max_clock_drift_secs
+    );
+    Ok(())
+}
 
 /// Validate that a client ID matches the expected format.
 /// Client IDs must be of the form: 07-tendermint-<NUM> where NUM is a non-empty sequence of digits
