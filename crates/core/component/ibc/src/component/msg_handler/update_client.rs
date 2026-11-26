@@ -75,6 +75,14 @@ impl MsgHandler for MsgUpdateClient {
                         verified.consensus_state,
                     )
                     .await?;
+                // audit L-3: keep the BNB client's stored heights bounded.
+                if kind == LightClientKind::Bnb {
+                    crate::component::bnb::prune_expired_consensus_states::<_, HI>(
+                        &mut state,
+                        &self.client_id,
+                    )
+                    .await?;
+                }
 
                 state.record(
                     UpdateClient {

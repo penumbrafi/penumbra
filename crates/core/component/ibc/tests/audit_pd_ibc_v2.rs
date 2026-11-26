@@ -561,6 +561,72 @@ async fn audit_m2_frozen_bnb_client_is_recovered_from_a_substitute() -> Result<(
     Ok(())
 }
 
+/// L-3 (fix): a BNB update prunes the client's expired consensus states (oldest first, never
+/// the latest), so the stored heights list every update loads and sorts stays bounded by one
+/// trusting period of updates.
+#[tokio::test]
+async fn audit_l3_bnb_update_prunes_expired_consensus_states() -> Result<()> {
+    use ibc_types::core::client::msgs::MsgUpdateClient;
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    let id = packet_setup(&mut state, &c).await?;
+    let trusting_ms = c.client_state(HANDLER).trusting_period_secs * 1000;
+    let put = |state: &mut State, height: u64, timestamp_ms: u64| {
+        let mut tx = state.try_begin_transaction().unwrap();
+        futures::executor::block_on(tx.put_bnb_consensus_state::<MockHost>(
+            &id,
+            height,
+            &bnb::BnbConsensusState {
+                state_root: vec![1; 32],
+                timestamp_ms,
+                active_validator_set_hash: vec![0; 32],
+                announced_validator_set_hash: vec![0; 32],
+            },
+        ))
+        .unwrap();
+        tx.apply();
+    };
+    // two expired, one still inside the trusting period
+    put(&mut state, TRUSTED - 20, now - trusting_ms - 2_000);
+    put(&mut state, TRUSTED - 10, now - trusting_ms);
+    put(&mut state, TRUSTED - 5, now - trusting_ms + 60_000);
+
+    exec(
+        &mut state,
+        IbcRelay::UpdateClient(MsgUpdateClient {
+            client_id: id.clone(),
+            client_message: bnb::to_any(bnb::BNB_HEADER_TYPE_URL, &c.step1()),
+            signer: "relayer".to_string(),
+        }),
+    )
+    .await?;
+
+    let stored = |state: &State, n: u64| {
+        futures::executor::block_on(
+            state.get_bnb_consensus_state_opt(&id, &bnb::bnb_height(n).unwrap()),
+        )
+        .unwrap()
+        .is_some()
+    };
+    assert!(!stored(&state, TRUSTED - 20), "L-3: expired consensus state kept");
+    assert!(!stored(&state, TRUSTED - 10), "L-3: expired consensus state kept");
+    assert!(stored(&state, TRUSTED - 5));
+    assert!(stored(&state, TRUSTED));
+    assert!(stored(&state, E1));
+    let mut heights: Vec<u64> = state
+        .get_verified_heights(&id)
+        .await?
+        .unwrap()
+        .heights
+        .iter()
+        .map(|h| h.revision_height)
+        .collect();
+    heights.sort();
+    assert_eq!(heights, vec![TRUSTED - 5, TRUSTED, E1]);
+    Ok(())
+}
+
 /// L-2 (fix): a BNB client past its trusting period (host time >= latest consensus time +
 /// trusting period) verifies no proof, classic or v2 (ibc-go requires `Active`). The same
 /// genuine classic `RecvPacket` is accepted while the client is Active.

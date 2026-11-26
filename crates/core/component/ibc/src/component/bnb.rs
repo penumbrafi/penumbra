@@ -258,6 +258,63 @@ pub trait BnbStateWriteExt: StateWrite + Sized {
 
 impl<T: StateWrite + Sized> BnbStateWriteExt for T {}
 
+/// At most this many expired consensus states are pruned per update (bounded work per
+/// transaction; a backlog drains over the following updates).
+pub const MAX_PRUNED_PER_UPDATE: usize = 64;
+
+/// audit L-3: after an update, delete the client's consensus states that have expired (their
+/// own BNB time is a full trusting period before host time), oldest first, never the latest,
+/// at most [`MAX_PRUNED_PER_UPDATE`] per call; ibc-go's Tendermint client prunes the same way.
+/// This bounds the `VerifiedHeights` list that every update loads (and `bnb_neighbours` sorts)
+/// by the number of updates within one trusting period, instead of every update ever. An
+/// expired consensus state cannot anchor a header (`verify_header` requires the trusted state
+/// to be within the trusting period) and relayers prove packets at recent heights.
+///
+/// Stored heights sorted by height are sorted by BNB time too: updates that break time
+/// monotonicity against stored neighbours freeze the client instead of being stored.
+pub async fn prune_expired_consensus_states<S: StateWrite, HI: HostInterface>(
+    mut state: S,
+    client_id: &ClientId,
+) -> Result<usize> {
+    use crate::component::client::StateWriteExt as _;
+    let cs = state.get_bnb_client_state(client_id).await?;
+    let now_ms = time_ms(HI::get_block_timestamp(&state).await?)?;
+    let Some(mut verified) = state.get_verified_heights(client_id).await? else {
+        return Ok(0);
+    };
+    verified.heights.sort();
+    let latest = bnb_height(cs.latest_height)?;
+    let trusting_ms = cs.trusting_period_secs.saturating_mul(1000);
+    let mut pruned = 0;
+    for h in verified.heights.iter() {
+        if pruned >= MAX_PRUNED_PER_UPDATE || *h >= latest {
+            break;
+        }
+        let Some(cons) = state.get_bnb_consensus_state_opt(client_id, h).await? else {
+            // recorded but not stored (cannot happen): drop the entry
+            pruned += 1;
+            continue;
+        };
+        if cons.timestamp_ms.saturating_add(trusting_ms) > now_ms {
+            break;
+        }
+        state.delete(
+            IBC_COMMITMENT_PREFIX.apply_string(
+                ibc_types::path::ClientConsensusStatePath::new(client_id, h).to_string(),
+            ),
+        );
+        state.delete(crate::component::state_key::client_processed_times(client_id, h));
+        state.delete(crate::component::state_key::client_processed_heights(client_id, h));
+        pruned += 1;
+    }
+    if pruned > 0 {
+        verified.heights.drain(..pruned);
+        state.put_verified_heights(client_id, verified);
+        tracing::debug!(%client_id, pruned, "pruned expired BNB consensus states");
+    }
+    Ok(pruned)
+}
+
 // ------------------------------------------------------------------------------------------
 // ICS-02 handlers
 
