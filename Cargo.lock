@@ -1327,6 +1327,7 @@ dependencies = [
 [[package]]
 name = "client-bnb"
 version = "0.1.0"
+source = "git+https://github.com/rotkonetworks/brinance?rev=f9fc3f088fec017492863fda2ff1e244e1983704#f9fc3f088fec017492863fda2ff1e244e1983704"
 dependencies = [
  "blst",
  "k256",

@@ -146,7 +146,7 @@ ibc-types                        = { default-features = false, version = "0.15.1
 # brinance: BNB Chain (Parlia) light client verifier, the single source of verification logic
 # for the `xx-bnbchain` client type (brinance repo, Agent 2). Path dependency on purpose:
 # vendoring it into this workspace is the coordinator's call.
-client-bnb                       = { path = "../brinance/client-bnb-rs" }
+client-bnb                       = { git = "https://github.com/rotkonetworks/brinance", rev = "f9fc3f088fec017492863fda2ff1e244e1983704" }
 ibig                             = { version = "0.3" }
 ics23                            = { version = "0.12.0" }
 im                               = { version = "^15.1.0" }
