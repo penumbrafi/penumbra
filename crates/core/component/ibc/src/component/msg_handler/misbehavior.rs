@@ -26,6 +26,9 @@ impl MsgHandler for MsgSubmitMisbehaviour {
                 misbehavior_is_tendermint(self)?;
                 let untrusted_misbehavior =
                     ics02_validation::get_tendermint_misbehavior(self.misbehaviour.clone())?;
+                // audit M-3: the evidence is verified against the consensus states of the
+                // client it names, so it may only freeze that client.
+                ensure_misbehaviour_names_client(&self.client_id, &untrusted_misbehavior)?;
                 // misbehavior must either contain equivocation or timestamp monotonicity violation
                 if !misbehavior_equivocation_violation(&untrusted_misbehavior)
                     && !misbehavior_timestamp_monotonicity_violation(&untrusted_misbehavior)
@@ -91,6 +94,13 @@ pub(crate) async fn verify_tendermint_misbehaviour<S: StateRead, HI: HostInterfa
         );
     }
 
+    // audit M-3 (pre-existing upstream): the headers were verified against the consensus
+    // states of `untrusted_misbehavior.client_id` but the client frozen is `client_id`, so any
+    // client could be frozen with evidence about another (attacker-created) client. ibc-go
+    // treats `MsgSubmitMisbehaviour.client_id` as authoritative; require the two to agree and
+    // verify against `client_id` only.
+    ensure_misbehaviour_names_client(client_id, untrusted_misbehavior)?;
+
     // verify that both headers verify for an update client on the last trusted header for
     // client_id
     state.get_client_type(client_id).await?;
@@ -104,23 +114,37 @@ pub(crate) async fn verify_tendermint_misbehaviour<S: StateRead, HI: HostInterfa
 
     verify_misbehavior_header::<&S, HI>(
         &state,
-        &untrusted_misbehavior.client_id,
+        client_id,
         &untrusted_misbehavior.header1,
         &trusted_client_state,
     )
     .await?;
     verify_misbehavior_header::<&S, HI>(
         &state,
-        &untrusted_misbehavior.client_id,
+        client_id,
         &untrusted_misbehavior.header2,
         &trusted_client_state,
     )
     .await?;
 
-    tracing::info!(client_id = ?untrusted_misbehavior.client_id, "received valid misbehavior evidence! freezing client");
+    tracing::info!(?client_id, "received valid misbehavior evidence! freezing client");
 
     // freeze the client
     Ok(trusted_client_state.with_frozen_height(untrusted_misbehavior.header1.height()))
+}
+
+/// audit M-3: Tendermint misbehaviour may only freeze the client it carries evidence about.
+fn ensure_misbehaviour_names_client(
+    client_id: &ClientId,
+    misbehaviour: &TendermintMisbehavior,
+) -> Result<()> {
+    anyhow::ensure!(
+        misbehaviour.client_id == *client_id,
+        "misbehaviour client id {} does not match the message client id {}",
+        misbehaviour.client_id,
+        client_id
+    );
+    Ok(())
 }
 
 fn client_is_not_frozen(client: &TendermintClientState) -> anyhow::Result<()> {
@@ -206,5 +230,109 @@ fn misbehavior_is_tendermint(msg: &MsgSubmitMisbehaviour) -> Result<()> {
         Err(anyhow::anyhow!(
             "MsgSubmitMisbehaviour is not tendermint misbehavior"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::prelude::*;
+    use ibc_types::core::client::msgs::MsgUpdateClient;
+    use ibc_types::DomainType as _;
+    use std::str::FromStr as _;
+
+    use crate::component::app_handler::AppHandlerCheck;
+    use ibc_types::core::channel::msgs::{
+        MsgAcknowledgement, MsgChannelCloseConfirm, MsgChannelCloseInit, MsgChannelOpenAck,
+        MsgChannelOpenConfirm, MsgChannelOpenInit, MsgChannelOpenTry, MsgRecvPacket, MsgTimeout,
+    };
+
+    /// `check_stateless` never calls the application.
+    struct NoApp;
+
+    #[async_trait]
+    impl AppHandlerCheck for NoApp {
+        async fn chan_open_init_check<S: StateRead>(_: S, _: &MsgChannelOpenInit) -> Result<()> {
+            unreachable!()
+        }
+        async fn chan_open_try_check<S: StateRead>(_: S, _: &MsgChannelOpenTry) -> Result<()> {
+            unreachable!()
+        }
+        async fn chan_open_ack_check<S: StateRead>(_: S, _: &MsgChannelOpenAck) -> Result<()> {
+            unreachable!()
+        }
+        async fn chan_open_confirm_check<S: StateRead>(
+            _: S,
+            _: &MsgChannelOpenConfirm,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        async fn chan_close_confirm_check<S: StateRead>(
+            _: S,
+            _: &MsgChannelCloseConfirm,
+        ) -> Result<()> {
+            unreachable!()
+        }
+        async fn chan_close_init_check<S: StateRead>(_: S, _: &MsgChannelCloseInit) -> Result<()> {
+            unreachable!()
+        }
+        async fn recv_packet_check<S: StateRead>(_: S, _: &MsgRecvPacket) -> Result<()> {
+            unreachable!()
+        }
+        async fn timeout_packet_check<S: StateRead>(_: S, _: &MsgTimeout) -> Result<()> {
+            unreachable!()
+        }
+        async fn acknowledge_packet_check<S: StateRead>(
+            _: S,
+            _: &MsgAcknowledgement,
+        ) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    fn header(fixture: &str) -> TendermintHeader {
+        let raw = BASE64_STANDARD.decode(fixture.replace('\n', "")).unwrap();
+        let msg = MsgUpdateClient::decode(raw.as_slice()).unwrap();
+        ics02_validation::get_tendermint_header(msg.client_message).unwrap()
+    }
+
+    /// Real, commit-verified Stargaze headers (the upstream update fixtures), as misbehaviour
+    /// evidence about `evidence_client`, submitted against `msg_client`.
+    fn submit(evidence_client: &str, msg_client: &str) -> MsgSubmitMisbehaviour {
+        let h1 = header(include_str!("../test/update_client_2.msg"));
+        let h2 = header(include_str!("../test/update_client_1.msg"));
+        let m = TendermintMisbehavior::new(ClientId::from_str(evidence_client).unwrap(), h1, h2)
+            .expect("both headers carry valid commits");
+        MsgSubmitMisbehaviour {
+            client_id: ClientId::from_str(msg_client).unwrap(),
+            misbehaviour: m.into(),
+            signer: "relayer".to_string(),
+        }
+    }
+
+    /// audit M-3: evidence about one client (e.g. an attacker-created `07-tendermint-7` with
+    /// the victim's chain id and a validator set the attacker controls) must not freeze another
+    /// (`07-tendermint-0`). Rejected statelessly, before any state is read.
+    #[tokio::test]
+    async fn misbehaviour_must_name_the_client_it_freezes() {
+        let err = submit("07-tendermint-7", "07-tendermint-0")
+            .check_stateless::<NoApp>()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not match the message client id"),
+            "M-3: misbehaviour about 07-tendermint-7 accepted against 07-tendermint-0: {err:#}"
+        );
+
+        // control: the same evidence naming the submitted client passes the id check (and
+        // then fails the shape check: these two headers are not a real misbehaviour).
+        let err = submit("07-tendermint-0", "07-tendermint-0")
+            .check_stateless::<NoApp>()
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("equivocation"),
+            "unexpected error: {err:#}"
+        );
     }
 }
