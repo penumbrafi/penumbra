@@ -113,6 +113,9 @@ impl MsgHandler for MsgConnectionOpenTry {
             .await
             .context("failed to verify connection state")?;
         } else {
+            // audit M-1: a disallowed client type verifies nothing (the BNB arm checks this in
+            // `BnbLightClient`).
+            crate::component::light_client::ensure_client_allowed(&state, &self.client_id_on_b).await?;
             // get the stored client state for the counterparty
             let trusted_client_state = state.get_client_state(&self.client_id_on_b).await?;
 

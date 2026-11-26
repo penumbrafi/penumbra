@@ -253,6 +253,209 @@ fn i4_packet_commitment(p: &Packet) -> Vec<u8> {
     Sha256::digest(&b).to_vec()
 }
 
+/// M-1: governance removes `xx-bnbchain` from `allowed_client_types` (e.g. an emergency stop
+/// after a BNB client bug). The client then reports `Unauthorized`, and the v2 dispatcher
+/// refuses its proofs, but the classic channel path calls `BnbLightClient` directly and still
+/// accepts a BNB-proven `MsgRecvPacket`.
+#[tokio::test]
+async fn audit_m1_disallowed_bnb_client_still_verifies_classic_recv() -> Result<()> {
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    let id = packet_setup(&mut state, &c).await?;
+
+    let p = Packet {
+        sequence: Sequence(1),
+        port_on_a: PortId::transfer(),
+        chan_on_a: ChannelId::new(0),
+        port_on_b: PortId::transfer(),
+        chan_on_b: ChannelId::new(0),
+        data: br#"{"denom":"0xae13d989dac2f0debff460ac112a837c89baa7cd","amount":"1","sender":"0x0000000000000000000000000000000000000001","receiver":"penumbra1test"}"#.to_vec(),
+        timeout_height_on_b: TimeoutHeight::Never,
+        timeout_timestamp_on_b: Timestamp::from_nanoseconds((now + 3_600_000) * 1_000_000)
+            .unwrap(),
+    };
+    let path = "commitments/ports/transfer/channels/channel-0/sequences/1";
+    let slot = client_bnb::membership::commitment_slot(path.as_bytes());
+    let (root, proof) = synthetic_state(
+        &HANDLER,
+        &slot,
+        &client_bnb::keccak256(&i4_packet_commitment(&p)),
+    );
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_bnb_consensus_state::<MockHost>(
+        &id,
+        SYN_HEIGHT,
+        &bnb::BnbConsensusState {
+            state_root: root.to_vec(),
+            timestamp_ms: c.ts_ms(TRUSTED) - 450,
+            active_validator_set_hash: vec![0; 32],
+            announced_validator_set_hash: vec![0; 32],
+        },
+    )
+    .await?;
+    // Governance: only Tendermint clients are allowed from now on.
+    let mut params = tx.get_ibc_params().await?;
+    params.allowed_client_types = vec!["07-tendermint".to_string()];
+    tx.put_ibc_params(params);
+    tx.apply();
+
+    let now_t = state.get_current_block_timestamp().await?;
+    assert_eq!(
+        state.get_client_status(&id, now_t).await,
+        ClientStatus::Unauthorized,
+        "sanity: the BNB client reports Unauthorized"
+    );
+
+    let res = exec(
+        &mut state,
+        IbcRelay::RecvPacket(MsgRecvPacket {
+            packet: p.clone(),
+            proof_commitment_on_a: bnb::merkle_from_membership_proof(&proof).unwrap(),
+            proof_height_on_a: bnb::bnb_height(SYN_HEIGHT).unwrap(),
+            signer: "relayer".to_string(),
+        }),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "M-1: classic RecvPacket over an Unauthorized (disallowed) xx-bnbchain client was accepted; \
+         receipt written = {}",
+        state.seen_packet(&p).await?
+    );
+    Ok(())
+}
+
+/// Set `allowed_client_types` (governance).
+fn set_allowed(state: &mut State, types: &[&str]) {
+    let mut tx = state.try_begin_transaction().unwrap();
+    let mut params = futures::executor::block_on(tx.get_ibc_params()).unwrap();
+    params.allowed_client_types = types.iter().map(|t| t.to_string()).collect();
+    tx.put_ibc_params(params);
+    tx.apply();
+}
+
+/// M-1 (fix): the classic send check of a BNB channel goes through `Dispatch::status`, so a
+/// disallowed client type cannot be sent over either.
+#[tokio::test]
+async fn audit_m1_disallowed_bnb_client_blocks_classic_send() -> Result<()> {
+    use penumbra_sdk_ibc::component::packet::{IBCPacket, SendPacketRead as _};
+    let c = Chapel::load();
+    let now = c.now_ms();
+    let mut state = new_state(now);
+    packet_setup(&mut state, &c).await?;
+    let packet = || {
+        IBCPacket::new(
+            PortId::transfer(),
+            ChannelId::new(0),
+            ibc_types::core::client::Height::new(0, u64::MAX / 2).unwrap(),
+            (now + 3_600_000) * 1_000_000,
+            b"{}".to_vec(),
+        )
+    };
+    let now_t = state.get_current_block_timestamp().await?;
+    // control: allowed, the check passes
+    state.send_packet_check(packet(), now_t).await?;
+
+    set_allowed(&mut state, &["07-tendermint"]);
+    let err = state
+        .send_packet_check(packet(), now_t)
+        .await
+        .err()
+        .expect("M-1: classic send over a disallowed xx-bnbchain client was accepted");
+    assert!(format!("{err:#}").contains("Unauthorized"), "{err:#}");
+    Ok(())
+}
+
+/// M-1 (fix): classic Tendermint packet proofs are refused for a disallowed `07-tendermint`
+/// client before any proof work (channel and connection handshake proofs share the gate).
+#[tokio::test]
+async fn audit_m1_disallowed_tendermint_client_verifies_no_classic_proofs() -> Result<()> {
+    use base64::prelude::*;
+    use ibc_types::DomainType as _;
+    use penumbra_sdk_ibc::component::ClientStateWriteExt as _;
+
+    let mut state = new_state(Chapel::load().now_ms());
+    // the Stargaze client state from the upstream create-client fixture
+    let raw = BASE64_STANDARD
+        .decode(include_str!("../src/component/test/create_client.msg").replace('\n', ""))
+        .unwrap();
+    let msg = MsgCreateClient::decode(raw.as_slice()).unwrap();
+    let tm = ibc_types::lightclients::tendermint::client_state::ClientState::try_from(
+        msg.client_state.clone(),
+    )?;
+    let id = ClientId::new(
+        ibc_types::core::client::ClientType::new("07-tendermint".to_string()),
+        0,
+    )?;
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_client(&id, tm);
+    tx.put_new_connection(
+        &ConnectionId::new(0),
+        ConnectionEnd {
+            state: ConnectionState::Open,
+            client_id: id.clone(),
+            counterparty: ConnCounterparty {
+                client_id: "07-tendermint-9".parse().unwrap(),
+                connection_id: Some(ConnectionId::new(0)),
+                prefix: MerklePrefix {
+                    key_prefix: b"ibc".to_vec(),
+                },
+            },
+            versions: vec![ConnectionVersion::default()],
+            delay_period: std::time::Duration::from_secs(0),
+        },
+    )
+    .await?;
+    tx.put_channel(
+        &ChannelId::new(0),
+        &PortId::transfer(),
+        ChannelEnd {
+            state: ChannelState::Open,
+            ordering: Order::Unordered,
+            remote: ChanCounterparty::new(PortId::transfer(), Some(ChannelId::new(0))),
+            connection_hops: vec![ConnectionId::new(0)],
+            version: ChannelVersion::new("ics20-1".to_string()),
+            upgrade_sequence: 0,
+        },
+    );
+    tx.apply();
+    let now = state.get_current_block_timestamp().await?;
+    let recv = || {
+        IbcRelay::RecvPacket(MsgRecvPacket {
+            packet: Packet {
+                sequence: Sequence(1),
+                port_on_a: PortId::transfer(),
+                chan_on_a: ChannelId::new(0),
+                port_on_b: PortId::transfer(),
+                chan_on_b: ChannelId::new(0),
+                data: b"{}".to_vec(),
+                timeout_height_on_b: TimeoutHeight::Never,
+                timeout_timestamp_on_b: Timestamp::from_nanoseconds(
+                    (now.unix_timestamp() as u64 + 3600) * 1_000_000_000,
+                )
+                .unwrap(),
+            },
+            proof_commitment_on_a: ibc_types::core::commitment::MerkleProof { proofs: vec![] },
+            proof_height_on_a: ibc_types::core::client::Height::new(1, 1).unwrap(),
+            signer: "relayer".to_string(),
+        })
+    };
+    let unauthorized = |e: &anyhow::Error| format!("{e:#}").contains("not allowed");
+
+    // control: allowed, the proof fails for other reasons (no consensus state, empty proof)
+    let e = exec(&mut state, recv()).await.unwrap_err();
+    assert!(!unauthorized(&e), "{e:#}");
+
+    set_allowed(&mut state, &["xx-bnbchain"]);
+    let e = exec(&mut state, recv()).await.unwrap_err();
+    assert!(
+        unauthorized(&e),
+        "M-1: classic Tendermint recv proof is not gated by allowed_client_types: {e:#}"
+    );
+    Ok(())
+}
+
 /// H-1: IBC parameters written by a pre-upgrade binary (no `allowed_client_types`, no
 /// `max_timeout_delta_secs`) no longer decode, so `get_ibc_params` (and `get_app_params`) fail
 /// for every IBC action, and `begin_block` panics on the next scheduled parameter change.

@@ -119,6 +119,8 @@ pub trait ClientUpgradeProofVerifier: StateReadExt + Sized {
         upgraded_tm_consensus_state: TendermintConsensusState,
         upgraded_tm_client_state: TendermintClientState,
     ) -> anyhow::Result<()> {
+        // audit M-1: a disallowed client type verifies nothing.
+        crate::component::light_client::ensure_client_allowed(self, client_id).await?;
         // get the stored client state for the counterparty
         let trusted_client_state = self.get_client_state(client_id).await?;
 
@@ -190,6 +192,9 @@ pub trait ChannelProofVerifier: StateReadExt {
         port_id: &PortId,
         expected_channel: &ChannelEnd,
     ) -> anyhow::Result<()> {
+        // audit M-1: a disallowed client type verifies nothing, on either kind's arm.
+        crate::component::light_client::ensure_client_allowed(self, &connection.client_id)
+            .await?;
         // brinance: BNB Chain client (I4 slot of `channelEnds/ports/{p}/channels/{c}`)
         if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
             return bnb::verify_proof_without_delay(
@@ -319,6 +324,9 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgRecvPacket,
     ) -> anyhow::Result<()> {
+        // audit M-1: a disallowed client type verifies nothing, on either kind's arm.
+        crate::component::light_client::ensure_client_allowed(self, &connection.client_id)
+            .await?;
         if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
             let path = CommitmentPath {
                 port_id: msg.packet.port_on_a.clone(),
@@ -368,6 +376,9 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgAcknowledgement,
     ) -> anyhow::Result<()> {
+        // audit M-1: a disallowed client type verifies nothing, on either kind's arm.
+        crate::component::light_client::ensure_client_allowed(self, &connection.client_id)
+            .await?;
         if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
             let path = AckPath {
                 port_id: msg.packet.port_on_b.clone(),
@@ -417,6 +428,9 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgTimeout,
     ) -> anyhow::Result<()> {
+        // audit M-1: a disallowed client type verifies nothing, on either kind's arm.
+        crate::component::light_client::ensure_client_allowed(self, &connection.client_id)
+            .await?;
         // brinance: ordered channels are not supported with BNB (I6: one unordered channel;
         // yui's next-sequence-recv layout is not part of I4).
         if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
@@ -450,6 +464,9 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgTimeout,
     ) -> anyhow::Result<()> {
+        // audit M-1: a disallowed client type verifies nothing, on either kind's arm.
+        crate::component::light_client::ensure_client_allowed(self, &connection.client_id)
+            .await?;
         if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
             let path = ReceiptPath {
                 port_id: msg.packet.port_on_b.clone(),

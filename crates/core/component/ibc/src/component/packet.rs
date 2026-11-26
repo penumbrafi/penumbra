@@ -7,7 +7,8 @@ use ibc_types::core::{
 };
 use tendermint::Time;
 
-use crate::component::bnb::{self, BnbStateReadExt as _, ClientKindRead as _};
+use crate::component::bnb::{self, ClientKindRead as _};
+use crate::component::light_client::Dispatch;
 use crate::component::ClientStatus;
 use crate::component::{
     channel::{StateReadExt as _, StateWriteExt as _},
@@ -130,14 +131,17 @@ pub trait SendPacketRead: StateRead {
                 anyhow::anyhow!("connection {} does not exist", channel.connection_hops[0])
             })?;
 
+        // audit M-1: the client must be Active by `Dispatch::status`, which also reports a
+        // client type governance has disallowed (`allowed_client_types`) as Unauthorized.
+        match Dispatch::status(self, &connection.client_id, current_block_time).await? {
+            ClientStatus::Active => {}
+            status => anyhow::bail!("client {} is {status}", connection.client_id),
+        }
+
         // brinance: BNB Chain client. Same checks; heights are BSC blocks (revision 0) and a zero
         // timeout height means "no height timeout" (ICS-04; I5 sets it to 0 towards BNB).
         if self.client_kind(&connection.client_id).await? == bnb::LightClientKind::Bnb {
             let client_id = &connection.client_id;
-            match self.bnb_client_status(client_id, current_block_time).await {
-                ClientStatus::Active => {}
-                status => anyhow::bail!("client {client_id} is {status}"),
-            }
             let (_, latest_height, latest_ns) =
                 bnb::latest_height_and_time_ns(self, client_id).await?;
             let no_height_timeout = packet.timeout_height.revision_number == 0

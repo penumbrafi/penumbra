@@ -374,6 +374,28 @@ pub async fn ensure_client_kind_allowed<S: StateRead + ?Sized>(
     Ok(())
 }
 
+/// audit M-1: the `allowed_client_types` gate for a stored client, by id. Every proof checked
+/// against a client goes through it, on the classic (channel/connection) path as on the IBC v2
+/// path, and so does the classic send check (through [`Dispatch::status`]): a client
+/// governance has disallowed (`ClientStatus::Unauthorized`) verifies nothing.
+///
+/// audit I-6, deliberately kept (as ibc-go): this includes acks and timeouts, i.e. refunds of
+/// packets already in flight over that client type. Allowing those while the type is
+/// disallowed would defeat the emergency stop: a forged timeout or error ack through a client
+/// governance no longer trusts refunds escrow for a packet the counterparty did receive.
+/// Re-allowing the type restores acks and timeouts (client recovery revives a client that
+/// expired meanwhile). `allowed_client_types` cannot be empty (`check_valid`); stopping all of
+/// IBC is `ibc_enabled = false`.
+pub async fn ensure_client_allowed<S: StateRead + ?Sized>(
+    state: &S,
+    client_id: &ClientId,
+) -> Result<()> {
+    let kind = state.client_kind(client_id).await?;
+    ensure_client_kind_allowed(state, kind)
+        .await
+        .with_context(|| format!("client {client_id}"))
+}
+
 /// Dispatch on the stored client's kind. Every method reads the kind from
 /// the stored client state, so a message can only reach the implementation
 /// of the client it targets; each implementation rejects foreign message

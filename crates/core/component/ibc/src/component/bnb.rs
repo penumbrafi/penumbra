@@ -21,15 +21,11 @@ use async_trait::async_trait;
 use cnidarium::{StateRead, StateWrite};
 use ibc_proto::google::protobuf::Any;
 use ibc_types::core::client::{
-    events::CreateClient,
-    msgs::MsgCreateClient,
-    ClientId, ClientType, Height,
+    events::CreateClient, msgs::MsgCreateClient, ClientId, ClientType, Height,
 };
 use ibc_types::core::commitment::MerkleProof;
 use ibc_types::core::connection::ConnectionEnd;
-use ibc_types::lightclients::tendermint::{
-    client_state::ClientState as TendermintClientState,
-};
+use ibc_types::lightclients::tendermint::client_state::ClientState as TendermintClientState;
 use ibc_types::path::{ClientStatePath, ClientTypePath};
 use penumbra_sdk_proto::StateWriteProto as _;
 use prost::Message;
@@ -45,11 +41,11 @@ pub use client_bnb::types::{
 };
 
 use crate::component::client::StateWriteExt as _;
-use crate::component::light_client::{LightClient, UpdateOutcome, VerifiedUpdate};
-use crate::component::v2::V2StateWriteExt as _;
 use crate::component::client::{ClientStatus, ConsensusStateWriteExt as _, StateReadExt as _};
 use crate::component::client_counter::ClientCounter;
+use crate::component::light_client::{LightClient, UpdateOutcome, VerifiedUpdate};
 use crate::component::proof_verification::calculate_block_delay;
+use crate::component::v2::V2StateWriteExt as _;
 use crate::component::HostInterface;
 use crate::prefix::MerklePrefixExt as _;
 use crate::IBC_COMMITMENT_PREFIX;
@@ -413,6 +409,8 @@ async fn verify_path<S: StateRead + ?Sized>(
     expected: commitment_layout::Expected<'_>,
 ) -> Result<()> {
     ensure_bnb_client(state.client_kind(client_id).await?, client_id)?;
+    // audit M-1: the classic BNB arms call this directly, not through `Dispatch`.
+    crate::component::light_client::ensure_client_allowed(state, client_id).await?;
     // Resolve the path first: a wrong counterparty prefix is reported as such.
     let resolved = commitment_layout::resolve(path)?;
     let (cs, cons) = proof_states(state, client_id, height).await?;
@@ -587,7 +585,10 @@ impl LightClient for BnbLightClient {
         .context("invalid BNB consensus timestamp")
     }
 
-    async fn latest_height<S: StateRead + ?Sized>(state: &S, client_id: &ClientId) -> Result<Height> {
+    async fn latest_height<S: StateRead + ?Sized>(
+        state: &S,
+        client_id: &ClientId,
+    ) -> Result<Height> {
         bnb_height(state.get_bnb_client_state(client_id).await?.latest_height)
     }
 }
