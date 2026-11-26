@@ -314,11 +314,14 @@ impl App {
             .await
             .expect("param changes should always be readable, even if unset")
         {
-            let old_params = state_tx
-                .get_app_params()
-                .await
-                .expect("must be able to read app params");
-            match change.apply_changes(old_params) {
+            // audit H-1: a stored proposal must never halt the chain. If the current
+            // parameters cannot be read, the change is skipped (deterministically, on every
+            // node) instead of panicking.
+            let applied = match state_tx.get_app_params().await {
+                Ok(old_params) => change.apply_changes(old_params),
+                Err(e) => Err(e.context("could not read the current app parameters")),
+            };
+            match applied {
                 Ok(new_params) => {
                     tracing::info!(?change, "applied app parameter change");
                     state_tx.put_app_params(new_params.clone());

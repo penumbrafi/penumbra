@@ -30,6 +30,23 @@ impl IBCParameters {
     pub fn is_client_type_allowed(&self, client_type: &str) -> bool {
         self.allowed_client_types.iter().any(|t| t == client_type)
     }
+
+    /// audit H-1: parameters written before `allowed_client_types` and `max_timeout_delta_secs`
+    /// existed decode with `[]` and `0`. Neither value is valid (`AppParameters::check_valid`
+    /// rejects both), so on read they can only mean "not set by this binary's predecessor":
+    /// take the compiled-in defaults, which are the behaviour those binaries had (every
+    /// compiled-in client type usable, one-day v2 timeouts). Applied by `get_ibc_params`, so an
+    /// in-place upgrade needs no state migration.
+    pub fn with_upgrade_defaults(mut self) -> Self {
+        let defaults = Self::default();
+        if self.allowed_client_types.is_empty() {
+            self.allowed_client_types = defaults.allowed_client_types;
+        }
+        if self.max_timeout_delta_secs == 0 {
+            self.max_timeout_delta_secs = defaults.max_timeout_delta_secs;
+        }
+        self
+    }
 }
 
 impl DomainType for IBCParameters {
@@ -39,11 +56,10 @@ impl DomainType for IBCParameters {
 impl TryFrom<pb::IbcParameters> for IBCParameters {
     type Error = anyhow::Error;
 
+    /// Faithful: no range checks here (they are in `AppParameters::check_valid`), so that
+    /// parameters stored by an older binary still decode (audit H-1). Use
+    /// [`IBCParameters::with_upgrade_defaults`] when reading them from state.
     fn try_from(msg: pb::IbcParameters) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            msg.max_timeout_delta_secs > 0,
-            "IBC max_timeout_delta_secs must be positive"
-        );
         Ok(IBCParameters {
             ibc_enabled: msg.ibc_enabled,
             inbound_ics20_transfers_enabled: msg.inbound_ics20_transfers_enabled,
@@ -113,12 +129,34 @@ mod tests {
         assert_eq!(serde_json::from_str::<IBCParameters>(&json).unwrap(), p);
     }
 
+    /// audit H-1: a zero timeout delta (and an empty allow-list) is rejected by
+    /// `AppParameters::check_valid`, not by the decoder, so pre-upgrade parameters decode; read
+    /// from state they take the compiled-in defaults.
     #[test]
-    fn zero_max_timeout_delta_is_rejected() {
-        let proto = pb::IbcParameters {
-            max_timeout_delta_secs: 0,
-            ..IBCParameters::default().into()
+    fn pre_upgrade_params_decode_and_read_with_defaults() {
+        let legacy = pb::IbcParameters {
+            ibc_enabled: true,
+            inbound_ics20_transfers_enabled: true,
+            outbound_ics20_transfers_enabled: false,
+            ..Default::default()
         };
-        assert!(IBCParameters::try_from(proto).is_err());
+        let decoded = IBCParameters::try_from(legacy).unwrap();
+        assert_eq!(decoded.max_timeout_delta_secs, 0);
+        assert!(decoded.allowed_client_types.is_empty());
+        let read = decoded.with_upgrade_defaults();
+        assert_eq!(
+            read,
+            IBCParameters {
+                outbound_ics20_transfers_enabled: false,
+                ..IBCParameters::default()
+            }
+        );
+        // set values are kept
+        let set = IBCParameters {
+            allowed_client_types: vec!["xx-bnbchain".into()],
+            max_timeout_delta_secs: 60,
+            ..Default::default()
+        };
+        assert_eq!(set.clone().with_upgrade_defaults(), set);
     }
 }

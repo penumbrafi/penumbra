@@ -21,8 +21,10 @@ impl<T: StateWrite + ?Sized> StateWriteExt for T {}
 pub trait StateReadExt: StateRead {
     /// Gets the IBC parameters from the JMT.
     async fn get_ibc_params(&self) -> Result<IBCParameters> {
+        // audit H-1: parameters stored by an older binary lack the brinance fields.
         self.get(state_key::ibc_params())
             .await?
+            .map(IBCParameters::with_upgrade_defaults)
             .ok_or_else(|| anyhow::anyhow!("Missing IBCParameters"))
     }
 }

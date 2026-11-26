@@ -269,6 +269,14 @@ impl AppParameters {
                 "IBC max timeout delta must be at least 1 second",
             ),
             (
+                // audit H-1: `[]` is what parameters stored before this field existed decode
+                // to, and reading them yields the compiled-in defaults, so an explicit `[]`
+                // could not be told apart from "unset". To stop all IBC, set `ibc_enabled =
+                // false`.
+                !allowed_client_types.is_empty(),
+                "IBC allowed client types must not be empty (use ibc_enabled = false to stop IBC)",
+            ),
+            (
                 allowed_client_types.iter().all(|t| {
                     penumbra_sdk_ibc::component::LightClientKind::from_client_type(t).is_ok()
                 }),
@@ -368,18 +376,72 @@ mod tests {
         let mut p = params();
         p.ibc_params.allowed_client_types = vec!["08-wasm".into()];
         let err = p.check_valid().unwrap_err();
-        assert!(format!("{err:#}").contains("allowed client types"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("allowed client types"),
+            "{err:#}"
+        );
 
         let mut p = params();
         p.ibc_params.allowed_client_types = vec!["xx-bnbchain".into(), "xx-bnbchain".into()];
         assert!(p.check_valid().is_err());
 
-        // governance may narrow the list (even to none) and change the timeout bound
+        // governance may narrow the list and change the timeout bound
         let mut p = params();
         p.ibc_params.allowed_client_types = vec!["xx-bnbchain".into()];
         p.ibc_params.max_timeout_delta_secs = 3600;
         base.check_valid_update(&p).unwrap();
+        // audit H-1: but not to none: `[]` is the pre-upgrade (unset) encoding, read back as
+        // the defaults. Stopping IBC is `ibc_enabled = false`.
         p.ibc_params.allowed_client_types = vec![];
-        base.check_valid_update(&p).unwrap();
+        let err = base.check_valid_update(&p).unwrap_err();
+        assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
+    }
+
+    /// audit H-1: app parameters whose IBC part was stored by a pre-upgrade binary (no
+    /// `allowed_client_types`, no `max_timeout_delta_secs`) still read, are valid, and a
+    /// parameter change scheduled before the upgrade applies to them (the `begin_block` path).
+    #[tokio::test]
+    async fn pre_upgrade_ibc_params_read_and_accept_a_parameter_change() {
+        use crate::app::{StateReadExt as _, StateWriteExt as _};
+        use cnidarium::{StateDelta, StateWrite as _};
+        use penumbra_sdk_governance::change::EncodedParameter;
+        use penumbra_sdk_proto::core::component::ibc::v1::IbcParameters as PbIbcParameters;
+        use prost::Message as _;
+
+        let mut state = StateDelta::new(());
+        state.put_chain_id(params().chain_id);
+        state.put_app_params(params());
+        let legacy = PbIbcParameters {
+            ibc_enabled: true,
+            inbound_ics20_transfers_enabled: true,
+            outbound_ics20_transfers_enabled: true,
+            ..Default::default()
+        };
+        state.put_raw(
+            penumbra_sdk_ibc::component::state_key::ibc_params().to_string(),
+            legacy.encode_to_vec(),
+        );
+
+        let old = state
+            .get_app_params()
+            .await
+            .expect("pre-upgrade params read");
+        old.check_valid().expect("pre-upgrade params read as valid");
+        assert_eq!(old.ibc_params, IBCParameters::default());
+
+        let change = ParameterChange {
+            changes: vec![EncodedParameter {
+                component: "ibcParams".into(),
+                key: "outboundIcs20TransfersEnabled".into(),
+                value: "false".into(),
+            }],
+            preconditions: vec![],
+        };
+        let new = change.apply_changes(old).expect("scheduled change applies");
+        assert!(!new.ibc_params.outbound_ics20_transfers_enabled);
+        assert_eq!(
+            new.ibc_params.allowed_client_types,
+            IBCParameters::default().allowed_client_types
+        );
     }
 }

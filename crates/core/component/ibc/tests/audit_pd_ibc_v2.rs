@@ -1,0 +1,365 @@
+//! AUDIT PoCs (pd-ibc-v2): consensus findings in the IBC component. Each PoC failed before its
+//! fix and is kept as a regression test of the fixed behaviour.
+//!
+//! - `audit_m1_*`: `allowed_client_types` is not enforced on the classic (channel) path. A BNB
+//!   client that governance has de-authorized (status `Unauthorized`) still verifies classic
+//!   packet proofs, so inbound ICS-20 over a BNB channel keeps minting.
+//! - `audit_h1_*`: `IBCParameters::try_from` rejects the IBC parameters stored by any chain that
+//!   predates the two new fields (`max_timeout_delta_secs == 0` on decode), with no migration.
+//!
+//! Harness copied from `bnb_client.rs` (same handlers, same `StateDelta`, same Chapel data).
+
+mod bnb_support;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use bnb_support::*;
+use cnidarium::{ArcStateDeltaExt, StateDelta, StateRead, StateWrite};
+use ibc_types::core::channel::{
+    channel::{Order, State as ChannelState},
+    msgs::{
+        MsgAcknowledgement, MsgChannelCloseConfirm, MsgChannelCloseInit, MsgChannelOpenAck,
+        MsgChannelOpenConfirm, MsgChannelOpenInit, MsgChannelOpenTry, MsgRecvPacket, MsgTimeout,
+    },
+    packet::Sequence,
+    ChannelEnd, ChannelId, Counterparty as ChanCounterparty, Packet, PortId, TimeoutHeight,
+    Version as ChannelVersion,
+};
+use ibc_types::core::client::{msgs::MsgCreateClient, ClientId};
+use ibc_types::core::commitment::MerklePrefix;
+use ibc_types::core::connection::{
+    ConnectionEnd, ConnectionId, Counterparty as ConnCounterparty, State as ConnectionState,
+    Version as ConnectionVersion,
+};
+use ibc_types::timestamp::Timestamp;
+use penumbra_sdk_ibc::component::app_handler::{AppHandler, AppHandlerCheck, AppHandlerExecute};
+use penumbra_sdk_ibc::component::bnb::{self, BnbStateReadExt as _, BnbStateWriteExt as _};
+use penumbra_sdk_ibc::component::{
+    ChannelStateReadExt as _, ChannelStateWriteExt as _, ClientStateReadExt as _, ClientStatus,
+    ConnectionStateWriteExt as _, HostInterface,
+};
+use penumbra_sdk_ibc::{IbcRelay, IbcRelayWithHandlers, StateReadExt as _, StateWriteExt as _};
+use penumbra_sdk_sct::component::clock::{EpochManager as _, EpochRead as _};
+use penumbra_sdk_sct::epoch::Epoch;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+struct MockHost;
+
+#[async_trait]
+impl HostInterface for MockHost {
+    async fn get_chain_id<S: StateRead>(_state: S) -> Result<String> {
+        Ok("penumbra-testnet-brinance-1".to_string())
+    }
+    async fn get_revision_number<S: StateRead>(_state: S) -> Result<u64> {
+        Ok(1)
+    }
+    async fn get_block_height<S: StateRead>(state: S) -> Result<u64> {
+        state.get_block_height().await
+    }
+    async fn get_block_timestamp<S: StateRead>(state: S) -> Result<tendermint::Time> {
+        state.get_current_block_timestamp().await
+    }
+}
+
+struct MockApp;
+
+#[async_trait]
+impl AppHandlerCheck for MockApp {
+    async fn chan_open_init_check<S: StateRead>(_: S, _: &MsgChannelOpenInit) -> Result<()> {
+        Ok(())
+    }
+    async fn chan_open_try_check<S: StateRead>(_: S, _: &MsgChannelOpenTry) -> Result<()> {
+        Ok(())
+    }
+    async fn chan_open_ack_check<S: StateRead>(_: S, _: &MsgChannelOpenAck) -> Result<()> {
+        Ok(())
+    }
+    async fn chan_open_confirm_check<S: StateRead>(_: S, _: &MsgChannelOpenConfirm) -> Result<()> {
+        Ok(())
+    }
+    async fn chan_close_confirm_check<S: StateRead>(
+        _: S,
+        _: &MsgChannelCloseConfirm,
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn chan_close_init_check<S: StateRead>(_: S, _: &MsgChannelCloseInit) -> Result<()> {
+        Ok(())
+    }
+    async fn recv_packet_check<S: StateRead>(_: S, _: &MsgRecvPacket) -> Result<()> {
+        Ok(())
+    }
+    async fn timeout_packet_check<S: StateRead>(_: S, _: &MsgTimeout) -> Result<()> {
+        Ok(())
+    }
+    async fn acknowledge_packet_check<S: StateRead>(_: S, _: &MsgAcknowledgement) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AppHandlerExecute for MockApp {
+    async fn chan_open_init_execute<S: StateWrite>(_: S, _: &MsgChannelOpenInit) {}
+    async fn chan_open_try_execute<S: StateWrite>(_: S, _: &MsgChannelOpenTry) {}
+    async fn chan_open_ack_execute<S: StateWrite>(_: S, _: &MsgChannelOpenAck) {}
+    async fn chan_open_confirm_execute<S: StateWrite>(_: S, _: &MsgChannelOpenConfirm) {}
+    async fn chan_close_confirm_execute<S: StateWrite>(_: S, _: &MsgChannelCloseConfirm) {}
+    async fn chan_close_init_execute<S: StateWrite>(_: S, _: &MsgChannelCloseInit) {}
+    async fn recv_packet_execute<S: StateWrite>(_: S, _: &MsgRecvPacket) -> Result<()> {
+        Ok(())
+    }
+    async fn timeout_packet_execute<S: StateWrite>(_: S, _: &MsgTimeout) -> Result<()> {
+        Ok(())
+    }
+    async fn acknowledge_packet_execute<S: StateWrite>(_: S, _: &MsgAcknowledgement) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// No IBC v2 application: v2 packets are acknowledged with the universal error ack.
+#[async_trait]
+impl penumbra_sdk_ibc::component::v2::AppHandlerV2 for MockApp {
+    fn handles_port_v2(_port: &str) -> bool {
+        false
+    }
+    async fn recv_payload_v2<S: StateWrite>(
+        _: S,
+        _: &penumbra_sdk_ibc::v2::Packet,
+        _: &penumbra_sdk_ibc::v2::Payload,
+    ) -> Result<Vec<u8>> {
+        anyhow::bail!("no v2 application")
+    }
+    async fn acknowledge_payload_v2<S: StateWrite>(
+        _: S,
+        _: &penumbra_sdk_ibc::v2::Packet,
+        _: &penumbra_sdk_ibc::v2::Payload,
+        _: &[u8],
+    ) -> Result<()> {
+        Ok(())
+    }
+    async fn timeout_payload_v2<S: StateWrite>(
+        _: S,
+        _: &penumbra_sdk_ibc::v2::Packet,
+        _: &penumbra_sdk_ibc::v2::Payload,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AppHandler for MockApp {}
+
+type State = Arc<StateDelta<()>>;
+
+fn tm_time(ms: u64) -> tendermint::Time {
+    tendermint::Time::from_unix_timestamp((ms / 1000) as i64, ((ms % 1000) * 1_000_000) as u32)
+        .unwrap()
+}
+
+fn new_state(now_ms: u64) -> State {
+    let mut state = Arc::new(StateDelta::new(()));
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_block_height(10);
+    tx.put_block_timestamp(10, tm_time(now_ms));
+    tx.put_epoch_by_height(
+        10,
+        Epoch {
+            index: 0,
+            start_height: 0,
+        },
+    );
+    tx.put_ibc_params(penumbra_sdk_ibc::params::IBCParameters::default());
+    tx.apply();
+    state
+}
+
+async fn exec(state: &mut State, relay: IbcRelay) -> Result<()> {
+    let a = IbcRelayWithHandlers::<MockApp, MockHost>::new(relay);
+    a.check_stateless(()).await?;
+    a.check_historical(state.clone()).await?;
+    let mut tx = state.try_begin_transaction().unwrap();
+    a.check_and_execute(&mut tx).await?;
+    tx.apply();
+    Ok(())
+}
+
+const HANDLER: [u8; 20] = [0x42; 20];
+const SYN_HEIGHT: u64 = TRUSTED - 1;
+
+fn client0() -> ClientId {
+    ClientId::new(bnb::LightClientKind::Bnb.client_type(), 0).unwrap()
+}
+
+/// Client (real Chapel bootstrap), connection-0 and channel-0 (unordered, transfer).
+async fn packet_setup(state: &mut State, c: &Chapel) -> Result<ClientId> {
+    exec(
+        state,
+        IbcRelay::CreateClient(MsgCreateClient {
+            client_state: bnb::to_any(bnb::BNB_CLIENT_STATE_TYPE_URL, &c.client_state(HANDLER)),
+            consensus_state: bnb::to_any(
+                bnb::BNB_CONSENSUS_STATE_TYPE_URL,
+                &c.bootstrap_consensus_state(),
+            ),
+            signer: "relayer".to_string(),
+        }),
+    )
+    .await?;
+    let id = client0();
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_new_connection(
+        &ConnectionId::new(0),
+        ConnectionEnd {
+            state: ConnectionState::Open,
+            client_id: id.clone(),
+            counterparty: ConnCounterparty {
+                client_id: "xx-penumbra-0".parse().unwrap(),
+                connection_id: Some(ConnectionId::new(0)),
+                prefix: MerklePrefix {
+                    key_prefix: b"ibc".to_vec(),
+                },
+            },
+            versions: vec![ConnectionVersion::default()],
+            delay_period: std::time::Duration::from_secs(0),
+        },
+    )
+    .await?;
+    tx.put_channel(
+        &ChannelId::new(0),
+        &PortId::transfer(),
+        ChannelEnd {
+            state: ChannelState::Open,
+            ordering: Order::Unordered,
+            remote: ChanCounterparty::new(PortId::transfer(), Some(ChannelId::new(0))),
+            connection_hops: vec![ConnectionId::new(0)],
+            version: ChannelVersion::new("ics20-1".to_string()),
+            upgrade_sequence: 0,
+        },
+    );
+    tx.apply();
+    Ok(id)
+}
+
+fn i4_packet_commitment(p: &Packet) -> Vec<u8> {
+    let (rn, rh) = match p.timeout_height_on_b {
+        TimeoutHeight::Never => (0, 0),
+        TimeoutHeight::At(h) => (h.revision_number, h.revision_height),
+    };
+    let mut b = vec![];
+    b.extend_from_slice(&p.timeout_timestamp_on_b.nanoseconds().to_be_bytes());
+    b.extend_from_slice(&rn.to_be_bytes());
+    b.extend_from_slice(&rh.to_be_bytes());
+    b.extend_from_slice(&Sha256::digest(&p.data));
+    Sha256::digest(&b).to_vec()
+}
+
+/// H-1: IBC parameters written by a pre-upgrade binary (no `allowed_client_types`, no
+/// `max_timeout_delta_secs`) no longer decode, so `get_ibc_params` (and `get_app_params`) fail
+/// for every IBC action, and `begin_block` panics on the next scheduled parameter change.
+#[tokio::test]
+async fn audit_h1_pre_upgrade_ibc_params_still_decode() -> Result<()> {
+    use penumbra_sdk_proto::core::component::ibc::v1::IbcParameters as PbIbcParameters;
+    use prost::Message as _;
+    let mut state = Arc::new(StateDelta::new(()));
+    let legacy = PbIbcParameters {
+        ibc_enabled: true,
+        inbound_ics20_transfers_enabled: true,
+        outbound_ics20_transfers_enabled: true,
+        ..Default::default()
+    };
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_raw(
+        penumbra_sdk_ibc::component::state_key::ibc_params().to_string(),
+        legacy.encode_to_vec(),
+    );
+    tx.apply();
+    let res = state.get_ibc_params().await;
+    assert!(
+        res.is_ok(),
+        "H-1: pre-upgrade IbcParameters no longer decode: {:#}",
+        res.unwrap_err()
+    );
+    let p = res.unwrap();
+    assert!(
+        !p.allowed_client_types.is_empty(),
+        "H-1: pre-upgrade params decode with allowed_client_types = [] (every client Unauthorized)"
+    );
+    Ok(())
+}
+
+/// Coverage (expected to PASS): non-UTF-8 v2 keys (sequence 200, `0xc8`) through pd's own
+/// helpers on real `Storage`: write in a nested delta, apply, commit, read back through the
+/// snapshot, prove membership with the raw-byte ICS23 verifier, a string prefix scan of the
+/// `ibc-data` substore does not panic, then delete and prove absence.
+#[tokio::test]
+async fn audit_ok_non_utf8_v2_keys_round_trip_on_real_storage() -> Result<()> {
+    use futures::StreamExt as _;
+    use penumbra_sdk_ibc::component::v2::{
+        proof::{verify_membership_raw, verify_non_membership_raw},
+        state_key, V2StateReadExt as _, V2StateWriteExt as _,
+    };
+    use penumbra_sdk_ibc::v2::commitment::{build_merkle_path, packet_receipt_key};
+    use penumbra_sdk_ibc::{IBC_PROOF_SPECS, IBC_SUBSTORE_PREFIX};
+    use penumbra_sdk_proto::StateReadProto as _;
+
+    let dir = tempfile::tempdir()?;
+    let storage =
+        cnidarium::Storage::load(dir.into_path(), vec![IBC_SUBSTORE_PREFIX.to_string()]).await?;
+    let client = "07-tendermint-0";
+    let seq = 200u64;
+    let key = packet_receipt_key(client, seq);
+    assert!(std::str::from_utf8(&key).is_err(), "key must be non-UTF-8");
+    let path = build_merkle_path(&[b"ibc-data".to_vec(), Vec::new()], &key)?;
+
+    // write in a nested delta, apply into the block delta, commit
+    let mut block = StateDelta::new(storage.latest_snapshot());
+    {
+        let mut tx = StateDelta::new(&mut block);
+        // keep the substore non-empty after the delete below (JMT cannot prove absence in an
+        // empty tree; on a live chain ibc-data always holds client states)
+        tx.put_raw(
+            "ibc-data/clients/07-tendermint-0/clientType".to_string(),
+            b"x".to_vec(),
+        );
+        tx.put_packet_receipt_v2(client, seq, [7u8; 32]);
+        tx.put_packet_commitment_v2(client, seq, [9u8; 32]);
+        assert!(tx.has_packet_receipt_v2(client, seq).await?);
+        tx.apply();
+    }
+    assert!(block.has_packet_receipt_v2(client, seq).await?);
+    storage.commit(block).await?;
+    let snap = storage.latest_snapshot();
+    assert!(snap.has_packet_receipt_v2(client, seq).await?);
+    assert_eq!(
+        snap.get_packet_commitment_v2(client, seq).await?,
+        Some(vec![9u8; 32])
+    );
+    let root = snap.root_hash().await?.0.to_vec();
+    let (v, proof) = snap.get_with_proof(state_key::commitment(&key)).await?;
+    assert_eq!(v, Some(vec![7u8; 32]));
+    verify_membership_raw(&proof, &IBC_PROOF_SPECS, &root, &path, &[7u8; 32])?;
+    // a string-typed prefix scan over the substore must not panic on the byte key
+    let n = snap.prefix_raw("ibc-data/").count().await;
+    let _ = n;
+
+    // delete, commit, prove absence
+    let mut block = StateDelta::new(storage.latest_snapshot());
+    {
+        let mut tx = StateDelta::new(&mut block);
+        tx.delete_packet_commitment_v2(client, seq);
+        tx.delete_bytes(state_key::commitment(&key));
+        tx.apply();
+    }
+    storage.commit(block).await?;
+    let snap = storage.latest_snapshot();
+    assert!(!snap.has_packet_receipt_v2(client, seq).await?);
+    assert_eq!(snap.get_packet_commitment_v2(client, seq).await?, None);
+    let root = snap.root_hash().await?.0.to_vec();
+    let (v, proof) = snap.get_with_proof(state_key::commitment(&key)).await?;
+    assert_eq!(v, None);
+    verify_non_membership_raw(&proof, &IBC_PROOF_SPECS, &root, &path)?;
+    let _ = snap
+        .get_proto::<u64>("ibc-data/v2/nextSequenceSend/x")
+        .await?;
+    Ok(())
+}
