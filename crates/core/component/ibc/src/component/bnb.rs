@@ -390,6 +390,21 @@ async fn proof_states<S: StateRead + ?Sized>(
 ) -> Result<(BnbClientState, BnbConsensusState)> {
     let cs = state.get_bnb_client_state(client_id).await?;
     anyhow::ensure!(!cs.frozen, "client is frozen");
+    // audit L-2: as ibc-go, proofs (membership, non-membership, connection/channel ends,
+    // timeouts; classic and v2) are only checked against an Active client. Host time is the
+    // block timestamp, the value `PenumbraHost::get_block_timestamp` returns.
+    let Ok(latest) = state.bnb_latest_consensus_state(client_id, &cs).await else {
+        anyhow::bail!("client is expired: no consensus state at its latest height");
+    };
+    let now_ms = {
+        use penumbra_sdk_sct::component::clock::EpochRead as _;
+        time_ms(state.get_current_block_timestamp().await?)?
+    };
+    let status = status_at(&cs, &latest, now_ms);
+    anyhow::ensure!(
+        status == ClientStatus::Active,
+        "client is {status}: proofs need an Active client"
+    );
     let h = bsc_number(height)?;
     anyhow::ensure!(
         h <= cs.latest_height,

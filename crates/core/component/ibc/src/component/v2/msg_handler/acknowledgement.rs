@@ -16,8 +16,7 @@ use crate::{
     },
     v2::{
         commitment::{
-            build_merkle_path, commit_acknowledgement, commit_packet,
-            packet_acknowledgement_key,
+            build_merkle_path, commit_acknowledgement, commit_packet, packet_acknowledgement_key,
         },
         MsgAcknowledgement,
     },
@@ -49,7 +48,10 @@ impl MsgHandler for MsgAcknowledgement {
             .get_counterparty(&packet.source_client)
             .await?
             .ok_or_else(|| {
-                anyhow::anyhow!("client {} has no registered counterparty", packet.source_client)
+                anyhow::anyhow!(
+                    "client {} has no registered counterparty",
+                    packet.source_client
+                )
             })?;
         anyhow::ensure!(
             counterparty.client_id == packet.destination_client,
@@ -73,6 +75,13 @@ impl MsgHandler for MsgAcknowledgement {
             &counterparty.merkle_prefix,
             &packet_acknowledgement_key(&packet.destination_client, packet.sequence),
         )?;
+        // audit L-2: as in ibc-go, proofs are only checked against an Active client.
+        crate::component::light_client::ensure_client_active(
+            &state,
+            &source_client,
+            HI::get_block_timestamp(&state).await?,
+        )
+        .await?;
         state
             .verify_membership_v2(
                 &source_client,
@@ -96,8 +105,8 @@ impl MsgHandler for MsgAcknowledgement {
             .first()
             .ok_or_else(|| anyhow::anyhow!("acknowledgement carries no app acknowledgement"))?;
         AH::acknowledge_payload_v2(&mut state, packet, payload, app_ack)
-        .await
-        .context("v2 application failed to process acknowledgement")?;
+            .await
+            .context("v2 application failed to process acknowledgement")?;
 
         state.delete_packet_commitment_v2(&packet.source_client, packet.sequence);
         state.record(events::acknowledge_packet(packet, &self.acknowledgement));

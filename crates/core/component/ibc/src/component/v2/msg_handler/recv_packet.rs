@@ -48,7 +48,10 @@ impl MsgHandler for MsgRecvPacket {
             .get_counterparty(&packet.destination_client)
             .await?
             .ok_or_else(|| {
-                anyhow::anyhow!("client {} has no registered counterparty", packet.destination_client)
+                anyhow::anyhow!(
+                    "client {} has no registered counterparty",
+                    packet.destination_client
+                )
             })?;
         anyhow::ensure!(
             counterparty.client_id == packet.source_client,
@@ -80,6 +83,13 @@ impl MsgHandler for MsgRecvPacket {
             &counterparty.merkle_prefix,
             &packet_commitment_key(&packet.source_client, packet.sequence),
         )?;
+        // audit L-2: as in ibc-go, proofs are only checked against an Active client.
+        crate::component::light_client::ensure_client_active(
+            &state,
+            &dest_client,
+            HI::get_block_timestamp(&state).await?,
+        )
+        .await?;
         state
             .verify_membership_v2(
                 &dest_client,
@@ -121,7 +131,11 @@ impl MsgHandler for MsgRecvPacket {
             app_acknowledgements: vec![app_ack],
         };
 
-        state.put_packet_receipt_v2(&packet.destination_client, packet.sequence, packet_commitment);
+        state.put_packet_receipt_v2(
+            &packet.destination_client,
+            packet.sequence,
+            packet_commitment,
+        );
         state.put_packet_acknowledgement_v2(
             &packet.destination_client,
             packet.sequence,

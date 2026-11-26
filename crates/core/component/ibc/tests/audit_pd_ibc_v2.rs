@@ -456,6 +456,78 @@ async fn audit_m1_disallowed_tendermint_client_verifies_no_classic_proofs() -> R
     Ok(())
 }
 
+/// L-2 (fix): a BNB client past its trusting period (host time >= latest consensus time +
+/// trusting period) verifies no proof, classic or v2 (ibc-go requires `Active`). The same
+/// genuine classic `RecvPacket` is accepted while the client is Active.
+#[tokio::test]
+async fn audit_l2_expired_bnb_client_verifies_no_proof() -> Result<()> {
+    async fn setup() -> Result<(State, IbcRelay, Packet)> {
+        let c = Chapel::load();
+        let mut state = new_state(c.now_ms());
+        let id = packet_setup(&mut state, &c).await?;
+        let p = Packet {
+            sequence: Sequence(1),
+            port_on_a: PortId::transfer(),
+            chan_on_a: ChannelId::new(0),
+            port_on_b: PortId::transfer(),
+            chan_on_b: ChannelId::new(0),
+            data: b"{}".to_vec(),
+            timeout_height_on_b: TimeoutHeight::Never,
+            timeout_timestamp_on_b: Timestamp::from_nanoseconds(u64::MAX / 2).unwrap(),
+        };
+        let path = "commitments/ports/transfer/channels/channel-0/sequences/1";
+        let slot = client_bnb::membership::commitment_slot(path.as_bytes());
+        let (root, proof) = synthetic_state(
+            &HANDLER,
+            &slot,
+            &client_bnb::keccak256(&i4_packet_commitment(&p)),
+        );
+        let mut tx = state.try_begin_transaction().unwrap();
+        tx.put_bnb_consensus_state::<MockHost>(
+            &id,
+            SYN_HEIGHT,
+            &bnb::BnbConsensusState {
+                state_root: root.to_vec(),
+                timestamp_ms: c.ts_ms(TRUSTED) - 450,
+                active_validator_set_hash: vec![0; 32],
+                announced_validator_set_hash: vec![0; 32],
+            },
+        )
+        .await?;
+        tx.apply();
+        let relay = IbcRelay::RecvPacket(MsgRecvPacket {
+            packet: p.clone(),
+            proof_commitment_on_a: bnb::merkle_from_membership_proof(&proof).unwrap(),
+            proof_height_on_a: bnb::bnb_height(SYN_HEIGHT).unwrap(),
+            signer: "relayer".to_string(),
+        });
+        Ok((state, relay, p))
+    }
+    let c = Chapel::load();
+    let trusting_ms = c.client_state(HANDLER).trusting_period_secs * 1000;
+
+    // control: Active, accepted
+    let (mut state, relay, p) = setup().await?;
+    exec(&mut state, relay).await?;
+    assert!(state.seen_packet(&p).await?);
+
+    // the host clock has reached the latest consensus time + trusting period
+    let (mut state, relay, p) = setup().await?;
+    let mut tx = state.try_begin_transaction().unwrap();
+    tx.put_block_timestamp(10, tm_time(c.ts_ms(TRUSTED) + trusting_ms));
+    tx.apply();
+    let id = client0();
+    let now_t = state.get_current_block_timestamp().await?;
+    assert_eq!(state.get_client_status(&id, now_t).await, ClientStatus::Expired);
+    let err = exec(&mut state, relay).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Expired"),
+        "L-2: proof accepted from an expired BNB client: {err:#}"
+    );
+    assert!(!state.seen_packet(&p).await?);
+    Ok(())
+}
+
 /// H-1: IBC parameters written by a pre-upgrade binary (no `allowed_client_types`, no
 /// `max_timeout_delta_secs`) no longer decode, so `get_ibc_params` (and `get_app_params`) fail
 /// for every IBC action, and `begin_block` panics on the next scheduled parameter change.

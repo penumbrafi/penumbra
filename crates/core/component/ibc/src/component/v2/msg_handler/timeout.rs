@@ -45,7 +45,10 @@ impl MsgHandler for MsgTimeout {
             .get_counterparty(&packet.source_client)
             .await?
             .ok_or_else(|| {
-                anyhow::anyhow!("client {} has no registered counterparty", packet.source_client)
+                anyhow::anyhow!(
+                    "client {} has no registered counterparty",
+                    packet.source_client
+                )
             })?;
         anyhow::ensure!(
             counterparty.client_id == packet.destination_client,
@@ -81,6 +84,13 @@ impl MsgHandler for MsgTimeout {
             &counterparty.merkle_prefix,
             &packet_receipt_key(&packet.destination_client, packet.sequence),
         )?;
+        // audit L-2: as in ibc-go, proofs are only checked against an Active client.
+        crate::component::light_client::ensure_client_active(
+            &state,
+            &source_client,
+            HI::get_block_timestamp(&state).await?,
+        )
+        .await?;
         state
             .verify_non_membership_v2(
                 &source_client,

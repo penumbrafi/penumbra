@@ -275,7 +275,11 @@ impl LightClient for TendermintLightClient {
         let latest: TendermintConsensusState = state
             .get_verified_consensus_state(&client_state.latest_height(), client_id)
             .await?;
-        let elapsed = now.duration_since(latest.timestamp)?;
+        // A consensus state may be up to the clock drift ahead of host time; that is no time
+        // elapsed, not an error (ibc-go: expired iff now >= timestamp + trusting period).
+        let elapsed = now
+            .duration_since(latest.timestamp)
+            .unwrap_or(std::time::Duration::ZERO);
         if client_state.expired(elapsed) {
             return Ok(ClientStatus::Expired);
         }
@@ -394,6 +398,21 @@ pub async fn ensure_client_allowed<S: StateRead + ?Sized>(
     ensure_client_kind_allowed(state, kind)
         .await
         .with_context(|| format!("client {client_id}"))
+}
+
+/// audit L-2: as in ibc-go (`VerifyMembership` requires `Active`), an IBC v2 proof is only
+/// checked against an Active client: not frozen, not expired, and of an allowed type. A
+/// client that expired with packets in flight is revived by client recovery
+/// (`ClientRecoveryExt`), after which acks and timeouts go through again.
+pub async fn ensure_client_active<S: StateRead + ?Sized>(
+    state: &S,
+    client_id: &ClientId,
+    now: Time,
+) -> Result<()> {
+    match Dispatch::status(state, client_id, now).await? {
+        ClientStatus::Active => Ok(()),
+        status => anyhow::bail!("client {client_id} is {status}"),
+    }
 }
 
 /// Dispatch on the stored client's kind. Every method reads the kind from

@@ -50,8 +50,9 @@ use crate::{
             commit_acknowledgement, packet_acknowledgement_key, packet_commitment_key,
             packet_receipt_key, universal_error_acknowledgement,
         },
-        Acknowledgement, MsgAcknowledgement as MsgAcknowledgementV2, MsgRecvPacket as MsgRecvPacketV2,
-        MsgRegisterCounterparty, MsgTimeout as MsgTimeoutV2, Packet, Payload,
+        Acknowledgement, MsgAcknowledgement as MsgAcknowledgementV2,
+        MsgRecvPacket as MsgRecvPacketV2, MsgRegisterCounterparty, MsgTimeout as MsgTimeoutV2,
+        Packet, Payload,
     },
     IbcRelay, StateWriteExt as _, IBC_PROOF_SPECS,
 };
@@ -225,15 +226,31 @@ struct Chain {
 impl Chain {
     async fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let storage = Storage::load(dir.into_path(), vec![crate::IBC_SUBSTORE_PREFIX.to_string()]).await?;
+        let storage = Storage::load(
+            dir.into_path(),
+            vec![crate::IBC_SUBSTORE_PREFIX.to_string()],
+        )
+        .await?;
         let mut chain = Chain {
             storage,
             client: "07-tendermint-0".parse()?,
             height: 1,
         };
         let mut state = chain.begin();
-        state.put_epoch_by_height(0, Epoch { index: 0, start_height: 0 });
-        state.put_epoch_by_height(1, Epoch { index: 0, start_height: 0 });
+        state.put_epoch_by_height(
+            0,
+            Epoch {
+                index: 0,
+                start_height: 0,
+            },
+        );
+        state.put_epoch_by_height(
+            1,
+            Epoch {
+                index: 0,
+                start_height: 0,
+            },
+        );
         state.put_ibc_params(crate::params::IBCParameters {
             ibc_enabled: true,
             inbound_ics20_transfers_enabled: true,
@@ -341,7 +358,10 @@ async fn register_counterparty_requires_create_client_in_same_tx() -> Result<()>
     a.relay(&mut state, register(&a.client)).await?;
     // And only once.
     let err = a.relay(&mut state, register(&a.client)).await.unwrap_err();
-    assert!(format!("{err:#}").contains("already has a registered counterparty"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("already has a registered counterparty"),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -365,12 +385,16 @@ async fn send_recv_ack_round_trip() -> Result<()> {
 
     // B trusts A's new root and receives with a real proof.
     let (value, proof) = a
-        .proof(&packet_commitment_key(&packet.source_client, packet.sequence))
+        .proof(&packet_commitment_key(
+            &packet.source_client,
+            packet.sequence,
+        ))
         .await?;
     assert!(value.is_some());
     let mut state = b.begin();
     let a_height = a.height - 1;
-    b.trust(&mut state, a.root().await?, a_height, time(NOW)).await?;
+    b.trust(&mut state, a.root().await?, a_height, time(NOW))
+        .await?;
     let recv = IbcRelay::RecvPacketV2(MsgRecvPacketV2 {
         packet: packet.clone(),
         proof_commitment: proof.clone(),
@@ -388,22 +412,31 @@ async fn send_recv_ack_round_trip() -> Result<()> {
         app_acknowledgements: vec![b"ok".to_vec()],
     };
     assert_eq!(
-        state.get_packet_acknowledgement_v2("07-tendermint-0", 1).await?,
+        state
+            .get_packet_acknowledgement_v2("07-tendermint-0", 1)
+            .await?,
         Some(commit_acknowledgement(&expected_ack.app_acknowledgements).to_vec())
     );
     // Replay is rejected.
     let err = b.relay(&mut state, recv).await.unwrap_err();
-    assert!(format!("{err:#}").contains("already been received"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("already been received"),
+        "{err:#}"
+    );
     b.commit(state).await?;
 
     // A trusts B's root and processes the acknowledgement.
     let (value, proof) = b
-        .proof(&packet_acknowledgement_key(&packet.destination_client, packet.sequence))
+        .proof(&packet_acknowledgement_key(
+            &packet.destination_client,
+            packet.sequence,
+        ))
         .await?;
     assert!(value.is_some());
     let mut state = a.begin();
     let b_height = b.height - 1;
-    a.trust(&mut state, b.root().await?, b_height, time(NOW)).await?;
+    a.trust(&mut state, b.root().await?, b_height, time(NOW))
+        .await?;
     // A forged ack does not verify against B's ack commitment.
     let err = a
         .relay(
@@ -420,7 +453,10 @@ async fn send_recv_ack_round_trip() -> Result<()> {
         )
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("acknowledgement proof failed"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("acknowledgement proof failed"),
+        "{err:#}"
+    );
     assert!(state
         .get_packet_commitment_v2(a.client.as_str(), 1)
         .await?
@@ -459,11 +495,15 @@ async fn failing_app_rolls_back_and_writes_error_ack() -> Result<()> {
     a.commit(state).await?;
 
     let (_, proof) = a
-        .proof(&packet_commitment_key(&packet.source_client, packet.sequence))
+        .proof(&packet_commitment_key(
+            &packet.source_client,
+            packet.sequence,
+        ))
         .await?;
     let mut state = b.begin();
     let a_height = a.height - 1;
-    b.trust(&mut state, a.root().await?, a_height, time(NOW)).await?;
+    b.trust(&mut state, a.root().await?, a_height, time(NOW))
+        .await?;
     b.relay(
         &mut state,
         IbcRelay::RecvPacketV2(MsgRecvPacketV2 {
@@ -480,7 +520,9 @@ async fn failing_app_rolls_back_and_writes_error_ack() -> Result<()> {
     );
     assert!(state.has_packet_receipt_v2("07-tendermint-0", 1).await?);
     assert_eq!(
-        state.get_packet_acknowledgement_v2("07-tendermint-0", 1).await?,
+        state
+            .get_packet_acknowledgement_v2("07-tendermint-0", 1)
+            .await?,
         Some(commit_acknowledgement(&[universal_error_acknowledgement().to_vec()]).to_vec())
     );
     Ok(())
@@ -496,12 +538,16 @@ async fn recv_rejects_wrong_counterparty_and_bad_proof() -> Result<()> {
         .await?;
     a.commit(state).await?;
     let (_, proof) = a
-        .proof(&packet_commitment_key(&packet.source_client, packet.sequence))
+        .proof(&packet_commitment_key(
+            &packet.source_client,
+            packet.sequence,
+        ))
         .await?;
     let a_height = a.height - 1;
 
     let mut state = b.begin();
-    b.trust(&mut state, a.root().await?, a_height, time(NOW)).await?;
+    b.trust(&mut state, a.root().await?, a_height, time(NOW))
+        .await?;
 
     let mut wrong = packet.clone();
     wrong.source_client = "client-99".into();
@@ -517,7 +563,10 @@ async fn recv_rejects_wrong_counterparty_and_bad_proof() -> Result<()> {
         )
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("does not match counterparty"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("does not match counterparty"),
+        "{err:#}"
+    );
 
     let mut tampered = packet.clone();
     tampered.payloads[0].value = b"y".to_vec();
@@ -573,14 +622,18 @@ async fn timeout_with_non_membership_proof() -> Result<()> {
     state.put_raw("unrelated".into(), b"tick".to_vec());
     b.commit(state).await?;
     let (value, absence) = b
-        .proof(&packet_receipt_key(&packet.destination_client, packet.sequence))
+        .proof(&packet_receipt_key(
+            &packet.destination_client,
+            packet.sequence,
+        ))
         .await?;
     assert!(value.is_none());
     let b_height = b.height - 1;
 
     let mut state = a.begin();
     // Not yet: consensus timestamp before the timeout.
-    a.trust(&mut state, b.root().await?, b_height, time(NOW + 30)).await?;
+    a.trust(&mut state, b.root().await?, b_height, time(NOW + 30))
+        .await?;
     let msg = |proof: MerkleProof| {
         IbcRelay::TimeoutV2(MsgTimeoutV2 {
             packet: packet.clone(),
@@ -592,7 +645,8 @@ async fn timeout_with_non_membership_proof() -> Result<()> {
     let err = a.relay(&mut state, msg(absence.clone())).await.unwrap_err();
     assert!(format!("{err:#}").contains("has not timed out"), "{err:#}");
 
-    a.trust(&mut state, b.root().await?, b_height, time(NOW + 120)).await?;
+    a.trust(&mut state, b.root().await?, b_height, time(NOW + 120))
+        .await?;
     a.relay(&mut state, msg(absence)).await?;
     assert_eq!(
         state.get_raw(&timeout_key(1)).await?.as_deref(),
@@ -604,10 +658,16 @@ async fn timeout_with_non_membership_proof() -> Result<()> {
         .is_none());
     // Second timeout: nothing left to time out.
     let (_, absence) = b
-        .proof(&packet_receipt_key(&packet.destination_client, packet.sequence))
+        .proof(&packet_receipt_key(
+            &packet.destination_client,
+            packet.sequence,
+        ))
         .await?;
     let err = a.relay(&mut state, msg(absence)).await.unwrap_err();
-    assert!(format!("{err:#}").contains("commitment not found"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("commitment not found"),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -616,10 +676,7 @@ async fn send_checks_timeout_window() -> Result<()> {
     let (mut a, _b) = pair().await?;
     let state = a.begin();
     let now = NOW as u64;
-    for (timeout, what) in [
-        (now, "not after"),
-        (now + 86401, "more than"),
-    ] {
+    for (timeout, what) in [(now, "not after"), (now + 86401, "more than")] {
         let err = state
             .send_packet_v2_check(&a.client, timeout, &payload(b"x"), time(NOW))
             .await
@@ -635,6 +692,51 @@ async fn send_checks_timeout_window() -> Result<()> {
         )
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("no registered counterparty"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("no registered counterparty"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+/// audit L-2: as in ibc-go, a v2 proof is only checked against an Active client. The consensus
+/// state below is genuine, but the client has expired (its latest consensus state is older than
+/// the 1000-day trusting period), so the packet is not received.
+#[tokio::test]
+async fn proofs_require_an_active_client() -> Result<()> {
+    let (mut a, mut b) = pair().await?;
+    let timeout = NOW as u64 + 3600;
+    let mut state = a.begin();
+    let packet = state
+        .send_packet_v2_execute(&a.client, timeout, payload(b"hello"))
+        .await?;
+    a.commit(state).await?;
+    let (_, proof) = a
+        .proof(&packet_commitment_key(
+            &packet.source_client,
+            packet.sequence,
+        ))
+        .await?;
+    let a_height = a.height - 1;
+    let recv = IbcRelay::RecvPacketV2(MsgRecvPacketV2 {
+        packet: packet.clone(),
+        proof_commitment: proof,
+        proof_height: Height::new(0, a_height)?,
+        signer: String::new(),
+    });
+
+    let mut state = b.begin();
+    b.trust(&mut state, a.root().await?, a_height, time(NOW - 1001 * 86400))
+        .await?;
+    let err = b.relay(&mut state, recv.clone()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("Expired"), "L-2: {err:#}");
+    assert!(!state.has_packet_receipt_v2("07-tendermint-0", 1).await?);
+
+    // control: the same proof against a client that is still in its trusting period
+    let mut state = b.begin();
+    b.trust(&mut state, a.root().await?, a_height, time(NOW - 999 * 86400))
+        .await?;
+    b.relay(&mut state, recv).await?;
+    assert!(state.has_packet_receipt_v2("07-tendermint-0", 1).await?);
     Ok(())
 }
