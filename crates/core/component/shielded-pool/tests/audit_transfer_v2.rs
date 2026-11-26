@@ -12,14 +12,17 @@
 //! counterparty, so the proof passes. These tests drive the application callback directly with
 //! that (genuinely committed) packet.
 //!
-//! Both tests FAIL today.
+//! Both tests failed before the fix (commit 5fa7e71b5) and are kept as regression tests. The
+//! I-3 and I-7 tests below cover the inbound switch and zero amounts on the same path.
 
 use std::str::FromStr as _;
 
 use cnidarium::StateDelta;
 use futures::executor::block_on;
 use penumbra_sdk_asset::asset;
-use penumbra_sdk_ibc::component::{state_key::ics20_value_balance, v2::AppHandlerV2 as _};
+use penumbra_sdk_ibc::component::{
+    state_key::ics20_value_balance, v2::AppHandlerV2 as _, StateReadExt as _, StateWriteExt as _,
+};
 use penumbra_sdk_ibc::v2::{Packet, Payload};
 use penumbra_sdk_num::Amount;
 use penumbra_sdk_proto::{StateReadProto as _, StateWriteProto as _};
@@ -60,6 +63,14 @@ fn packet(seq: u64, source_port: &str, denom: &str, amount: &str) -> (Packet, Pa
     (packet, payload)
 }
 
+/// A state with the default IBC parameters (always present on a chain; the ICS-20 app reads
+/// the inbound switch, audit I-3).
+fn state() -> StateDelta<()> {
+    let mut state = StateDelta::new(());
+    state.put_ibc_params(penumbra_sdk_ibc::params::IBCParameters::default());
+    state
+}
+
 fn um() -> asset::Id {
     asset::Metadata::try_from("upenumbra").unwrap().id()
 }
@@ -69,7 +80,7 @@ fn um() -> asset::Id {
 #[test]
 fn audit_c1_foreign_source_port_drains_v2_escrow() {
     block_on(async {
-        let mut state = StateDelta::new(());
+        let mut state = state();
         let key = ics20_value_balance::by_client_id(OUR_CLIENT, &um());
         // Honest users escrowed 1_000_000 upenumbra towards BNB over our client.
         state.put(key.clone(), Amount::from(1_000_000u64));
@@ -102,7 +113,7 @@ fn audit_c1_foreign_source_port_drains_v2_escrow() {
 #[test]
 fn audit_c1_foreign_source_port_mints_genuine_voucher() {
     block_on(async {
-        let mut state = StateDelta::new(());
+        let mut state = state();
         let token = "0x337610d27c682e347c9cd60bd4b3b107c9d34ddd"; // e.g. a BEP-20 on BSC
         let voucher = asset::Metadata::try_from(format!("transfer/{OUR_CLIENT}/{token}").as_str())
             .unwrap()
@@ -118,5 +129,54 @@ fn audit_c1_foreign_source_port_mints_genuine_voucher() {
              {minted:?}), indistinguishable from transfer-app vouchers"
         );
         let _ = penumbra_sdk_keys::Address::from_str(&receiver()).unwrap();
+    })
+}
+
+/// audit I-3: with `inbound_ics20_transfers_enabled = false` an IBC v2 transfer is refused (the
+/// packet is acknowledged with the error ack, so the sender is refunded) and nothing is minted.
+#[test]
+fn audit_i3_inbound_switch_applies_to_v2() {
+    block_on(async {
+        let mut state = state();
+        let key = ics20_value_balance::by_client_id(OUR_CLIENT, &um());
+        state.put(key.clone(), Amount::from(10u64));
+        let (p, pl) = packet(1, "transfer", "transfer/client-0/upenumbra", "1");
+
+        let mut params = state.get_ibc_params().await.unwrap();
+        params.inbound_ics20_transfers_enabled = false;
+        state.put_ibc_params(params.clone());
+        let err = Ics20Transfer::recv_payload_v2(&mut state, &p, &pl)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("inbound ICS-20 transfers are disabled"), "{err:#}");
+        let left: Amount = state.get(&key).await.unwrap().unwrap();
+        assert_eq!(left, Amount::from(10u64));
+
+        // control: enabled again, the same packet is received
+        params.inbound_ics20_transfers_enabled = true;
+        state.put_ibc_params(params);
+        Ics20Transfer::recv_payload_v2(&mut state, &p, &pl)
+            .await
+            .unwrap();
+        let left: Amount = state.get(&key).await.unwrap().unwrap();
+        assert_eq!(left, Amount::from(9u64));
+    })
+}
+
+/// audit I-7: a zero-amount v2 transfer is refused (ibc-go and Eureka refuse to send one).
+#[test]
+fn audit_i7_zero_amount_v2_receive_is_refused() {
+    block_on(async {
+        let mut state = state();
+        let token = "0x337610d27c682e347c9cd60bd4b3b107c9d34ddd";
+        let (p, pl) = packet(1, "transfer", token, "0");
+        let err = Ics20Transfer::recv_payload_v2(&mut state, &p, &pl)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("must be positive"), "{err:#}");
+        let (p, pl) = packet(2, "transfer", token, "1");
+        Ics20Transfer::recv_payload_v2(&mut state, &p, &pl)
+            .await
+            .unwrap();
     })
 }

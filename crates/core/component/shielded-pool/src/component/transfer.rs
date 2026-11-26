@@ -36,7 +36,7 @@ use penumbra_sdk_ibc::component::{
     packet::{
         IBCPacket, SendPacketRead as _, SendPacketWrite as _, Unchecked, WriteAcknowledgement as _,
     },
-    state_key,
+    state_key, StateReadExt as _,
 };
 use tendermint::Time;
 
@@ -135,10 +135,7 @@ pub trait Ics20TransferWriteExt: StateWrite {
                     anyhow::anyhow!("overflow adding value balance in ics20 withdrawal")
                 })?;
             self.put(
-                state_key::ics20_value_balance::by_asset_id(
-                    source_channel,
-                    &withdrawal.denom.id(),
-                ),
+                state_key::ics20_value_balance::by_asset_id(source_channel, &withdrawal.denom.id()),
                 new_value_balance,
             );
             self.record_proto(
@@ -152,10 +149,7 @@ pub trait Ics20TransferWriteExt: StateWrite {
                     meta: FungibleTokenTransferPacketMetadata {
                         channel: source_channel.0.clone(),
                         sequence: self
-                            .get_send_sequence(
-                                source_channel,
-                                &checked_packet.source_port(),
-                            )
+                            .get_send_sequence(source_channel, &checked_packet.source_port())
                             .await?,
                     },
                 }
@@ -188,10 +182,7 @@ pub trait Ics20TransferWriteExt: StateWrite {
                         anyhow::anyhow!("underflow subtracting value balance in ics20 withdrawal")
                     })?;
             self.put(
-                state_key::ics20_value_balance::by_asset_id(
-                    source_channel,
-                    &withdrawal.denom.id(),
-                ),
+                state_key::ics20_value_balance::by_asset_id(source_channel, &withdrawal.denom.id()),
                 new_value_balance,
             );
             self.record_proto(
@@ -205,10 +196,7 @@ pub trait Ics20TransferWriteExt: StateWrite {
                     meta: FungibleTokenTransferPacketMetadata {
                         channel: source_channel.0.clone(),
                         sequence: self
-                            .get_send_sequence(
-                                source_channel,
-                                &checked_packet.source_port(),
-                            )
+                            .get_send_sequence(source_channel, &checked_packet.source_port())
                             .await?,
                     },
                 }
@@ -346,6 +334,18 @@ async fn recv_transfer_packet_inner<S: StateWrite>(
         .try_into()
         .context("couldnt decode amount in ICS20 transfer")?;
     let receiver_address = Address::from_str(&packet_data.receiver)?;
+
+    // audit I-3 (pre-existing upstream): governance's inbound ICS-20 switch was never read.
+    // A disabled receive is acknowledged with an error, so the sender is refunded.
+    anyhow::ensure!(
+        state.get_ibc_params().await?.inbound_ics20_transfers_enabled,
+        "inbound ICS-20 transfers are disabled"
+    );
+    // audit I-7: as ibc-go (`FungibleTokenPacketData.ValidateBasic`), a positive amount.
+    anyhow::ensure!(
+        receiver_amount > Amount::zero(),
+        "ICS-20 transfer amount must be positive"
+    );
 
     // NOTE: here we assume we are chain A.
 

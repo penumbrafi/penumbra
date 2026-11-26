@@ -19,6 +19,7 @@ use penumbra_sdk_asset::{asset, Value};
 use penumbra_sdk_ibc::{
     component::{
         state_key,
+        StateReadExt as _,
         v2::{AppHandlerV2, SendPacketV2Read as _, SendPacketV2Write as _},
     },
     v2::{commitment::universal_error_acknowledgement, Packet, Payload},
@@ -49,7 +50,8 @@ pub const ENCODING_SOLIDITY_ABI: &str = "application/x-solidity-abi";
 
 mod abi;
 
-type RawFungibleTokenPacketData = ibc_proto::ibc::applications::transfer::v2::FungibleTokenPacketData;
+type RawFungibleTokenPacketData =
+    ibc_proto::ibc::applications::transfer::v2::FungibleTokenPacketData;
 
 #[cfg(test)]
 fn encode_packet_data(data: &FungibleTokenPacketData) -> Vec<u8> {
@@ -156,9 +158,9 @@ pub(super) async fn withdrawal_execute_v2<S: StateWrite + ?Sized>(
             balance >= withdrawal.amount,
             "insufficient balance to withdraw tokens"
         );
-        let new_balance = balance
-            .checked_sub(&withdrawal.amount)
-            .ok_or_else(|| anyhow::anyhow!("underflow subtracting value balance in ics20 withdrawal"))?;
+        let new_balance = balance.checked_sub(&withdrawal.amount).ok_or_else(|| {
+            anyhow::anyhow!("underflow subtracting value balance in ics20 withdrawal")
+        })?;
         state.put(key, new_balance);
     }
 
@@ -208,7 +210,15 @@ async fn recv_transfer_v2<S: StateWrite>(
         "unexpected source port {:?}",
         payload.source_port
     );
+    // audit I-3: governance's inbound ICS-20 switch applies to IBC v2 as to channels; a
+    // disabled receive is acknowledged with the error ack, so the sender is refunded.
+    anyhow::ensure!(
+        state.get_ibc_params().await?.inbound_ics20_transfers_enabled,
+        "inbound ICS-20 transfers are disabled"
+    );
     let (data, amount, receiver) = parse_inbound(payload)?;
+    // audit I-7: as ibc-go and Eureka, a transfer moves a positive amount.
+    anyhow::ensure!(amount > Amount::zero(), "ICS-20 transfer amount must be positive");
     // Escrow is keyed by our own client id.
     let our_client = packet.destination_client.as_str();
     let source_prefix = hop_prefix(&payload.source_port, &packet.source_client);
