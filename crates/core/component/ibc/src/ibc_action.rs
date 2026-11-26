@@ -340,3 +340,35 @@ impl From<IbcRelay> for pb::IbcRelay {
         }
     }
 }
+
+/// brinance: type URL of a BNB Chain client header (`client_bnb::types::HEADER_TYPE_URL`; the
+/// `component::bnb` tests check they agree). Here so gas pricing can see it without the
+/// `component` feature.
+pub const BNB_HEADER_TYPE_URL: &str = "/brinance.lightclients.bnb.v1.Header";
+
+impl IbcRelay {
+    /// audit L-1: for an `UpdateClient` carrying a BNB header, the number of finalized
+    /// segments it asks the chain to verify (each one a BLS aggregate signature check over the
+    /// attestation plus header hashing). `None` for other actions. A header that does not
+    /// decode counts as one segment (the handler rejects it, after decoding it).
+    pub fn bnb_update_segments(&self) -> Option<u64> {
+        /// Field 4 of `client_bnb::types::Header`, `repeated FinalizedSegment segments`, read
+        /// as opaque bytes (other fields are skipped).
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct HeaderSegments {
+            #[prost(bytes = "vec", repeated, tag = "4")]
+            segments: Vec<Vec<u8>>,
+        }
+        match self {
+            IbcRelay::UpdateClient(msg) if msg.client_message.type_url == BNB_HEADER_TYPE_URL => {
+                let n = <HeaderSegments as prost::Message>::decode(
+                    msg.client_message.value.as_slice(),
+                )
+                .map(|h| h.segments.len() as u64)
+                .unwrap_or(1);
+                Some(n.max(1))
+            }
+            _ => None,
+        }
+    }
+}

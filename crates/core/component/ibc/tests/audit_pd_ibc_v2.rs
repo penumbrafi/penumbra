@@ -627,6 +627,24 @@ async fn audit_l3_bnb_update_prunes_expired_consensus_states() -> Result<()> {
     Ok(())
 }
 
+/// L-1 (fix): gas pricing sees a BNB update's segment count (without the `component` feature).
+#[test]
+fn audit_l1_bnb_update_segments_are_counted_for_gas() {
+    use ibc_types::core::client::msgs::MsgUpdateClient;
+    assert_eq!(penumbra_sdk_ibc::BNB_HEADER_TYPE_URL, bnb::BNB_HEADER_TYPE_URL);
+    let c = Chapel::load();
+    let update = |h: &bnb::BnbHeader| {
+        IbcRelay::UpdateClient(MsgUpdateClient {
+            client_id: client0(),
+            client_message: bnb::to_any(bnb::BNB_HEADER_TYPE_URL, h),
+            signer: "relayer".to_string(),
+        })
+    };
+    assert_eq!(update(&c.step1()).bnb_update_segments(), Some(1));
+    assert_eq!(update(&c.step2()).bnb_update_segments(), Some(2));
+    assert_eq!(update(&c.step7()).bnb_update_segments(), Some(7));
+}
+
 /// L-2 (fix): a BNB client past its trusting period (host time >= latest consensus time +
 /// trusting period) verifies no proof, classic or v2 (ibc-go requires `Active`). The same
 /// genuine classic `RecvPacket` is accepted while the client is Active.

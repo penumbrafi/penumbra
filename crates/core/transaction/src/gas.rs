@@ -31,6 +31,10 @@ const NULLIFIER_SIZE: u64 = 2 + 32;
 const NOTEPAYLOAD_SIZE: u64 = 32 + 32 + 176;
 const SWAPPAYLOAD_SIZE: u64 = 32 + 272;
 const ZKPROOF_SIZE: u64 = 192;
+/// brinance (audit L-1): verification gas per finalized segment of a BNB client update: one
+/// BLS aggregate signature check (two pairings, comparable to a Groth16 verification, which is
+/// priced 1000) plus header hashing.
+const BNB_SEGMENT_VERIFICATION: u64 = 1000;
 // This is an approximation, the actual size is variable
 const BSOD_SIZE: u64 = 16 + 16 + 0 + 4 + 64 + 4;
 
@@ -677,13 +681,18 @@ impl GasCost for IbcRelay {
             // to the compact block.
             // For a IbcAction this is the byte size of a [`StatePayload`].
             compact_block_space: match self {
-                // RecvPacket will mint a note if successful.
-                IbcRelay::RecvPacket(_) => NOTEPAYLOAD_SIZE,
+                // RecvPacket will mint a note if successful (as does an IBC v2 receive).
+                IbcRelay::RecvPacket(_) | IbcRelay::RecvPacketV2(_) => NOTEPAYLOAD_SIZE,
                 _ => 0,
             },
             // Includes a proof in the execution for RecvPacket (TODO: check the other variants).
             verification: match self {
-                IbcRelay::RecvPacket(_) => 1000,
+                IbcRelay::RecvPacket(_) | IbcRelay::RecvPacketV2(_) => 1000,
+                // brinance (audit L-1): a BNB client update verifies a BLS aggregate signature
+                // (pairings) and hashes headers for every finalized segment it carries.
+                IbcRelay::UpdateClient(_) => self
+                    .bnb_update_segments()
+                    .map_or(0, |segments| segments.saturating_mul(BNB_SEGMENT_VERIFICATION)),
                 _ => 0,
             },
             // Execution cost is currently hardcoded at 10 for all Action variants.
@@ -719,5 +728,65 @@ impl GasCost for ActionDutchAuctionWithdraw {
 impl GasCost for ActionLiquidityTournamentVote {
     fn gas_cost(&self) -> Gas {
         liquidity_tournament_vote_gas_cost()
+    }
+}
+
+#[cfg(test)]
+mod ibc_relay_gas_tests {
+    use super::*;
+    use ibc_types::core::client::{msgs::MsgUpdateClient, ClientId, Height};
+    use ibc_types::core::commitment::MerkleProof;
+    use std::str::FromStr as _;
+
+    fn bnb_update(segments: usize) -> IbcRelay {
+        // `client_bnb::types::Header` with `segments` empty `FinalizedSegment`s (field 4)
+        let value = [0x22u8, 0x00].repeat(segments);
+        IbcRelay::UpdateClient(MsgUpdateClient {
+            client_id: ClientId::from_str("xx-bnbchain-0").unwrap(),
+            client_message: ibc_proto::google::protobuf::Any {
+                type_url: penumbra_sdk_ibc::BNB_HEADER_TYPE_URL.to_string(),
+                value,
+            },
+            signer: String::new(),
+        })
+    }
+
+    /// audit L-1: an IBC v2 receive mints a note and verifies a proof, like a classic one.
+    #[test]
+    fn recv_packet_v2_pays_for_its_note_and_proof() {
+        let recv = IbcRelay::RecvPacketV2(penumbra_sdk_ibc::v2::MsgRecvPacket {
+            packet: penumbra_sdk_ibc::v2::Packet {
+                sequence: 1,
+                source_client: "client-0".into(),
+                destination_client: "xx-bnbchain-0".into(),
+                timeout_timestamp: 1,
+                payloads: vec![],
+            },
+            proof_commitment: MerkleProof { proofs: vec![] },
+            proof_height: Height::new(0, 1).unwrap(),
+            signer: String::new(),
+        });
+        let gas = recv.gas_cost();
+        assert_eq!(gas.compact_block_space, NOTEPAYLOAD_SIZE);
+        assert_eq!(gas.verification, 1000);
+    }
+
+    /// audit L-1: a BNB client update pays verification per finalized segment.
+    #[test]
+    fn bnb_update_client_pays_per_segment() {
+        assert_eq!(bnb_update(1).gas_cost().verification, BNB_SEGMENT_VERIFICATION);
+        assert_eq!(
+            bnb_update(7).gas_cost().verification,
+            7 * BNB_SEGMENT_VERIFICATION
+        );
+        // undecodable: charged as one segment (and rejected by the handler)
+        let IbcRelay::UpdateClient(mut msg) = bnb_update(0) else {
+            unreachable!()
+        };
+        msg.client_message.value = vec![0xff];
+        assert_eq!(
+            IbcRelay::UpdateClient(msg).gas_cost().verification,
+            BNB_SEGMENT_VERIFICATION
+        );
     }
 }
