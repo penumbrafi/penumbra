@@ -200,6 +200,14 @@ async fn recv_transfer_v2<S: StateWrite>(
         "unexpected destination port {:?}",
         payload.destination_port
     );
+    // The source port decides whether a token is "coming home" (hop prefix below), and on
+    // Eureka any contract can claim a port via ICS26Router.addIBCApp. Only the counterparty's
+    // ICS-20 app may move value, as in ibc-go v10 transfer v2 and Eureka's ICS20Transfer.
+    anyhow::ensure!(
+        payload.source_port == PORT,
+        "unexpected source port {:?}",
+        payload.source_port
+    );
     let (data, amount, receiver) = parse_inbound(payload)?;
     // Escrow is keyed by our own client id.
     let our_client = packet.destination_client.as_str();
