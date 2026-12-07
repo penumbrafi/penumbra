@@ -1,4 +1,5 @@
 mod action_handler;
+pub mod bnb;
 mod channel;
 mod client;
 mod client_counter;
@@ -6,6 +7,7 @@ mod client_recovery;
 mod connection;
 mod connection_counter;
 mod ics02_validation;
+mod light_client;
 
 #[cfg(feature = "rpc")]
 pub mod rpc;
@@ -21,6 +23,7 @@ pub mod app_handler;
 pub mod ibc_action_with_handler;
 pub mod packet;
 pub mod state_key;
+pub mod v2;
 
 use msg_handler::MsgHandler;
 
@@ -35,6 +38,9 @@ pub use client_recovery::{ClientRecoveryExt, RecoveryPolicy};
 pub use connection::StateReadExt as ConnectionStateReadExt;
 pub use connection::StateWriteExt as ConnectionStateWriteExt;
 pub use host_interface::HostInterface;
+pub use light_client::{
+    ClientKindRead, LightClient, LightClientKind, TendermintLightClient, VerifiedUpdate,
+};
 pub use view::{StateReadExt, StateWriteExt};
 
 pub use ibc_component::Ibc;

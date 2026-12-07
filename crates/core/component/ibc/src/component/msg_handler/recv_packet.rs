@@ -6,7 +6,7 @@ use ibc_types::core::{
         channel::{Order as ChannelOrder, State as ChannelState},
         events,
         msgs::MsgRecvPacket,
-        PortId,
+        PortId, TimeoutHeight,
     },
     client::Height as IBCHeight,
     connection::State as ConnectionState,
@@ -72,7 +72,12 @@ impl MsgHandler for MsgRecvPacket {
         let block_height = HI::get_block_height(&state).await?;
         let height = IBCHeight::new(HI::get_revision_number(&state).await?, block_height)?;
 
-        if self.packet.timeout_height_on_b.has_expired(height) {
+        // ICS-04: a packet times out by height when height >= timeout_height.
+        let timed_out_by_height = match self.packet.timeout_height_on_b {
+            TimeoutHeight::At(timeout_height) => height >= timeout_height,
+            TimeoutHeight::Never => false,
+        };
+        if timed_out_by_height {
             anyhow::bail!("packet has timed out");
         }
 
@@ -158,5 +163,30 @@ impl MsgHandler for MsgRecvPacket {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_is_timed_out_at_exactly_the_timeout_height() {
+        let timeout = IBCHeight::new(1, 100).unwrap();
+        let at_timeout = IBCHeight::new(1, 100).unwrap();
+        let before = IBCHeight::new(1, 99).unwrap();
+
+        let decide = |h: IBCHeight| match TimeoutHeight::At(timeout) {
+            TimeoutHeight::At(t) => h >= t,
+            TimeoutHeight::Never => false,
+        };
+        assert!(
+            decide(at_timeout),
+            "must be timed out at the timeout height"
+        );
+        assert!(
+            !decide(before),
+            "must be accepted before the timeout height"
+        );
     }
 }

@@ -195,7 +195,10 @@ impl AppParameters {
                     outbound_ics20_transfers_enabled,
                 },
             sct_params: SctParameters { epoch_duration },
-            shielded_pool_params: ShieldedPoolParameters { fmd_meta_params: _ },
+            shielded_pool_params:
+                ShieldedPoolParameters {
+                    fmd_meta_params: fmd_meta,
+                },
             stake_params:
                 StakeParameters {
                     active_validator_limit,
@@ -222,6 +225,10 @@ impl AppParameters {
             (
                 *epoch_duration >= 1,
                 "epoch duration must be at least one block",
+            ),
+            (
+                fmd_meta.fmd_grace_period_blocks >= 1,
+                "FMD grace period must be at least one block",
             ),
             (
                 *unbonding_delay >= epoch_duration * 2 + 1,
@@ -319,4 +326,28 @@ fn check_invariant<'a, T: Eq + 'a>(
             .into_iter()
             .map(|(old, new, name)| ((*old == *new), format!("{name} can't be changed"))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_fmd_grace_period_is_rejected() {
+        let mut params = AppParameters::default();
+        params.chain_id = "penumbra-test".to_string();
+        params.check_valid().expect("default parameters are valid");
+
+        params
+            .shielded_pool_params
+            .fmd_meta_params
+            .fmd_grace_period_blocks = 0;
+        let err = params
+            .check_valid()
+            .expect_err("expected zero FMD grace period to be rejected");
+        assert!(
+            err.to_string().contains("FMD grace period"),
+            "unexpected error: {err}"
+        );
+    }
 }

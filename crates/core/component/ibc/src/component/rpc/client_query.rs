@@ -28,6 +28,7 @@ use crate::IBC_COMMITMENT_PREFIX;
 
 use super::utils::determine_snapshot_from_metadata;
 use super::IbcQuery;
+use crate::component::bnb::ClientKindRead as _;
 
 #[async_trait]
 impl<HI: HostInterface + Send + Sync + 'static> ClientQuery for IbcQuery<HI> {
@@ -93,13 +94,15 @@ impl<HI: HostInterface + Send + Sync + 'static> ClientQuery for IbcQuery<HI> {
 
         let mut client_states = vec![];
         for client_idx in 0..client_counter {
-            // NOTE: currently, we only look up tendermint clients, because we only support tendermint clients.
-            let client_id = ClientId::from_str(format!("07-tendermint-{}", client_idx).as_str())
+            // brinance: the client counter is shared by all client types (07-tendermint,
+            // xx-bnbchain); find the id that exists at this index.
+            let client_id = crate::component::bnb::client_id_at_index(&snapshot, client_idx)
+                .await
                 .map_err(|e| tonic::Status::aborted(format!("invalid client id: {e}")))?;
-            let client_state = snapshot.get_client_state(&client_id).await;
+            let client_state = snapshot.get_client_state_any(&client_id).await;
             let id_client = IdentifiedClientState {
                 client_id: client_id.to_string(),
-                client_state: client_state.ok().map(|state| state.into()), // send None if we couldn't find the client state
+                client_state: client_state.ok(), // send None if we couldn't find the client state
             };
             client_states.push(id_client);
         }
@@ -186,14 +189,14 @@ impl<HI: HostInterface + Send + Sync + 'static> ClientQuery for IbcQuery<HI> {
             let mut consensus_states = Vec::with_capacity(verified_heights.heights.len());
             for height in verified_heights.heights {
                 let consensus_state = snapshot
-                    .get_verified_consensus_state(&height, &client_id)
+                    .get_verified_consensus_state_any(&height, &client_id)
                     .await
                     .map_err(|e| {
                         tonic::Status::aborted(format!("couldn't get consensus state: {e}"))
                     })?;
                 consensus_states.push(ConsensusStateWithHeight {
                     height: Some(height.into()),
-                    consensus_state: Some(consensus_state.into()),
+                    consensus_state: Some(consensus_state),
                 });
             }
             QueryConsensusStatesResponse {

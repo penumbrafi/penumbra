@@ -16,6 +16,9 @@ mod timeout;
 mod update_client;
 mod upgrade_client;
 
+pub(crate) use misbehavior::verify_tendermint_misbehaviour;
+pub(crate) use update_client::verify_tendermint_update;
+
 use crate::component::app_handler::{AppHandlerCheck, AppHandlerExecute};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -30,7 +33,7 @@ pub(crate) trait MsgHandler {
     async fn check_stateless<AH: AppHandlerCheck>(&self) -> Result<()>;
     async fn try_execute<
         S: StateWrite,
-        AH: AppHandlerCheck + AppHandlerExecute,
+        AH: AppHandlerCheck + AppHandlerExecute + crate::component::v2::AppHandlerV2,
         HI: HostInterface,
     >(
         &self,

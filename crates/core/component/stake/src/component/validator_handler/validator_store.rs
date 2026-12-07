@@ -258,21 +258,8 @@ pub trait ValidatorPoolDeposit: StateWrite {
 
         tracing::debug!(validator_identity = %validator_ik, ?unbonded_deposit, ?old_supply, "depositing into validator pool");
 
-        // Simulate increasing the validator pool size, backing off on any error.
-        let new_supply = match old_supply.checked_add(&unbonded_deposit) {
-            Some(new_supply) => new_supply,
-            None => {
-                tracing::warn!(
-                    validator_identity = %validator_ik,
-                    ?unbonded_deposit,
-                    ?old_supply,
-                    "deposit failed: overflow"
-                );
-                return None;
-            }
-        };
-
-        // Get the validator rate data to calculate the bonded value.
+        // Get the validator rate data to convert the unbonded (UM) deposit into the
+        // delegation tokens actually minted for it.
         let bonded_deposit = if let Some(rate) = self
             .get_validator_rate(validator_ik)
             .await
@@ -285,6 +272,20 @@ pub trait ValidatorPoolDeposit: StateWrite {
         } else {
             // If for whatever reason, the validator rate data is missing, we short-circuit.
             return None;
+        };
+
+        // Pool balance is denominated in delegation tokens.
+        let new_supply = match old_supply.checked_add(&bonded_deposit.amount) {
+            Some(new_supply) => new_supply,
+            None => {
+                tracing::warn!(
+                    validator_identity = %validator_ik,
+                    ?bonded_deposit,
+                    ?old_supply,
+                    "deposit failed: overflow"
+                );
+                return None;
+            }
         };
 
         // Finally, perform the necessary state update:

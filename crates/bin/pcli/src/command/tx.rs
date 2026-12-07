@@ -71,7 +71,7 @@ use penumbra_sdk_proto::{
     view::v1::GasPricesRequest,
     Message, Name as _,
 };
-use penumbra_sdk_shielded_pool::Ics20Withdrawal;
+use penumbra_sdk_shielded_pool::{Ics20Withdrawal, Ics20WithdrawalSource};
 use penumbra_sdk_stake::{
     rate::RateData,
     validator::{self},
@@ -87,6 +87,7 @@ use tonic::transport::{Channel, ClientTlsConfig};
 use url::Url;
 
 use crate::command::tx::auction::AuctionCmd;
+use crate::network::progress;
 use crate::App;
 use clap::Parser;
 
@@ -277,8 +278,15 @@ pub enum TxCmd {
         /// The IBC channel on the primary Penumbra chain to use for performing the withdrawal.
         /// This channel must already exist, as configured by a relayer client.
         /// You can search for channels via e.g. `pcli query ibc channel transfer 0`.
-        #[clap(long)]
-        channel: u64,
+        /// Exactly one of `--channel` and `--client` must be given.
+        #[clap(long, conflicts_with = "client", required_unless_present = "client")]
+        channel: Option<u64>,
+        /// The IBC v2 client on Penumbra to route the withdrawal over (client-routed
+        /// packets, no channel), e.g. `07-tendermint-3`. The client must have a
+        /// registered counterparty. Timeouts are given in nanoseconds like `--channel`
+        /// withdrawals but are truncated to seconds on the wire.
+        #[clap(long, conflicts_with = "channel", required_unless_present = "channel")]
+        client: Option<String>,
         /// Block height on the counterparty chain, after which the withdrawal will be considered
         /// invalid if not already relayed. Must be specified as a tuple of revision number and block
         /// height, e.g. `5-1000000` means "chain revision 5, block height of 1000000".
@@ -391,6 +399,7 @@ impl TxCmd {
     }
 
     pub async fn exec(&self, app: &mut App) -> Result<()> {
+        let json = app.json_output();
         // TODO: use a command line flag to determine the fee token,
         // and pull the appropriate GasPrices out of this rpc response,
         // the rest should follow
@@ -482,11 +491,11 @@ impl TxCmd {
                 let num_plans = plans.len();
 
                 for (i, plan) in plans.into_iter().enumerate() {
-                    println!("building sweep {i} of {num_plans}");
+                    progress(json, format_args!("building sweep {i} of {num_plans}"));
                     app.build_and_submit_transaction(plan).await?;
                 }
                 if num_plans == 0 {
-                    println!("finished sweeping");
+                    progress(json, format_args!("finished sweeping"));
                     break;
                 }
             },
@@ -548,19 +557,22 @@ impl TxCmd {
                 let pro_rata_outputs = swap_record
                     .output_data
                     .pro_rata_outputs((swap_plaintext.delta_1_i, swap_plaintext.delta_2_i));
-                println!("Swap submitted and batch confirmed!");
-                println!(
-                    "You will receive outputs of {} and {}. Claiming now...",
-                    Value {
-                        amount: pro_rata_outputs.0,
-                        asset_id: swap_record.output_data.trading_pair.asset_1(),
-                    }
-                    .format(&asset_cache),
-                    Value {
-                        amount: pro_rata_outputs.1,
-                        asset_id: swap_record.output_data.trading_pair.asset_2(),
-                    }
-                    .format(&asset_cache),
+                progress(json, format_args!("Swap submitted and batch confirmed!"));
+                progress(
+                    json,
+                    format_args!(
+                        "You will receive outputs of {} and {}. Claiming now...",
+                        Value {
+                            amount: pro_rata_outputs.0,
+                            asset_id: swap_record.output_data.trading_pair.asset_1(),
+                        }
+                        .format(&asset_cache),
+                        Value {
+                            amount: pro_rata_outputs.1,
+                            asset_id: swap_record.output_data.trading_pair.asset_2(),
+                        }
+                        .format(&asset_cache),
+                    ),
                 );
 
                 let params = app
@@ -805,7 +817,10 @@ impl TxCmd {
 
                 for (address_index, notes_by_asset) in notes.into_iter() {
                     for (token, notes) in notes_by_asset.into_iter() {
-                        println!("claiming {}", token.denom().default_unit());
+                        progress(
+                            json,
+                            format_args!("claiming {}", token.denom().default_unit()),
+                        );
 
                         let validator_identity = token.validator();
                         let unbonding_start_height = token.unbonding_start_height();
@@ -1007,6 +1022,14 @@ impl TxCmd {
                         .with_context(|| format!("cannot create file {file:?}"))?
                         .write_all(toml::to_string_pretty(&toml_template)?.as_bytes())
                         .context("could not write file")?;
+                } else if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "template",
+                            "toml": toml::to_string_pretty(&toml_template)?,
+                        })
+                    );
                 } else {
                     println!("{}", toml::to_string_pretty(&toml_template)?);
                 }
@@ -1140,7 +1163,7 @@ impl TxCmd {
                 let positions = order.as_position(&asset_cache, OsRng)?;
                 tracing::info!(?positions);
                 for position in &positions {
-                    println!("Position id: {}", position.id());
+                    progress(json, format_args!("Position id: {}", position.id()));
                 }
 
                 let mut planner = Planner::new(OsRng);
@@ -1169,6 +1192,7 @@ impl TxCmd {
                 timeout_height,
                 timeout_timestamp,
                 channel,
+                client,
                 source,
                 memo,
                 fee_tier,
@@ -1189,9 +1213,15 @@ impl TxCmd {
                         .0
                 };
 
-                let timeout_height = match timeout_height {
-                    Some(h) => h.clone(),
-                    None => {
+                let timeout_height = match (timeout_height, channel) {
+                    (Some(h), _) => h.clone(),
+                    // IBC v2 packets have no timeout height; the field is
+                    // ignored for client-routed withdrawals.
+                    (None, None) => IbcHeight {
+                        revision_number: 0,
+                        revision_height: 1,
+                    },
+                    (None, Some(channel)) => {
                         // look up the height for the counterparty and add 2 days of block time
                         // (assuming 10 seconds per block) to it
 
@@ -1238,16 +1268,25 @@ impl TxCmd {
                             .client_state
                             .ok_or_else(|| anyhow::anyhow!("client state not found"))?;
 
-                        let tm_client_state = TendermintClientState::try_from(client_state)?;
+                        if client_state.type_url == "/brinance.lightclients.bnb.v1.ClientState" {
+                            // BNB Chain channels use timestamp timeout with timeout_height = 0.
+                            IbcHeight {
+                                revision_number: 0,
+                                revision_height: 0,
+                            }
+                        } else {
+                            let tm_client_state = TendermintClientState::try_from(client_state)?;
 
-                        let last_update_height = tm_client_state.latest_height;
+                            let last_update_height = tm_client_state.latest_height;
 
-                        // 10 seconds per block, 2 days
-                        let timeout_n_blocks = ((24 * 60 * 60) / 10) * 2;
+                            // 10 seconds per block, 2 days
+                            let timeout_n_blocks = ((24 * 60 * 60) / 10) * 2;
 
-                        IbcHeight {
-                            revision_number: last_update_height.revision_number,
-                            revision_height: last_update_height.revision_height + timeout_n_blocks,
+                            IbcHeight {
+                                revision_number: last_update_height.revision_number,
+                                revision_height: last_update_height.revision_height
+                                    + timeout_n_blocks,
+                            }
                         }
                     }
                 };
@@ -1260,8 +1299,14 @@ impl TxCmd {
 
                 let mut timeout_timestamp = *timeout_timestamp;
                 if timeout_timestamp == 0u64 {
-                    // add 2 days to current time
-                    timeout_timestamp = current_time_ns + 1.728e14 as u64;
+                    timeout_timestamp = if client.is_some() {
+                        // IBC v2 caps timeouts at 24h after the current block
+                        // time (ibc-go MaxTimeoutDelta): default to 12 hours.
+                        current_time_ns + 12 * 60 * 60 * 1_000_000_000
+                    } else {
+                        // add 2 days to current time
+                        current_time_ns + 1.728e14 as u64
+                    };
                 }
 
                 // round to the nearest 10 minutes
@@ -1292,8 +1337,13 @@ impl TxCmd {
                     timeout_height,
                     timeout_time: timeout_timestamp,
                     return_address: ephemeral_return_address,
-                    // TODO: impl From<u64> for ChannelId
-                    source_channel: ChannelId::from_str(format!("channel-{}", channel).as_ref())?,
+                    source: match (channel, client) {
+                        (Some(channel), None) => Ics20WithdrawalSource::Channel(
+                            ChannelId::from_str(&format!("channel-{channel}"))?,
+                        ),
+                        (None, Some(client)) => Ics20WithdrawalSource::Client(client.parse()?),
+                        _ => anyhow::bail!("specify exactly one of --channel and --client"),
+                    },
                     use_compat_address: false,
                     ics20_memo: memo.clone().unwrap_or_default(),
                     use_transparent_address: *use_transparent_address,
@@ -1352,15 +1402,21 @@ impl TxCmd {
                     .await?;
 
                 if owned_position_ids.is_empty() {
-                    println!("No open positions are available to close.");
+                    progress(
+                        json,
+                        format_args!("No open positions are available to close."),
+                    );
                     return Ok(());
                 }
 
-                println!(
-                    "{} total open positions, closing in {} batches of {}",
-                    owned_position_ids.len(),
-                    owned_position_ids.len() / POSITION_CHUNK_SIZE + 1,
-                    POSITION_CHUNK_SIZE
+                progress(
+                    json,
+                    format_args!(
+                        "{} total open positions, closing in {} batches of {}",
+                        owned_position_ids.len(),
+                        owned_position_ids.len() / POSITION_CHUNK_SIZE + 1,
+                        POSITION_CHUNK_SIZE
+                    ),
                 );
 
                 let mut planner = Planner::new(OsRng);
@@ -1402,15 +1458,21 @@ impl TxCmd {
                     .await?;
 
                 if owned_position_ids.is_empty() {
-                    println!("No closed positions are available to withdraw.");
+                    progress(
+                        json,
+                        format_args!("No closed positions are available to withdraw."),
+                    );
                     return Ok(());
                 }
 
-                println!(
-                    "{} total closed positions, withdrawing in {} batches of {}",
-                    owned_position_ids.len(),
-                    owned_position_ids.len() / POSITION_CHUNK_SIZE + 1,
-                    POSITION_CHUNK_SIZE,
+                progress(
+                    json,
+                    format_args!(
+                        "{} total closed positions, withdrawing in {} batches of {}",
+                        owned_position_ids.len(),
+                        owned_position_ids.len() / POSITION_CHUNK_SIZE + 1,
+                        POSITION_CHUNK_SIZE,
+                    ),
                 );
 
                 let mut client = DexQueryServiceClient::new(app.pd_channel().await?);
@@ -1562,9 +1624,12 @@ impl TxCmd {
 
                 let noble_address = address.noble_forwarding_address(channel);
 
-                println!(
-                    "registering Noble forwarding account with address {} to forward to Penumbra address {}...",
-                    noble_address, address
+                progress(
+                    json,
+                    format_args!(
+                        "registering Noble forwarding account with address {} to forward to Penumbra address {}...",
+                        noble_address, address
+                    ),
                 );
 
                 let mut noble_client = CosmosServiceClient::new(
@@ -1633,7 +1698,7 @@ impl TxCmd {
                 //     })
                 //     .await?;
 
-                println!("Noble response: {:?}", r);
+                progress(json, format_args!("Noble response: {:?}", r));
             }
             TxCmd::LqtVote(cmd) => cmd.exec(app, gas_prices).await?,
         }

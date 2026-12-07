@@ -12,7 +12,7 @@ use {
                 channel::{Order, State as ChannelState},
                 msgs::{
                     MsgAcknowledgement, MsgChannelOpenAck, MsgChannelOpenConfirm,
-                    MsgChannelOpenInit, MsgChannelOpenTry, MsgRecvPacket,
+                    MsgChannelOpenInit, MsgChannelOpenTry, MsgRecvPacket, MsgTimeout,
                 },
                 packet::Sequence,
                 ChannelId, IdentifiedChannelEnd, Packet, PortId, TimeoutHeight,
@@ -49,7 +49,7 @@ use {
     penumbra_sdk_keys::keys::AddressIndex,
     penumbra_sdk_num::Amount,
     penumbra_sdk_proto::{util::tendermint_proxy::v1::GetBlockByHeightRequest, DomainType},
-    penumbra_sdk_shielded_pool::{Ics20Withdrawal, OutputPlan, SpendPlan},
+    penumbra_sdk_shielded_pool::{Ics20Withdrawal, Ics20WithdrawalSource, OutputPlan, SpendPlan},
     penumbra_sdk_stake::state_key::chain,
     penumbra_sdk_transaction::{
         memo::MemoPlaintext, plan::MemoPlan, TransactionParameters, TransactionPlan,
@@ -1482,7 +1482,7 @@ impl MockRelayer {
             return_address,
             // TODO: this is fine to hardcode for now but should ultimately move
             // to the mock relayer and be based on the handshake
-            source_channel: ChannelId::from_str("channel-0")?,
+            source: Ics20WithdrawalSource::Channel(ChannelId::from_str("channel-0")?),
             // Penumbra <-> Penumbra so false
             use_compat_address: false,
             use_transparent_address: false,
@@ -1782,6 +1782,550 @@ impl MockRelayer {
         self._sync_chains().await?;
 
         Ok(())
+    }
+
+    /// Submits a timeout using an absence proof captured at a pre-timeout height after
+    /// chain B has received the packet and chain A's client has updated past the timeout.
+    pub async fn timeout_with_stale_proof_from_a_to_b(&mut self) -> Result<bool> {
+        // ------- Build & send the withdrawal on chain A -------
+        let chain_a_client = self.chain_a_ibc.client().await?;
+        let chain_a_note = chain_a_client
+            .notes
+            .values()
+            .cloned()
+            .next()
+            .ok_or_else(|| anyhow!("mock client had no note"))?;
+        let asset_cache = Cache::with_known_assets();
+        let denom = asset_cache
+            .get(&chain_a_note.asset_id())
+            .expect("asset ID should exist in asset cache")
+            .clone();
+        let transfer_value = Value {
+            amount: (chain_a_note.amount().value() / 2).into(),
+            asset_id: chain_a_note.asset_id(),
+        };
+        let amount = transfer_value.amount;
+        let destination_chain_address = self
+            .chain_b_ibc
+            .client()
+            .await?
+            .fvk
+            .payment_address(AddressIndex::new(0))
+            .0;
+        let return_address = chain_a_client
+            .fvk
+            .ephemeral_address(
+                rand_chacha::ChaChaRng::seed_from_u64(1312),
+                AddressIndex::new(0),
+            )
+            .0;
+
+        // Timestamp timeout, expressed in the chains' own (mock) unix clock, 60s ahead.
+        // Height timeout set far in the future so only the timestamp path matters.
+        let now_secs = self.chain_b_ibc.node.timestamp().unix_timestamp();
+        // 2 minutes ahead, rounded UP to a whole-minute boundary (the withdrawal
+        // stateless check requires the timeout timestamp to be minute-aligned).
+        let mut timeout_time = (now_secs as u64 + 120) * 1_000_000_000;
+        let minute_ns = 60_000_000_000u64;
+        let rem = timeout_time % minute_ns;
+        if rem != 0 {
+            timeout_time += minute_ns - rem;
+        }
+        let timeout_height = Height {
+            revision_height: 1_000_000,
+            revision_number: 0,
+        };
+
+        let withdrawal = Ics20Withdrawal {
+            destination_chain_address: destination_chain_address.to_string(),
+            denom,
+            amount,
+            timeout_height,
+            timeout_time,
+            return_address,
+            source_channel: ChannelId::from_str("channel-0")?,
+            use_compat_address: false,
+            use_transparent_address: false,
+            ics20_memo: "".to_string(),
+        };
+        let spend_plan = SpendPlan::new(
+            &mut rand_chacha::ChaChaRng::seed_from_u64(1312),
+            chain_a_note.clone(),
+            chain_a_client
+                .position(chain_a_note.commit())
+                .expect("note should be in mock client's tree"),
+        );
+        let output_plan = OutputPlan::new(
+            &mut rand_chacha::ChaChaRng::seed_from_u64(1312),
+            transfer_value.clone(),
+            chain_a_client.fvk.payment_address(AddressIndex::new(0)).0,
+        );
+        let plan = {
+            let ics20_msg = withdrawal.into();
+            TransactionPlan {
+                actions: vec![ics20_msg, spend_plan.into(), output_plan.into()],
+                memo: Some(MemoPlan::new(
+                    &mut rand_chacha::ChaChaRng::seed_from_u64(1312),
+                    MemoPlaintext::blank_memo(
+                        chain_a_client.fvk.payment_address(AddressIndex::new(0)).0,
+                    ),
+                )),
+                detection_data: None,
+                transaction_parameters: TransactionParameters {
+                    chain_id: self.chain_a_ibc.chain_id.clone(),
+                    ..Default::default()
+                },
+            }
+            .with_populated_detection_data(
+                rand_chacha::ChaChaRng::seed_from_u64(1312),
+                Default::default(),
+            )
+        };
+        let tx = self
+            .chain_a_ibc
+            .client()
+            .await?
+            .witness_auth_build(&plan)
+            .await?;
+        let (_end_block_events, deliver_tx_events) = self
+            .chain_a_ibc
+            .node
+            .block()
+            .with_data(vec![tx.encode_to_vec()])
+            .execute()
+            .await?;
+        self._sync_chains().await?;
+
+        // ------- Extract the send_packet event fields -------
+        let mut packet_data_hex = None;
+        let mut sequence = None;
+        let mut port_on_a = None;
+        let mut chan_on_a = None;
+        let mut port_on_b = None;
+        let mut chan_on_b = None;
+        let mut timeout_height_on_b = None;
+        let mut timeout_timestamp_on_b = None;
+        for event in deliver_tx_events.iter() {
+            if event.kind == "send_packet" {
+                for attr in &event.attributes {
+                    match attr.key_str()? {
+                        "packet_data_hex" => packet_data_hex = Some(attr.value_str()?.to_string()),
+                        "packet_sequence" => sequence = Some(attr.value_str()?.to_string()),
+                        "packet_src_port" => port_on_a = Some(attr.value_str()?.to_string()),
+                        "packet_src_channel" => chan_on_a = Some(attr.value_str()?.to_string()),
+                        "packet_dst_port" => port_on_b = Some(attr.value_str()?.to_string()),
+                        "packet_dst_channel" => chan_on_b = Some(attr.value_str()?.to_string()),
+                        "packet_timeout_height" => {
+                            timeout_height_on_b = Some(attr.value_str()?.to_string())
+                        }
+                        "packet_timeout_timestamp" => {
+                            timeout_timestamp_on_b = Some(attr.value_str()?.to_string())
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+        let port_on_a = port_on_a.expect("port_on_a");
+        let chan_on_a = chan_on_a.expect("chan_on_a");
+        let port_on_b = port_on_b.expect("port_on_b");
+        let chan_on_b = chan_on_b.expect("chan_on_b");
+        let sequence = sequence.expect("sequence");
+        let timeout_height_on_b = timeout_height_on_b.expect("timeout_height_on_b");
+        let timeout_timestamp_on_b = timeout_timestamp_on_b.expect("timeout_timestamp_on_b");
+        let packet_data_hex = packet_data_hex.expect("packet_data_hex");
+
+        let packet = Packet {
+            sequence: Sequence::from_str(&sequence)?,
+            port_on_a: PortId::from_str(&port_on_a)?,
+            chan_on_a: ChannelId::from_str(&chan_on_a)?,
+            port_on_b: PortId::from_str(&port_on_b)?,
+            chan_on_b: ChannelId::from_str(&chan_on_b)?,
+            data: hex::decode(packet_data_hex.clone())?,
+            timeout_height_on_b: TimeoutHeight::from_str(&timeout_height_on_b)?,
+            timeout_timestamp_on_b: Timestamp::from_str(&timeout_timestamp_on_b)?,
+        };
+
+        // ------- Capture the stale absence proof, then deliver RecvPacket on B -------
+        // Keep the chains' clocks aligned so UpdateClient headers are never "from the
+        // future" (mock max_clock_drift is 5s).
+        self._sync_chains().await?;
+
+        // Capture the absence-of-receipt proof at chain B version `v` (before the receive).
+        // A CometBFT header at height `v+1` commits the app hash of version `v`, so we
+        // advance B one empty block; the single UpdateClient below then installs a
+        // consensus state on A at height `v+1` against which this proof verifies.
+        let receipt_key = format!(
+            "ibc-data/receipts/ports/{port_on_b}/channels/{chan_on_b}/sequences/{sequence}"
+        );
+        let v = self.chain_b_ibc.get_latest_height().await?;
+        let b_snapshot_v = self.chain_b_ibc.storage.latest_snapshot();
+        assert_eq!(b_snapshot_v.version(), v.revision_height);
+        let (receipt_val, proof_unreceived_on_b) = b_snapshot_v
+            .get_with_proof(receipt_key.as_bytes().to_vec())
+            .await?;
+        assert!(
+            receipt_val.is_none(),
+            "receipt must be ABSENT at version v (before the receive)"
+        );
+        self.chain_b_ibc.node.block().execute().await?; // B -> v+1 (no receipt written)
+        self._sync_chains().await?;
+
+        // Capture the packet-commitment proof at A's current version, then run a single
+        // UpdateClient telling A about B@(v+1); this both proves the commitment (sunny
+        // off-by-one) and installs the consensus state the timeout's absence proof needs.
+        let chain_a_snapshot = self.chain_a_ibc.storage.latest_snapshot();
+        let (_commitment, proof_commitment_on_a) = chain_a_snapshot
+            .get_with_proof(
+                format!(
+                    "ibc-data/commitments/ports/{port_on_a}/channels/{chan_on_a}/sequences/{sequence}"
+                )
+                .as_bytes()
+                .to_vec(),
+            )
+            .await?;
+        let h_old = self._build_and_send_update_client_a().await?;
+        assert_eq!(
+            h_old.revision_height,
+            v.revision_height + 1,
+            "proof height must be v+1 so its committed app hash equals version v"
+        );
+        self._sync_chains().await?;
+        let chain_a_height = self._build_and_send_update_client_b().await?;
+        let msg_recv_packet = MsgRecvPacket {
+            packet: packet.clone(),
+            proof_commitment_on_a,
+            proof_height_on_a: Height {
+                revision_height: chain_a_height.revision_height,
+                revision_number: 0,
+            },
+            signer: self.chain_a_ibc.signer.clone(),
+        };
+        let plan = {
+            let ics20_msg = penumbra_sdk_transaction::ActionPlan::IbcAction(IbcRelay::RecvPacket(
+                msg_recv_packet,
+            ))
+            .into();
+            TransactionPlan {
+                actions: vec![ics20_msg],
+                memo: None,
+                detection_data: None,
+                transaction_parameters: TransactionParameters {
+                    chain_id: self.chain_b_ibc.chain_id.clone(),
+                    ..Default::default()
+                },
+            }
+        };
+        let tx = self
+            .chain_b_ibc
+            .client()
+            .await?
+            .witness_auth_build(&plan)
+            .await?;
+        let (_eb, recv_events) = self
+            .chain_b_ibc
+            .node
+            .block()
+            .with_data(vec![tx.encode_to_vec()])
+            .execute()
+            .await?;
+        assert!(
+            recv_events.iter().any(|e| e.kind == "recv_packet"),
+            "chain B must have received (minted) the packet"
+        );
+        self._sync_chains().await?;
+
+        // ------- Advance chain B past the timeout, then update A's client past T -------
+        while (self.chain_b_ibc.node.timestamp().unix_timestamp() as u64) * 1_000_000_000
+            <= timeout_time
+        {
+            self.chain_b_ibc.node.block().execute().await?;
+        }
+        // Bring chain A's clock up to chain B's so the update header is not from the future,
+        // then update A's client of B: its LATEST consensus timestamp is now past T.
+        self._sync_chains().await?;
+        let _h_new = self._build_and_send_update_client_a().await?;
+
+        // ------- Submit MsgTimeout on chain A with the STALE absence proof at h_old -------
+        let msg_timeout = MsgTimeout {
+            packet: packet.clone(),
+            next_seq_recv_on_b: Sequence::from(1u64),
+            proof_unreceived_on_b,
+            proof_height_on_b: Height {
+                revision_height: h_old.revision_height,
+                revision_number: 0,
+            },
+            signer: self.chain_a_ibc.signer.clone(),
+        };
+        let plan = {
+            let ics20_msg =
+                penumbra_sdk_transaction::ActionPlan::IbcAction(IbcRelay::Timeout(msg_timeout))
+                    .into();
+            TransactionPlan {
+                actions: vec![ics20_msg],
+                memo: None,
+                detection_data: None,
+                transaction_parameters: TransactionParameters {
+                    chain_id: self.chain_a_ibc.chain_id.clone(),
+                    ..Default::default()
+                },
+            }
+        };
+        let tx = self
+            .chain_a_ibc
+            .client()
+            .await?
+            .witness_auth_build(&plan)
+            .await?;
+        let (_eb, timeout_events) = self
+            .chain_a_ibc
+            .node
+            .block()
+            .with_data(vec![tx.encode_to_vec()])
+            .execute()
+            .await?;
+        self.chain_a_ibc.node.block().execute().await?;
+        self._sync_chains().await?;
+
+        // The timeout was accepted iff the refund/timeout events were emitted.
+        let accepted = timeout_events
+            .iter()
+            .any(|e| e.kind.contains("timeout") || e.kind.contains("refund"));
+        Ok(accepted)
+    }
+
+    /// Submits a timeout for an unreceived packet using a post-timeout absence proof.
+    pub async fn timeout_sunny_path_from_a_to_b(&mut self) -> Result<bool> {
+        // ------- Build & send the withdrawal on chain A -------
+        let chain_a_client = self.chain_a_ibc.client().await?;
+        let chain_a_note = chain_a_client
+            .notes
+            .values()
+            .cloned()
+            .next()
+            .ok_or_else(|| anyhow!("mock client had no note"))?;
+        let asset_cache = Cache::with_known_assets();
+        let denom = asset_cache
+            .get(&chain_a_note.asset_id())
+            .expect("asset ID should exist in asset cache")
+            .clone();
+        let transfer_value = Value {
+            amount: (chain_a_note.amount().value() / 2).into(),
+            asset_id: chain_a_note.asset_id(),
+        };
+        let amount = transfer_value.amount;
+        let destination_chain_address = self
+            .chain_b_ibc
+            .client()
+            .await?
+            .fvk
+            .payment_address(AddressIndex::new(0))
+            .0;
+        let return_address = chain_a_client
+            .fvk
+            .ephemeral_address(
+                rand_chacha::ChaChaRng::seed_from_u64(1312),
+                AddressIndex::new(0),
+            )
+            .0;
+
+        let now_secs = self.chain_b_ibc.node.timestamp().unix_timestamp();
+        let mut timeout_time = (now_secs as u64 + 120) * 1_000_000_000;
+        let minute_ns = 60_000_000_000u64;
+        let rem = timeout_time % minute_ns;
+        if rem != 0 {
+            timeout_time += minute_ns - rem;
+        }
+        let timeout_height = Height {
+            revision_height: 1_000_000,
+            revision_number: 0,
+        };
+
+        let withdrawal = Ics20Withdrawal {
+            destination_chain_address: destination_chain_address.to_string(),
+            denom,
+            amount,
+            timeout_height,
+            timeout_time,
+            return_address,
+            source_channel: ChannelId::from_str("channel-0")?,
+            use_compat_address: false,
+            use_transparent_address: false,
+            ics20_memo: "".to_string(),
+        };
+        let spend_plan = SpendPlan::new(
+            &mut rand_chacha::ChaChaRng::seed_from_u64(1312),
+            chain_a_note.clone(),
+            chain_a_client
+                .position(chain_a_note.commit())
+                .expect("note should be in mock client's tree"),
+        );
+        let output_plan = OutputPlan::new(
+            &mut rand_chacha::ChaChaRng::seed_from_u64(1312),
+            transfer_value.clone(),
+            chain_a_client.fvk.payment_address(AddressIndex::new(0)).0,
+        );
+        let plan = {
+            let ics20_msg = withdrawal.into();
+            TransactionPlan {
+                actions: vec![ics20_msg, spend_plan.into(), output_plan.into()],
+                memo: Some(MemoPlan::new(
+                    &mut rand_chacha::ChaChaRng::seed_from_u64(1312),
+                    MemoPlaintext::blank_memo(
+                        chain_a_client.fvk.payment_address(AddressIndex::new(0)).0,
+                    ),
+                )),
+                detection_data: None,
+                transaction_parameters: TransactionParameters {
+                    chain_id: self.chain_a_ibc.chain_id.clone(),
+                    ..Default::default()
+                },
+            }
+            .with_populated_detection_data(
+                rand_chacha::ChaChaRng::seed_from_u64(1312),
+                Default::default(),
+            )
+        };
+        let tx = self
+            .chain_a_ibc
+            .client()
+            .await?
+            .witness_auth_build(&plan)
+            .await?;
+        let (_end_block_events, deliver_tx_events) = self
+            .chain_a_ibc
+            .node
+            .block()
+            .with_data(vec![tx.encode_to_vec()])
+            .execute()
+            .await?;
+        self._sync_chains().await?;
+
+        // ------- Extract the send_packet event fields -------
+        let mut packet_data_hex = None;
+        let mut sequence = None;
+        let mut port_on_a = None;
+        let mut chan_on_a = None;
+        let mut port_on_b = None;
+        let mut chan_on_b = None;
+        let mut timeout_height_on_b = None;
+        let mut timeout_timestamp_on_b = None;
+        for event in deliver_tx_events.iter() {
+            if event.kind == "send_packet" {
+                for attr in &event.attributes {
+                    match attr.key_str()? {
+                        "packet_data_hex" => packet_data_hex = Some(attr.value_str()?.to_string()),
+                        "packet_sequence" => sequence = Some(attr.value_str()?.to_string()),
+                        "packet_src_port" => port_on_a = Some(attr.value_str()?.to_string()),
+                        "packet_src_channel" => chan_on_a = Some(attr.value_str()?.to_string()),
+                        "packet_dst_port" => port_on_b = Some(attr.value_str()?.to_string()),
+                        "packet_dst_channel" => chan_on_b = Some(attr.value_str()?.to_string()),
+                        "packet_timeout_height" => {
+                            timeout_height_on_b = Some(attr.value_str()?.to_string())
+                        }
+                        "packet_timeout_timestamp" => {
+                            timeout_timestamp_on_b = Some(attr.value_str()?.to_string())
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+        let port_on_a = port_on_a.expect("port_on_a");
+        let chan_on_a = chan_on_a.expect("chan_on_a");
+        let port_on_b = port_on_b.expect("port_on_b");
+        let chan_on_b = chan_on_b.expect("chan_on_b");
+        let sequence = sequence.expect("sequence");
+        let timeout_height_on_b = timeout_height_on_b.expect("timeout_height_on_b");
+        let timeout_timestamp_on_b = timeout_timestamp_on_b.expect("timeout_timestamp_on_b");
+        let packet_data_hex = packet_data_hex.expect("packet_data_hex");
+
+        let packet = Packet {
+            sequence: Sequence::from_str(&sequence)?,
+            port_on_a: PortId::from_str(&port_on_a)?,
+            chan_on_a: ChannelId::from_str(&chan_on_a)?,
+            port_on_b: PortId::from_str(&port_on_b)?,
+            chan_on_b: ChannelId::from_str(&chan_on_b)?,
+            data: hex::decode(packet_data_hex)?,
+            timeout_height_on_b: TimeoutHeight::from_str(&timeout_height_on_b)?,
+            timeout_timestamp_on_b: Timestamp::from_str(&timeout_timestamp_on_b)?,
+        };
+
+        // ------- Chain B NEVER receives. Advance B past the timeout T. -------
+        self._sync_chains().await?;
+        while (self.chain_b_ibc.node.timestamp().unix_timestamp() as u64) * 1_000_000_000
+            <= timeout_time
+        {
+            self.chain_b_ibc.node.block().execute().await?;
+        }
+
+        // Capture the absence-of-receipt proof at B's current version `v` (past T, no
+        // receipt ever written), then advance to v+1 and update A's client to v+1 so the
+        // consensus state the timeout verifies against has a timestamp > T.
+        let receipt_key = format!(
+            "ibc-data/receipts/ports/{port_on_b}/channels/{chan_on_b}/sequences/{sequence}"
+        );
+        let v = self.chain_b_ibc.get_latest_height().await?;
+        let b_snapshot_v = self.chain_b_ibc.storage.latest_snapshot();
+        assert_eq!(b_snapshot_v.version(), v.revision_height);
+        let (receipt_val, proof_unreceived_on_b) = b_snapshot_v
+            .get_with_proof(receipt_key.as_bytes().to_vec())
+            .await?;
+        assert!(
+            receipt_val.is_none(),
+            "receipt must be absent (never received)"
+        );
+        self.chain_b_ibc.node.block().execute().await?; // B -> v+1
+        self._sync_chains().await?;
+        let proof_height = self._build_and_send_update_client_a().await?;
+        assert_eq!(proof_height.revision_height, v.revision_height + 1);
+        self._sync_chains().await?;
+
+        // ------- Submit MsgTimeout on chain A with a proof at a post-T height -------
+        let msg_timeout = MsgTimeout {
+            packet: packet.clone(),
+            next_seq_recv_on_b: Sequence::from(1u64),
+            proof_unreceived_on_b,
+            proof_height_on_b: Height {
+                revision_height: proof_height.revision_height,
+                revision_number: 0,
+            },
+            signer: self.chain_a_ibc.signer.clone(),
+        };
+        let plan = {
+            let ics20_msg =
+                penumbra_sdk_transaction::ActionPlan::IbcAction(IbcRelay::Timeout(msg_timeout))
+                    .into();
+            TransactionPlan {
+                actions: vec![ics20_msg],
+                memo: None,
+                detection_data: None,
+                transaction_parameters: TransactionParameters {
+                    chain_id: self.chain_a_ibc.chain_id.clone(),
+                    ..Default::default()
+                },
+            }
+        };
+        let tx = self
+            .chain_a_ibc
+            .client()
+            .await?
+            .witness_auth_build(&plan)
+            .await?;
+        let (_eb, timeout_events) = self
+            .chain_a_ibc
+            .node
+            .block()
+            .with_data(vec![tx.encode_to_vec()])
+            .execute()
+            .await?;
+        self.chain_a_ibc.node.block().execute().await?;
+        self._sync_chains().await?;
+
+        let accepted = timeout_events
+            .iter()
+            .any(|e| e.kind.contains("timeout") || e.kind.contains("refund"));
+        Ok(accepted)
     }
 }
 

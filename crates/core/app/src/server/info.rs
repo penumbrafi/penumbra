@@ -25,9 +25,9 @@ use ibc_proto::ibc::core::{
 };
 use ibc_types::core::channel::IdentifiedChannelEnd;
 use ibc_types::core::channel::{ChannelId, PortId};
-use ibc_types::core::client::ClientId;
 use ibc_types::core::connection::ConnectionId;
 use ibc_types::core::connection::IdentifiedConnectionEnd;
+use penumbra_sdk_ibc::component::bnb::ClientKindRead as _;
 use penumbra_sdk_ibc::component::ChannelStateReadExt as _;
 use penumbra_sdk_ibc::component::ClientStateReadExt as _;
 use penumbra_sdk_ibc::component::ConnectionStateReadExt as _;
@@ -347,13 +347,14 @@ impl Info {
 
                 let mut client_states = vec![];
                 for client_idx in 0..client_counter {
-                    // NOTE: currently, we only look up tendermint clients, because we only support tendermint clients.
+                    // brinance: the client counter is shared by all client types.
                     let client_id =
-                        ClientId::from_str(format!("07-tendermint-{}", client_idx).as_str())?;
-                    let client_state = snapshot.get_client_state(&client_id).await;
+                        penumbra_sdk_ibc::component::bnb::client_id_at_index(&snapshot, client_idx)
+                            .await?;
+                    let client_state = snapshot.get_client_state_any(&client_id).await;
                     let id_client = IdentifiedClientState {
                         client_id: client_id.to_string(),
-                        client_state: client_state.ok().map(|state| state.into()), // send None if we couldn't find the client state
+                        client_state: client_state.ok(), // send None if we couldn't find the client state
                     };
                     client_states.push(id_client);
                 }

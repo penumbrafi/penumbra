@@ -2,7 +2,10 @@
 
 resolver = "2"
 
-exclude = ["tools/proto-compiler"]
+# brinance: pmonitor is excluded because its dependency `process-compose-openapi-client`
+# (1.40.1, pinned in Cargo.lock) is not resolvable from crates.io, so the workspace does not
+# build at 47334d934 without it. pmonitor is a monitoring tool, not part of pd/pcli.
+exclude = ["tools/proto-compiler", "crates/bin/pmonitor"]
 
 # Also remember to add to deployments/scripts/rust-docs
 members = [
@@ -12,7 +15,6 @@ members = [
   "crates/bin/pclientd",
   "crates/bin/pd",
   "crates/bin/pindexer",
-  "crates/bin/pmonitor",
   "crates/cnidarium-component",
   "crates/core/app",
   "crates/core/app-tests",
@@ -141,6 +143,10 @@ http-body-util                   = { version = "0.1.2" }
 humantime                        = { version = "2.1" }
 ibc-proto                        = { default-features = false, version = "0.51.1" }
 ibc-types                        = { default-features = false, version = "0.15.1" }
+# brinance: BNB Chain (Parlia) light client verifier, the single source of verification logic
+# for the `xx-bnbchain` client type (brinance repo, Agent 2). Path dependency on purpose:
+# vendoring it into this workspace is the coordinator's call.
+client-bnb                       = { path = "/steam/rotko/brinance/client-bnb-rs" }
 ibig                             = { version = "0.3" }
 ics23                            = { version = "0.12.0" }
 im                               = { version = "^15.1.0" }
@@ -241,3 +247,5 @@ getrandom                        = { version = "0.2", default-features = false }
 # Without this, the git dependency for ledger-lib will depend on the crates.io v0.1 version,
 # and will fail to build.
 ledger-proto = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }
+# IBC v2 needs byte-keyed verifiable state (penumbrafi/cnidarium#3), rebased on the 0.83.0 tag this workspace pins.
+cnidarium = { git = "https://github.com/penumbrafi/cnidarium", branch = "feat/byte-keys-0.83" }

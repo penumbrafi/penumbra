@@ -147,8 +147,8 @@ impl Tally {
     }
 
     fn yes_ratio(&self) -> Ratio {
-        Ratio::new(self.yes, (self.yes + self.no).min(1))
-        // ^ in the above, the `.min(1)` is to prevent a divide-by-zero error when the only votes
+        Ratio::new(self.yes, (self.yes + self.no).max(1))
+        // ^ in the above, the `.max(1)` is to prevent a divide-by-zero error when the only votes
         // cast are abstains -- this results in a 0:1 ratio in that case, which will never pass, as
         // desired in that situation
     }
@@ -278,5 +278,56 @@ impl From<pb::Ratio> for Ratio {
             numerator: msg.numerator,
             denominator: msg.denominator,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mainnet's thresholds: 40% quorum, 67% to pass, 80% no to slash.
+    fn params() -> GovernanceParameters {
+        GovernanceParameters {
+            proposal_valid_quorum: Ratio::new(40, 100),
+            proposal_pass_threshold: Ratio::new(67, 100),
+            proposal_slash_threshold: Ratio::new(80, 100),
+            ..Default::default()
+        }
+    }
+
+    fn tally(yes: u64, no: u64, abstain: u64) -> Tally {
+        Tally { yes, no, abstain }
+    }
+
+    #[test]
+    fn a_majority_below_the_pass_threshold_fails() {
+        // 60% yes clears quorum and stays under the slash threshold, but is short of 67%.
+        assert_eq!(tally(60, 40, 0).outcome(100, &params()), Outcome::Fail);
+        // A single yes against a no-majority below the slash threshold.
+        assert_eq!(tally(1, 79, 20).outcome(100, &params()), Outcome::Fail);
+    }
+
+    #[test]
+    fn a_majority_above_the_pass_threshold_passes() {
+        assert_eq!(tally(68, 32, 0).outcome(100, &params()), Outcome::Pass);
+        // Abstains count toward quorum but not toward the yes ratio.
+        assert_eq!(tally(30, 10, 60).outcome(100, &params()), Outcome::Pass);
+    }
+
+    #[test]
+    fn exactly_the_pass_threshold_fails() {
+        // The comparison is strict.
+        assert_eq!(tally(67, 33, 0).outcome(100, &params()), Outcome::Fail);
+    }
+
+    #[test]
+    fn only_abstains_fails() {
+        assert_eq!(tally(0, 0, 100).outcome(100, &params()), Outcome::Fail);
+    }
+
+    #[test]
+    fn slash_and_quorum_are_unchanged() {
+        assert_eq!(tally(10, 90, 0).outcome(100, &params()), Outcome::Slash);
+        assert_eq!(tally(39, 0, 0).outcome(100, &params()), Outcome::Fail);
     }
 }

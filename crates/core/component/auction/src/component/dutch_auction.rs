@@ -550,13 +550,23 @@ trait Inner: StateWrite {
                     ?position_id,
                     "attempting to open position with unique id"
                 );
-                self.auction_vcb_debit(lp.reserves_1())
+                // Open the position before debiting the auction balance so an error
+                // leaves auction reserves untouched and skips this trigger step.
+                let (r1, r2) = (lp.reserves_1(), lp.reserves_2());
+                if let Err(e) = self.open_position(lp).await {
+                    tracing::warn!(
+                        ?e,
+                        ?position_id,
+                        "could not open auction LP; skipping deployment for this trigger"
+                    );
+                    return None;
+                }
+                self.auction_vcb_debit(r1)
                     .await
                     .expect("r1 vcb debit does not underflow");
-                self.auction_vcb_debit(lp.reserves_2())
+                self.auction_vcb_debit(r2)
                     .await
                     .expect("r2 vcb debit does not underflow");
-                self.open_position(lp).await.expect("auction can open a LP");
                 return Some(position_id);
             }
         }
@@ -627,4 +637,60 @@ fn compute_pq_at_step(
     let q = input_scaled;
 
     (p, q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cnidarium::{ArcStateDeltaExt, StateDelta};
+    use penumbra_sdk_asset::asset;
+    use penumbra_sdk_dex::component::StateWriteExt as _;
+    use penumbra_sdk_dex::DexParameters;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn allocate_position_returns_none_when_open_fails() {
+        let mut state = Arc::new(StateDelta::new(()));
+        let mut tx = state.try_begin_transaction().unwrap();
+        tx.put_dex_params(DexParameters::default());
+
+        let input = asset::Cache::with_known_assets()
+            .get_unit("gm")
+            .unwrap()
+            .id();
+        let output = asset::Cache::with_known_assets()
+            .get_unit("gn")
+            .unwrap()
+            .id();
+        let pair = DirectedTradingPair::new(input, output);
+
+        let preload = Position::new_with_nonce(
+            [1u8; 32],
+            pair,
+            0u32,
+            Amount::from(1u64),
+            Amount::from(1u64),
+            Reserves {
+                r1: Amount::from(u128::MAX),
+                r2: Amount::zero(),
+            },
+        );
+        tx.open_position(preload)
+            .await
+            .expect("opening initial position should succeed");
+
+        let maybe_id = tx
+            .allocate_position(
+                pair,
+                Amount::from(1_000u64),
+                1,
+                (Amount::from(1u64), Amount::from(1u64)),
+                [2u8; 32],
+            )
+            .await;
+        assert!(
+            maybe_id.is_none(),
+            "expected allocate_position to return None when open_position fails"
+        );
+    }
 }
