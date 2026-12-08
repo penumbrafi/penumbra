@@ -1,0 +1,132 @@
+//! `penumbra-consensus-simplex`: In-process Commonware-style Simplex BFT + `ligerito-wots` PQ
+//! consensus + binary-field ZODA DA engine replacing Go CometBFT / `tower-abci`.
+
+pub mod simplex;
+pub mod zoda;
+
+pub use simplex::{
+    detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
+    ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
+    SimplexValidatorNode, ValidatorIdentity,
+};
+pub use zoda::{
+    encode_block_da, reconstruct_and_verify, verify_shard, ZodaConfig, ZodaEncodedBlock, ZodaError,
+    ZodaShard,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penumbra_pq_pool::{
+        asset_id_from_denom, ExternalValueFlow, PqNote, PqShieldedPool, PqSpendKey, PqSwapBody,
+        PqTransactionPlan, PqTxProver, SpendPlan,
+    };
+
+    #[test]
+    fn test_7_validator_simplex_zoda_pq_pool_end_to_end() {
+        // 1. Spin up 7 PQ Simplex validators (f = 2, 5/7 quorum, 5-of-7 FROST custody, k=3 n=7 ZODA)
+        let mut nodes: Vec<SimplexValidatorNode> = (0..7usize)
+            .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 2))
+            .collect();
+        let ids: Vec<ValidatorIdentity> = nodes.iter().map(|n| n.public_identity()).collect();
+        let custody = CustodyEpochInfo::for_validators(
+            0,
+            ids.iter().map(|v| v.validator_id).collect(),
+        );
+        assert_eq!(custody.validator_count, 7);
+        assert_eq!(custody.frost_threshold, 5);
+
+        // 2. Build a real penumbra-2 PoolMigrate + FROST pZEC mint tx, then a Swap + Spend tx
+        let um = asset_id_from_denom("upenumbra");
+        let pzec = asset_id_from_denom("pZEC");
+        let alice = PqSpendKey::from_seed([0xAAu8; 32]);
+        let prover = PqTxProver::new();
+
+        let mut app = PqPoolApp::new(PqShieldedPool::new(), 2);
+        app.pool.set_turnstile_cap(um, 10_000_000);
+
+        let note_um = PqNote::new(um, 1000, alice.address(0), [1u8; 32]);
+        let plan1 = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![],
+            outputs: vec![note_um.clone()],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                asset_id: um,
+                amount: 1000,
+                penumbra1_nullifier: [0xABu8; 32],
+            }],
+        };
+        let (tx1, _) = prover.prove_tx(&plan1, &app.pool.state_tree, &alice).unwrap();
+        let tx1_bytes = postcard::to_allocvec(&tx1).unwrap();
+
+        // Block 1 via 7-validator Simplex BFT + ZODA k=3, n=7!
+        let (cert1, da1) = run_simplex_block_round(
+            &mut app,
+            &mut nodes,
+            &ids,
+            1,
+            0,
+            [0u8; 32],
+            &[tx1_bytes.clone()],
+            ZodaConfig::validators_7(),
+        )
+        .unwrap();
+        assert_eq!(cert1.notarizations.len(), 7);
+        assert_eq!(cert1.finalizations.len(), 7);
+        assert_eq!(cert1.finalize_wire_bytes(), 7 * 144);
+
+        // 3. Reconstruct 100% of Block 1's DA payload from ONLY 3 parity/non-consecutive shards (2, 4, 6)!
+        let subset = vec![da1.shards[2].clone(), da1.shards[4].clone(), da1.shards[6].clone()];
+        let recovered = reconstruct_and_verify(&cert1.header.zoda_root, &subset).unwrap();
+        let recovered_txs: Vec<Vec<u8>> = postcard::from_bytes(&recovered).unwrap();
+        assert_eq!(recovered_txs, vec![tx1_bytes]);
+
+        // 4. Tampered ZODA shard MUST be rejected before notarizing!
+        let mut bad_shard = da1.shards[0].clone();
+        bad_shard.words[0] ^= 1;
+        assert!(nodes[0].verify_da_and_notarize(&cert1.header, &bad_shard).is_err());
+
+        // 5. Block 2: spend note_um -> DEX swap + FROST burn + triggers Tachyon epoch pruning at height=2!
+        let plan2 = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan { note: note_um, position: 0 }],
+            outputs: vec![PqNote::new(um, 400, alice.address(1), [2u8; 32])],
+            swaps: vec![PqSwapBody {
+                asset_1: um,
+                asset_2: pzec,
+                delta_1_i: 590,
+                delta_2_i: 0,
+                swap_commitment: [0x33u8; 32],
+            }],
+            external_flows: vec![ExternalValueFlow::Fee { asset_id: um, amount: 10 }],
+        };
+        let (tx2, _) = prover.prove_tx(&plan2, &app.pool.state_tree, &alice).unwrap();
+        let tx2_bytes = postcard::to_allocvec(&tx2).unwrap();
+
+        let (cert2, _da2) = run_simplex_block_round(
+            &mut app,
+            &mut nodes,
+            &ids,
+            2,
+            1,
+            cert1.header.digest(),
+            &[tx2_bytes],
+            ZodaConfig::validators_7(),
+        )
+        .unwrap();
+        assert_eq!(cert2.header.height, 2);
+        // Tachyon epoch pruning fired at height 2!
+        assert_eq!(app.last_pruned_epoch_nfs, 1);
+        assert_eq!(app.pool.nullifiers.active_len(), 0);
+        assert_eq!(app.pool.nullifiers.current_epoch, 1);
+
+        // 6. Byzantine equivocation detection: validator 3 signs BOTH Nullify and Finalize for view 5 -> 144 B fault!
+        let n_vote = nodes[3].sign_nullify(5);
+        let mut dummy_hdr = cert2.header.clone();
+        dummy_hdr.view = 5;
+        let (f_vote, _) = nodes[3].sign_finalize_fast(&dummy_hdr);
+        let fault = detect_equivocation(&ids[3], 5, &n_vote, &f_vote);
+        assert!(fault.is_some());
+    }
+}

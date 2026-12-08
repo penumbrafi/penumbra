@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "pq-pool",
+    "consensus-simplex",
+    "pq-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ligerito = { path = "/steam/rotko/ligerito/ligerito", default-features = false, features = ["std", "prover", "parallel", "hardware-accel", "postcard-serde"] }
+ligerito-binary-fields = { path = "/steam/rotko/ligerito/ligerito-binary-fields" }
+ligerito-merkle = { path = "/steam/rotko/ligerito/ligerito-merkle" }
+ligerito-reed-solomon = { path = "/steam/rotko/ligerito/ligerito-reed-solomon" }
+ligerito-wots = { path = "/steam/rotko/ligerito/ligerito-wots" }
+postcard = { version = "1.1", features = ["alloc"] }
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"

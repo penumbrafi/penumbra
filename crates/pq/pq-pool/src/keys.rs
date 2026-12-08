@@ -1,0 +1,188 @@
+//! Post-quantum keys, notes, per-note WOTS+C spend authorization, and Tachyon epoch nullifiers.
+
+use ligerito::{FiatShamir, Transcript};
+use ligerito_binary_fields::{BinaryElem128, BinaryFieldElement};
+use ligerito_wots::{Domain, WotsKeyPair, WotsPublicKey};
+use serde::{Deserialize, Serialize};
+
+pub type Hash32 = [u8; 32];
+pub type AssetId = [u8; 32];
+pub type NoteCommitment = [u8; 32];
+pub type Nullifier = [u8; 32];
+
+/// Domain-separated 32-byte BLAKE3 digest (using ligerito's bare-metal BLAKE3 sponge).
+#[inline]
+pub fn blake3_hash(domain: &[u8], data: &[u8]) -> Hash32 {
+    let mut fs = FiatShamir::new_blake3();
+    fs.absorb_bytes(domain, data);
+    let c0 = fs.get_challenge::<BinaryElem128>().poly().value();
+    let c1 = fs.get_challenge::<BinaryElem128>().poly().value();
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&c0.to_le_bytes());
+    out[16..].copy_from_slice(&c1.to_le_bytes());
+    out
+}
+
+/// Well-known asset ID helper (deterministic BLAKE3 tag for unit tests / denom strings).
+pub fn asset_id_from_denom(denom: &str) -> AssetId {
+    blake3_hash(b"penumbra2-asset-id", denom.as_bytes())
+}
+
+/// Master spend key for a `penumbra-2` wallet (32-byte post-quantum seed).
+#[derive(Clone, Debug)]
+pub struct PqSpendKey {
+    seed: [u8; 32],
+    spend_auth_seed: [u8; 32],
+    nk: [u8; 32],
+    spend_tag: [u8; 16],
+}
+
+/// Public shielded address in `penumbra-2` (diversified + spend-key tag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqAddress {
+    pub diversifier: [u8; 16],
+    pub spend_tag: [u8; 16],
+}
+
+impl PqSpendKey {
+    /// Derive `spend_auth_seed`, nullifier key `nk`, and `spend_tag` from a 32-byte seed.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let spend_auth_seed = blake3_hash(b"penumbra2-wots-spend-seed", &seed);
+        let nk = blake3_hash(b"penumbra2-nullifier-key", &seed);
+        let tag_full = blake3_hash(b"penumbra2-spend-tag", &spend_auth_seed);
+        let mut spend_tag = [0u8; 16];
+        spend_tag.copy_from_slice(&tag_full[..16]);
+        Self {
+            seed,
+            spend_auth_seed,
+            nk,
+            spend_tag,
+        }
+    }
+
+    pub fn address(&self, index: u32) -> PqAddress {
+        let mut buf = [0u8; 36];
+        buf[..32].copy_from_slice(&self.seed);
+        buf[32..36].copy_from_slice(&index.to_le_bytes());
+        let d = blake3_hash(b"penumbra2-diversifier", &buf);
+        let mut diversifier = [0u8; 16];
+        diversifier.copy_from_slice(&d[..16]);
+        PqAddress {
+            diversifier,
+            spend_tag: self.spend_tag,
+        }
+    }
+
+    pub fn nk(&self) -> &[u8; 32] {
+        &self.nk
+    }
+
+    pub fn spend_tag(&self) -> [u8; 16] {
+        self.spend_tag
+    }
+
+    /// Derive the unique single-use WOTS+C keypair strictly bound to `(note_cm, epoch)`.
+    ///
+    /// Because `entity_id = note_cm[0..16]`, two different notes NEVER share a one-time keypair,
+    /// eliminating the cross-note stateful reuse hazard of account-level XMSS/WOTS.
+    pub fn derive_note_wots(&self, note_cm: &NoteCommitment, epoch: u64) -> WotsKeyPair {
+        let mut entity_id = [0u8; 16];
+        entity_id.copy_from_slice(&note_cm[..16]);
+        WotsKeyPair::derive(&self.spend_auth_seed, Domain::new(entity_id, epoch))
+    }
+
+    /// Tachyon-style epoch-scoped nullifier: `PRF(nk, epoch, note_cm)`.
+    pub fn derive_nullifier(&self, epoch: u64, note_cm: &NoteCommitment) -> Nullifier {
+        derive_epoch_nullifier(&self.nk, epoch, note_cm)
+    }
+}
+
+/// Deterministic Tachyon-style epoch-scoped nullifier `BLAKE3("penumbra2-nf", nk || epoch || note_cm)`.
+pub fn derive_epoch_nullifier(nk: &[u8; 32], epoch: u64, note_cm: &NoteCommitment) -> Nullifier {
+    let mut buf = [0u8; 72];
+    buf[..32].copy_from_slice(nk);
+    buf[32..40].copy_from_slice(&epoch.to_le_bytes());
+    buf[40..72].copy_from_slice(note_cm);
+    blake3_hash(b"penumbra2-epoch-nf", &buf)
+}
+
+/// A `penumbra-2` shielded note (committed in `PqStateTree`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqNote {
+    pub asset_id: AssetId,
+    pub amount: u64,
+    pub address: PqAddress,
+    pub rseed: [u8; 32],
+}
+
+impl PqNote {
+    pub fn new(asset_id: AssetId, amount: u64, address: PqAddress, rseed: [u8; 32]) -> Self {
+        Self {
+            asset_id,
+            amount,
+            address,
+            rseed,
+        }
+    }
+
+    /// Compute the 32-byte BLAKE3 note commitment.
+    pub fn commitment(&self) -> NoteCommitment {
+        let mut buf = Vec::with_capacity(104);
+        buf.extend_from_slice(&self.asset_id);
+        buf.extend_from_slice(&self.amount.to_le_bytes());
+        buf.extend_from_slice(&self.address.diversifier);
+        buf.extend_from_slice(&self.address.spend_tag);
+        buf.extend_from_slice(&self.rseed);
+        blake3_hash(b"penumbra2-note-cm", &buf)
+    }
+
+    /// Encode this note as little-endian u32 words for the Ligerito HVZK private witness.
+    pub fn to_witness_words(&self) -> Vec<u32> {
+        let mut bytes = Vec::with_capacity(104);
+        bytes.extend_from_slice(&self.asset_id);
+        bytes.extend_from_slice(&self.amount.to_le_bytes());
+        bytes.extend_from_slice(&self.address.diversifier);
+        bytes.extend_from_slice(&self.address.spend_tag);
+        bytes.extend_from_slice(&self.rseed);
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+}
+
+/// Public per-note WOTS+C spend authorization envelope (`16 B pk + 24 B domain + 272 B sig`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteWotsAuth {
+    pub pk: [u8; 16],
+    pub entity_id: [u8; 16],
+    pub slot: u64,
+    pub sig_bytes: Vec<u8>, // 272 B
+}
+
+impl NoteWotsAuth {
+    pub fn sign(kp: &WotsKeyPair, sighash: &Hash32) -> Self {
+        let sig = kp.sign(sighash);
+        Self {
+            pk: kp.pk.0,
+            entity_id: kp.domain.entity_id,
+            slot: kp.domain.slot,
+            sig_bytes: sig.to_bytes().to_vec(),
+        }
+    }
+
+    pub fn verify(&self, sighash: &Hash32) -> bool {
+        let Ok(sig_arr): Result<[u8; ligerito_wots::SIGNATURE_BYTES], _> =
+            self.sig_bytes.as_slice().try_into()
+        else {
+            return false;
+        };
+        let sig = ligerito_wots::WotsSignature::from_bytes(&sig_arr);
+        ligerito_wots::verify_one(
+            &WotsPublicKey(self.pk),
+            &Domain::new(self.entity_id, self.slot),
+            sighash,
+            &sig,
+        )
+    }
+}

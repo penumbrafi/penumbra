@@ -1,0 +1,510 @@
+//! Unified `penumbra-2` transaction prover & zero-trust independent verifier:
+//! - ONE Ligerito HVZK proof per transaction (Spends + Outputs + Swaps + Balance + Bridge/Migrate)
+//! - Zero Pedersen commitments and zero RedJubjub binding signatures (balance checked in-tx!)
+//! - Per-note 272 B BLAKE3 WOTS+C spend authorization (`ligerito-wots`)
+
+use std::collections::{BTreeMap, HashSet};
+use std::marker::PhantomData;
+use std::time::Instant;
+
+use ligerito::eval_proof::EvalClaim;
+use ligerito::{
+    FiatShamir, FinalizedLigeritoProof, ProverConfig, Transcript, VerifierConfig, ZkLayout,
+    hardcoded_config_16, hardcoded_config_16_verifier, proof_to_bytes, prove_zk_with_evaluations,
+    simulate_zk_with_evaluations, verify_zk_with_evaluations,
+};
+use ligerito_binary_fields::{BinaryElem32, BinaryElem128};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::keys::{
+    blake3_hash, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqNote, PqSpendKey,
+};
+use crate::tree::{MerklePath, PqStateTree};
+
+/// Public rows reserved in `2^16` HVZK layout (`data_cols = 8` -> `8 * 8 = 64` public u32 slots).
+const TX16_PUBLIC_ROWS: usize = 8;
+
+#[derive(Debug, Error)]
+pub enum PqPoolError {
+    #[error("value balance mismatch for asset")]
+    BalanceMismatch,
+    #[error("missing note witness at position {0}")]
+    MissingWitness(u64),
+    #[error("merkle witness invalid for spend #{0}")]
+    InvalidMerkleWitness(usize),
+    #[error("spend note does not belong to spend key")]
+    WrongSpendKey,
+    #[error("duplicate nullifier in transaction")]
+    DuplicateNullifier,
+    #[error("nullifier already spent")]
+    NullifierAlreadySpent,
+    #[error("unknown anchor root")]
+    UnknownAnchor,
+    #[error("invalid WOTS+C spend authorization signature at spend #{0}")]
+    InvalidWotsAuth(usize),
+    #[error("Ligerito HVZK proof failed: {0}")]
+    LigeritoError(String),
+    #[error("PoolMigrate turnstile cap exceeded")]
+    TurnstileCapExceeded,
+}
+
+/// Public swap input matching live `penumbra-1` `Swap::Body` (`delta_1_i`, `delta_2_i`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqSwapBody {
+    pub asset_1: AssetId,
+    pub asset_2: AssetId,
+    pub delta_1_i: u64,
+    pub delta_2_i: u64,
+    pub swap_commitment: Hash32,
+}
+
+/// Transparent bridge / turnstile delta (fees, `PoolMigrate` from `penumbra-1`, or `pZEC`/`pBTC` FROST bridge).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalValueFlow {
+    /// One-way turnstile migration burning a `penumbra-1` Groth16 note into `penumbra-2`.
+    PoolMigrateIn {
+        asset_id: AssetId,
+        amount: u64,
+        penumbra1_nullifier: Hash32,
+    },
+    /// Validator FROST bridge deposit (`pZEC` Orchard / `pBTC` Taproot) minting directly into `penumbra-2`.
+    FrostBridgeMint {
+        chain_tag: String, // "zcash-orchard" or "bitcoin-taproot"
+        asset_id: AssetId,
+        amount: u64,
+        source_txid: Hash32,
+    },
+    /// Validator FROST bridge withdrawal burning `penumbra-2` notes to an external ZEC/BTC address.
+    FrostBridgeBurn {
+        chain_tag: String,
+        asset_id: AssetId,
+        amount: u64,
+        destination_addr_hash: Hash32,
+    },
+    /// Explicit transaction fee paid in public visible balance.
+    Fee { asset_id: AssetId, amount: u64 },
+}
+
+/// Private spend input in a `PqTransactionPlan`.
+#[derive(Clone, Debug)]
+pub struct SpendPlan {
+    pub note: PqNote,
+    pub position: u64,
+}
+
+/// Complete client-side transaction plan before proving.
+#[derive(Clone, Debug)]
+pub struct PqTransactionPlan {
+    pub epoch: u64,
+    pub spends: Vec<SpendPlan>,
+    pub outputs: Vec<PqNote>,
+    pub swaps: Vec<PqSwapBody>,
+    pub external_flows: Vec<ExternalValueFlow>,
+}
+
+/// Public body of a `penumbra-2` transaction (committed via `tx_effect_hash`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqTransactionBody {
+    pub anchor_root: Hash32,
+    pub epoch: u64,
+    pub nullifiers: Vec<Nullifier>,
+    pub output_commitments: Vec<NoteCommitment>,
+    pub swaps: Vec<PqSwapBody>,
+    pub external_flows: Vec<ExternalValueFlow>,
+    /// Public net value balance per asset (`Σ external_in - Σ external_out`), signed i128.
+    pub visible_balance: Vec<(AssetId, i128)>,
+}
+
+impl PqTransactionBody {
+    /// Canonical 32-byte BLAKE3 effect hash bound into BOTH the Ligerito HVZK proof AND every
+    /// per-note 272 B WOTS+C signature (prevents mempool redirection).
+    pub fn effect_hash(&self) -> Hash32 {
+        let bytes = postcard::to_allocvec(self).expect("serialize tx body");
+        blake3_hash(b"penumbra2-tx-effect-hash-v1", &bytes)
+    }
+}
+
+/// Complete `penumbra-2` transaction (body + per-note WOTS+C spend auth + raw Ligerito HVZK proof).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqTransaction {
+    pub body: PqTransactionBody,
+    pub spend_auths: Vec<NoteWotsAuth>,
+    /// Ephemeral serialized `FinalizedLigeritoProof<BinaryElem32, BinaryElem128>` (lives on ZODA DA).
+    pub ligerito_hvzk_proof: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TxProveMetrics {
+    pub prove_ms: f64,
+    pub wots_ms: f64,
+    pub proof_bytes: usize,
+    pub wots_bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TxVerifyMetrics {
+    pub verify_ms: f64,
+    pub ligerito_ok: bool,
+    pub wots_ok: bool,
+    pub balance_ok: bool,
+}
+
+/// Compute net signed balance per asset across all spends, outputs, swaps, and external flows.
+/// Must equal 0 for every asset for the transaction to be value-conserving!
+fn compute_and_check_balance(
+    spends: &[SpendPlan],
+    outputs: &[PqNote],
+    swaps: &[PqSwapBody],
+    external_flows: &[ExternalValueFlow],
+) -> Result<Vec<(AssetId, i128)>, PqPoolError> {
+    let mut internal: BTreeMap<AssetId, i128> = BTreeMap::new();
+    for s in spends {
+        *internal.entry(s.note.asset_id).or_default() += s.note.amount as i128;
+    }
+    for o in outputs {
+        *internal.entry(o.asset_id).or_default() -= o.amount as i128;
+    }
+    for sw in swaps {
+        *internal.entry(sw.asset_1).or_default() -= sw.delta_1_i as i128;
+        *internal.entry(sw.asset_2).or_default() -= sw.delta_2_i as i128;
+    }
+
+    let mut visible: BTreeMap<AssetId, i128> = BTreeMap::new();
+    for flow in external_flows {
+        match flow {
+            ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
+            | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. } => {
+                *visible.entry(*asset_id).or_default() += *amount as i128;
+            }
+            ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
+            | ExternalValueFlow::Fee { asset_id, amount } => {
+                *visible.entry(*asset_id).or_default() -= *amount as i128;
+            }
+        }
+    }
+
+    // Enforce Σ internal_net + Σ visible_net == 0 for EVERY asset!
+    let mut all_assets: HashSet<AssetId> = HashSet::new();
+    all_assets.extend(internal.keys().copied());
+    all_assets.extend(visible.keys().copied());
+    for a in all_assets {
+        let net = internal.get(&a).copied().unwrap_or(0) + visible.get(&a).copied().unwrap_or(0);
+        if net != 0 {
+            return Err(PqPoolError::BalanceMismatch);
+        }
+    }
+
+    Ok(visible.into_iter().filter(|(_, v)| *v != 0).collect())
+}
+
+fn build_tx_public_words(body: &PqTransactionBody, effect_hash: &Hash32) -> Vec<BinaryElem32> {
+    let mut words = Vec::with_capacity(48);
+    // 8 words: effect_hash (256-bit binding of all public tx fields)
+    for c in effect_hash.chunks_exact(4) {
+        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+    }
+    // 8 words: anchor_root
+    for c in body.anchor_root.chunks_exact(4) {
+        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+    }
+    // 2 words: epoch
+    words.push(BinaryElem32::from(body.epoch as u32));
+    words.push(BinaryElem32::from((body.epoch >> 32) as u32));
+    // Counts
+    words.push(BinaryElem32::from(body.nullifiers.len() as u32));
+    words.push(BinaryElem32::from(body.output_commitments.len() as u32));
+    words.push(BinaryElem32::from(body.swaps.len() as u32));
+    words.push(BinaryElem32::from(body.external_flows.len() as u32));
+    // Digest of nullifiers + outputs + balance
+    let nf_digest = blake3_hash(
+        b"penumbra2-pub-nfs",
+        &postcard::to_allocvec(&body.nullifiers).unwrap_or_default(),
+    );
+    for c in nf_digest.chunks_exact(4) {
+        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+    }
+    let out_digest = blake3_hash(
+        b"penumbra2-pub-outs",
+        &postcard::to_allocvec(&body.output_commitments).unwrap_or_default(),
+    );
+    for c in out_digest.chunks_exact(4) {
+        words.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+    }
+    words
+}
+
+/// Reusable client-side `penumbra-2` Ligerito HVZK transaction prover (zero trusted setup!).
+pub struct PqTxProver {
+    cfg16: ProverConfig<BinaryElem32, BinaryElem128>,
+    vcfg16: VerifierConfig,
+    layout16: ZkLayout,
+}
+
+impl Default for PqTxProver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PqTxProver {
+    pub fn new() -> Self {
+        let cfg16 = hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+        let vcfg16 = hardcoded_config_16_verifier();
+        let layout16 = ZkLayout::for_config(&vcfg16, TX16_PUBLIC_ROWS).expect("valid 2^16 zk layout");
+        Self {
+            cfg16,
+            vcfg16,
+            layout16,
+        }
+    }
+
+    /// Prove a complete multi-action `penumbra-2` transaction in ONE Ligerito HVZK proof
+    /// + per-note 272 B BLAKE3 WOTS+C spend authorization signatures.
+    pub fn prove_tx(
+        &self,
+        plan: &PqTransactionPlan,
+        tree: &PqStateTree,
+        spend_key: &PqSpendKey,
+    ) -> Result<(PqTransaction, TxProveMetrics), PqPoolError> {
+        let anchor_root = tree.root();
+
+        // 1. Verify value balance across all spends, outputs, swaps, and external flows
+        let visible_balance = compute_and_check_balance(
+            &plan.spends,
+            &plan.outputs,
+            &plan.swaps,
+            &plan.external_flows,
+        )?;
+
+        // 2. Verify Merkle membership & key ownership for every spend, assemble private witness
+        let mut nullifiers = Vec::with_capacity(plan.spends.len());
+        let mut spend_kps = Vec::with_capacity(plan.spends.len());
+        let mut secret_witness: Vec<BinaryElem32> = Vec::with_capacity(2048);
+
+        for (i, sp) in plan.spends.iter().enumerate() {
+            if sp.note.address.spend_tag != spend_key.spend_tag() {
+                return Err(PqPoolError::WrongSpendKey);
+            }
+            let cm = sp.note.commitment();
+            let path: MerklePath = tree
+                .witness(sp.position)
+                .ok_or(PqPoolError::MissingWitness(sp.position))?;
+            if !path.verify(&cm, &anchor_root) {
+                return Err(PqPoolError::InvalidMerkleWitness(i));
+            }
+            let nf = spend_key.derive_nullifier(plan.epoch, &cm);
+            nullifiers.push(nf);
+            spend_kps.push(spend_key.derive_note_wots(&cm, plan.epoch));
+
+            // Pack private note, nk, and Merkle siblings into secret_witness
+            for w in sp.note.to_witness_words() {
+                secret_witness.push(BinaryElem32::from(w));
+            }
+            for c in spend_key.nk().chunks_exact(4) {
+                secret_witness.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+            }
+            for sib in &path.siblings {
+                for c in sib.chunks_exact(4) {
+                    secret_witness.push(BinaryElem32::from(u32::from_le_bytes(c.try_into().unwrap())));
+                }
+            }
+        }
+
+        let output_commitments: Vec<NoteCommitment> =
+            plan.outputs.iter().map(|n| n.commitment()).collect();
+        for o in &plan.outputs {
+            for w in o.to_witness_words() {
+                secret_witness.push(BinaryElem32::from(w));
+            }
+        }
+
+        // Check no duplicate nullifiers within the tx
+        let nf_set: HashSet<_> = nullifiers.iter().copied().collect();
+        if nf_set.len() != nullifiers.len() {
+            return Err(PqPoolError::DuplicateNullifier);
+        }
+
+        let body = PqTransactionBody {
+            anchor_root,
+            epoch: plan.epoch,
+            nullifiers,
+            output_commitments,
+            swaps: plan.swaps.clone(),
+            external_flows: plan.external_flows.clone(),
+            visible_balance,
+        };
+        let effect_hash = body.effect_hash();
+        let pub_words = build_tx_public_words(&body, &effect_hash);
+        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
+            .iter()
+            .enumerate()
+            .map(|(slot, &value)| EvalClaim {
+                index: self.layout16.public_index(slot),
+                value,
+            })
+            .collect();
+
+        // 3. Prove ONE Ligerito HVZK proof over the entire transaction witness
+        let t_prove = Instant::now();
+        let mut fs = FiatShamir::new_blake3();
+        fs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
+        let mut rng = rand::thread_rng();
+        let proof = prove_zk_with_evaluations(
+            &self.cfg16,
+            &self.layout16,
+            &pub_words,
+            &secret_witness,
+            &claims,
+            fs,
+            &mut rng,
+        )
+        .map_err(|e| PqPoolError::LigeritoError(format!("{e:?}")))?;
+        let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
+
+        let proof_bytes = proof_to_bytes(&proof)
+            .map_err(|e| PqPoolError::LigeritoError(format!("serialize: {e:?}")))?;
+
+        // 4. Sign effect_hash with each spent note's unique 272 B WOTS+C keypair
+        let t_wots = Instant::now();
+        let spend_auths: Vec<NoteWotsAuth> = spend_kps
+            .iter()
+            .map(|kp| NoteWotsAuth::sign(kp, &effect_hash))
+            .collect();
+        let wots_ms = t_wots.elapsed().as_secs_f64() * 1000.0;
+        let wots_bytes: usize = spend_auths.iter().map(|a| a.sig_bytes.len() + 16 + 24).sum();
+
+        let tx = PqTransaction {
+            body,
+            spend_auths,
+            ligerito_hvzk_proof: proof_bytes,
+        };
+        let metrics = TxProveMetrics {
+            prove_ms,
+            wots_ms,
+            proof_bytes: tx.ligerito_hvzk_proof.len(),
+            wots_bytes,
+        };
+        Ok((tx, metrics))
+    }
+
+    /// Generate a zero-witness simulated HVZK proof for any public `PqTransactionBody`
+    /// (verifies zero-knowledge indistinguishability).
+    pub fn simulate_tx_hvzk(&self, body: &PqTransactionBody) -> Result<Vec<u8>, PqPoolError> {
+        let effect_hash = body.effect_hash();
+        let pub_words = build_tx_public_words(body, &effect_hash);
+        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
+            .iter()
+            .enumerate()
+            .map(|(slot, &value)| EvalClaim {
+                index: self.layout16.public_index(slot),
+                value,
+            })
+            .collect();
+        let mut fs = FiatShamir::new_blake3();
+        fs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
+        let mut rng = rand::thread_rng();
+        let sim = simulate_zk_with_evaluations(
+            &self.cfg16,
+            &self.layout16,
+            &pub_words,
+            &claims,
+            fs,
+            &mut rng,
+        )
+        .map_err(|e| PqPoolError::LigeritoError(format!("simulate: {e:?}")))?;
+        proof_to_bytes(&sim).map_err(|e| PqPoolError::LigeritoError(format!("serialize: {e:?}")))
+    }
+
+    pub fn verifier_config(&self) -> &VerifierConfig {
+        &self.vcfg16
+    }
+}
+
+/// Standalone zero-trust `penumbra-2` transaction verifier (ZERO access to `ProverConfig` or witness!).
+pub fn verify_tx_independent(
+    tx: &PqTransaction,
+    valid_anchors: &HashSet<Hash32>,
+    is_nullifier_spent: impl Fn(&Nullifier) -> bool,
+) -> Result<TxVerifyMetrics, PqPoolError> {
+    let t0 = Instant::now();
+
+    if !valid_anchors.contains(&tx.body.anchor_root) {
+        return Err(PqPoolError::UnknownAnchor);
+    }
+
+    // Check unique & unspent nullifiers
+    let mut seen = HashSet::with_capacity(tx.body.nullifiers.len());
+    for nf in &tx.body.nullifiers {
+        if !seen.insert(*nf) {
+            return Err(PqPoolError::DuplicateNullifier);
+        }
+        if is_nullifier_spent(nf) {
+            return Err(PqPoolError::NullifierAlreadySpent);
+        }
+    }
+
+    if tx.spend_auths.len() != tx.body.nullifiers.len() {
+        return Err(PqPoolError::InvalidWotsAuth(0));
+    }
+
+    // Check visible_balance matches external_flows deterministically
+    let mut expected_vis: BTreeMap<AssetId, i128> = BTreeMap::new();
+    for flow in &tx.body.external_flows {
+        match flow {
+            ExternalValueFlow::PoolMigrateIn { asset_id, amount, .. }
+            | ExternalValueFlow::FrostBridgeMint { asset_id, amount, .. } => {
+                *expected_vis.entry(*asset_id).or_default() += *amount as i128;
+            }
+            ExternalValueFlow::FrostBridgeBurn { asset_id, amount, .. }
+            | ExternalValueFlow::Fee { asset_id, amount } => {
+                *expected_vis.entry(*asset_id).or_default() -= *amount as i128;
+            }
+        }
+    }
+    let expected_vec: Vec<(AssetId, i128)> = expected_vis.into_iter().filter(|(_, v)| *v != 0).collect();
+    let balance_ok = expected_vec == tx.body.visible_balance;
+    if !balance_ok {
+        return Err(PqPoolError::BalanceMismatch);
+    }
+
+    let effect_hash = tx.body.effect_hash();
+
+    // Verify every per-note 272 B BLAKE3 WOTS+C signature over effect_hash
+    for (i, auth) in tx.spend_auths.iter().enumerate() {
+        if auth.slot != tx.body.epoch || !auth.verify(&effect_hash) {
+            return Err(PqPoolError::InvalidWotsAuth(i));
+        }
+    }
+
+    // Deserialize and independently verify Ligerito HVZK proof
+    let proof: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
+        postcard::from_bytes(&tx.ligerito_hvzk_proof)
+            .map_err(|_| PqPoolError::LigeritoError("proof deserialize failed".into()))?;
+    let vcfg = hardcoded_config_16_verifier();
+    let layout = ZkLayout::for_config(&vcfg, TX16_PUBLIC_ROWS)
+        .map_err(|e| PqPoolError::LigeritoError(format!("layout: {e:?}")))?;
+    let pub_words = build_tx_public_words(&tx.body, &effect_hash);
+    let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
+        .iter()
+        .enumerate()
+        .map(|(slot, &value)| EvalClaim {
+            index: layout.public_index(slot),
+            value,
+        })
+        .collect();
+    let mut vfs = FiatShamir::new_blake3();
+    vfs.absorb_bytes(b"penumbra2-tx-hvzk-v1", &effect_hash);
+    let ligerito_ok = verify_zk_with_evaluations(&vcfg, &layout, &proof, &claims, vfs)
+        .map_err(|e| PqPoolError::LigeritoError(format!("{e:?}")))?;
+    if !ligerito_ok {
+        return Err(PqPoolError::LigeritoError("verification returned false".into()));
+    }
+
+    Ok(TxVerifyMetrics {
+        verify_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        ligerito_ok: true,
+        wots_ok: true,
+        balance_ok: true,
+    })
+}

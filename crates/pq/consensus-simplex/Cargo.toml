@@ -1,0 +1,15 @@
+[package]
+name = "penumbra-consensus-simplex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "In-process Commonware-style Simplex BFT + ligerito-wots PQ consensus + binary-field ZODA DA engine replacing CometBFT/tower-abci"
+
+[dependencies]
+ligerito = { workspace = true }
+ligerito-binary-fields = { workspace = true }
+ligerito-wots = { workspace = true }
+penumbra-pq-pool = { path = "../pq-pool" }
+postcard = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
