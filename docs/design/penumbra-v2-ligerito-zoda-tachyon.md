@@ -68,6 +68,17 @@ Following [`docs/design-bounded-nullifier-state.md`](../design-bounded-nullifier
 4. **Solves Quantum Recovery Landing Zone** ([`penumbra-pq-roadmap-issue.md` §Open Questions](./penumbra-pq-roadmap-issue.md)):
    - If the Phase 1 emergency quantum-recovery path fires (`seed -> ask, nk -> ak`), recovered `penumbra-1` notes land **privately inside `penumbra-2`** instead of a transparent holding address.
 
+### 2.1 Strict Feature Isolation: Freeze `penumbra-1`, Build Everything New Only in `penumbra-2`
+To eliminate complexity and never run another Groth16 trusted-setup ceremony:
+- **`penumbra-1` is feature-frozen** (maintenance + drain-only): existing spends, swap claims, and `PoolMigrate` continue to work; **zero** new Groth16 circuits or protocol features are added to `penumbra-1`.
+- **All new capabilities live exclusively in `penumbra-2`**:
+  - Ligerito HVZK unified transactions (no Pedersen commitments, no binding sigs, no 30 MB proving keys)
+  - Per-note `256–272 B` BLAKE3 WOTS+C spend authorization
+  - ML-KEM-768 + BLAKE3-AEAD note encryption
+  - Tachyon epoch-bounded nullifiers & prunable `BatchSwapOutputRoot`
+  - Optional future `eddy-pq` (Threshold Additive-Only RLWE private batch swap flows) and new DEX / PolkaVM features.
+- This gives users a **natural, pull-based transition period**: nobody is forced off cold wallets, while active traders and wallets immediately move into `penumbra-2` for 10–20× faster proving, PQ security, and new DEX features.
+
 ---
 
 ## 3. Validator Set Sizing: Is 7 Validators Enough?
@@ -87,6 +98,21 @@ Current network size: **7 validators**.
 - **Cryptographically & operationally: YES, 7 validators is enough to launch `penumbra-2` + ZODA DA + PQ WOTS+C consensus.** In fact, `n = 7` makes ZODA shard distribution, PQ block aggregation, and WOTS+C consensus commits trivially fast (`< 2 KB` commits, `< 1 ms` verify).
 - **Decentralization caveat**: With `n = 7`, **3 colluding operators** can censor/halt liveness and **5** can rewrite finality (and if threshold RLWE flow encryption is later enabled, `t = 5` of `7` could decrypt swap flows).
 - **Design rule**: Parameterize ZODA `(k, n)` and `ligerito-wots` consensus trees dynamically per epoch so the exact same protocol scales cleanly from **7 → 21 → 64 → 100+ validators** (`100 × 272 B = 27.2 KB`, `< 3 ms` verify) as the validator set grows.
+
+### 3.3 Ditching CometBFT: In-Process Commonware Simplex BFT + `ligerito-wots` + ZODA
+CometBFT is a Go sidecar coupled over TCP/Unix-socket ABCI (`tower-abci`), hardcoded to Ed25519, with no native ZODA DA and slow multi-second block times. In `~/rotko/penumbra`, CometBFT coupling is tightly isolated to:
+- `crates/core/app/src/server/{consensus,mempool,info,snapshot}.rs` (~300 lines of `BeginBlock / DeliverTx / EndBlock / Commit`)
+- `crates/util/tendermint-proxy`
+- `crates/core/component/ibc` (`tendermint-light-client-verifier`)
+
+Replacing CometBFT in-place with an **in-process Rust Commonware Simplex BFT** engine (`commonware-consensus` + `commonware-p2p` + `ligerito-wots` + ZODA) preserves 100% of `cnidarium` RocksDB state across a coordinated `pd migrate` upgrade while unlocking:
+1. **Single Rust binary (`pd`)**: drives `penumbra_app::App` directly in-process (zero Go sidecar, zero ABCI protobuf serialization overhead).
+2. **Native PQ Simplex votes (`ligerito-wots`)**: directly uses the `commonwarexyz/monorepo#6022` 2-level per-view Merkle WOTS+C scheme already implemented in `ligerito-wots` (`EpochTree`, `NotarizeVote`, `FinalizeFastVote`, `FinalizeFullVote`, `NullifyVote`, `NullifyFinalizeFault`) — **`1.90 KB` per finality certificate at `n = 7`** (`0.19 ms` verify).
+3. **ZODA-gated notarization**: validators verify their binary-field ZODA DA shard *before* emitting a `NotarizeVote`, guaranteeing data availability at the consensus layer (impossible cleanly in stock CometBFT).
+4. **Sub-second (~300–500 ms) finality**: Simplex optimistic 2-step finality + immediate block-level DEX batch clearing.
+5. **IBC cutover path**: External Cosmos chains using `07-tendermint` light clients transition via either:
+   - an **`08-wasm` PQ Simplex/Ligerito light client** (verifying `7 × 272 B` WOTS+C finality certificates or a `~238 KB` Ligerito block proof inside CosmWasm), and/or
+   - Penumbra's **IBC v2** ([`docs/design/ibc-v2.md`](./ibc-v2.md)) and **validator-custody-bridge** ([`docs/design/validator-custody-bridge.md`](./validator-custody-bridge.md)) paths.
 
 ---
 
