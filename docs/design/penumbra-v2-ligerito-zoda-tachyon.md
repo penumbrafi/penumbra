@@ -201,6 +201,14 @@ In `penumbra-2`, **one Ligerito HVZK proof** (`2^16`–`2^18` polynomial) proves
   - Client encrypts `(delta_1_i, delta_2_i)` in `< 0.5 ms` and proves small noise norm + plaintext consistency inside its Ligerito HVZK proof.
   - Validators sum up to 1,000 swap ciphertexts per pair in `< 2 ms` and execute a 1-round threshold decryption (`5/7` shares with noise smudging) in `< 5 ms` before running `SwapExecution`.
 
+### 5.3 Validator-Set FROST Custody Bridge (`pZEC` & `pBTC`) — `penumbra-2` Exclusive
+Following [`docs/design/validator-custody-bridge.md`](./validator-custody-bridge.md), native Zcash (`pZEC`, Orchard `FROST(Pallas, BLAKE2b-512)` via `frost-spend` + `osst`) and Bitcoin (`pBTC`, Taproot `FROST(secp256k1, BIP340)` via `schnorr_fun` + `osst`) validator-set custody bridges mint and burn **exclusively inside `penumbra-2`**:
+
+- **Zero new circuits in `penumbra-1`**: Deposit mints (`pZEC`/`pBTC`) land directly as `penumbra-2` shielded notes (ZIP-302 Orchard memo or BTC Taproot deposit routing carries a `penumbra-2` address); withdrawal burns are ordinary `penumbra-2` Ligerito HVZK transactions whose public `visible_balance` + `tx_effect_hash` cryptographically bind the destination ZEC/BTC address (cannot be redirected in mempool).
+- **Threshold aligned to active set**: Launches at **`5-of-7`** (`t = 5, n = 7`, matching BFT `2f + 1` quorum — 5 colluders to steal, 2 offline tolerated without stalling withdrawals) and reshares cleanly via `osst` epoch resharing to **`6-of-11` → `14-of-21`** as the validator set expands. Per-validator nested FROST v2 remains invisible to consensus.
+- **Process split preserved (`pd` vs `pd custody-signer`)**: Nonce-bearing FROST signing state stays isolated in `pd custody-signer` (never restored from snapshots/state-sync), while **Commonware Simplex + `commonware-p2p`** gives validators an authenticated, Noise-encrypted transport and sub-second deterministic epoch/withdrawal ordering — replacing ad-hoc external relays.
+- **Clean PQ boundary**: Everything inside Penumbra (`penumbra-2` pool, DEX, Simplex consensus, ZODA DA) is 100% post-quantum; the external L1 escrow legs use Pallas/secp256k1 FROST as required by Zcash and Bitcoin today and can upgrade cleanly inside `pd custody-signer` once those L1s adopt PQ spend auth.
+
 ---
 
 ## 6. ZODA DA Layer & Ephemeral Proof Pruning
