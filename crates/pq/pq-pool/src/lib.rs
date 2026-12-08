@@ -4,6 +4,7 @@ pub mod keys;
 pub mod pool;
 pub mod tree;
 pub mod tx;
+pub mod wallet;
 
 pub use keys::{
     asset_id_from_denom, blake3_hash, derive_epoch_nullifier, AssetId, Hash32, NoteCommitment,
@@ -16,8 +17,10 @@ pub use tree::{
 };
 pub use tx::{
     verify_tx_independent, ExternalValueFlow, PqPoolError, PqSwapBody, PqTransaction,
-    PqTransactionBody, PqTransactionPlan, PqTxProver, SpendPlan, TxProveMetrics, TxVerifyMetrics,
+    PqTransactionBody, PqTransactionPlan, PqTxProver, SecurityProfile, SpendPlan, TxProveMetrics,
+    TxVerifyMetrics,
 };
+pub use wallet::{hex_decode_32, PqWalletFile, TrackedNote};
 
 #[cfg(test)]
 mod tests {

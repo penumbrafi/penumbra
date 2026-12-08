@@ -6,10 +6,15 @@ license.workspace = true
 description = "In-process Commonware-style Simplex BFT + ligerito-wots PQ consensus + binary-field ZODA DA engine replacing CometBFT/tower-abci"
 
 [dependencies]
+blake2b_simd = { workspace = true }
+frost-core = { workspace = true }
+frost-secp256k1-tr = { workspace = true }
+frostito = { workspace = true }
 ligerito = { workspace = true }
 ligerito-binary-fields = { workspace = true }
 ligerito-wots = { workspace = true }
 penumbra-pq-pool = { path = "../pq-pool" }
 postcard = { workspace = true }
+rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

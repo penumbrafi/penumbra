@@ -1,0 +1,23 @@
+[package]
+name = "pd-pq"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified single binary for penumbra-2: Simplex+ZODA node, FROST custody-signer (pZEC/pBTC), and pcli wallet CLI"
+
+[[bin]]
+name = "pd-pq"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+hex = { workspace = true }
+ligerito-wots = { workspace = true }
+penumbra-consensus-simplex = { path = "../consensus-simplex" }
+penumbra-pq-pool = { path = "../pq-pool" }
+postcard = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tiny_http = { workspace = true }
+ureq = { workspace = true }

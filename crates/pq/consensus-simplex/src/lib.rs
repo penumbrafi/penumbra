@@ -1,9 +1,13 @@
 //! `penumbra-consensus-simplex`: In-process Commonware-style Simplex BFT + `ligerito-wots` PQ
 //! consensus + binary-field ZODA DA engine replacing Go CometBFT / `tower-abci`.
 
+pub mod custody;
 pub mod simplex;
 pub mod zoda;
 
+pub use custody::{
+    BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature, ZcashFrostCommittee,
+};
 pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
@@ -128,5 +132,25 @@ mod tests {
         let (f_vote, _) = nodes[3].sign_finalize_fast(&dummy_hdr);
         let fault = detect_equivocation(&ids[3], 5, &n_vote, &f_vote);
         assert!(fault.is_some());
+    }
+
+    #[test]
+    fn test_frostito_5_of_7_zcash_and_bitcoin_custody_and_reshare() {
+        // 1. Zcash Orchard (Pallas SpendAuthPoint): 5-of-7 DKG -> sign -> 5-of-7->6-of-11 reshare -> sign!
+        let zec_e0 = ZcashFrostCommittee::run_dkg(0, 5, 7).unwrap();
+        let sig0 = zec_e0.sign_withdrawal(&[1, 2, 4, 5, 7], b"pZEC-withdrawal-epoch0").unwrap();
+        assert!(sig0.verified);
+        assert_eq!(sig0.signature_bytes.len(), 64);
+
+        let zec_e1 = zec_e0.reshare(1, 6, 11).unwrap();
+        assert_eq!(zec_e0.group_key_bytes(), zec_e1.group_key_bytes(), "escrow key invariant across 5-of-7 -> 6-of-11 reshare");
+        let sig1 = zec_e1.sign_withdrawal(&[1, 3, 5, 7, 9, 11], b"pZEC-withdrawal-epoch1").unwrap();
+        assert!(sig1.verified);
+
+        // 2. Bitcoin Taproot (secp256k1-tr BIP-340): 5-of-7 RFC 9591 DKG -> 5-of-7 BIP-340 sign!
+        let btc_e0 = BitcoinTaprootCommittee::run_dkg(0, 5, 7).unwrap();
+        let bsig = btc_e0.sign_withdrawal(&[1, 2, 3, 5, 6], b"pBTC-taproot-sighash-32bytes!!!!").unwrap();
+        assert!(bsig.verified);
+        assert_eq!(bsig.signature_bytes.len(), 64);
     }
 }

@@ -103,9 +103,47 @@ pub struct PqTransactionPlan {
     pub external_flows: Vec<ExternalValueFlow>,
 }
 
+/// Soundness security profile for `penumbra-2` Ligerito HVZK proofs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecurityProfile {
+    /// 100-bit classical BCS soundness (`num_queries = 148`, rate `1/4`, ~97 KB proof).
+    Classical100,
+    /// Post-quantum QROM-hardened soundness (`num_queries = 220`, rate `1/4`, ~143 KB proof).
+    Qrom128,
+}
+
+impl Default for SecurityProfile {
+    fn default() -> Self {
+        Self::Classical100
+    }
+}
+
+impl SecurityProfile {
+    pub const fn num_queries(self) -> usize {
+        match self {
+            Self::Classical100 => 148,
+            Self::Qrom128 => 220,
+        }
+    }
+
+    pub fn prover_config_16(self) -> ProverConfig<BinaryElem32, BinaryElem128> {
+        let mut cfg =
+            hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
+        cfg.num_queries = self.num_queries();
+        cfg
+    }
+
+    pub fn verifier_config_16(self) -> VerifierConfig {
+        let mut cfg = hardcoded_config_16_verifier();
+        cfg.num_queries = self.num_queries();
+        cfg
+    }
+}
+
 /// Public body of a `penumbra-2` transaction (committed via `tx_effect_hash`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PqTransactionBody {
+    pub profile: SecurityProfile,
     pub anchor_root: Hash32,
     pub epoch: u64,
     pub nullifiers: Vec<Nullifier>,
@@ -236,6 +274,7 @@ fn build_tx_public_words(body: &PqTransactionBody, effect_hash: &Hash32) -> Vec<
 
 /// Reusable client-side `penumbra-2` Ligerito HVZK transaction prover (zero trusted setup!).
 pub struct PqTxProver {
+    profile: SecurityProfile,
     cfg16: ProverConfig<BinaryElem32, BinaryElem128>,
     vcfg16: VerifierConfig,
     layout16: ZkLayout,
@@ -249,18 +288,26 @@ impl Default for PqTxProver {
 
 impl PqTxProver {
     pub fn new() -> Self {
-        let cfg16 = hardcoded_config_16(PhantomData::<BinaryElem32>, PhantomData::<BinaryElem128>);
-        let vcfg16 = hardcoded_config_16_verifier();
+        Self::with_profile(SecurityProfile::Classical100)
+    }
+
+    pub fn with_profile(profile: SecurityProfile) -> Self {
+        let cfg16 = profile.prover_config_16();
+        let vcfg16 = profile.verifier_config_16();
         let layout16 = ZkLayout::for_config(&vcfg16, TX16_PUBLIC_ROWS).expect("valid 2^16 zk layout");
         Self {
+            profile,
             cfg16,
             vcfg16,
             layout16,
         }
     }
 
-    /// Prove a complete multi-action `penumbra-2` transaction in ONE Ligerito HVZK proof
-    /// + per-note 272 B BLAKE3 WOTS+C spend authorization signatures.
+    pub fn profile(&self) -> SecurityProfile {
+        self.profile
+    }
+
+    /// Prove a transaction when the caller holds the full local `PqStateTree`.
     pub fn prove_tx(
         &self,
         plan: &PqTransactionPlan,
@@ -268,6 +315,28 @@ impl PqTxProver {
         spend_key: &PqSpendKey,
     ) -> Result<(PqTransaction, TxProveMetrics), PqPoolError> {
         let anchor_root = tree.root();
+        let mut witnesses = Vec::with_capacity(plan.spends.len());
+        for sp in &plan.spends {
+            let path = tree
+                .witness(sp.position)
+                .ok_or(PqPoolError::MissingWitness(sp.position))?;
+            witnesses.push(path);
+        }
+        self.prove_tx_with_witnesses(plan, anchor_root, &witnesses, spend_key)
+    }
+
+    /// Prove a complete multi-action `penumbra-2` transaction from RPC-fetched Merkle witnesses
+    /// (used by lightweight `pcli` wallets without holding the full state tree!).
+    pub fn prove_tx_with_witnesses(
+        &self,
+        plan: &PqTransactionPlan,
+        anchor_root: Hash32,
+        witnesses: &[MerklePath],
+        spend_key: &PqSpendKey,
+    ) -> Result<(PqTransaction, TxProveMetrics), PqPoolError> {
+        if witnesses.len() != plan.spends.len() {
+            return Err(PqPoolError::InvalidMerkleWitness(0));
+        }
 
         // 1. Verify value balance across all spends, outputs, swaps, and external flows
         let visible_balance = compute_and_check_balance(
@@ -282,14 +351,11 @@ impl PqTxProver {
         let mut spend_kps = Vec::with_capacity(plan.spends.len());
         let mut secret_witness: Vec<BinaryElem32> = Vec::with_capacity(2048);
 
-        for (i, sp) in plan.spends.iter().enumerate() {
+        for (i, (sp, path)) in plan.spends.iter().zip(witnesses.iter()).enumerate() {
             if sp.note.address.spend_tag != spend_key.spend_tag() {
                 return Err(PqPoolError::WrongSpendKey);
             }
             let cm = sp.note.commitment();
-            let path: MerklePath = tree
-                .witness(sp.position)
-                .ok_or(PqPoolError::MissingWitness(sp.position))?;
             if !path.verify(&cm, &anchor_root) {
                 return Err(PqPoolError::InvalidMerkleWitness(i));
             }
@@ -297,7 +363,6 @@ impl PqTxProver {
             nullifiers.push(nf);
             spend_kps.push(spend_key.derive_note_wots(&cm, plan.epoch));
 
-            // Pack private note, nk, and Merkle siblings into secret_witness
             for w in sp.note.to_witness_words() {
                 secret_witness.push(BinaryElem32::from(w));
             }
@@ -319,13 +384,13 @@ impl PqTxProver {
             }
         }
 
-        // Check no duplicate nullifiers within the tx
         let nf_set: HashSet<_> = nullifiers.iter().copied().collect();
         if nf_set.len() != nullifiers.len() {
             return Err(PqPoolError::DuplicateNullifier);
         }
 
         let body = PqTransactionBody {
+            profile: self.profile,
             anchor_root,
             epoch: plan.epoch,
             nullifiers,
@@ -477,11 +542,11 @@ pub fn verify_tx_independent(
         }
     }
 
-    // Deserialize and independently verify Ligerito HVZK proof
+    // Deserialize and independently verify Ligerito HVZK proof under tx.body.profile
     let proof: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
         postcard::from_bytes(&tx.ligerito_hvzk_proof)
             .map_err(|_| PqPoolError::LigeritoError("proof deserialize failed".into()))?;
-    let vcfg = hardcoded_config_16_verifier();
+    let vcfg = tx.body.profile.verifier_config_16();
     let layout = ZkLayout::for_config(&vcfg, TX16_PUBLIC_ROWS)
         .map_err(|e| PqPoolError::LigeritoError(format!("layout: {e:?}")))?;
     let pub_words = build_tx_public_words(&tx.body, &effect_hash);
