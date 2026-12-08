@@ -44,6 +44,7 @@ pub trait ConsensusApp {
 }
 
 /// In-process adapter connecting `penumbra-pq-pool` (`penumbra-2`) directly to Simplex BFT.
+#[derive(Clone, Debug)]
 pub struct PqPoolApp {
     pub pool: PqShieldedPool,
     pub blocks_per_epoch: u64,

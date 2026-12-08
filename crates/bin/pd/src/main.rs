@@ -583,6 +583,24 @@ async fn main() -> anyhow::Result<()> {
         } => {
             pd::pq::run_pq_devnet(validators, zoda_k, blocks_per_epoch, rpc_bind).await?;
         }
+        RootCommand::PqNode {
+            validator_id,
+            p2p_bind,
+            peers,
+            zoda_k,
+            blocks_per_epoch,
+            rpc_bind,
+        } => {
+            pd::pq::run_pq_node(
+                validator_id,
+                p2p_bind,
+                peers,
+                zoda_k,
+                blocks_per_epoch,
+                rpc_bind,
+            )
+            .await?;
+        }
         RootCommand::CustodySigner { cmd } => {
             pd::pq::run_custody_signer(cmd).await?;
         }

@@ -164,6 +164,28 @@ pub enum RootCommand {
         rpc_bind: SocketAddr,
     },
 
+    /// Run one independent multi-process TCP P2P Simplex BFT + ZODA validator node.
+    PqNode {
+        /// Zero-based validator index in `--peers` (0..n-1).
+        #[clap(long)]
+        validator_id: usize,
+        /// Local TCP P2P listen address for Simplex BFT + ZODA frames.
+        #[clap(long)]
+        p2p_bind: SocketAddr,
+        /// Comma-separated ordered list of all validator P2P socket addresses (`0..n-1`).
+        #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
+        peers: Vec<SocketAddr>,
+        /// ZODA systematic shard count `k` out of `n = peers.len()`.
+        #[clap(long, default_value_t = 3)]
+        zoda_k: usize,
+        /// Blocks per Tachyon nullifier pruning epoch.
+        #[clap(long, default_value_t = 4)]
+        blocks_per_epoch: u64,
+        /// HTTP RPC bind address for `pcli pq` and ZODA shard queries.
+        #[clap(long)]
+        rpc_bind: SocketAddr,
+    },
+
     /// Isolated validator `frostito` threshold-custody signer for `pZEC` (Orchard) & `pBTC` (Taproot).
     CustodySigner {
         #[clap(subcommand)]

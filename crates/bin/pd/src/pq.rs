@@ -13,9 +13,10 @@ use axum::{
     Json, Router,
 };
 use penumbra_consensus_simplex::{
-    reconstruct_and_verify, run_simplex_block_round, BitcoinTaprootCommittee, CustodyChain,
-    CustodyEpochInfo, FrostCustodySignature, PqPoolApp, SimplexValidatorNode, ValidatorIdentity,
-    ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock,
+    reconstruct_and_verify, run_simplex_block_round, spawn_p2p_simplex_node,
+    BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, FrostCustodySignature,
+    P2pConsensusHandle, P2pNodeConfig, PqPoolApp, SimplexValidatorNode, ValidatorIdentity,
+    ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock, ZodaShard,
 };
 use penumbra_pq_pool::{asset_id_from_denom, Hash32, PqShieldedPool, PqTransaction};
 use serde::{Deserialize, Serialize};
@@ -452,6 +453,171 @@ pub async fn run_pq_devnet(
     axum::serve(listener, app)
         .await
         .context("pd pq-devnet axum server error")
+}
+
+async fn handle_p2p_status(
+    State(handle): State<P2pConsensusHandle>,
+) -> std::result::Result<Json<PqStatusResponse>, (StatusCode, String)> {
+    let snap = handle
+        .snapshot()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(PqStatusResponse {
+        height: snap.height,
+        view: snap.view,
+        epoch: snap.epoch,
+        validators: snap.validators,
+        frost_threshold: snap.frost_threshold,
+        zoda_k: snap.zoda_k,
+        zoda_n: snap.zoda_n,
+        anchor_root: hex::encode(snap.anchor_root),
+        state_root: hex::encode(snap.state_root),
+        last_zoda_root: hex::encode(snap.last_zoda_root),
+        note_count: snap.note_count,
+        active_nullifiers: snap.active_nullifiers,
+        pruned_nullifiers: snap.pruned_nullifiers,
+        last_notarize_bytes: snap.last_notarize_bytes,
+        last_finalize_bytes: snap.last_finalize_bytes,
+        last_block_ms: snap.last_block_ms,
+        pending_withdrawals: snap
+            .pending_withdrawals
+            .iter()
+            .enumerate()
+            .map(|(i, w)| PqWithdrawalDto {
+                index: i,
+                chain_tag: w.chain_tag.clone(),
+                asset_id: hex::encode(w.asset_id),
+                amount: w.amount,
+                destination_addr_hash: hex::encode(w.destination_addr_hash),
+                tx_effect_hash: hex::encode(w.tx_effect_hash),
+            })
+            .collect(),
+        zcash_escrow_pk: "p2p-frost-epoch-0".to_string(),
+        bitcoin_escrow_pk: "p2p-frost-epoch-0".to_string(),
+    }))
+}
+
+async fn handle_p2p_witness(
+    State(handle): State<P2pConsensusHandle>,
+    Path(pos): Path<u64>,
+) -> std::result::Result<Json<PqWitnessResponse>, (StatusCode, String)> {
+    let snap = handle
+        .snapshot()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let path = handle
+        .witness(pos)
+        .await
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("note position {pos} not found")))?;
+    let path_bytes = postcard::to_allocvec(&path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode witness: {e:?}")))?;
+    Ok(Json(PqWitnessResponse {
+        anchor_root: hex::encode(snap.anchor_root),
+        epoch: snap.epoch,
+        path_hex: hex::encode(path_bytes),
+    }))
+}
+
+async fn handle_p2p_submit_tx(
+    State(handle): State<P2pConsensusHandle>,
+    Json(req): Json<PqSubmitTxRequest>,
+) -> Json<PqSubmitTxResponse> {
+    let tx_bytes = match hex::decode(req.tx_hex.trim()) {
+        Ok(b) => b,
+        Err(e) => {
+            return Json(PqSubmitTxResponse {
+                ok: false,
+                height: 0,
+                view: 0,
+                epoch: 0,
+                first_output_pos: 0,
+                output_count: 0,
+                block_ms: 0.0,
+                zoda_root: String::new(),
+                notarize_bytes: 0,
+                finalize_bytes: 0,
+                error: Some(format!("invalid tx_hex: {e}")),
+            });
+        }
+    };
+    match handle.submit_tx(tx_bytes).await {
+        Ok(c) => Json(PqSubmitTxResponse {
+            ok: true,
+            height: c.height,
+            view: c.view,
+            epoch: c.epoch,
+            first_output_pos: c.first_output_pos,
+            output_count: c.output_count,
+            block_ms: c.block_ms,
+            zoda_root: hex::encode(c.zoda_root),
+            notarize_bytes: c.notarize_bytes,
+            finalize_bytes: c.finalize_bytes,
+            error: None,
+        }),
+        Err(e) => Json(PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some(e),
+        }),
+    }
+}
+
+async fn handle_p2p_zoda_shard(
+    State(handle): State<P2pConsensusHandle>,
+) -> std::result::Result<Json<ZodaShard>, (StatusCode, String)> {
+    let snap = handle
+        .snapshot()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    snap.last_shard
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "no finalized ZODA shard yet".to_string()))
+}
+
+/// Start one independent multi-process TCP P2P PQ Simplex BFT + ZODA validator node (`pd pq-node`).
+pub async fn run_pq_node(
+    validator_id: usize,
+    p2p_bind: SocketAddr,
+    peers: Vec<SocketAddr>,
+    zoda_k: usize,
+    blocks_per_epoch: u64,
+    rpc_bind: SocketAddr,
+) -> Result<()> {
+    let handle = spawn_p2p_simplex_node(P2pNodeConfig {
+        validator_index: validator_id,
+        p2p_bind,
+        peers,
+        zoda_k,
+        blocks_per_epoch,
+        validator_seed: None,
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))?;
+
+    let app = Router::new()
+        .route("/status", get(handle_p2p_status))
+        .route("/witness/:pos", get(handle_p2p_witness))
+        .route("/submit_tx", post(handle_p2p_submit_tx))
+        .route("/zoda_shard", get(handle_p2p_zoda_shard))
+        .with_state(handle);
+
+    let listener = tokio::net::TcpListener::bind(rpc_bind)
+        .await
+        .with_context(|| format!("failed to bind pd pq-node RPC on {rpc_bind}"))?;
+    tracing::info!(
+        validator_id,
+        %p2p_bind,
+        %rpc_bind,
+        "pd pq-node RPC listening (real multi-process TCP P2P Simplex BFT + ZODA DA)"
+    );
+    axum::serve(listener, app)
+        .await
+        .context("pd pq-node axum server error")
 }
 
 /// Execute `pd custody-signer` (isolated FROST custody subcommand in the same `pd` binary).

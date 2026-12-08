@@ -132,6 +132,50 @@ pub trait StateReadExt: StateRead {
             .await?
             .unwrap_or_default())
     }
+
+    /// Returns `true` once the `penumbra-2` upgrade has frozen new `penumbra-1` Groth16 outputs.
+    async fn is_penumbra1_outputs_frozen(&self) -> Result<bool> {
+        Ok(matches!(
+            self.get_raw(state_key::penumbra1_outputs_frozen())
+                .await?
+                .as_deref(),
+            Some([1])
+        ))
+    }
+
+    /// Returns the audited supply-conservation turnstile cap for an asset leaving `penumbra-1`.
+    async fn penumbra1_turnstile_cap(
+        &self,
+        asset_id: &penumbra_sdk_asset::asset::Id,
+    ) -> Result<Option<u128>> {
+        let Some(raw) = self
+            .get_raw(&state_key::penumbra1_turnstile_cap(asset_id))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let bytes: [u8; 16] = raw
+            .try_into()
+            .map_err(|_| anyhow!("corrupted penumbra-1 turnstile cap bytes"))?;
+        Ok(Some(u128::from_le_bytes(bytes)))
+    }
+
+    /// Returns the cumulative amount of an asset already migrated from `penumbra-1` to `penumbra-2`.
+    async fn penumbra1_turnstile_migrated(
+        &self,
+        asset_id: &penumbra_sdk_asset::asset::Id,
+    ) -> Result<u128> {
+        let Some(raw) = self
+            .get_raw(&state_key::penumbra1_turnstile_migrated(asset_id))
+            .await?
+        else {
+            return Ok(0);
+        };
+        let bytes: [u8; 16] = raw
+            .try_into()
+            .map_err(|_| anyhow!("corrupted penumbra-1 turnstile migrated bytes"))?;
+        Ok(u128::from_le_bytes(bytes))
+    }
 }
 
 impl<T: StateRead + ?Sized> StateReadExt for T {}
@@ -159,6 +203,83 @@ pub trait StateWriteExt: StateWrite + StateReadExt {
             state,
         )
     }
+
+    /// Permanently freeze new `penumbra-1` Groth16 outputs at the `penumbra-2` upgrade height.
+    /// Existing `penumbra-1` notes remain spendable so users can migrate into `penumbra-2`.
+    fn freeze_penumbra1_outputs(&mut self) {
+        self.put_raw(state_key::penumbra1_outputs_frozen().into(), vec![1u8]);
+    }
+
+    /// Configure the audited supply-conservation turnstile cap for an asset leaving `penumbra-1`.
+    fn set_penumbra1_turnstile_cap(
+        &mut self,
+        asset_id: &penumbra_sdk_asset::asset::Id,
+        cap: u128,
+    ) {
+        self.put_raw(
+            state_key::penumbra1_turnstile_cap(asset_id),
+            cap.to_le_bytes().to_vec(),
+        );
+    }
+
+    /// Record an outgoing `penumbra-1 -> penumbra-2` turnstile migration, enforcing `total <= cap`.
+    async fn record_penumbra1_turnstile_migration(
+        &mut self,
+        asset_id: &penumbra_sdk_asset::asset::Id,
+        amount: u128,
+    ) -> Result<u128> {
+        let cap = self
+            .penumbra1_turnstile_cap(asset_id)
+            .await?
+            .ok_or_else(|| anyhow!("no penumbra-1 turnstile cap configured for {asset_id}"))?;
+        let current = self.penumbra1_turnstile_migrated(asset_id).await?;
+        let next = current
+            .checked_add(amount)
+            .ok_or_else(|| anyhow!("penumbra-1 turnstile migrated total overflow"))?;
+        if next > cap {
+            anyhow::bail!(
+                "penumbra-1 turnstile cap exceeded for {asset_id}: migrated {next} > cap {cap}"
+            );
+        }
+        self.put_raw(
+            state_key::penumbra1_turnstile_migrated(asset_id),
+            next.to_le_bytes().to_vec(),
+        );
+        Ok(next)
+    }
 }
 
 impl<T: StateWrite + ?Sized> StateWriteExt for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cnidarium::{StateDelta, TempStorage};
+    use penumbra_sdk_asset::asset;
+
+    #[tokio::test]
+    async fn test_penumbra1_freeze_and_turnstile_cap() -> Result<()> {
+        let storage = TempStorage::new().await?;
+        let mut state = StateDelta::new(storage.latest_snapshot());
+
+        assert!(!state.is_penumbra1_outputs_frozen().await?);
+        state.freeze_penumbra1_outputs();
+        assert!(state.is_penumbra1_outputs_frozen().await?);
+
+        let um = asset::Cache::with_known_assets()
+            .get_unit("upenumbra")
+            .expect("upenumbra known")
+            .id();
+        state.set_penumbra1_turnstile_cap(&um, 1_000_000);
+        assert_eq!(state.record_penumbra1_turnstile_migration(&um, 600_000).await?, 600_000);
+        assert_eq!(state.record_penumbra1_turnstile_migration(&um, 400_000).await?, 1_000_000);
+        assert!(
+            state
+                .record_penumbra1_turnstile_migration(&um, 1)
+                .await
+                .is_err(),
+            "turnstile MUST reject migrating even 1 unit past the audited cap"
+        );
+        Ok(())
+    }
+}

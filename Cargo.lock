@@ -5247,6 +5247,8 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -6330,6 +6332,7 @@ dependencies = [
  "tap",
  "tendermint 0.40.3",
  "thiserror 1.0.69",
+ "tokio",
  "tonic",
  "tracing",
 ]
