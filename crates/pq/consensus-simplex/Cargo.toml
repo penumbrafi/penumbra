@@ -16,5 +16,5 @@ ligerito-wots = { workspace = true }
 penumbra-pq-pool = { path = "../pq-pool" }
 postcard = { workspace = true }
 rand = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }

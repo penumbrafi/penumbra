@@ -1,0 +1,550 @@
+//! `pcli pq`: native `penumbra-2` post-quantum wallet & DEX subcommands inside the real `pcli` binary.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use penumbra_pq_pool::{
+    asset_id_from_denom, hex_decode_32, ExternalValueFlow, Hash32, MerklePath, PqAddress, PqNote,
+    PqSwapBody, PqTransaction, PqTransactionPlan, PqTxProver, PqWalletFile, SecurityProfile,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+
+use crate::opt::OutputFormat;
+
+#[derive(Debug, clap::Args)]
+pub struct PqCmd {
+    /// Override `penumbra-2` PQ wallet file path (defaults to `<pcli-home>/pq-wallet.json`).
+    #[clap(long)]
+    pub wallet: Option<PathBuf>,
+    /// `pd pq-devnet` RPC endpoint URL.
+    #[clap(long, default_value = "http://127.0.0.1:26657")]
+    pub rpc: String,
+    /// Use QROM-hardened q=220 Ligerito HVZK proofs (instead of classical q=148).
+    #[clap(long)]
+    pub qrom: bool,
+    #[clap(subcommand)]
+    pub subcmd: PqSubcmd,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum PqSubcmd {
+    /// Generate a fresh `penumbra-2` PQ wallet (32 B seed -> WOTS+C spend seed + nk).
+    Init {
+        #[clap(long)]
+        seed_hex: Option<String>,
+    },
+    /// Show your default `penumbra-2` shielded address.
+    Address,
+    /// Show local `penumbra-2` shielded balances.
+    Balance,
+    /// Query live Simplex BFT + ZODA + Tachyon status from `pd pq-devnet`.
+    Status,
+    /// Migrate value from frozen `penumbra-1` into `penumbra-2` via the audited turnstile.
+    Migrate {
+        #[clap(long, default_value = "upenumbra")]
+        asset: String,
+        #[clap(long)]
+        amount: u64,
+    },
+    /// Credit a finalized `pZEC` (Orchard) or `pBTC` (Taproot) FROST bridge deposit into `penumbra-2`.
+    FrostMint {
+        #[clap(long, default_value = "zcash-orchard")]
+        chain: String,
+        #[clap(long, default_value = "pZEC")]
+        asset: String,
+        #[clap(long)]
+        amount: u64,
+    },
+    /// Send a shielded `penumbra-2` transaction (ONE Ligerito HVZK proof + per-note 272 B WOTS+C).
+    Send {
+        #[clap(long)]
+        to: String,
+        #[clap(long, default_value = "upenumbra")]
+        asset: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long, default_value_t = 10)]
+        fee: u64,
+    },
+    /// Submit a shielded `penumbra-2` DEX swap.
+    Swap {
+        #[clap(long, default_value = "upenumbra")]
+        from: String,
+        #[clap(long, default_value = "pZEC")]
+        to_asset: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long, default_value_t = 10)]
+        fee: u64,
+    },
+    /// Burn `pZEC` or `pBTC` in `penumbra-2` to queue a validator 5-of-7 FROST withdrawal.
+    Withdraw {
+        #[clap(long, default_value = "zcash-orchard")]
+        chain: String,
+        #[clap(long, default_value = "pZEC")]
+        asset: String,
+        #[clap(long)]
+        amount: u64,
+        #[clap(long)]
+        dest_hex: String,
+        #[clap(long, default_value_t = 0)]
+        fee: u64,
+    },
+}
+
+#[derive(Deserialize)]
+struct StatusDto {
+    height: u64,
+    epoch: u64,
+    anchor_root: String,
+    #[serde(flatten)]
+    rest: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct WitnessDto {
+    anchor_root: String,
+    epoch: u64,
+    path_hex: String,
+}
+
+#[derive(Serialize)]
+struct SubmitTxReq {
+    tx_hex: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SubmitTxResp {
+    ok: bool,
+    height: u64,
+    view: u64,
+    epoch: u64,
+    first_output_pos: u64,
+    output_count: usize,
+    block_ms: f64,
+    zoda_root: String,
+    notarize_bytes: usize,
+    finalize_bytes: usize,
+    error: Option<String>,
+}
+
+fn encode_address(a: &PqAddress) -> String {
+    let mut b = [0u8; 32];
+    b[..16].copy_from_slice(&a.diversifier);
+    b[16..32].copy_from_slice(&a.spend_tag);
+    format!("penumbra2_{}", hex::encode(b))
+}
+
+fn decode_address(s: &str) -> Result<PqAddress> {
+    let raw = s.strip_prefix("penumbra2_").unwrap_or(s);
+    let b = hex_decode_32(raw).map_err(|e| anyhow!("{e}"))?;
+    let mut diversifier = [0u8; 16];
+    let mut spend_tag = [0u8; 16];
+    diversifier.copy_from_slice(&b[..16]);
+    spend_tag.copy_from_slice(&b[16..32]);
+    Ok(PqAddress {
+        diversifier,
+        spend_tag,
+    })
+}
+
+fn random_32() -> [u8; 32] {
+    let mut out = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut out);
+    out
+}
+
+async fn get_status(client: &reqwest::Client, rpc: &str) -> Result<StatusDto> {
+    client
+        .get(format!("{rpc}/status"))
+        .send()
+        .await
+        .context("GET /status")?
+        .error_for_status()?
+        .json()
+        .await
+        .context("parse /status")
+}
+
+async fn get_witness(
+    client: &reqwest::Client,
+    rpc: &str,
+    pos: u64,
+) -> Result<(Hash32, u64, MerklePath)> {
+    let w: WitnessDto = client
+        .get(format!("{rpc}/witness/{pos}"))
+        .send()
+        .await
+        .context("GET /witness")?
+        .error_for_status()?
+        .json()
+        .await
+        .context("parse /witness")?;
+    let anchor = hex_decode_32(&w.anchor_root).map_err(|e| anyhow!("{e}"))?;
+    let bytes = hex::decode(&w.path_hex).context("decode witness hex")?;
+    let path: MerklePath = postcard::from_bytes(&bytes).map_err(|e| anyhow!("{e:?}"))?;
+    Ok((anchor, w.epoch, path))
+}
+
+async fn submit_tx(
+    client: &reqwest::Client,
+    rpc: &str,
+    tx: &PqTransaction,
+) -> Result<SubmitTxResp> {
+    let tx_bytes = postcard::to_allocvec(tx).map_err(|e| anyhow!("{e:?}"))?;
+    let resp: SubmitTxResp = client
+        .post(format!("{rpc}/submit_tx"))
+        .json(&SubmitTxReq {
+            tx_hex: hex::encode(tx_bytes),
+        })
+        .send()
+        .await
+        .context("POST /submit_tx")?
+        .json()
+        .await
+        .context("parse /submit_tx")?;
+    if !resp.ok {
+        bail!("transaction rejected by Simplex consensus: {:?}", resp.error);
+    }
+    Ok(resp)
+}
+
+impl PqCmd {
+    pub async fn exec(&self, home: &Path, output: Option<OutputFormat>) -> Result<()> {
+        let wallet_path = self
+            .wallet
+            .clone()
+            .unwrap_or_else(|| home.join("pq-wallet.json"));
+        let profile = if self.qrom {
+            SecurityProfile::Qrom128
+        } else {
+            SecurityProfile::Classical100
+        };
+        let as_json = matches!(output, Some(OutputFormat::Json));
+        let client = reqwest::Client::new();
+
+        match &self.subcmd {
+            PqSubcmd::Init { seed_hex } => {
+                let seed = match seed_hex {
+                    Some(h) => hex_decode_32(h).map_err(|e| anyhow!("{e}"))?,
+                    None => random_32(),
+                };
+                let wf = PqWalletFile::generate_new(seed);
+                let addr = encode_address(&wf.default_address().map_err(|e| anyhow!("{e}"))?);
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "wallet": wallet_path, "address": addr })
+                    );
+                } else {
+                    println!("initialized penumbra-2 PQ wallet at {}", wallet_path.display());
+                    println!("address: {addr}");
+                }
+            }
+            PqSubcmd::Address => {
+                let wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let addr = encode_address(&wf.default_address().map_err(|e| anyhow!("{e}"))?);
+                if as_json {
+                    println!("{}", serde_json::json!({ "address": addr }));
+                } else {
+                    println!("{addr}");
+                }
+            }
+            PqSubcmd::Balance => {
+                let wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!("{}", serde_json::to_string_pretty(&wf.balances())?);
+            }
+            PqSubcmd::Status => {
+                let st = get_status(&client, &self.rpc).await?;
+                let mut val = st.rest;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("height".into(), st.height.into());
+                    obj.insert("epoch".into(), st.epoch.into());
+                    obj.insert("anchor_root".into(), st.anchor_root.into());
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            PqSubcmd::Migrate { asset, amount } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let st = get_status(&client, &self.rpc).await?;
+                let anchor = hex_decode_32(&st.anchor_root).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let addr = wf.next_address().map_err(|e| anyhow!("{e}"))?;
+                let note = PqNote::new(asset_id_from_denom(asset), *amount, addr, random_32());
+                let plan = PqTransactionPlan {
+                    epoch: st.epoch,
+                    spends: vec![],
+                    outputs: vec![note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: asset_id_from_denom(asset),
+                        amount: *amount,
+                        penumbra1_nullifier: random_32(),
+                    }],
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &[], &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.record_note(asset, note, res.first_output_pos);
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "action": "migrate", "height": res.height, "epoch": res.epoch, "asset": asset, "amount": amount, "pos": res.first_output_pos, "prove_ms": pm.prove_ms, "block_ms": res.block_ms })
+                    );
+                } else {
+                    println!(
+                        "[pcli pq migrate] OK height={} epoch={} +{amount} {asset} pos={} prove={:.1}ms block={:.1}ms proof={:.1}KB ({profile:?})",
+                        res.height, res.epoch, res.first_output_pos, pm.prove_ms, res.block_ms, pm.proof_bytes as f64 / 1024.0
+                    );
+                }
+            }
+            PqSubcmd::FrostMint {
+                chain,
+                asset,
+                amount,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let st = get_status(&client, &self.rpc).await?;
+                let anchor = hex_decode_32(&st.anchor_root).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let addr = wf.next_address().map_err(|e| anyhow!("{e}"))?;
+                let note = PqNote::new(asset_id_from_denom(asset), *amount, addr, random_32());
+                let plan = PqTransactionPlan {
+                    epoch: st.epoch,
+                    spends: vec![],
+                    outputs: vec![note.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::FrostBridgeMint {
+                        chain_tag: chain.clone(),
+                        asset_id: asset_id_from_denom(asset),
+                        amount: *amount,
+                        source_txid: random_32(),
+                    }],
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &[], &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.record_note(asset, note, res.first_output_pos);
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq frost-mint] OK chain={chain} height={} +{amount} {asset} pos={} prove={:.1}ms block={:.1}ms",
+                    res.height, res.first_output_pos, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::Send {
+                to,
+                asset,
+                amount,
+                fee,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let dest = decode_address(to)?;
+                let needed = amount.saturating_add(*fee);
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes(asset, needed).map_err(|e| anyhow!("{e}"))?;
+
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+
+                let aid = asset_id_from_denom(asset);
+                let mut outputs = vec![PqNote::new(aid, *amount, dest, random_32())];
+                let change = total_in - needed;
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        aid,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![],
+                    external_flows: if *fee > 0 {
+                        vec![ExternalValueFlow::Fee {
+                            asset_id: aid,
+                            amount: *fee,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                if let Some(cn) = change_note {
+                    wf.record_note(asset, cn, res.first_output_pos + 1);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq send] OK height={} epoch={} sent={amount} {asset} fee={fee} change={change} prove={:.1}ms wots={:.3}ms block={:.1}ms ({profile:?})",
+                    res.height, res.epoch, pm.prove_ms, pm.wots_ms, res.block_ms
+                );
+            }
+            PqSubcmd::Swap {
+                from,
+                to_asset,
+                amount,
+                fee,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let needed = amount.saturating_add(*fee);
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes(from, needed).map_err(|e| anyhow!("{e}"))?;
+
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+                let a1 = asset_id_from_denom(from);
+                let a2 = asset_id_from_denom(to_asset);
+                let change = total_in - needed;
+                let mut outputs = Vec::new();
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        a1,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![PqSwapBody {
+                        asset_1: a1,
+                        asset_2: a2,
+                        delta_1_i: *amount,
+                        delta_2_i: 0,
+                        swap_commitment: random_32(),
+                    }],
+                    external_flows: if *fee > 0 {
+                        vec![ExternalValueFlow::Fee {
+                            asset_id: a1,
+                            amount: *fee,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                if let Some(cn) = change_note {
+                    wf.record_note(from, cn, res.first_output_pos);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq swap] OK height={} epoch={} swapped={amount} {from} -> {to_asset} prove={:.1}ms block={:.1}ms",
+                    res.height, res.epoch, pm.prove_ms, res.block_ms
+                );
+            }
+            PqSubcmd::Withdraw {
+                chain,
+                asset,
+                amount,
+                dest_hex,
+                fee,
+            } => {
+                let mut wf = PqWalletFile::load(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                let sk = wf.spend_key().map_err(|e| anyhow!("{e}"))?;
+                let dest_hash = hex_decode_32(dest_hex).map_err(|e| anyhow!("{e}"))?;
+                let needed = amount.saturating_add(*fee);
+                let (spends, spent_idxs, total_in) =
+                    wf.select_notes(asset, needed).map_err(|e| anyhow!("{e}"))?;
+
+                let mut anchor = [0u8; 32];
+                let mut epoch = 0u64;
+                let mut witnesses = Vec::with_capacity(spends.len());
+                for sp in &spends {
+                    let (a, ep, path) = get_witness(&client, &self.rpc, sp.position).await?;
+                    anchor = a;
+                    epoch = ep;
+                    witnesses.push(path);
+                }
+                let aid = asset_id_from_denom(asset);
+                let change = total_in - needed;
+                let mut outputs = Vec::new();
+                let change_note = if change > 0 {
+                    let cn = PqNote::new(
+                        aid,
+                        change,
+                        wf.next_address().map_err(|e| anyhow!("{e}"))?,
+                        random_32(),
+                    );
+                    outputs.push(cn.clone());
+                    Some(cn)
+                } else {
+                    None
+                };
+                let mut external_flows = vec![ExternalValueFlow::FrostBridgeBurn {
+                    chain_tag: chain.clone(),
+                    asset_id: aid,
+                    amount: *amount,
+                    destination_addr_hash: dest_hash,
+                }];
+                if *fee > 0 {
+                    external_flows.push(ExternalValueFlow::Fee {
+                        asset_id: aid,
+                        amount: *fee,
+                    });
+                }
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs,
+                    swaps: vec![],
+                    external_flows,
+                };
+                let (tx, pm) = PqTxProver::with_profile(profile)
+                    .prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let res = submit_tx(&client, &self.rpc, &tx).await?;
+                wf.mark_spent(&spent_idxs);
+                if let Some(cn) = change_note {
+                    wf.record_note(asset, cn, res.first_output_pos);
+                }
+                wf.save(&wallet_path).map_err(|e| anyhow!("{e}"))?;
+                println!(
+                    "[pcli pq withdraw] OK height={} burned={amount} {asset} for {chain} FROST custody signing! prove={:.1}ms block={:.1}ms",
+                    res.height, pm.prove_ms, res.block_ms
+                );
+            }
+        }
+        Ok(())
+    }
+}

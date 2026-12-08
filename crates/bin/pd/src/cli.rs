@@ -147,6 +147,28 @@ pub enum RootCommand {
         #[clap(subcommand)]
         migration_type: Option<MigrateCommand>,
     },
+
+    /// Run an in-process Commonware-style Simplex BFT + ZODA DA + `penumbra-2` PQ shielded pool devnet.
+    PqDevnet {
+        /// Number of PQ Simplex validators (default 7, f=2, BFT quorum 5, FROST 5-of-7).
+        #[clap(long, default_value_t = 7)]
+        validators: usize,
+        /// ZODA erasure-coding systematic shards k out of n=validators (default 3-of-7).
+        #[clap(long, default_value_t = 3)]
+        zoda_k: usize,
+        /// Blocks per Tachyon nullifier pruning epoch.
+        #[clap(long, default_value_t = 4)]
+        blocks_per_epoch: u64,
+        /// HTTP RPC bind address for `pcli pq` and `pd custody-signer`.
+        #[clap(long, default_value = "127.0.0.1:26657")]
+        rpc_bind: SocketAddr,
+    },
+
+    /// Isolated validator `frostito` threshold-custody signer for `pZEC` (Orchard) & `pBTC` (Taproot).
+    CustodySigner {
+        #[clap(subcommand)]
+        cmd: crate::pq::CustodySignerCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]

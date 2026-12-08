@@ -11,6 +11,6 @@ ligerito-binary-fields = { workspace = true }
 ligerito-wots = { workspace = true }
 postcard = { workspace = true }
 rand = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

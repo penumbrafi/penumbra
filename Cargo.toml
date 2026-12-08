@@ -5,9 +5,7 @@ resolver = "2"
 # brinance: pmonitor is excluded because its dependency `process-compose-openapi-client`
 # (1.40.1, pinned in Cargo.lock) is not resolvable from crates.io, so the workspace does not
 # build at 47334d934 without it. pmonitor is a monitoring tool, not part of pd/pcli.
-# penumbra2pqpool: crates/pq is its own Rust 1.89+ sub-workspace (for ligerito AVX-512/NEON
-# and edition2024 deps) until the root workspace bumps rust-toolchain.toml past 1.83 / ethnum 1.5.0.
-exclude = ["tools/proto-compiler", "crates/bin/pmonitor", "crates/pq"]
+exclude = ["tools/proto-compiler", "crates/bin/pmonitor"]
 
 # Also remember to add to deployments/scripts/rust-docs
 members = [
@@ -47,6 +45,9 @@ members = [
   "crates/custody",
   "crates/custody-ledger-usb",
   "crates/misc/measure",
+  "crates/pq/consensus-simplex",
+  "crates/pq/pq-bench",
+  "crates/pq/pq-pool",
   "crates/proto",
   "crates/test/mock-client",
   "crates/test/mock-consensus",
@@ -137,6 +138,9 @@ derivative                       = { version = "2.2" }
 directories                      = { version = "4.0.1" }
 ed25519-consensus                = { version = "2.1" }
 ethnum                           = { version = "1.3" }
+frost-core                       = { version = "3", default-features = false, features = ["internals", "serialization"] }
+frost-secp256k1-tr               = { version = "3" }
+frostito                         = { path = "/steam/rotko/frostito", default-features = false, features = ["std", "pallas", "zf-secp256k1-tr"] }
 futures                          = { version = "0.3.28" }
 hex                              = { version = "0.4.3" }
 http                             = { version = "1.2.0" }
@@ -156,6 +160,9 @@ indicatif                        = { version = "0.16" }
 jmt                              = { version = "0.11", features = ["migration"] }
 ledger-lib = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }
 ledger-proto = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }
+ligerito                         = { path = "/steam/rotko/ligerito/ligerito", default-features = false, features = ["std", "prover", "parallel", "hardware-accel", "postcard-serde"] }
+ligerito-binary-fields           = { path = "/steam/rotko/ligerito/ligerito-binary-fields" }
+ligerito-wots                    = { path = "/steam/rotko/ligerito/ligerito-wots" }
 metrics                          = { version = "0.24.1" }
 metrics-exporter-prometheus      = { version = "0.16", features = ["http-listener"] }
 metrics-tracing-context          = { version = "0.17.0" }
@@ -165,6 +172,8 @@ once_cell                        = { version = "1.8" }
 parking_lot                      = { version = "0.12.1" }
 pbjson                           = { version = "0.7.0" }
 pbjson-types                     = { version = "0.7.0" }
+penumbra-consensus-simplex       = { path = "crates/pq/consensus-simplex" }
+penumbra-pq-pool                 = { path = "crates/pq/pq-pool" }
 penumbra-sdk-app                     = { default-features = false, version = "2.1.1", path = "crates/core/app" }
 penumbra-sdk-asset                   = { default-features = false, version = "2.1.1", path = "crates/core/asset" }
 penumbra-sdk-community-pool          = { default-features = false, version = "2.1.1", path = "crates/core/component/community-pool" }
@@ -199,6 +208,7 @@ penumbra-sdk-wallet                  = { version = "2.1.1", path = "crates/walle
 pin-project                      = { version = "1.0.12" }
 pin-project-lite                 = { version = "0.2.9" }
 poseidon377                      = { version = "1.2.0" }
+postcard                         = { version = "1.1", features = ["alloc"] }
 proptest                         = { version = "1.6" }
 proptest-derive                  = { version = "0.5.1" }
 prost-types                      = { version = "0.13.4" }

@@ -1,0 +1,523 @@
+//! `penumbra-2` post-quantum Simplex BFT + ZODA DA devnet & validator `frostito` custody-signer
+//! integrated directly into the single `pd` binary.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{anyhow, Context, Result};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use penumbra_consensus_simplex::{
+    reconstruct_and_verify, run_simplex_block_round, BitcoinTaprootCommittee, CustodyChain,
+    CustodyEpochInfo, FrostCustodySignature, PqPoolApp, SimplexValidatorNode, ValidatorIdentity,
+    ZcashFrostCommittee, ZodaConfig, ZodaEncodedBlock,
+};
+use penumbra_pq_pool::{asset_id_from_denom, Hash32, PqShieldedPool, PqTransaction};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, clap::Subcommand)]
+pub enum CustodySignerCommand {
+    /// Run a full t-of-n DKG + dealerless reshare drill (e.g. 5-of-7 -> 6-of-11) for pZEC & pBTC.
+    Drill {
+        #[clap(long, default_value_t = 5)]
+        threshold: u32,
+        #[clap(long, default_value_t = 7)]
+        validators: u32,
+        #[clap(long, default_value_t = 6)]
+        reshare_threshold: u32,
+        #[clap(long, default_value_t = 11)]
+        reshare_validators: u32,
+    },
+    /// Fetch a finalized `PendingFrostWithdrawal` from `pd pq-devnet` and threshold-sign it.
+    SignWithdrawal {
+        #[clap(long, default_value = "http://127.0.0.1:26657")]
+        rpc: String,
+        #[clap(long, default_value_t = 0)]
+        index: usize,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqStatusResponse {
+    pub height: u64,
+    pub view: u64,
+    pub epoch: u64,
+    pub validators: usize,
+    pub frost_threshold: usize,
+    pub zoda_k: usize,
+    pub zoda_n: usize,
+    pub anchor_root: String,
+    pub state_root: String,
+    pub last_zoda_root: String,
+    pub note_count: u64,
+    pub active_nullifiers: usize,
+    pub pruned_nullifiers: u64,
+    pub last_notarize_bytes: usize,
+    pub last_finalize_bytes: usize,
+    pub last_block_ms: f64,
+    pub pending_withdrawals: Vec<PqWithdrawalDto>,
+    pub zcash_escrow_pk: String,
+    pub bitcoin_escrow_pk: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqWithdrawalDto {
+    pub index: usize,
+    pub chain_tag: String,
+    pub asset_id: String,
+    pub amount: u64,
+    pub destination_addr_hash: String,
+    pub tx_effect_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqSubmitTxRequest {
+    pub tx_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqSubmitTxResponse {
+    pub ok: bool,
+    pub height: u64,
+    pub view: u64,
+    pub epoch: u64,
+    pub first_output_pos: u64,
+    pub output_count: usize,
+    pub block_ms: f64,
+    pub zoda_root: String,
+    pub notarize_bytes: usize,
+    pub finalize_bytes: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqWitnessResponse {
+    pub anchor_root: String,
+    pub epoch: u64,
+    pub path_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqSignWithdrawalRequest {
+    pub index: usize,
+}
+
+struct DevnetState {
+    app: PqPoolApp,
+    nodes: Vec<SimplexValidatorNode>,
+    identities: Vec<ValidatorIdentity>,
+    custody_info: CustodyEpochInfo,
+    zoda_cfg: ZodaConfig,
+    zcash_frost: ZcashFrostCommittee,
+    bitcoin_frost: BitcoinTaprootCommittee,
+    height: u64,
+    view: u64,
+    last_header_digest: Hash32,
+    last_zoda_root: Hash32,
+    last_notarize_bytes: usize,
+    last_finalize_bytes: usize,
+    last_block_ms: f64,
+    da_blocks: Vec<ZodaEncodedBlock>,
+}
+
+impl DevnetState {
+    fn new(n_validators: usize, zoda_k: usize, blocks_per_epoch: u64) -> Result<Self> {
+        let mut pool = PqShieldedPool::new();
+        pool.set_turnstile_cap(asset_id_from_denom("upenumbra"), 100_000_000_000);
+
+        let nodes: Vec<SimplexValidatorNode> = (0..n_validators)
+            .map(|i| SimplexValidatorNode::new(i, [0x40u8.wrapping_add(i as u8); 32], 0, 3))
+            .collect();
+        let identities: Vec<ValidatorIdentity> = nodes.iter().map(|n| n.public_identity()).collect();
+        let custody_info = CustodyEpochInfo::for_validators(
+            0,
+            identities.iter().map(|v| v.validator_id).collect(),
+        );
+        let t = custody_info.frost_threshold as u32;
+        let n = n_validators as u32;
+
+        tracing::info!(
+            t,
+            n,
+            "running frostito DKG for Zcash Orchard (pZEC) & Bitcoin Taproot (pBTC)"
+        );
+        let zcash_frost = ZcashFrostCommittee::run_dkg(0, t, n)
+            .map_err(|e| anyhow!("zcash FROST DKG failed: {e}"))?;
+        let bitcoin_frost = BitcoinTaprootCommittee::run_dkg(0, t, n)
+            .map_err(|e| anyhow!("bitcoin FROST DKG failed: {e}"))?;
+
+        tracing::info!(
+            pzec_pk = %hex::encode(zcash_frost.group_key_bytes()),
+            pbtc_pk = %hex::encode(bitcoin_frost.group_key_bytes()),
+            "validator FROST escrow committees ready"
+        );
+
+        Ok(Self {
+            app: PqPoolApp::new(pool, blocks_per_epoch),
+            nodes,
+            identities,
+            custody_info,
+            zoda_cfg: ZodaConfig {
+                k: zoda_k,
+                n: n_validators,
+            },
+            zcash_frost,
+            bitcoin_frost,
+            height: 0,
+            view: 0,
+            last_header_digest: [0u8; 32],
+            last_zoda_root: [0u8; 32],
+            last_notarize_bytes: 0,
+            last_finalize_bytes: 0,
+            last_block_ms: 0.0,
+            da_blocks: Vec::new(),
+        })
+    }
+
+    fn status(&self) -> PqStatusResponse {
+        PqStatusResponse {
+            height: self.height,
+            view: self.view,
+            epoch: self.app.pool.nullifiers.current_epoch,
+            validators: self.nodes.len(),
+            frost_threshold: self.custody_info.frost_threshold,
+            zoda_k: self.zoda_cfg.k,
+            zoda_n: self.zoda_cfg.n,
+            anchor_root: hex::encode(self.app.pool.state_tree.root()),
+            state_root: hex::encode(self.app.pool.state_root()),
+            last_zoda_root: hex::encode(self.last_zoda_root),
+            note_count: self.app.pool.state_tree.len(),
+            active_nullifiers: self.app.pool.nullifiers.active_len(),
+            pruned_nullifiers: self.app.pool.nullifiers.total_pruned_nullifiers,
+            last_notarize_bytes: self.last_notarize_bytes,
+            last_finalize_bytes: self.last_finalize_bytes,
+            last_block_ms: self.last_block_ms,
+            pending_withdrawals: self
+                .app
+                .pool
+                .pending_frost_withdrawals
+                .iter()
+                .enumerate()
+                .map(|(index, w)| PqWithdrawalDto {
+                    index,
+                    chain_tag: w.chain_tag.clone(),
+                    asset_id: hex::encode(w.asset_id),
+                    amount: w.amount,
+                    destination_addr_hash: hex::encode(w.destination_addr_hash),
+                    tx_effect_hash: hex::encode(w.tx_effect_hash),
+                })
+                .collect(),
+            zcash_escrow_pk: hex::encode(self.zcash_frost.group_key_bytes()),
+            bitcoin_escrow_pk: hex::encode(self.bitcoin_frost.group_key_bytes()),
+        }
+    }
+
+    fn submit_tx(&mut self, tx_bytes: Vec<u8>) -> PqSubmitTxResponse {
+        let first_output_pos = self.app.pool.state_tree.len();
+        let out_count = postcard::from_bytes::<PqTransaction>(&tx_bytes)
+            .map(|t| t.body.output_commitments.len())
+            .unwrap_or(0);
+        let next_h = self.height + 1;
+        let next_v = self.view;
+        let t0 = Instant::now();
+        match run_simplex_block_round(
+            &mut self.app,
+            &mut self.nodes,
+            &self.identities,
+            next_h,
+            next_v,
+            self.last_header_digest,
+            &[tx_bytes],
+            self.zoda_cfg,
+        ) {
+            Ok((cert, da)) => {
+                let block_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                self.height = next_h;
+                self.view += 1;
+                self.last_header_digest = cert.header.digest();
+                self.last_zoda_root = cert.header.zoda_root;
+                self.last_notarize_bytes = cert.notarize_wire_bytes();
+                self.last_finalize_bytes = cert.finalize_wire_bytes();
+                self.last_block_ms = block_ms;
+                self.da_blocks.push(da);
+                if self.da_blocks.len() > 16 {
+                    self.da_blocks.remove(0);
+                }
+                tracing::info!(
+                    height = self.height,
+                    view = next_v,
+                    epoch = self.app.pool.nullifiers.current_epoch,
+                    block_ms,
+                    active_nf = self.app.pool.nullifiers.active_len(),
+                    pruned_nf = self.app.pool.nullifiers.total_pruned_nullifiers,
+                    "finalized PQ Simplex + ZODA block"
+                );
+                PqSubmitTxResponse {
+                    ok: true,
+                    height: self.height,
+                    view: next_v,
+                    epoch: self.app.pool.nullifiers.current_epoch,
+                    first_output_pos,
+                    output_count: out_count,
+                    block_ms,
+                    zoda_root: hex::encode(self.last_zoda_root),
+                    notarize_bytes: self.last_notarize_bytes,
+                    finalize_bytes: self.last_finalize_bytes,
+                    error: None,
+                }
+            }
+            Err(e) => PqSubmitTxResponse {
+                ok: false,
+                height: self.height,
+                view: self.view,
+                epoch: self.app.pool.nullifiers.current_epoch,
+                first_output_pos,
+                output_count: 0,
+                block_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                zoda_root: String::new(),
+                notarize_bytes: 0,
+                finalize_bytes: 0,
+                error: Some(e.to_string()),
+            },
+        }
+    }
+
+    fn sign_withdrawal(&self, index: usize) -> Result<FrostCustodySignature> {
+        let w = self
+            .app
+            .pool
+            .pending_frost_withdrawals
+            .get(index)
+            .ok_or_else(|| anyhow!("withdrawal #{index} not found"))?;
+        let signers: Vec<u32> = (1..=self.custody_info.frost_threshold as u32).collect();
+        let mut msg = Vec::with_capacity(72);
+        msg.extend_from_slice(&w.tx_effect_hash);
+        msg.extend_from_slice(&w.destination_addr_hash);
+        msg.extend_from_slice(&w.amount.to_le_bytes());
+
+        if w.chain_tag == CustodyChain::BitcoinTaproot.tag() {
+            self.bitcoin_frost
+                .sign_withdrawal(&signers, &msg)
+                .map_err(|e| anyhow!("{e}"))
+        } else {
+            self.zcash_frost
+                .sign_withdrawal(&signers, &msg)
+                .map_err(|e| anyhow!("{e}"))
+        }
+    }
+}
+
+type SharedState = Arc<Mutex<DevnetState>>;
+
+async fn handle_status(State(state): State<SharedState>) -> Result<Json<PqStatusResponse>, StatusCode> {
+    let guard = state.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(guard.status()))
+}
+
+async fn handle_witness(
+    State(state): State<SharedState>,
+    Path(pos): Path<u64>,
+) -> Result<Json<PqWitnessResponse>, StatusCode> {
+    let guard = state.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let path = guard
+        .app
+        .pool
+        .state_tree
+        .witness(pos)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let path_bytes = postcard::to_allocvec(&path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(PqWitnessResponse {
+        anchor_root: hex::encode(guard.app.pool.state_tree.root()),
+        epoch: guard.app.pool.nullifiers.current_epoch,
+        path_hex: hex::encode(path_bytes),
+    }))
+}
+
+async fn handle_submit_tx(
+    State(state): State<SharedState>,
+    Json(req): Json<PqSubmitTxRequest>,
+) -> (StatusCode, Json<PqSubmitTxResponse>) {
+    let bytes = match hex::decode(&req.tx_hex) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(PqSubmitTxResponse {
+                    ok: false,
+                    height: 0,
+                    view: 0,
+                    epoch: 0,
+                    first_output_pos: 0,
+                    output_count: 0,
+                    block_ms: 0.0,
+                    zoda_root: String::new(),
+                    notarize_bytes: 0,
+                    finalize_bytes: 0,
+                    error: Some(format!("invalid hex: {e}")),
+                }),
+            );
+        }
+    };
+    let resp = match state.lock() {
+        Ok(mut guard) => guard.submit_tx(bytes),
+        Err(_) => PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some("state lock poisoned".into()),
+        },
+    };
+    let code = if resp.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (code, Json(resp))
+}
+
+async fn handle_sign_withdrawal(
+    State(state): State<SharedState>,
+    Json(req): Json<PqSignWithdrawalRequest>,
+) -> Result<Json<FrostCustodySignature>, (StatusCode, String)> {
+    let guard = state
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    guard
+        .sign_withdrawal(req.index)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn handle_zoda_verify_latest(
+    State(state): State<SharedState>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let guard = state.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let da = guard.da_blocks.last().ok_or(StatusCode::NOT_FOUND)?;
+    let subset: Vec<_> = da
+        .shards
+        .iter()
+        .step_by(2)
+        .take(da.config.k)
+        .cloned()
+        .collect();
+    let ok = reconstruct_and_verify(&da.zoda_root, &subset).is_ok();
+    Ok(Json(serde_json::json!({
+        "zoda_root": hex::encode(da.zoda_root),
+        "reconstructed_from_k": subset.len(),
+        "ok": ok,
+    })))
+}
+
+/// Start the live in-process Commonware-style Simplex BFT + ZODA DA + `penumbra-2` RPC devnet.
+pub async fn run_pq_devnet(
+    validators: usize,
+    zoda_k: usize,
+    blocks_per_epoch: u64,
+    rpc_bind: SocketAddr,
+) -> Result<()> {
+    let state = Arc::new(Mutex::new(DevnetState::new(
+        validators,
+        zoda_k,
+        blocks_per_epoch,
+    )?));
+    let app = Router::new()
+        .route("/status", get(handle_status))
+        .route("/witness/:pos", get(handle_witness))
+        .route("/submit_tx", post(handle_submit_tx))
+        .route("/sign_withdrawal", post(handle_sign_withdrawal))
+        .route("/zoda_verify_latest", get(handle_zoda_verify_latest))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(rpc_bind)
+        .await
+        .with_context(|| format!("failed to bind pd pq-devnet on {rpc_bind}"))?;
+    tracing::info!(
+        %rpc_bind,
+        validators,
+        zoda_k,
+        "pd pq-devnet listening (Commonware Simplex BFT + ZODA DA + penumbra-2 PQ pool)"
+    );
+    axum::serve(listener, app)
+        .await
+        .context("pd pq-devnet axum server error")
+}
+
+/// Execute `pd custody-signer` (isolated FROST custody subcommand in the same `pd` binary).
+pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
+    match cmd {
+        CustodySignerCommand::Drill {
+            threshold,
+            validators,
+            reshare_threshold,
+            reshare_validators,
+        } => {
+            let t0 = Instant::now();
+            let zec0 = ZcashFrostCommittee::run_dkg(0, threshold, validators)
+                .map_err(|e| anyhow!("zec DKG: {e}"))?;
+            let zec_dkg_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let signers0: Vec<u32> = (1..=threshold).collect();
+            let zsig0 = zec0
+                .sign_withdrawal(&signers0, b"pZEC-orchard-withdrawal-drill-0")
+                .map_err(|e| anyhow!("zec sign0: {e}"))?;
+
+            let t1 = Instant::now();
+            let zec1 = zec0
+                .reshare(1, reshare_threshold, reshare_validators)
+                .map_err(|e| anyhow!("zec reshare: {e}"))?;
+            let zec_reshare_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            let signers1: Vec<u32> = (1..=reshare_threshold).collect();
+            let zsig1 = zec1
+                .sign_withdrawal(&signers1, b"pZEC-orchard-withdrawal-drill-1")
+                .map_err(|e| anyhow!("zec sign1: {e}"))?;
+
+            let t2 = Instant::now();
+            let btc0 = BitcoinTaprootCommittee::run_dkg(0, threshold, validators)
+                .map_err(|e| anyhow!("btc DKG: {e}"))?;
+            let btc_dkg_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            let bsig0 = btc0
+                .sign_withdrawal(&signers0, b"pBTC-taproot-bip340-sighash-32b!")
+                .map_err(|e| anyhow!("btc sign0: {e}"))?;
+
+            println!(
+                "[pd custody-signer] pZEC Orchard ({threshold}-of-{validators} -> {reshare_threshold}-of-{reshare_validators}): dkg={zec_dkg_ms:.1}ms reshare={zec_reshare_ms:.1}ms group_key_invariant={} sig0_ok={} sig1_ok={}",
+                zec0.group_key_bytes() == zec1.group_key_bytes(),
+                zsig0.verified,
+                zsig1.verified
+            );
+            println!(
+                "[pd custody-signer] pBTC Taproot ({threshold}-of-{validators} BIP-340): dkg={btc_dkg_ms:.1}ms pk={} sig_ok={}",
+                hex::encode(&bsig0.group_key_bytes),
+                bsig0.verified
+            );
+            Ok(())
+        }
+        CustodySignerCommand::SignWithdrawal { rpc, index } => {
+            let client = reqwest::Client::new();
+            let sig: FrostCustodySignature = client
+                .post(format!("{rpc}/sign_withdrawal"))
+                .json(&PqSignWithdrawalRequest { index })
+                .send()
+                .await
+                .context("POST /sign_withdrawal")?
+                .error_for_status()
+                .context("custody-signer withdrawal rejected")?
+                .json()
+                .await
+                .context("decode FrostCustodySignature")?;
+            println!("{}", serde_json::to_string_pretty(&sig)?);
+            Ok(())
+        }
+    }
+}

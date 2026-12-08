@@ -1,6 +1,7 @@
 pub use debug::DebugCmd;
 pub use init::InitCmd;
 pub use migrate::MigrateCmd;
+pub use pq::PqCmd;
 pub use query::QueryCmd;
 pub use threshold::ThresholdCmd;
 pub use tx::TxCmd;
@@ -12,6 +13,7 @@ use self::tx::TxCmdWithOptions;
 mod debug;
 mod init;
 mod migrate;
+mod pq;
 mod query;
 mod threshold;
 mod tx;
@@ -60,6 +62,9 @@ pub enum Command {
     /// Migrate your balance to another wallet.
     #[clap(subcommand, display_order = 600)]
     Migrate(MigrateCmd),
+    /// Interact with the `penumbra-2` post-quantum shielded pool, DEX & FROST bridges.
+    #[clap(display_order = 650)]
+    Pq(PqCmd),
     /// Manage a validator.
     #[clap(subcommand, display_order = 900)]
     Validator(ValidatorCmd),
@@ -91,6 +96,7 @@ impl Command {
             Command::Transaction(_) => "tx",
             Command::Threshold(_) => "threshold",
             Command::Migrate(_) => "migrate",
+            Command::Pq(_) => "pq",
             Command::Validator(_) => "validator",
             Command::Debug(_) => "debug",
         }
@@ -129,6 +135,9 @@ impl Command {
             ) | (
                 Command::Transaction(_),
                 crate::opt::OutputFormat::Json
+            ) | (
+                Command::Pq(_),
+                crate::opt::OutputFormat::Json | crate::opt::OutputFormat::Text
             )
         );
         if supported {
@@ -156,6 +165,7 @@ impl Command {
             Command::Debug(cmd) => cmd.offline(),
             Command::Threshold(cmd) => cmd.offline(),
             Command::Migrate(_) => false,
+            Command::Pq(_) => true,
         }
     }
 }

@@ -63,6 +63,7 @@ indicatif = {workspace = true}
 jmt = {workspace = true}
 ndarray = "0.15.6"
 once_cell = {workspace = true}
+penumbra-pq-pool = {workspace = true}
 penumbra-sdk-app = {workspace = true, default-features = false}
 penumbra-sdk-asset = {workspace = true, default-features = false}
 penumbra-sdk-community-pool = {workspace = true, default-features = false}
@@ -86,10 +87,12 @@ penumbra-sdk-transaction = {workspace = true, default-features = true}
 penumbra-sdk-view = {workspace = true}
 penumbra-sdk-wallet = {workspace = true}
 pin-project = {workspace = true}
+postcard = {workspace = true}
 rand = {workspace = true}
 rand_chacha = {workspace = true}
 rand_core = {workspace = true, features = ["getrandom"]}
 regex = {workspace = true}
+reqwest = {workspace = true}
 rpassword = {workspace = true}
 rustls = {workspace = true}
 serde = {workspace = true, features = ["derive"]}
