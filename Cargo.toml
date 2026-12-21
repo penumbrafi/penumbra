@@ -99,11 +99,14 @@ rate-limit = { existing-packages = 50 }
 allow-branch = ["*"]
 
 [workspace.package]
-authors    = ["Penumbra Labs <team@penumbralabs.xyz"]
+authors    = [
+    "Rotko Networks <hq@rotko.net>",
+    "Penumbra Labs <team@penumbralabs.xyz>",
+]
 edition    = "2021"
 version    = "2.1.1"
-repository = "https://github.com/penumbra-zone/penumbra"
-homepage   = "https://penumbra.zone"
+repository = "https://github.com/penumbrafi/penumbra"
+homepage   = "https://penumbra.fi"
 license    = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -265,8 +268,8 @@ url                              = { version = "2.2" }
 getrandom                        = { version = "0.2", default-features = false }
 
 [patch.crates-io]
+# Combined cnidarium 0.83.2 fork: JMT pruning (release/v0.83.x) + IBC v2 byte-keyed verifiable state (feat/byte-keys-0.83).
+cnidarium = { git = "https://github.com/penumbrafi/cnidarium", rev = "3864bf97eb38ad487f818ae9d088bb817538405b" }
 # Without this, the git dependency for ledger-lib will depend on the crates.io v0.1 version,
 # and will fail to build.
 ledger-proto = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }
-# IBC v2 needs byte-keyed verifiable state (penumbrafi/cnidarium#3), rebased on the 0.83.0 tag this workspace pins.
-cnidarium = { git = "https://github.com/penumbrafi/cnidarium", branch = "feat/byte-keys-0.83" }

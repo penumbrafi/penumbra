@@ -1411,8 +1411,8 @@ dependencies = [
 
 [[package]]
 name = "cnidarium"
-version = "0.83.0"
-source = "git+https://github.com/penumbrafi/cnidarium?branch=feat/byte-keys-0.83#dcfe3827ba8407d86450cbabda87d581ad7e99ff"
+version = "0.83.2"
+source = "git+https://github.com/penumbrafi/cnidarium?rev=3864bf97eb38ad487f818ae9d088bb817538405b#3864bf97eb38ad487f818ae9d088bb817538405b"
 dependencies = [
  "anyhow",
  "async-trait",
