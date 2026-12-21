@@ -300,6 +300,9 @@ pub enum RootCommand {
         /// Refresh `node.toml` and `validators-public.json` if already present (never overwrites private keys).
         #[clap(long)]
         force: bool,
+        /// Optional expected BLAKE3 hex hash of `validators-public.json` to prevent TOFU bootstrap MITM.
+        #[clap(long)]
+        expected_validators_hash: Option<String>,
     },
     /// Start a FULL Penumbra node (`penumbra_sdk_app::App` + full gRPC/gRPC-Web `:8080` + DEX +
     /// `penumbra-2` PQ pool) driven directly by Commonware-style Simplex BFT + ZODA DA (NO CometBFT!).

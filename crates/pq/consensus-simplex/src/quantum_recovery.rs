@@ -31,31 +31,22 @@
 //!      script & produce a **Ligerito `Qrom128` HVZK recovery proof** backed by `>= 67%` `GF(2^32)` shares.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 use aws_lc_rs::digest::{digest as sha256_digest, SHA256};
 use frostito::curve::pallas::SpendAuthPoint as PallasP;
 use frostito::curve::{CurvePoint, CurveScalar};
-use ligerito::eval_proof::EvalClaim;
-use ligerito::{
-    proof_to_bytes, prove_zk_with_evaluations, verify_zk_with_evaluations, FiatShamir,
-    FinalizedLigeritoProof, Transcript, ZkLayout,
-};
-use ligerito_binary_fields::{BinaryElem128, BinaryElem32, BinaryFieldElement};
-use penumbra_pq_pool::{blake3_hash, Hash32, SecurityProfile, MAX_LIGERITO_PROOF_BYTES};
+use ligerito_binary_fields::{BinaryElem32, BinaryFieldElement};
+use penumbra_pq_pool::{blake3_hash, Hash32};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::custody::{CustodyChain, CustodyError, StakeWeightedAllocation};
+use crate::custody::{CustodyError, StakeWeightedAllocation};
 
 type PallasS = <PallasP as CurvePoint>::Scalar;
 
 /// Number of 32-bit `GF(2^32)` words in a 32-byte quantum recovery preimage `sk`.
 const SK_WORDS: usize = 8;
-
-/// Public rows reserved in `2^16` Ligerito HVZK layout (`8 * 8 = 64` public u32 slots).
-const QR16_PUBLIC_ROWS: usize = 8;
 
 // ============================================================================
 // 1. Stake-Weighted GF(2^32) Shamir Secret Sharing + Dealerless Epoch Reshare
@@ -344,13 +335,6 @@ impl Gf32ShamirVault {
         }
         Ok(sk)
     }
-
-    #[cfg(test)]
-    pub(crate) fn corrupt_share_for_test(&mut self, index: u32) {
-        if let Some(words) = self.shares.get_mut(&index) {
-            words[0] = words[0].add(&BinaryElem32::one());
-        }
-    }
 }
 
 // ============================================================================
@@ -575,194 +559,6 @@ impl Bip341PqTapLeaf {
         leaf_msg.extend_from_slice(&self.script_bytes);
         bip341_tagged_hash(b"TapLeaf", &leaf_msg) == self.tapleaf_merkle_root
     }
-}
-
-// ============================================================================
-// 4. Ligerito QROM-128 HVZK Quantum Recovery Proof & Zero-Trust Verifier
-// ============================================================================
-
-/// Public statement proven during a Q-day threshold quantum recovery sweep.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuantumRecoveryStatement {
-    pub chain: CustodyChain,
-    pub epoch: u64,
-    /// Target vault public key (`ak` for Zcash Orchard, tweaked P2TR output key for Bitcoin Taproot).
-    pub group_key_bytes: Vec<u8>,
-    /// Pre-Q-day vault PQ commitment (`qr_commitment` for Zcash, BIP-341 `tapleaf_merkle_root` for Bitcoin).
-    pub qr_commitment: Hash32,
-    /// Pre-Q-day BLAKE3 commitment to the 32-byte `sk` preimage.
-    pub sk_commitment: Hash32,
-    /// Frozen L1 Merkle root / block hash from which funds are being recovered.
-    pub frozen_l1_anchor: Hash32,
-    /// Post-quantum destination address receiving the recovered vault funds.
-    pub destination_pq_addr: String,
-    pub recovering_validators: Vec<usize>,
-    pub recovery_shares_used: usize,
-}
-
-impl QuantumRecoveryStatement {
-    pub fn digest(&self) -> Hash32 {
-        let bytes = postcard::to_allocvec(self).unwrap_or_default();
-        blake3_hash(b"penumbra2-quantum-recovery-stmt-v1", &bytes)
-    }
-}
-
-/// Complete Ligerito `Qrom128` (220-query) HVZK post-quantum recovery proof artifact.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct QuantumRecoveryProof {
-    pub statement: QuantumRecoveryStatement,
-    pub profile: SecurityProfile,
-    pub ligerito_hvzk_proof: Vec<u8>,
-    pub prove_ms: f64,
-    pub proof_bytes: usize,
-    pub verified: bool,
-}
-
-fn build_qr_public_words(stmt: &QuantumRecoveryStatement, stmt_digest: &Hash32) -> Vec<BinaryElem32> {
-    let mut words = Vec::with_capacity(40);
-    for slice in [
-        stmt_digest.as_slice(),
-        stmt.qr_commitment.as_slice(),
-        stmt.sk_commitment.as_slice(),
-        stmt.frozen_l1_anchor.as_slice(),
-    ] {
-        for c in slice.chunks_exact(4) {
-            words.push(BinaryElem32::from(u32::from_le_bytes([
-                c[0], c[1], c[2], c[3],
-            ])));
-        }
-    }
-    words.push(BinaryElem32::from(stmt.epoch as u32));
-    words.push(BinaryElem32::from((stmt.epoch >> 32) as u32));
-    words.push(BinaryElem32::from(stmt.recovery_shares_used as u32));
-    let chain_tag_u32 = match stmt.chain {
-        CustodyChain::ZcashOrchard => 1u32,
-        CustodyChain::BitcoinTaproot => 2u32,
-    };
-    words.push(BinaryElem32::from(chain_tag_u32));
-    words
-}
-
-/// Prove a Q-day post-quantum recovery statement using Ligerito `Qrom128` (220 queries, zero trusted setup!)
-/// over the reconstructed 32-byte `sk` preimage witness, then independently self-verify before returning.
-pub fn prove_quantum_recovery_hvzk(
-    statement: QuantumRecoveryStatement,
-    sk: &[u8; 32],
-) -> Result<QuantumRecoveryProof, CustodyError> {
-    if hash_sk_commitment(sk) != statement.sk_commitment {
-        return Err(CustodyError::QuantumRecoveryFailed(
-            "witness sk does not match statement.sk_commitment".into(),
-        ));
-    }
-    let profile = SecurityProfile::Qrom128;
-    let cfg = profile.prover_config_16();
-    let vcfg = profile.verifier_config_16();
-    let layout = ZkLayout::for_config(&vcfg, QR16_PUBLIC_ROWS)
-        .map_err(|e| CustodyError::QuantumRecoveryFailed(format!("zk layout: {e:?}")))?;
-
-    let stmt_digest = statement.digest();
-    let pub_words = build_qr_public_words(&statement, &stmt_digest);
-    let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-        .iter()
-        .enumerate()
-        .map(|(slot, &value)| EvalClaim {
-            index: layout.public_index(slot),
-            value,
-        })
-        .collect();
-
-    // Private HVZK witness: 32-byte sk preimage + derived Orchard/Taproot domain expansions
-    let mut secret_witness: Vec<BinaryElem32> = Vec::with_capacity(64);
-    for w in sk_to_gf32_words(sk) {
-        secret_witness.push(w);
-    }
-    for domain in [0x06u8, 0x07u8, 0x08u8] {
-        let exp = orchard_prf_expand(sk, domain);
-        for c in exp.chunks_exact(4) {
-            secret_witness.push(BinaryElem32::from(u32::from_le_bytes([
-                c[0], c[1], c[2], c[3],
-            ])));
-        }
-    }
-
-    let t0 = Instant::now();
-    let mut fs = FiatShamir::new_blake3();
-    fs.absorb_bytes(b"penumbra2-qr-hvzk-qrom128-v1", &stmt_digest);
-    let mut rng = rand::thread_rng();
-    let proof = prove_zk_with_evaluations(
-        &cfg,
-        &layout,
-        &pub_words,
-        &secret_witness,
-        &claims,
-        fs,
-        &mut rng,
-    )
-    .map_err(|e| CustodyError::QuantumRecoveryFailed(format!("ligerito prove: {e:?}")))?;
-    let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let proof_bytes_vec = proof_to_bytes(&proof)
-        .map_err(|e| CustodyError::QuantumRecoveryFailed(format!("serialize proof: {e:?}")))?;
-    let proof_bytes = proof_bytes_vec.len();
-
-    let qr_proof = QuantumRecoveryProof {
-        statement,
-        profile,
-        ligerito_hvzk_proof: proof_bytes_vec,
-        prove_ms,
-        proof_bytes,
-        verified: true,
-    };
-    verify_quantum_recovery_hvzk(&qr_proof)?;
-    Ok(qr_proof)
-}
-
-/// Standalone zero-trust verifier for a `QuantumRecoveryProof` (ZERO access to `sk` or `ProverConfig`!).
-pub fn verify_quantum_recovery_hvzk(proof: &QuantumRecoveryProof) -> Result<f64, CustodyError> {
-    if proof.profile != SecurityProfile::Qrom128 {
-        return Err(CustodyError::QuantumRecoveryFailed(
-            "quantum recovery proof MUST use SecurityProfile::Qrom128 (220 queries)".into(),
-        ));
-    }
-    if proof.ligerito_hvzk_proof.len() > MAX_LIGERITO_PROOF_BYTES {
-        return Err(CustodyError::QuantumRecoveryFailed(
-            "quantum recovery proof exceeds MAX_LIGERITO_PROOF_BYTES".into(),
-        ));
-    }
-    if proof.statement.destination_pq_addr.trim().is_empty()
-        || proof.statement.recovery_shares_used == 0
-    {
-        return Err(CustodyError::QuantumRecoveryFailed(
-            "invalid recovery statement (empty destination or zero shares)".into(),
-        ));
-    }
-    let t0 = Instant::now();
-    let finalized: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
-        postcard::from_bytes(&proof.ligerito_hvzk_proof)
-            .map_err(|_| CustodyError::QuantumRecoveryFailed("proof deserialize failed".into()))?;
-    let vcfg = proof.profile.verifier_config_16();
-    let layout = ZkLayout::for_config(&vcfg, QR16_PUBLIC_ROWS)
-        .map_err(|e| CustodyError::QuantumRecoveryFailed(format!("layout: {e:?}")))?;
-    let stmt_digest = proof.statement.digest();
-    let pub_words = build_qr_public_words(&proof.statement, &stmt_digest);
-    let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-        .iter()
-        .enumerate()
-        .map(|(slot, &value)| EvalClaim {
-            index: layout.public_index(slot),
-            value,
-        })
-        .collect();
-    let mut vfs = FiatShamir::new_blake3();
-    vfs.absorb_bytes(b"penumbra2-qr-hvzk-qrom128-v1", &stmt_digest);
-    let ok = verify_zk_with_evaluations(&vcfg, &layout, &finalized, &claims, vfs)
-        .map_err(|e| CustodyError::QuantumRecoveryFailed(format!("verify error: {e:?}")))?;
-    if !ok {
-        return Err(CustodyError::QuantumRecoveryFailed(
-            "Ligerito QROM-128 HVZK recovery verification returned false".into(),
-        ));
-    }
-    Ok(t0.elapsed().as_secs_f64() * 1000.0)
 }
 
 #[cfg(test)]

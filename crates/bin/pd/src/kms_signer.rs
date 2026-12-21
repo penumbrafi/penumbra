@@ -19,6 +19,7 @@ use axum::{
     Json, Router,
 };
 use ed25519_consensus::{SigningKey, VerificationKey};
+use prost::Message as _;
 use rand_core::{OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,7 +27,10 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use subtle::ConstantTimeEq as _;
 use tendermint::{account, public_key::PublicKey};
+use tendermint_proto::v0_37::types::CanonicalVote as RawCanonicalVote;
+use zeroize::Zeroizing;
 
 /// Maximum number of recent signed `(height, round, vote_type)` votes cached for idempotent retries.
 const MAX_RECENT_SIGNED_VOTES: usize = 64;
@@ -109,6 +113,40 @@ pub fn default_watermark_path(key_file: &Path) -> PathBuf {
     key_file.with_file_name(format!("{file_name}.watermark.json"))
 }
 
+fn fsync_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = std::fs::File::open(dir_path) {
+            dir.sync_all()
+                .with_context(|| format!("fsync parent dir {}", dir_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_new_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("atomically create secret file {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("write secret file {}", path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("fsync secret file {}", path.display()))?;
+    fsync_parent_dir(path)?;
+    Ok(())
+}
+
 fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bool {
     let Some(expected) = expected_token.as_deref() else {
         return true;
@@ -119,24 +157,22 @@ fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bo
     let Some(supplied) = val.strip_prefix("Bearer ") else {
         return false;
     };
-    let a = supplied.as_bytes();
-    let b = expected.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    // Constant-time comparison over fixed-length BLAKE3 digests (no length leak).
+    let supplied_h = blake3::hash(supplied.as_bytes());
+    let expected_h = blake3::hash(expected.as_bytes());
+    bool::from(supplied_h.as_bytes().ct_eq(expected_h.as_bytes()))
 }
 
 fn load_or_create_ed25519_seed(path: &Path) -> Result<[u8; 32]> {
     if path.exists() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read KMS key file {}", path.display()))?;
-        let bytes = hex::decode(raw.trim())
-            .with_context(|| format!("decode hex Ed25519 seed in {}", path.display()))?;
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read KMS key file {}", path.display()))?,
+        );
+        let bytes = Zeroizing::new(
+            hex::decode(raw.trim())
+                .with_context(|| format!("decode hex Ed25519 seed in {}", path.display()))?,
+        );
         let arr: [u8; 32] = bytes
             .as_slice()
             .try_into()
@@ -149,18 +185,11 @@ fn load_or_create_ed25519_seed(path: &Path) -> Result<[u8; 32]> {
                 .with_context(|| format!("create parent dir {}", parent.display()))?;
         }
     }
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    let hex_str = format!("{}\n", hex::encode(seed));
-    std::fs::write(path, hex_str.as_bytes())
-        .with_context(|| format!("write new KMS key file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", path.display()))?;
-    }
-    Ok(seed)
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    let hex_str = Zeroizing::new(format!("{}\n", hex::encode(*seed)));
+    write_new_secret_file_0600(path, hex_str.as_bytes())?;
+    Ok(*seed)
 }
 
 fn load_watermark(path: &Path) -> Result<Option<KmsWatermark>> {
@@ -188,20 +217,24 @@ fn persist_watermark_atomic(path: &Path, wm: &KmsWatermark) -> Result<()> {
         .unwrap_or("watermark.json");
     let tmp = path.with_file_name(format!("{file_name}.tmp"));
     {
-        let mut f = std::fs::File::create(&tmp)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
             .with_context(|| format!("create temp watermark {}", tmp.display()))?;
         f.write_all(&bytes)
             .with_context(|| format!("write temp watermark {}", tmp.display()))?;
         f.sync_all()
             .with_context(|| format!("fsync temp watermark {}", tmp.display()))?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("atomically replace KMS watermark {}", path.display()))?;
+    fsync_parent_dir(path)?;
     Ok(())
 }
 
@@ -266,6 +299,51 @@ async fn handle_kms_sign_canonical_vote(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid sign_bytes_hex: {e}")))?;
     if sign_bytes.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "empty sign_bytes".to_string()));
+    }
+    // Parse and cryptographically bind the actual length-delimited Tendermint CanonicalVote
+    // protobuf so a caller cannot spoof req.height/req.round/req.vote_type/req.chain_id around
+    // the anti-double-sign watermark (KMS-1).
+    let decoded = RawCanonicalVote::decode_length_delimited(sign_bytes.as_slice()).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("sign_bytes is not a valid length-delimited CanonicalVote: {e}"),
+        )
+    })?;
+    if decoded.chain_id != st.chain_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote chain_id mismatch: expected '{}', got '{}'",
+                st.chain_id, decoded.chain_id
+            ),
+        ));
+    }
+    if decoded.height <= 0 || (decoded.height as u64) != req.height {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote height mismatch: req={}, decoded={}",
+                req.height, decoded.height
+            ),
+        ));
+    }
+    if decoded.round < 0 || (decoded.round as u32) != req.round {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote round mismatch: req={}, decoded={}",
+                req.round, decoded.round
+            ),
+        ));
+    }
+    if (decoded.r#type != 1 && decoded.r#type != 2) || (decoded.r#type as u8) != req.vote_type {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote vote_type mismatch: req={}, decoded={}",
+                req.vote_type, decoded.r#type
+            ),
+        ));
     }
     let sign_bytes_hash_hex = hex::encode(blake3::hash(&sign_bytes).as_bytes());
 
@@ -432,6 +510,11 @@ pub async fn run_kms_signer(
     let auth_token = std::env::var("PENUMBRA_KMS_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    if !bind.ip().is_loopback() && auth_token.is_none() {
+        return Err(anyhow!(
+            "refusing to bind kms-signer on non-loopback address {bind} without PENUMBRA_KMS_RPC_TOKEN"
+        ));
+    }
     let wm_path = watermark_file.unwrap_or_else(|| default_watermark_path(&key_file));
     let (router, vk_bytes) =
         build_kms_router(chain_id.clone(), seed, wm_path.clone(), auth_token)?;
@@ -454,6 +537,30 @@ pub async fn run_kms_signer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_test_canonical_vote(
+        chain_id: &str,
+        height: i64,
+        round: i64,
+        vote_type: i32,
+        hash_byte: u8,
+    ) -> Vec<u8> {
+        let vote = RawCanonicalVote {
+            r#type: vote_type,
+            height,
+            round,
+            block_id: Some(tendermint_proto::v0_37::types::CanonicalBlockId {
+                hash: vec![hash_byte; 32],
+                part_set_header: Some(tendermint_proto::v0_37::types::CanonicalPartSetHeader {
+                    total: 1,
+                    hash: vec![hash_byte; 32],
+                }),
+            }),
+            timestamp: None,
+            chain_id: chain_id.to_string(),
+        };
+        vote.encode_length_delimited_to_vec()
+    }
 
     #[tokio::test]
     async fn test_kms_signer_watermark_blocks_regression_double_sign_and_persists_across_restart() {
@@ -500,6 +607,15 @@ mod tests {
         assert_eq!(pk_resp.last_signed_height, 0);
 
         // 3. Wrong chain_id rejected with 400.
+        let v1 = encode_test_canonical_vote("penumbra2-testnet", 1, 0, 2, 0x01);
+        let v2 = encode_test_canonical_vote("penumbra2-testnet", 2, 0, 2, 0x02);
+        let v2_evil = encode_test_canonical_vote("penumbra2-testnet", 2, 0, 2, 0xEE);
+        let v4 = encode_test_canonical_vote("penumbra2-testnet", 4, 0, 2, 0x04);
+        let v5 = encode_test_canonical_vote("penumbra2-testnet", 5, 0, 2, 0x05);
+        let v5_evil = encode_test_canonical_vote("penumbra2-testnet", 5, 0, 2, 0xFF);
+        let v6 = encode_test_canonical_vote("penumbra2-testnet", 6, 0, 2, 0x06);
+        let v_wrong_chain = encode_test_canonical_vote("wrong-chain", 1, 0, 2, 0x01);
+
         let bad_chain = client
             .post(format!("http://{addr}/sign-canonical-vote"))
             .bearer_auth("kms-secret")
@@ -508,15 +624,63 @@ mod tests {
                 height: 1,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-1"),
+                sign_bytes_hex: hex::encode(&v1),
             })
             .send()
             .await
             .expect("bad chain");
         assert_eq!(bad_chain.status(), reqwest::StatusCode::BAD_REQUEST);
 
+        // 3b. Arbitrary non-protobuf bytes rejected with 400.
+        let bad_raw = client
+            .post(format!("http://{addr}/sign-canonical-vote"))
+            .bearer_auth("kms-secret")
+            .json(&KmsSignVoteReq {
+                chain_id: "penumbra2-testnet".to_string(),
+                height: 1,
+                round: 0,
+                vote_type: 2,
+                sign_bytes_hex: hex::encode(b"vote-1"),
+            })
+            .send()
+            .await
+            .expect("bad raw");
+        assert_eq!(bad_raw.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3c. Spoofed height around watermark (req.height=99, sign_bytes.height=5) rejected with 400!
+        let spoof_height = client
+            .post(format!("http://{addr}/sign-canonical-vote"))
+            .bearer_auth("kms-secret")
+            .json(&KmsSignVoteReq {
+                chain_id: "penumbra2-testnet".to_string(),
+                height: 99,
+                round: 0,
+                vote_type: 2,
+                sign_bytes_hex: hex::encode(&v5),
+            })
+            .send()
+            .await
+            .expect("spoof height");
+        assert_eq!(spoof_height.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // 3d. Spoofed chain_id inside sign_bytes (req.chain_id matches) rejected with 400!
+        let spoof_chain = client
+            .post(format!("http://{addr}/sign-canonical-vote"))
+            .bearer_auth("kms-secret")
+            .json(&KmsSignVoteReq {
+                chain_id: "penumbra2-testnet".to_string(),
+                height: 1,
+                round: 0,
+                vote_type: 2,
+                sign_bytes_hex: hex::encode(&v_wrong_chain),
+            })
+            .send()
+            .await
+            .expect("spoof chain");
+        assert_eq!(spoof_chain.status(), reqwest::StatusCode::BAD_REQUEST);
+
         // 4. Valid progression: height 1 -> 2 -> 5 succeeds.
-        for (h, msg) in [(1u64, b"vote-1".as_slice()), (2, b"vote-2"), (5, b"vote-5")] {
+        for (h, msg) in [(1u64, v1.as_slice()), (2, v2.as_slice()), (5, v5.as_slice())] {
             let resp = client
                 .post(format!("http://{addr}/sign-canonical-vote"))
                 .bearer_auth("kms-secret")
@@ -542,7 +706,7 @@ mod tests {
                 height: 5,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-5"),
+                sign_bytes_hex: hex::encode(&v5),
             })
             .send()
             .await
@@ -553,7 +717,7 @@ mod tests {
         let sig_bytes = hex::decode(&retry.signature_hex).expect("sig hex");
         let sig = ed25519_consensus::Signature::try_from(sig_bytes.as_slice()).expect("sig");
         let vk = VerificationKey::try_from(pk_bytes).expect("vk");
-        vk.verify(&sig, b"vote-5").expect("verify ed25519 sig");
+        vk.verify(&sig, &v5).expect("verify ed25519 sig");
 
         // 6. Idempotent retrieval of already-signed height 2 with IDENTICAL payload succeeds.
         let retry_h2 = client
@@ -564,7 +728,7 @@ mod tests {
                 height: 2,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-2"),
+                sign_bytes_hex: hex::encode(&v2),
             })
             .send()
             .await
@@ -580,7 +744,7 @@ mod tests {
                 height: 2,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-2-EVIL"),
+                sign_bytes_hex: hex::encode(&v2_evil),
             })
             .send()
             .await
@@ -596,7 +760,7 @@ mod tests {
                 height: 4,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-4"),
+                sign_bytes_hex: hex::encode(&v4),
             })
             .send()
             .await
@@ -612,7 +776,7 @@ mod tests {
                 height: 5,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-5-EVIL"),
+                sign_bytes_hex: hex::encode(&v5_evil),
             })
             .send()
             .await
@@ -645,7 +809,7 @@ mod tests {
                 height: 4,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-4"),
+                sign_bytes_hex: hex::encode(&v4),
             })
             .send()
             .await
@@ -660,7 +824,7 @@ mod tests {
                 height: 5,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-5-EVIL"),
+                sign_bytes_hex: hex::encode(&v5_evil),
             })
             .send()
             .await
@@ -676,7 +840,7 @@ mod tests {
                 height: 6,
                 round: 0,
                 vote_type: 2,
-                sign_bytes_hex: hex::encode(b"vote-6"),
+                sign_bytes_hex: hex::encode(&v6),
             })
             .send()
             .await

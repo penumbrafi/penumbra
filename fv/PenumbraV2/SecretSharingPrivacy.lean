@@ -297,4 +297,275 @@ theorem beaver_sacrifice_detects_corrupted_triple {α : Type} (F : Char2FieldInv
     have hsum0 := no_zero_divisors F αc (F.add c (F.mul a b)) hα hz
     exact hne ((add_eq_zero_iff F c (F.mul a b)).mp hsum0)
 
+-- ---------------------------------------------------------------------------
+-- 7. Explicit Polynomial-Coefficient Degree Preservation (Shamir t-Privacy)
+-- ---------------------------------------------------------------------------
+
+/-- Evaluate ascending polynomial coefficients `[c_0, c_1, ..., c_d]` at `x`. -/
+def evalPolyCoeffs {α : Type} (F : Char2FieldInv α) : List α → α → α
+  | [], _ => F.zero
+  | c :: rest, x => F.add c (F.mul x (evalPolyCoeffs F rest x))
+
+/-- Pointwise addition of polynomial coefficient lists (preserves max length). -/
+def polyAdd {α : Type} (F : Char2FieldInv α) : List α → List α → List α
+  | [], q => q
+  | p, [] => p
+  | a :: ps, b :: qs => F.add a b :: polyAdd F ps qs
+
+/-- Scale every coefficient by a scalar `s`. -/
+def polyScale {α : Type} (F : Char2FieldInv α) (s : α) : List α → List α
+  | [] => []
+  | a :: ps => F.mul s a :: polyScale F s ps
+
+/-- Multiply polynomial by linear factor `(1 + x · a)`. -/
+def polyMulLinear {α : Type} (F : Char2FieldInv α) (a : α) (p : List α) : List α :=
+  polyAdd F p (F.zero :: polyScale F a p)
+
+/-- Coefficient representation of `∏_{xj ∈ xs} (1 + x · xj⁻¹)`. -/
+def vanishPolyCoeffs {α : Type} (F : Char2FieldInv α) : List α → List α
+  | [] => [F.one]
+  | xj :: rest => polyMulLinear F (F.inv xj) (vanishPolyCoeffs F rest)
+
+private theorem polyAdd_len_le {α : Type} (F : Char2FieldInv α) (p q : List α) :
+    (polyAdd F p q).length ≤ Nat.max p.length q.length := by
+  induction p generalizing q with
+  | nil => simp [polyAdd]
+  | cons a ps ih =>
+    cases q with
+    | nil => simp [polyAdd]
+    | cons b qs =>
+      simp only [polyAdd, List.length_cons]
+      have h := ih qs
+      simp only [Nat.max_def] at h ⊢
+      split at h <;> split <;> omega
+
+private theorem polyScale_len {α : Type} (F : Char2FieldInv α) (s : α) (p : List α) :
+    (polyScale F s p).length = p.length := by
+  induction p with
+  | nil => rfl
+  | cons a ps ih => simp [polyScale, ih]
+
+private theorem vanishPolyCoeffs_len_le {α : Type} (F : Char2FieldInv α) (xs : List α) :
+    (vanishPolyCoeffs F xs).length ≤ xs.length + 1 := by
+  induction xs with
+  | nil => simp [vanishPolyCoeffs]
+  | cons xj rest ih =>
+    simp only [vanishPolyCoeffs, polyMulLinear, List.length_cons]
+    have h1 := polyAdd_len_le F (vanishPolyCoeffs F rest) (F.zero :: polyScale F (F.inv xj) (vanishPolyCoeffs F rest))
+    simp only [List.length_cons, polyScale_len, Nat.max_def] at h1
+    split at h1 <;> omega
+
+private theorem evalPolyCoeffs_polyAdd {α : Type} (F : Char2FieldInv α) (p q : List α) (x : α) :
+    evalPolyCoeffs F (polyAdd F p q) x = F.add (evalPolyCoeffs F p x) (evalPolyCoeffs F q x) := by
+  induction p generalizing q with
+  | nil => simp [polyAdd, evalPolyCoeffs, zero_add F]
+  | cons a ps ih =>
+    cases q with
+    | nil => simp [polyAdd, evalPolyCoeffs, F.add_zero]
+    | cons b qs =>
+      simp only [polyAdd, evalPolyCoeffs, ih qs, F.mul_add]
+      rw [add_mid F]
+
+private theorem evalPolyCoeffs_polyScale {α : Type} (F : Char2FieldInv α) (s : α) (p : List α) (x : α) :
+    evalPolyCoeffs F (polyScale F s p) x = F.mul s (evalPolyCoeffs F p x) := by
+  induction p with
+  | nil => simp [polyScale, evalPolyCoeffs, F.mul_zero]
+  | cons a ps ih =>
+    simp only [polyScale, evalPolyCoeffs, ih, F.mul_add]
+    rw [← F.mul_assoc x s, F.mul_comm x s, F.mul_assoc s x]
+
+private theorem evalPolyCoeffs_vanish {α : Type} (F : Char2FieldInv α) (xs : List α) (x : α) :
+    evalPolyCoeffs F (vanishPolyCoeffs F xs) x = vanishPoly F xs x := by
+  induction xs with
+  | nil => simp [vanishPolyCoeffs, vanishPoly, evalPolyCoeffs, F.mul_zero, F.add_zero]
+  | cons xj rest ih =>
+    simp only [vanishPolyCoeffs, polyMulLinear, vanishPoly]
+    rw [evalPolyCoeffs_polyAdd F]
+    simp only [evalPolyCoeffs, zero_add F, evalPolyCoeffs_polyScale F, ih]
+    rw [F.mul_comm (F.add F.one (F.mul x (F.inv xj))) (vanishPoly F rest x)]
+    rw [F.mul_add, F.mul_one, ← F.mul_assoc x (F.inv xj), F.mul_comm (vanishPoly F rest x)]
+
+/-- Theorem 7: Explicit polynomial-coefficient Shamir `t`-privacy: shifting a degree-`<= t`
+    coefficient list `P` (length `<= xs.length + 1`) by `Δ = (s2 + s1) · ∏(1 + x · xj⁻¹)`
+    strictly preserves the degree bound `(polyAdd P Δ).length ≤ xs.length + 1`, moves the
+    constant term from `s1` to `s2`, and leaves every adversary evaluation unchanged. -/
+theorem shamir_t_privacy_poly_degree_preserved {α : Type} (F : Char2FieldInv α)
+    (xs : List α) (hnz : ∀ y ∈ xs, y ≠ F.zero) (P : List α) (hdeg : P.length ≤ xs.length + 1)
+    (s1 s2 : α) (hP0 : evalPolyCoeffs F P F.zero = s1) :
+    let Δ := polyScale F (F.add s2 s1) (vanishPolyCoeffs F xs)
+    let P' := polyAdd F P Δ
+    P'.length ≤ xs.length + 1 ∧
+    evalPolyCoeffs F P' F.zero = s2 ∧
+    (∀ xj ∈ xs, evalPolyCoeffs F P' xj = evalPolyCoeffs F P xj) := by
+  intro Δ P'
+  refine ⟨?_, ?_, ?_⟩
+  · have hadd := polyAdd_len_le F P Δ
+    have hΔ : Δ.length ≤ xs.length + 1 := by
+      dsimp [Δ]; rw [polyScale_len]; exact vanishPolyCoeffs_len_le F xs
+    dsimp [P']
+    simp only [Nat.max_def] at hadd
+    split at hadd <;> omega
+  · dsimp [P', Δ]
+    rw [evalPolyCoeffs_polyAdd F, evalPolyCoeffs_polyScale F, evalPolyCoeffs_vanish F]
+    rw [hP0, vanishPoly_at_zero F, F.mul_one, F.add_comm s2 s1, ← F.add_assoc, F.add_self, zero_add F]
+  · intro xj hmem
+    dsimp [P', Δ]
+    rw [evalPolyCoeffs_polyAdd F, evalPolyCoeffs_polyScale F, evalPolyCoeffs_vanish F]
+    rw [vanishPoly_at_mem F xs xj hmem hnz, F.mul_zero, F.add_zero]
+
+-- ---------------------------------------------------------------------------
+-- 9. Winternitz Checksum Forgery Impossibility (`WOTS-SPN7`)
+-- ---------------------------------------------------------------------------
+
+/-- Winternitz checksum `∑ (top - d_i)` for digit list `d` with max digit `top = W - 1`. -/
+def wotsChecksum (top : Nat) : List Nat → Nat
+  | [] => 0
+  | d :: rest => (top - d) + wotsChecksum top rest
+
+/-- Pointwise non-decreasing relation modeling hash-chain forward-only advancement. -/
+def DigitsAdv : List Nat → List Nat → Prop
+  | [], [] => True
+  | a :: as, b :: bs => a ≤ b ∧ DigitsAdv as bs
+  | _, _ => False
+
+/-- Theorem 9: Because hash chains are one-way (`d1[i] ≤ d2[i]`), if two bounded digit vectors
+    share the same Winternitz checksum `∑ (top - d_i)`, they must be identical (`d1 = d2`).
+    A forger holding `sig(m1)` cannot strictly advance any chain to sign any `m2 ≠ m1`. -/
+theorem wots_checksum_forbids_strict_advance (top : Nat) (d1 d2 : List Nat)
+    (hadv : DigitsAdv d1 d2)
+    (hb1 : ∀ d ∈ d1, d ≤ top)
+    (hb2 : ∀ d ∈ d2, d ≤ top)
+    (hcsum : wotsChecksum top d1 = wotsChecksum top d2) :
+    d1 = d2 := by
+  induction d1 generalizing d2 with
+  | nil =>
+    cases d2 with
+    | nil => rfl
+    | cons _ _ => exact False.elim hadv
+  | cons a as ih =>
+    cases d2 with
+    | nil => exact False.elim hadv
+    | cons b bs =>
+      obtain ⟨hab, hrest⟩ := hadv
+      have ha : a ≤ top := hb1 a (List.mem_cons_self ..)
+      have hb : b ≤ top := hb2 b (List.mem_cons_self ..)
+      have hsub_le : ∀ xs ys, DigitsAdv xs ys → (∀ d ∈ xs, d ≤ top) → (∀ d ∈ ys, d ≤ top) →
+          wotsChecksum top ys ≤ wotsChecksum top xs := by
+        intro xs ys ha' h1 h2
+        induction xs generalizing ys with
+        | nil => cases ys with | nil => exact Nat.le_refl 0 | cons _ _ => exact False.elim ha'
+        | cons x xss ihx =>
+          cases ys with
+          | nil => exact False.elim ha'
+          | cons y yss =>
+            obtain ⟨hxy, hrr⟩ := ha'
+            have hx' := h1 x (List.mem_cons_self ..)
+            have hy' := h2 y (List.mem_cons_self ..)
+            have iht := ihx yss hrr (fun d hd => h1 d (List.mem_cons_of_mem x hd))
+                                    (fun d hd => h2 d (List.mem_cons_of_mem y hd))
+            simp only [wotsChecksum]
+            omega
+      have htail_le := hsub_le as bs hrest
+        (fun d hd => hb1 d (List.mem_cons_of_mem a hd))
+        (fun d hd => hb2 d (List.mem_cons_of_mem b hd))
+      simp only [wotsChecksum] at hcsum
+      have heq_ab : a = b := by omega
+      have hcsum_tail : wotsChecksum top as = wotsChecksum top bs := by omega
+      have heq_tail : as = bs := ih bs hrest
+        (fun d hd => hb1 d (List.mem_cons_of_mem a hd))
+        (fun d hd => hb2 d (List.mem_cons_of_mem b hd))
+        hcsum_tail
+      rw [heq_ab, heq_tail]
+
+-- ---------------------------------------------------------------------------
+-- 10. Masked ZODA-VSS Resharing Zero-Leak Bijection
+-- ---------------------------------------------------------------------------
+
+/-- Theorem 10: For any coin challenge `γ`, any two secrets `s1, s2`, and any mask `r`,
+    there exists a **unique** mask `r' = r + γ·(s1 + s2)` producing the exact same public
+    masked opening `γ·s2 + r' = γ·s1 + r`. Thus opening `γ·s_i + r_i` during resharing
+    reveals **0 bits** of the secret share `s_i`. -/
+theorem masked_reshare_zero_leak_bijection {α : Type} (F : Char2FieldInv α)
+    (γ s1 s2 r : α) :
+    ∃ r' : α,
+      F.add (F.mul γ s2) r' = F.add (F.mul γ s1) r ∧
+      (∀ r'', F.add (F.mul γ s2) r'' = F.add (F.mul γ s1) r → r'' = r') := by
+  refine ⟨F.add (F.mul γ (F.add s1 s2)) r, ?_, ?_⟩
+  · rw [F.mul_add]
+    rw [← F.add_assoc (F.mul γ s2) (F.add (F.mul γ s1) (F.mul γ s2)) r]
+    rw [F.add_comm (F.mul γ s1) (F.mul γ s2)]
+    rw [← F.add_assoc (F.mul γ s2) (F.mul γ s2) (F.mul γ s1)]
+    rw [F.add_self, zero_add F]
+  · intro r' hr'
+    have h1 : F.add (F.mul γ s2) (F.add (F.mul γ s2) r') =
+        F.add (F.mul γ s2) (F.add (F.mul γ s1) r) := by
+      rw [hr']
+    rw [← F.add_assoc, F.add_self, zero_add F] at h1
+    rw [h1, F.mul_add, F.add_comm (F.mul γ s1) (F.mul γ s2), F.add_assoc]
+
+-- ---------------------------------------------------------------------------
+-- 11. `SPN7` Bijection on `GF(2^32)`
+-- ---------------------------------------------------------------------------
+
+/-- Theorem 11: `gcd(7, 2^32 - 1) = 1` with explicit multiplicative inverse
+    `d = 1227133513` (`7 · d ≡ 1 (mod 2^32 - 1)`), proving `x ↦ x^7` is a permutation
+    (bijection) on `GF(2^32)`. -/
+theorem spn7_bijection_gcd_gf32 :
+    Nat.gcd 7 (2 ^ 32 - 1) = 1 ∧ (7 * 1227133513) % (2 ^ 32 - 1) = 1 := by
+  decide
+
+-- ---------------------------------------------------------------------------
+-- 12. One-Time `WOTS-SPN7` Burn-Before-Open Consumption Guard
+-- ---------------------------------------------------------------------------
+
+/-- Key lifecycle state for `MpcWotsOneTimeKey`. -/
+structure WotsKeyState where
+  consumed : Bool
+deriving DecidableEq
+
+/-- Transition modeling `mpc_wots_sign`: rejects any already-consumed key (`none`);
+    otherwise ALWAYS burns `consumed := true` before opening (even when `openOk = false`). -/
+def wotsSignAttempt (st : WotsKeyState) (openOk : Bool) : WotsKeyState × Bool :=
+  if st.consumed then
+    (st, false)
+  else
+    ({ consumed := true }, openOk)
+
+/-- Theorem 12: Once `wotsSignAttempt` runs on a fresh key (whether opening succeeds or
+    aborts), the resulting state is permanently `consumed = true`, and EVERY subsequent
+    `wotsSignAttempt` fails closed without opening any shares. -/
+theorem wots_onetime_watermark_forbids_reuse (st : WotsKeyState) (ok1 ok2 : Bool) :
+    let (st1, _) := wotsSignAttempt st ok1
+    st1.consumed = true ∧ (wotsSignAttempt st1 ok2).2 = false := by
+  cases st with
+  | mk c =>
+    cases c <;> simp [wotsSignAttempt]
+
+-- ---------------------------------------------------------------------------
+-- 13. Full 256-Bit `WOTS-SPN7` Checksum Fit Bound
+-- ---------------------------------------------------------------------------
+
+private theorem wotsChecksum_upper (top : Nat) (ds : List Nat) (hb : ∀ d ∈ ds, d ≤ top) :
+    wotsChecksum top ds ≤ ds.length * top := by
+  induction ds with
+  | nil => simp [wotsChecksum]
+  | cons d rest ih =>
+    have hd : d ≤ top := hb d (List.mem_cons_self ..)
+    have hrest := ih (fun x hx => hb x (List.mem_cons_of_mem d hx))
+    simp only [wotsChecksum, List.length_cons, Nat.add_mul, Nat.one_mul]
+    omega
+
+/-- Theorem 13: For a full 256-bit digest (`64` nibbles in `0..15`), the Winternitz
+    checksum `∑ (15 - d_i)` is bounded by `960 < 4096 = 16^3`, so 3 checksum nibbles
+    never overflow. -/
+theorem wots_256bit_checksum_bound (ds : List Nat)
+    (hlen : ds.length = 64)
+    (hb : ∀ d ∈ ds, d ≤ 15) :
+    wotsChecksum 15 ds ≤ 960 ∧ 960 < 16 ^ 3 := by
+  constructor
+  · have h := wotsChecksum_upper 15 ds hb
+    rw [hlen] at h
+    exact h
+  · decide
+
 end PenumbraV2.SecretSharingPrivacy

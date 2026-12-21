@@ -42,6 +42,8 @@ pub enum EvmBridgeError {
     VaultMismatch { expected: String, got: String },
     #[error("EVM receipt missing deposit event log from vault contract")]
     MissingDepositLog,
+    #[error("EVM deposit event log invalid or mismatched: {0}")]
+    InvalidDepositLog(String),
 }
 
 /// Static specification of one supported EVM testnet bridged via IBC v2 + QMDB MMR.
@@ -195,20 +197,77 @@ pub struct VerifiedEvmReceipt {
     pub receipt_commitment: Hash32,
 }
 
+/// Canonical topic0 for `Deposited(bytes32 indexed assetTopic, bytes32 indexed recipientTopic, uint256 amountMicro)`.
+pub fn evm_deposit_topic0() -> Hash32 {
+    blake3_hash(
+        b"penumbra2-evm-deposit-event-v1",
+        b"Deposited(bytes32,bytes32,uint256)",
+    )
+}
+
+/// Canonical indexed topic1 binding the deposited asset symbol.
+pub fn evm_asset_topic(asset: &str) -> Hash32 {
+    blake3_hash(
+        b"penumbra2-evm-asset-topic-v1",
+        asset.trim().to_uppercase().as_bytes(),
+    )
+}
+
+/// Canonical indexed topic2 binding the Penumbra PQ recipient address (prevents front-running).
+pub fn evm_recipient_topic(recipient_pq_addr: &str) -> Hash32 {
+    blake3_hash(
+        b"penumbra2-evm-recipient-topic-v1",
+        recipient_pq_addr.trim().as_bytes(),
+    )
+}
+
+fn parse_abi_u64_data(data_hex: &str) -> Option<u64> {
+    let stripped = data_hex
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| data_hex.trim().strip_prefix("0X"))?;
+    if stripped.len() != 64 || !stripped.is_ascii() {
+        return None;
+    }
+    let bytes = hex::decode(stripped).ok()?;
+    if bytes.len() != 32 || bytes[..24].iter().any(|&b| b != 0) {
+        return None;
+    }
+    Some(u64::from_be_bytes([
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+    ]))
+}
+
 /// Fail-closed live EVM JSON-RPC verification against Ethereum Sepolia / Base Sepolia /
 /// Arbitrum Sepolia / BNB Smart Chain Testnet:
 /// 1. Pins exact `eth_chainId == expected_chain_id`.
 /// 2. Checks `eth_getTransactionReceipt(tx_hash)` exists and `status == 0x1`.
-/// 3. Checks `receipt.to` OR at least one log address matches `expected_vault_contract`,
-///    and requires at least one log emitted by `expected_vault_contract`.
+/// 3. Checks at least one log emitted by `expected_vault_contract` matches:
+///    - `topics[0] == evm_deposit_topic0()`
+///    - `topics[1] == evm_asset_topic(expected_asset)`
+///    - `topics[2] == evm_recipient_topic(expected_recipient_pq_addr)`
+///    - `data` is a 32-byte ABI `uint256` with `amount_micro >= expected_amount_micro` (`> 0`).
 /// 4. Checks `eth_blockNumber` confirmation depth `>= min_confirmations`.
 pub async fn verify_evm_deposit_rpc(
     rpc_url: &str,
     expected_chain_id: u64,
     tx_hash: &str,
     expected_vault_contract: &str,
+    expected_asset: &str,
+    expected_amount_micro: u64,
+    expected_recipient_pq_addr: &str,
     min_confirmations: u64,
 ) -> Result<VerifiedEvmReceipt, EvmBridgeError> {
+    if expected_amount_micro == 0 {
+        return Err(EvmBridgeError::InvalidDepositLog(
+            "expected_amount_micro must be > 0".into(),
+        ));
+    }
+    if expected_recipient_pq_addr.trim().is_empty() {
+        return Err(EvmBridgeError::InvalidDepositLog(
+            "expected_recipient_pq_addr must be non-empty".into(),
+        ));
+    }
     let _ = parse_evm_tx_hash(tx_hash)?;
     let expected_vault_bytes = parse_evm_address(expected_vault_contract)?;
     let expected_vault = format!("0x{}", hex::encode(expected_vault_bytes));
@@ -244,20 +303,78 @@ pub async fn verify_evm_deposit_rpc(
         .get("logs")
         .and_then(|v| v.as_array())
         .ok_or(EvmBridgeError::MissingDepositLog)?;
-    let has_vault_log = logs.iter().any(|log| {
-        log.get("address")
+
+    let want_t0 = format!("0x{}", hex::encode(evm_deposit_topic0()));
+    let want_t1 = format!("0x{}", hex::encode(evm_asset_topic(expected_asset)));
+    let want_t2 = format!(
+        "0x{}",
+        hex::encode(evm_recipient_topic(expected_recipient_pq_addr))
+    );
+
+    let mut has_vault_addr_log = false;
+    let mut matched_amount: Option<u64> = None;
+    let mut mismatch_reason: Option<String> = None;
+    for log in logs {
+        let addr_ok = log
+            .get("address")
             .and_then(|v| v.as_str())
-            .is_some_and(|a| a.trim().eq_ignore_ascii_case(&expected_vault))
-    });
-    if !to_addr.is_empty() && !to_addr.eq_ignore_ascii_case(&expected_vault) && !has_vault_log {
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case(&expected_vault));
+        if !addr_ok {
+            continue;
+        }
+        has_vault_addr_log = true;
+        let Some(topics) = log.get("topics").and_then(|v| v.as_array()) else {
+            mismatch_reason = Some("vault log missing topics array".into());
+            continue;
+        };
+        if topics.len() < 3 {
+            mismatch_reason = Some("vault log has fewer than 3 topics".into());
+            continue;
+        }
+        let t0 = topics[0].as_str().unwrap_or_default();
+        let t1 = topics[1].as_str().unwrap_or_default();
+        let t2 = topics[2].as_str().unwrap_or_default();
+        if !t0.eq_ignore_ascii_case(&want_t0) {
+            mismatch_reason = Some("event topic0 does not match Deposited signature".into());
+            continue;
+        }
+        if !t1.eq_ignore_ascii_case(&want_t1) {
+            mismatch_reason = Some(format!("event asset topic mismatch for '{expected_asset}'"));
+            continue;
+        }
+        if !t2.eq_ignore_ascii_case(&want_t2) {
+            mismatch_reason = Some("event recipient topic mismatch".into());
+            continue;
+        }
+        let data_hex = log.get("data").and_then(|v| v.as_str()).unwrap_or_default();
+        let Some(logged_amt) = parse_abi_u64_data(data_hex) else {
+            mismatch_reason = Some("event data is not a canonical u64-bounded uint256".into());
+            continue;
+        };
+        if logged_amt < expected_amount_micro {
+            mismatch_reason = Some(format!(
+                "logged amount {logged_amt} < expected {expected_amount_micro}"
+            ));
+            continue;
+        }
+        matched_amount = Some(logged_amt);
+        break;
+    }
+
+    if !to_addr.is_empty() && !to_addr.eq_ignore_ascii_case(&expected_vault) && !has_vault_addr_log {
         return Err(EvmBridgeError::VaultMismatch {
             expected: expected_vault,
             got: to_addr,
         });
     }
-    if !has_vault_log {
+    if !has_vault_addr_log {
         return Err(EvmBridgeError::MissingDepositLog);
     }
+    let logged_amount = matched_amount.ok_or_else(|| {
+        EvmBridgeError::InvalidDepositLog(
+            mismatch_reason.unwrap_or_else(|| "no matching Deposited event log found".into()),
+        )
+    })?;
     let tx_block = receipt
         .get("blockNumber")
         .and_then(parse_hex_u64)
@@ -278,9 +395,14 @@ pub async fn verify_evm_deposit_rpc(
         .get("blockHash")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let canon_asset = expected_asset.trim().to_uppercase();
+    let canon_recip = expected_recipient_pq_addr.trim();
     let receipt_commitment = blake3_hash(
-        b"penumbra2-ibcv2-evm-receipt-v2",
-        format!("{expected_chain_id}:{tx_hash}:{expected_vault}:{block_hash}:{tx_block}").as_bytes(),
+        b"penumbra2-ibcv2-evm-receipt-v3",
+        format!(
+            "{expected_chain_id}:{tx_hash}:{expected_vault}:{block_hash}:{tx_block}:{canon_asset}:{logged_amount}:{canon_recip}"
+        )
+        .as_bytes(),
     );
     Ok(VerifiedEvmReceipt {
         chain_id: expected_chain_id,
@@ -338,14 +460,24 @@ mod tests {
     async fn test_evm_testnet_rpc_verification_and_fail_closed_guards() {
         let tx_hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
         let bsc_vault = "0x0097000000000000000000000000000000000002";
+        let t0 = format!("0x{}", hex::encode(evm_deposit_topic0()));
+        let t1_usdc = format!("0x{}", hex::encode(evm_asset_topic("USDC")));
+        let t2_alice = format!("0x{}", hex::encode(evm_recipient_topic("penumbra2_alice")));
+        let mut amt_data = [0u8; 32];
+        amt_data[24..32].copy_from_slice(&1_500_000u64.to_be_bytes());
+        let data_hex = format!("0x{}", hex::encode(amt_data));
 
-        // 1. Valid BSC Testnet (chain_id = 97 = 0x61, 4 confirmations, status = 0x1, matching vault log)
+        // 1. Valid BSC Testnet (chain_id = 97 = 0x61, 4 confirmations, status = 0x1, exact Deposited log)
         let bsc_rpc = spawn_mock_evm_rpc(move |m, _| match m {
             "eth_chainId" => json!("0x61"),
             "eth_getTransactionReceipt" => json!({
                 "status": "0x1",
                 "to": bsc_vault,
-                "logs": [{"address": bsc_vault, "topics": []}],
+                "logs": [{
+                    "address": bsc_vault,
+                    "topics": [t0, t1_usdc, t2_alice],
+                    "data": data_hex
+                }],
                 "blockNumber": "0x100",
                 "blockHash": "0xaaaa"
             }),
@@ -353,15 +485,78 @@ mod tests {
             _ => json!(null),
         })
         .await;
-        let ok = verify_evm_deposit_rpc(&bsc_rpc, CHAIN_ID_BSC_TESTNET, tx_hash, bsc_vault, 3)
-            .await
-            .expect("valid BSC testnet deposit MUST pass");
+        let ok = verify_evm_deposit_rpc(
+            &bsc_rpc,
+            CHAIN_ID_BSC_TESTNET,
+            tx_hash,
+            bsc_vault,
+            "USDC",
+            1_500_000,
+            "penumbra2_alice",
+            3,
+        )
+        .await
+        .expect("valid BSC testnet deposit MUST pass");
         assert_eq!(ok.chain_id, 97);
         assert_eq!(ok.confirmations, 4);
 
+        // 1b. Wrong asset, insufficient amount, and front-run recipient MUST ALL fail closed!
+        assert!(matches!(
+            verify_evm_deposit_rpc(
+                &bsc_rpc,
+                CHAIN_ID_BSC_TESTNET,
+                tx_hash,
+                bsc_vault,
+                "BNB",
+                1_500_000,
+                "penumbra2_alice",
+                3
+            )
+            .await,
+            Err(EvmBridgeError::InvalidDepositLog(_))
+        ));
+        assert!(matches!(
+            verify_evm_deposit_rpc(
+                &bsc_rpc,
+                CHAIN_ID_BSC_TESTNET,
+                tx_hash,
+                bsc_vault,
+                "USDC",
+                2_000_000,
+                "penumbra2_alice",
+                3
+            )
+            .await,
+            Err(EvmBridgeError::InvalidDepositLog(_))
+        ));
+        assert!(matches!(
+            verify_evm_deposit_rpc(
+                &bsc_rpc,
+                CHAIN_ID_BSC_TESTNET,
+                tx_hash,
+                bsc_vault,
+                "USDC",
+                1_500_000,
+                "penumbra2_attacker",
+                3
+            )
+            .await,
+            Err(EvmBridgeError::InvalidDepositLog(_))
+        ));
+
         // 2. Chain-ID spoofing (asking for Ethereum Sepolia on a BSC node) MUST fail closed!
         assert!(matches!(
-            verify_evm_deposit_rpc(&bsc_rpc, CHAIN_ID_ETH_SEPOLIA, tx_hash, bsc_vault, 2).await,
+            verify_evm_deposit_rpc(
+                &bsc_rpc,
+                CHAIN_ID_ETH_SEPOLIA,
+                tx_hash,
+                bsc_vault,
+                "USDC",
+                1_500_000,
+                "penumbra2_alice",
+                2
+            )
+            .await,
             Err(EvmBridgeError::ChainIdMismatch {
                 expected: 11_155_111,
                 got: 97
@@ -382,7 +577,17 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_evm_deposit_rpc(&wrong_vault_rpc, CHAIN_ID_BSC_TESTNET, tx_hash, bsc_vault, 1).await,
+            verify_evm_deposit_rpc(
+                &wrong_vault_rpc,
+                CHAIN_ID_BSC_TESTNET,
+                tx_hash,
+                bsc_vault,
+                "USDC",
+                1,
+                "penumbra2_alice",
+                1
+            )
+            .await,
             Err(EvmBridgeError::VaultMismatch { .. })
         ));
         let empty_logs_rpc = spawn_mock_evm_rpc(move |m, _| match m {
@@ -398,7 +603,17 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_evm_deposit_rpc(&empty_logs_rpc, CHAIN_ID_BSC_TESTNET, tx_hash, bsc_vault, 1).await,
+            verify_evm_deposit_rpc(
+                &empty_logs_rpc,
+                CHAIN_ID_BSC_TESTNET,
+                tx_hash,
+                bsc_vault,
+                "USDC",
+                1,
+                "penumbra2_alice",
+                1
+            )
+            .await,
             Err(EvmBridgeError::MissingDepositLog)
         ));
 
@@ -410,7 +625,17 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_evm_deposit_rpc(&reverted_rpc, CHAIN_ID_BASE_SEPOLIA, tx_hash, bsc_vault, 1).await,
+            verify_evm_deposit_rpc(
+                &reverted_rpc,
+                CHAIN_ID_BASE_SEPOLIA,
+                tx_hash,
+                bsc_vault,
+                "USDC",
+                1,
+                "penumbra2_alice",
+                1
+            )
+            .await,
             Err(EvmBridgeError::TxNotConfirmedOrReverted)
         ));
 

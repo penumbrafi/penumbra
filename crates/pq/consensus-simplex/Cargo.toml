@@ -25,9 +25,11 @@ rand = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+subtle = "2.6"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
+zeroize = "1.8"
 
 [dev-dependencies]
 penumbra-pq-bridge-verifier = { workspace = true, features = ["std"] }

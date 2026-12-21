@@ -36,9 +36,10 @@ pub use escrow::{
     SEAT_PENUMBRA,
 };
 pub use evm_bridge::{
-    evm_testnet_by_id, parse_evm_address, parse_evm_tx_hash, supported_evm_testnets,
-    verify_evm_deposit_rpc, EvmBridgeError, EvmTestnetSpec, VerifiedEvmReceipt,
-    CHAIN_ID_ARB_SEPOLIA, CHAIN_ID_BASE_SEPOLIA, CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA,
+    evm_asset_topic, evm_deposit_topic0, evm_recipient_topic, evm_testnet_by_id, parse_evm_address,
+    parse_evm_tx_hash, supported_evm_testnets, verify_evm_deposit_rpc, EvmBridgeError,
+    EvmTestnetSpec, VerifiedEvmReceipt, CHAIN_ID_ARB_SEPOLIA, CHAIN_ID_BASE_SEPOLIA,
+    CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA,
 };
 pub use launchpad::{
     treasury_asset_spec, BatchFillReceipt, BatchOrder, ChainTapeEvent, CharterMode, CurveTranche,
@@ -88,9 +89,8 @@ pub use proxy::{
 };
 pub use qmdb::{verify_qmdb_inclusion, QmdbError, QmdbInclusionProof, QmdbOp, QmdbStore};
 pub use quantum_recovery::{
-    bip341_tagged_hash, derive_orchard_qr_keys, orchard_prf_expand, prove_quantum_recovery_hvzk,
-    verify_quantum_recovery_hvzk, Bip341PqTapLeaf, Gf32ShamirVault, OrchardQrMetadata,
-    QuantumRecoveryProof, QuantumRecoveryStatement,
+    bip341_tagged_hash, derive_orchard_qr_keys, orchard_prf_expand, Bip341PqTapLeaf,
+    Gf32ShamirVault, OrchardQrMetadata,
 };
 pub use registry::{
     generate_monogram_svg, validate_and_hash_icon, AssetOrigin, AssetTier, OnChainAssetMetadata,
@@ -98,9 +98,11 @@ pub use registry::{
     RESERVED_TICKERS,
 };
 pub use watcher::{
-    verify_bitcoin_deposit, verify_deposit_quorum, verify_deposit_quorum_via_proxy,
-    verify_zcash_deposit, BitcoinChainSpec, DepositAttestation, DepositQuorumCert, WatcherError,
-    ZcashChainSpec,
+    btc_recipient_op_return_hex, btc_recipient_taproot_merkle_root,
+    derive_btc_recipient_p2tr_spk_hex, validate_zec_vault_spk_hex, verify_bitcoin_deposit,
+    verify_bitcoin_tweaked_deposit, verify_deposit_quorum, verify_deposit_quorum_via_proxy,
+    verify_zcash_deposit, zec_recipient_op_return_hex, BitcoinChainSpec, DepositAttestation,
+    DepositQuorumCert, WatcherError, ZcashChainSpec, ZcashDepositTarget,
 };
 pub use ligerito_wots::consensus::NotarizeVote;
 pub use simplex::{
@@ -114,13 +116,14 @@ pub use zoda::{
     ZodaVssCommitment, ZodaVssDeal, ZodaVssShard, ZODA_VSS_CHECKS,
 };
 pub use zoda_mpc::{
-    add_public_const, add_shares, compute_custody_manifest_root, generate_beaver_triples,
-    mpc_inv_gf32, mpc_mul_beaver, mpc_threshold_sign_1of1, mpc_vision_gf32_prf, open_verified,
-    prove_fixed_threshold_custody, reshare_mpc_shares, scale_share, share_secret_words,
-    verify_beaver_triples_sacrifice, verify_fixed_threshold_custody_proof,
-    verify_mpc_threshold_sig, vision_gf32_prf, BeaverTripleShare, FixedThresholdCustodyProof,
-    MpcShare, MpcThresholdSignature, ZodaMpcConfig, ZodaMpcError, VISION_ROUNDS,
-    VISION_STATE_WORDS,
+    add_public_const, add_shares, berlekamp_welch_decode, compute_custody_manifest_root,
+    generate_beaver_triples, identify_cheating_triple_dealers, mpc_coin_flip_bytes_32,
+    mpc_coin_flip_gf32, mpc_mul_beaver, mpc_spn7_gf32_hash_batch, mpc_wots_keygen, mpc_wots_sign,
+    open_verified, reshare_mpc_shares, scale_share, share_secret_words, spn7_gf32_hash,
+    spn7_gf32_perm, verify_beaver_triples_sacrifice_128, verify_mpc_wots_sig, BeaverTripleShare,
+    MpcShare, MpcWotsOneTimeKey, MpcWotsPublicKey, MpcWotsSignature, ZodaMpcConfig, ZodaMpcError,
+    BEAVER_SACRIFICE_CHECKS, SPN7_ROUNDS, SPN7_STATE_WORDS, WOTS_CSUM_CHAINS, WOTS_MSG_CHAINS,
+    WOTS_TOTAL_CHAINS, WOTS_W,
 };
 
 #[cfg(test)]
@@ -779,7 +782,7 @@ mod tests {
             (7, 28_000),
         ];
         let alloc1 = StakeWeightedAllocation::from_stakes(&epoch1_stakes, 100).unwrap();
-        let mut zec1 = zec0
+        let zec1 = zec0
             .reshare_stake_weighted(1, alloc1.clone(), &[0, 1, 2])
             .unwrap();
         let btc1 = btc0
@@ -792,82 +795,8 @@ mod tests {
         assert_eq!(btc1.taproot_p2tr_script_pubkey_hex(), btc_spk_e0);
         assert_eq!(btc1.pq_tapleaf.as_ref().unwrap().tapleaf_merkle_root, btc_leaf_e0);
 
-        // 4. Q-DAY RECOVERY: Minority/stale coalition [0, 1, 2] (42% stake in Epoch 1) MUST be rejected!
-        let frozen_orchard_root = blake3_hash(b"zcash-frozen-orchard-root", b"qday-block");
-        let frozen_btc_block = blake3_hash(b"btc-frozen-block", b"qday-block");
-        assert!(matches!(
-            zec1.execute_quantum_recovery_by_validators(
-                &[0, 1, 2],
-                frozen_orchard_root,
-                "penumbra2_pq_vault_v2"
-            ),
-            Err(CustodyError::InsufficientSigners { needed: 67, got: 42 })
-        ));
-        assert!(matches!(
-            btc1.execute_quantum_recovery_by_validators(
-                &[0, 1, 2],
-                frozen_btc_block,
-                "penumbra2_pq_vault_v2"
-            ),
-            Err(CustodyError::InsufficientSigners { needed: 67, got: 42 })
-        ));
-
-        // 5. Q-DAY RECOVERY: New Epoch-1 >=67% coalition [1, 2, 3, 7] (72% stake) recovers sk from
-        //    reshared GF(2^32) shares, proves ak == [orchard_expand(sk)]*G, and emits verified Ligerito QROM-128 proof!
-        let zec_qr_proof = zec1
-            .execute_quantum_recovery_by_validators(
-                &[1, 2, 3, 7],
-                frozen_orchard_root,
-                "penumbra2_pq_orchard_recovery_pool",
-            )
-            .unwrap();
-        assert!(zec_qr_proof.verified);
-        assert!(verify_quantum_recovery_hvzk(&zec_qr_proof).is_ok());
-
-        let btc_qr_proof = btc1
-            .execute_quantum_recovery_by_validators(
-                &[1, 2, 3, 7],
-                frozen_btc_block,
-                "penumbra2_pq_taproot_recovery_pool",
-            )
-            .unwrap();
-        assert!(btc_qr_proof.verified);
-        assert!(verify_quantum_recovery_hvzk(&btc_qr_proof).is_ok());
-
-        // 6. Adversarial checks:
-        // (a) Redirecting destination_pq_addr MUST fail standalone Ligerito QROM-128 verification!
-        let mut redirected = zec_qr_proof.clone();
-        redirected.statement.destination_pq_addr = "penumbra2_attacker_address".into();
-        assert!(verify_quantum_recovery_hvzk(&redirected).is_err());
-
-        // (b) 1-bit flip in Ligerito QROM-128 HVZK proof MUST fail!
-        let mut bad_proof = zec_qr_proof.clone();
-        let mid = bad_proof.ligerito_hvzk_proof.len() / 2;
-        bad_proof.ligerito_hvzk_proof[mid] ^= 1;
-        assert!(verify_quantum_recovery_hvzk(&bad_proof).is_err());
-
-        // (c) Corrupting 1 GF(2^32) recovery share MUST fail closed!
-        let first_v1_share = zec1.allocation.validator_shares[&1][0];
-        zec1.corrupt_qr_share_for_test(first_v1_share);
-        assert!(matches!(
-            zec1.execute_quantum_recovery_by_validators(
-                &[1, 2, 3, 7],
-                frozen_orchard_root,
-                "penumbra2_pq_orchard_recovery_pool"
-            ),
-            Err(CustodyError::QuantumRecoveryFailed(_))
-        ));
-
-        // (d) Legacy non-QR FROST committee MUST fail with NotQuantumRecoverable!
+        // Legacy non-QR FROST committee must report NotQuantumRecoverable.
         let legacy = ZcashFrostCommittee::run_dkg(0, 5, 7).unwrap();
         assert!(!legacy.is_quantum_recoverable());
-        assert!(matches!(
-            legacy.execute_quantum_recovery_by_validators(
-                &[1, 2, 3, 4, 5],
-                frozen_orchard_root,
-                "penumbra2_pq"
-            ),
-            Err(CustodyError::NotQuantumRecoverable)
-        ));
     }
 }

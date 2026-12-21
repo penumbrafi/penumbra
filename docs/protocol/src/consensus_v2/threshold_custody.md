@@ -70,8 +70,10 @@ assumptions of the external L1 asset itself:
 
 ## Threshold Privacy & ZODA-VSS MPC
 
-In default `zcash-pq-bonsai` mode, `pd custody-coordinator` omits raw partial
-signatures and signer indices and emits a fixed-`t` Ligerito `Qrom128` HVZK
-proof (`FixedThresholdCustodyProof`) clamped to exact `threshold`. For true
-constant-size 1-of-1 PQ threshold signatures eliminating both signer-subset and
-threshold-vs-single leaks, see [ZODA-VSS MPC & Threshold Privacy](./zoda_mpc.md).
+`pd custody-coordinator` computes `custody_merkle_root_hex` strictly from the
+full pinned `CustodyOperatorManifest` (never from the responding subset) and
+truncates responses to **exact `threshold`** verifiable Bonsai-160 partial
+signatures (zero excess-responder count leak). For the audit-hardened
+`ZODA-VSS` `GF(2^32)` MPC kernel producing constant-size, publicly verifiable
+1-of-1 `WOTS-Vision` threshold signatures, see
+[ZODA-VSS MPC & Threshold Privacy](./zoda_mpc.md).

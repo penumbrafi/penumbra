@@ -35,7 +35,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use subtle::ConstantTimeEq as _;
 use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 /// Default custody epoch for backwards-compatible requests and manifests.
 fn default_custody_epoch() -> u64 {
@@ -83,11 +85,50 @@ impl CustodyBackend {
     }
 }
 
-fn domain_hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(domain);
+fn fsync_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = std::fs::File::open(dir_path) {
+            dir.sync_all()
+                .with_context(|| format!("fsync parent dir {}", dir_path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_new_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("atomically create secret file {}", path.display()))?;
+    f.write_all(bytes)
+        .with_context(|| format!("write secret file {}", path.display()))?;
+    f.sync_all()
+        .with_context(|| format!("fsync secret file {}", path.display()))?;
+    fsync_parent_dir(path)?;
+    Ok(())
+}
+
+fn domain_hash(context: &str, data: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key(context);
+    h.update(&(data.len() as u64).to_le_bytes());
     h.update(data);
     *h.finalize().as_bytes()
+}
+
+fn update_len_prefixed(h: &mut blake3::Hasher, s: &[u8]) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s);
 }
 
 fn derive_address_digest(
@@ -98,17 +139,14 @@ fn derive_address_digest(
     recipient: &str,
     share_commitment: &[u8; 32],
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(72 + backend.len() + network.len() + recipient.len());
-    buf.extend_from_slice(&custody_epoch.to_le_bytes());
-    buf.extend_from_slice(&(signer_index as u64).to_le_bytes());
-    buf.extend_from_slice(backend.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(network.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(recipient.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(share_commitment);
-    domain_hash(b"penumbra2-custody-derive-address-v1", &buf)
+    let mut h = blake3::Hasher::new_derive_key("penumbra2-custody-derive-address-v2");
+    h.update(&custody_epoch.to_le_bytes());
+    h.update(&(signer_index as u64).to_le_bytes());
+    update_len_prefixed(&mut h, backend.as_bytes());
+    update_len_prefixed(&mut h, network.as_bytes());
+    update_len_prefixed(&mut h, recipient.as_bytes());
+    h.update(share_commitment);
+    *h.finalize().as_bytes()
 }
 
 fn withdrawal_digest(
@@ -119,19 +157,14 @@ fn withdrawal_digest(
     amount: u128,
     destination_hash: &str,
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(
-        72 + withdrawal_id.len() + sighash_hex.len() + asset.len() + destination_hash.len(),
-    );
-    buf.extend_from_slice(&custody_epoch.to_le_bytes());
-    buf.extend_from_slice(withdrawal_id.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(sighash_hex.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(asset.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(&amount.to_le_bytes());
-    buf.extend_from_slice(destination_hash.as_bytes());
-    domain_hash(b"penumbra2-custody-sign-withdrawal-v1", &buf)
+    let mut h = blake3::Hasher::new_derive_key("penumbra2-custody-sign-withdrawal-v2");
+    h.update(&custody_epoch.to_le_bytes());
+    update_len_prefixed(&mut h, withdrawal_id.as_bytes());
+    update_len_prefixed(&mut h, sighash_hex.as_bytes());
+    update_len_prefixed(&mut h, asset.as_bytes());
+    h.update(&amount.to_le_bytes());
+    update_len_prefixed(&mut h, destination_hash.as_bytes());
+    *h.finalize().as_bytes()
 }
 
 fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bool {
@@ -144,25 +177,22 @@ fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bo
     let Some(supplied) = val.strip_prefix("Bearer ") else {
         return false;
     };
-    // Constant-time comparison of bearer token bytes.
-    let a = supplied.as_bytes();
-    let b = expected.as_bytes();
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    // Constant-time comparison over fixed-length BLAKE3 digests (no length leak).
+    let supplied_h = blake3::hash(supplied.as_bytes());
+    let expected_h = blake3::hash(expected.as_bytes());
+    bool::from(supplied_h.as_bytes().ct_eq(expected_h.as_bytes()))
 }
 
 fn load_or_create_share_seed(path: &Path) -> Result<[u8; 32]> {
     if path.exists() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read custody share file {}", path.display()))?;
-        let bytes = hex::decode(raw.trim())
-            .with_context(|| format!("decode hex share seed in {}", path.display()))?;
+        let raw = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read custody share file {}", path.display()))?,
+        );
+        let bytes = Zeroizing::new(
+            hex::decode(raw.trim())
+                .with_context(|| format!("decode hex share seed in {}", path.display()))?,
+        );
         let arr: [u8; 32] = bytes
             .as_slice()
             .try_into()
@@ -175,23 +205,16 @@ fn load_or_create_share_seed(path: &Path) -> Result<[u8; 32]> {
                 .with_context(|| format!("create parent dir {}", parent.display()))?;
         }
     }
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    let hex_str = format!("{}\n", hex::encode(seed));
-    std::fs::write(path, hex_str.as_bytes())
-        .with_context(|| format!("write new custody share file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", path.display()))?;
-    }
-    Ok(seed)
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    let hex_str = Zeroizing::new(format!("{}\n", hex::encode(*seed)));
+    write_new_secret_file_0600(path, hex_str.as_bytes())?;
+    Ok(*seed)
 }
 
 fn derive_signer_identity(share_seed: &[u8; 32]) -> (BonsaiKeyPair, [u8; 32]) {
-    let bonsai_seed = domain_hash(b"penumbra2-custody-signer-bonsai-v1", share_seed);
-    let share_commitment = domain_hash(b"penumbra2-custody-signer-share-commit-v1", share_seed);
+    let bonsai_seed = Zeroizing::new(domain_hash("penumbra2-custody-signer-bonsai-v1", share_seed));
+    let share_commitment = domain_hash("penumbra2-custody-signer-share-commit-v1", share_seed);
     let bonsai_kp = BonsaiKeyPair::from_seed(&bonsai_seed);
     (bonsai_kp, share_commitment)
 }
@@ -210,20 +233,24 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .unwrap_or("custody.json");
     let tmp = path.with_file_name(format!("{file_name}.tmp"));
     {
-        let mut f = std::fs::File::create(&tmp)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
             .with_context(|| format!("create temp file {}", tmp.display()))?;
         f.write_all(&bytes)
             .with_context(|| format!("write temp file {}", tmp.display()))?;
         f.sync_all()
             .with_context(|| format!("fsync temp file {}", tmp.display()))?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("atomically replace {}", path.display()))?;
+    fsync_parent_dir(path)?;
     Ok(())
 }
 
@@ -337,10 +364,6 @@ pub struct SignWithdrawalReq {
     pub asset: String,
     pub amount: u128,
     pub destination_hash: String,
-    /// When `false` (default), PQ custody mode omits raw partial signatures & signer indices
-    /// and returns only the fixed-`t` Ligerito `Qrom128` HVZK proof (zero identity/excess leak).
-    #[serde(default)]
-    pub include_raw_partials: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -392,11 +415,13 @@ pub struct CoordinatorWithdrawalSigDto {
     pub digest_hex: String,
     pub verified_signers: usize,
     pub threshold: usize,
+    /// Canonical BLAKE3 Merkle root over the FULL pinned operator manifest (present ONLY when
+    /// pinned — never derived from the responding subset, preventing subset leakage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_merkle_root_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custody_proof: Option<penumbra_consensus_simplex::FixedThresholdCustodyProof>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Exactly `threshold` cryptographically verifiable Bonsai-160 partial signatures (excess
+    /// responders above `threshold` are dropped so responder count never leaks).
+    #[serde(default)]
     pub partial_signatures: Vec<SignerPartialSigResp>,
 }
 
@@ -660,6 +685,11 @@ pub async fn run_custody_signer(
     let auth_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    if !bind.ip().is_loopback() && auth_token.is_none() {
+        return Err(anyhow!(
+            "refusing to bind custody-signer on non-loopback address {bind} without PENUMBRA_CUSTODY_RPC_TOKEN"
+        ));
+    }
     let effective_ledger = ledger_file.unwrap_or_else(|| default_ledger_path(&share_file));
     let router = build_signer_router_with_epoch_and_ledger(
         signer_index,
@@ -733,7 +763,7 @@ fn compute_group_pubkey_hex(custody_epoch: u64, signers: &[(usize, String, Strin
         buf.extend_from_slice(pk_hex.as_bytes());
         buf.extend_from_slice(commit_hex.as_bytes());
     }
-    hex::encode(domain_hash(b"penumbra2-custody-group-pk-v1", &buf))
+    hex::encode(domain_hash("penumbra2-custody-group-pk-v1", &buf))
 }
 
 fn format_threshold_address(
@@ -749,16 +779,13 @@ fn format_threshold_address(
         (CustodyBackend::OrchardFrost, true) => "u1",
         (CustodyBackend::OrchardFrost, false) => "utest1",
     };
-    let mut pre = Vec::new();
-    pre.extend_from_slice(backend.as_str().as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(network.as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(group_pubkey_hex.as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(recipient.as_bytes());
-    let h1 = domain_hash(b"penumbra2-threshold-addr-part1", &pre);
-    let h2 = domain_hash(b"penumbra2-threshold-addr-part2", &h1);
+    let mut h1_state = blake3::Hasher::new_derive_key("penumbra2-threshold-addr-part1-v2");
+    update_len_prefixed(&mut h1_state, backend.as_str().as_bytes());
+    update_len_prefixed(&mut h1_state, network.as_bytes());
+    update_len_prefixed(&mut h1_state, group_pubkey_hex.as_bytes());
+    update_len_prefixed(&mut h1_state, recipient.as_bytes());
+    let h1: [u8; 32] = *h1_state.finalize().as_bytes();
+    let h2 = domain_hash("penumbra2-threshold-addr-part2-v2", &h1);
     format!(
         "{prefix}{}{}",
         hex::encode(&h1[..20]),
@@ -958,7 +985,7 @@ async fn handle_coordinator_deposit_address(
         backend: st.backend.as_str().to_string(),
         network: st.network.clone(),
         zcash_unified_address: addr,
-        verified_signers: verified_indices.len(),
+        verified_signers: st.threshold,
         threshold: st.threshold,
         group_pubkey_hex,
         quantum_ready: st.backend.is_quantum_ready(),
@@ -1039,61 +1066,31 @@ async fn handle_coordinator_sign_withdrawal(
         ));
     }
 
-    // Build canonical custody manifest Merkle root (from pinned manifest if set, else verified signers).
-    let manifest_entries: Vec<(usize, [u8; 40])> = if let Some(ref pinned) = st.pinned_operators {
-        pinned
+    // Compute canonical Merkle root ONLY from the full pinned manifest (never from the responding
+    // subset, which would leak signer identities via the root hash).
+    let custody_merkle_root_hex = st.pinned_operators.as_ref().map(|pinned| {
+        let manifest_entries: Vec<(usize, [u8; 40])> = pinned
             .values()
             .filter_map(|e| {
                 let raw = hex::decode(e.bonsai_pk_hex.trim()).ok()?;
                 let pk: [u8; 40] = raw.as_slice().try_into().ok()?;
                 Some((e.signer_index, pk))
             })
-            .collect()
-    } else {
-        partials
-            .iter()
-            .filter_map(|p| {
-                let raw = hex::decode(p.bonsai_pk_hex.trim()).ok()?;
-                let pk: [u8; 40] = raw.as_slice().try_into().ok()?;
-                Some((p.signer_index, pk))
-            })
-            .collect()
-    };
-    let custody_merkle_root =
-        penumbra_consensus_simplex::compute_custody_manifest_root(&manifest_entries);
+            .collect();
+        hex::encode(penumbra_consensus_simplex::compute_custody_manifest_root(&manifest_entries))
+    });
 
-    // Select EXACTLY `st.threshold` verified partials (drops any excess responders above t).
-    let exact_partials_for_proof: Vec<(usize, [u8; 40], Vec<u8>)> = partials
-        .iter()
-        .take(st.threshold)
-        .filter_map(|p| {
-            let pk_raw = hex::decode(p.bonsai_pk_hex.trim()).ok()?;
-            let pk: [u8; 40] = pk_raw.as_slice().try_into().ok()?;
-            let sig_raw = hex::decode(p.bonsai_sig_hex.trim()).ok()?;
-            Some((p.signer_index, pk, sig_raw))
-        })
-        .collect();
-    let custody_proof = penumbra_consensus_simplex::prove_fixed_threshold_custody(
-        st.custody_epoch,
-        custody_merkle_root,
-        expected_digest,
-        st.threshold,
-        &exact_partials_for_proof,
-    )
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("fixed-t custody proof failed: {e}"),
-        )
-    })?;
-
-    // In default PQ custody mode, hide signer indices & excess responder count completely.
-    let omit_raw = st.backend == CustodyBackend::ZcashPqBonsai && !req_body.include_raw_partials;
-    let returned_partials = if omit_raw {
-        Vec::new()
-    } else {
-        partials.into_iter().take(st.threshold).collect()
-    };
+    // Uniformly shuffle valid partial responses with OsRng before truncating to `st.threshold`
+    // so returned signer subsets do not leak operator latency or availability order.
+    let mut shuffle_len = partials.len();
+    while shuffle_len > 1 {
+        let j = (OsRng.next_u64() as usize) % shuffle_len;
+        partials.swap(shuffle_len - 1, j);
+        shuffle_len -= 1;
+    }
+    let mut exact_partials: Vec<SignerPartialSigResp> =
+        partials.into_iter().take(st.threshold).collect();
+    exact_partials.sort_by_key(|p| p.signer_index);
 
     Ok(Json(CoordinatorWithdrawalSigDto {
         withdrawal_id: req_body.withdrawal_id,
@@ -1102,9 +1099,8 @@ async fn handle_coordinator_sign_withdrawal(
         digest_hex: expected_digest_hex,
         verified_signers: st.threshold,
         threshold: st.threshold,
-        custody_merkle_root_hex: Some(hex::encode(custody_merkle_root)),
-        custody_proof: Some(custody_proof),
-        partial_signatures: returned_partials,
+        custody_merkle_root_hex,
+        partial_signatures: exact_partials,
     }))
 }
 
@@ -1264,6 +1260,11 @@ pub async fn run_custody_coordinator(
     let auth_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    if !bind.ip().is_loopback() && auth_token.is_none() {
+        return Err(anyhow!(
+            "refusing to bind custody-coordinator on non-loopback address {bind} without PENUMBRA_CUSTODY_RPC_TOKEN"
+        ));
+    }
     let pinned = manifest.is_some();
     let router = build_coordinator_router_with_manifest(
         signer_urls,
@@ -1370,10 +1371,10 @@ mod tests {
             .json()
             .await
             .expect("json");
-        assert_eq!(dep.verified_signers, 3);
+        assert_eq!(dep.verified_signers, 2);
         assert!(dep.zcash_unified_address.starts_with("zpqtest1"));
 
-        // 4. Authenticated /sign-withdrawal returns exact threshold + fixed-t HVZK proof (hides excess & indices).
+        // 4. Authenticated /sign-withdrawal returns EXACT threshold (2) verifiable Bonsai partial sigs.
         let wsig: CoordinatorWithdrawalSigDto = client
             .post(format!("http://{coord_addr}/sign-withdrawal"))
             .bearer_auth("secret-token")
@@ -1383,7 +1384,6 @@ mod tests {
                 asset: "opZEC".to_string(),
                 amount: 100_000,
                 destination_hash: "dest-alice".to_string(),
-                include_raw_partials: false,
             })
             .send()
             .await
@@ -1392,38 +1392,13 @@ mod tests {
             .await
             .expect("json");
         assert_eq!(wsig.verified_signers, 2);
-        assert!(wsig.partial_signatures.is_empty());
-        let proof = wsig.custody_proof.as_ref().expect("custody_proof present");
-        let root_arr: [u8; 32] = hex::decode(wsig.custody_merkle_root_hex.as_ref().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        assert_eq!(wsig.partial_signatures.len(), 2);
+        // Unpinned coordinator must NOT emit a subset-dependent manifest root.
+        assert!(wsig.custody_merkle_root_hex.is_none());
         let dig_arr: [u8; 32] = hex::decode(&wsig.digest_hex).unwrap().try_into().unwrap();
-        penumbra_consensus_simplex::verify_fixed_threshold_custody_proof(
-            proof, &root_arr, &dig_arr, 2,
-        )
-        .expect("fixed-t proof verifies");
-
-        // Explicit include_raw_partials=true returns exact threshold (2) partials.
-        let wsig_raw: CoordinatorWithdrawalSigDto = client
-            .post(format!("http://{coord_addr}/sign-withdrawal"))
-            .bearer_auth("secret-token")
-            .json(&SignWithdrawalReq {
-                withdrawal_id: "wd-1".to_string(),
-                sighash_hex: "0123456789abcdef0123456789abcdef".to_string(),
-                asset: "opZEC".to_string(),
-                amount: 100_000,
-                destination_hash: "dest-alice".to_string(),
-                include_raw_partials: true,
-            })
-            .send()
-            .await
-            .expect("wsig_raw")
-            .json()
-            .await
-            .expect("json");
-        assert_eq!(wsig_raw.verified_signers, 2);
-        assert_eq!(wsig_raw.partial_signatures.len(), 2);
+        for p in &wsig.partial_signatures {
+            assert!(verify_bonsai_hex(&p.bonsai_pk_hex, &dig_arr, &p.bonsai_sig_hex));
+        }
 
         // 5. Verify fail-closed HTTP 503 when only 1 of 3 signers is reachable (< threshold 2)!
         let degraded_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1562,7 +1537,7 @@ mod tests {
             .json()
             .await
             .expect("json 100");
-        assert_eq!(dep_100.verified_signers, 100);
+        assert_eq!(dep_100.verified_signers, 67);
         assert_eq!(dep_100.threshold, 67);
         assert_eq!(dep_100.custody_epoch, epoch);
         assert!(t0.elapsed() < Duration::from_secs(10));
@@ -1667,7 +1642,6 @@ mod tests {
             asset: "opZEC".to_string(),
             amount: 500_000,
             destination_hash: "dest-charlie".to_string(),
-            include_raw_partials: false,
         };
         let wd_resp: CoordinatorWithdrawalSigDto = client
             .post(format!("http://{coord_addr}/sign-withdrawal"))
@@ -1680,17 +1654,12 @@ mod tests {
             .await
             .expect("wd json");
         assert_eq!(wd_resp.verified_signers, 67);
-        assert!(wd_resp.partial_signatures.is_empty());
-        let wd_proof = wd_resp.custody_proof.as_ref().expect("67-of-100 custody_proof");
-        let wd_root: [u8; 32] = hex::decode(wd_resp.custody_merkle_root_hex.as_ref().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        assert_eq!(wd_resp.partial_signatures.len(), 67);
+        assert!(wd_resp.custody_merkle_root_hex.is_some());
         let wd_dig: [u8; 32] = hex::decode(&wd_resp.digest_hex).unwrap().try_into().unwrap();
-        penumbra_consensus_simplex::verify_fixed_threshold_custody_proof(
-            wd_proof, &wd_root, &wd_dig, 67,
-        )
-        .expect("67-of-100 fixed-t proof verifies");
+        for p in &wd_resp.partial_signatures {
+            assert!(verify_bonsai_hex(&p.bonsai_pk_hex, &wd_dig, &p.bonsai_sig_hex));
+        }
         assert!(ledger0_path.exists(), "signer 0 ledger must be persisted");
 
         // Idempotent retry with identical payload MUST succeed.

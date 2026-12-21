@@ -418,13 +418,52 @@ fn eval_poly_horner(coeffs: &[u32], x: BinaryElem32) -> BinaryElem32 {
     acc
 }
 
-fn vss_challenge_alpha(vss_root: &Hash32, check_idx: usize, col: usize) -> BinaryElem32 {
-    let mut buf = [0u8; 48];
-    buf[..32].copy_from_slice(vss_root);
-    buf[32..40].copy_from_slice(&(check_idx as u64).to_le_bytes());
-    buf[40..48].copy_from_slice(&(col as u64).to_le_bytes());
-    let h = blake3_hash(b"penumbra2-zoda-vss-chal-v1", &buf);
-    BinaryElem32::from(u32::from_le_bytes([h[0], h[1], h[2], h[3]]))
+/// Generate 16 `GF(2^32)` Fiat-Shamir challenge elements per BLAKE2b-512 call (16× fewer hashes).
+#[inline]
+fn vss_challenge_block(vss_root: &Hash32, check_idx: usize, block_idx: u64) -> [u32; 16] {
+    let mut msg = [0u8; 16];
+    msg[..8].copy_from_slice(&(check_idx as u64).to_le_bytes());
+    msg[8..16].copy_from_slice(&block_idx.to_le_bytes());
+    let h = blake2b_simd::Params::new()
+        .hash_length(64)
+        .key(vss_root)
+        .personal(b"p2-zvss-chal-v2\0")
+        .hash(&msg);
+    let bytes = h.as_bytes();
+    let mut out = [0u32; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u32::from_le_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ]);
+    }
+    out
+}
+
+/// Stream 16 deterministic `u32` polynomial coefficients per BLAKE2b-512 call.
+#[inline]
+fn vss_rng_block(seed: &[u8; 32], tag: u8, block_idx: u64) -> [u32; 16] {
+    let mut msg = [0u8; 9];
+    msg[0] = tag;
+    msg[1..9].copy_from_slice(&block_idx.to_le_bytes());
+    let h = blake2b_simd::Params::new()
+        .hash_length(64)
+        .key(seed)
+        .personal(b"p2-zvss-rng-v2\0\0")
+        .hash(&msg);
+    let bytes = h.as_bytes();
+    let mut out = [0u32; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u32::from_le_bytes([
+            bytes[i * 4],
+            bytes[i * 4 + 1],
+            bytes[i * 4 + 2],
+            bytes[i * 4 + 3],
+        ]);
+    }
+    out
 }
 
 fn vss_shard_leaf_hash(
@@ -435,18 +474,23 @@ fn vss_shard_leaf_hash(
     secret_words: &[u32],
     blind_words: &[u32; ZODA_VSS_CHECKS],
 ) -> Hash32 {
-    let mut buf = Vec::with_capacity(32 + (secret_words.len() + ZODA_VSS_CHECKS) * 4);
-    buf.extend_from_slice(&(index as u64).to_le_bytes());
-    buf.extend_from_slice(&(secret_len as u64).to_le_bytes());
-    buf.extend_from_slice(&(k as u64).to_le_bytes());
-    buf.extend_from_slice(&(n as u64).to_le_bytes());
+    let mut state = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(b"p2-zvss-leaf-v2\0")
+        .to_state();
+    state.update(&(index as u64).to_le_bytes());
+    state.update(&(secret_len as u64).to_le_bytes());
+    state.update(&(k as u64).to_le_bytes());
+    state.update(&(n as u64).to_le_bytes());
     for &w in secret_words {
-        buf.extend_from_slice(&w.to_le_bytes());
+        state.update(&w.to_le_bytes());
     }
     for &b in blind_words {
-        buf.extend_from_slice(&b.to_le_bytes());
+        state.update(&b.to_le_bytes());
     }
-    blake3_hash(b"penumbra2-zoda-vss-leaf-v1", &buf)
+    let mut out = [0u8; 32];
+    out.copy_from_slice(state.finalize().as_bytes());
+    out
 }
 
 /// Information-theoretically hiding, post-quantum Verifiable Secret Sharing (`(k, n)` over `GF(2^32)`).
@@ -475,20 +519,28 @@ pub fn encode_vss_with_seed(
     let secret_len = secret.len();
     let num_words = secret_len.div_ceil(4).max(1);
 
-    let next_rand_u32 = |tag: u8, a: usize, b: usize| -> u32 {
-        let mut buf = [0u8; 49];
-        buf[..32].copy_from_slice(&seed);
-        buf[32] = tag;
-        buf[33..41].copy_from_slice(&(a as u64).to_le_bytes());
-        buf[41..49].copy_from_slice(&(b as u64).to_le_bytes());
-        let h = blake3_hash(b"penumbra2-zoda-vss-rng-v1", &buf);
-        u32::from_le_bytes([h[0], h[1], h[2], h[3]])
+    let k = cfg.k;
+    let make_rng = |tag: u8| {
+        let mut block_idx = 0u64;
+        let mut pos = 16usize;
+        let mut buf = [0u32; 16];
+        move || -> u32 {
+            if pos >= 16 {
+                buf = vss_rng_block(&seed, tag, block_idx);
+                block_idx += 1;
+                pos = 0;
+            }
+            let v = buf[pos];
+            pos += 1;
+            v
+        }
     };
 
-    // 1. Build degree-(k-1) Shamir polynomials P_c(x) with P_c(0) = secret_word[c].
-    let mut secret_polys: Vec<Vec<u32>> = Vec::with_capacity(num_words);
+    // 1. Build flattened degree-(k-1) Shamir polynomials P_c(x) with P_c(0) = secret_word[c].
+    //    Single contiguous allocation: coefficient `d` of word `c` lives at `secret_polys[c * k + d]`.
+    let mut next_secret_u32 = make_rng(1);
+    let mut secret_polys: Vec<u32> = Vec::with_capacity(num_words * k);
     for c in 0..num_words {
-        let mut coeffs = Vec::with_capacity(cfg.k);
         let off = c * 4;
         let mut b = [0u8; 4];
         for j in 0..4 {
@@ -496,19 +548,19 @@ pub fn encode_vss_with_seed(
                 b[j] = secret[off + j];
             }
         }
-        coeffs.push(u32::from_le_bytes(b));
-        for d in 1..cfg.k {
-            coeffs.push(next_rand_u32(1, c, d));
+        secret_polys.push(u32::from_le_bytes(b));
+        for _ in 1..k {
+            secret_polys.push(next_secret_u32());
         }
-        secret_polys.push(coeffs);
     }
 
     // 2. Build 4 uniformly random degree-(k-1) blinding polynomials B_m(x) (random B_m(0)!).
+    let mut next_blind_u32 = make_rng(2);
     let mut blind_polys: Vec<Vec<u32>> = Vec::with_capacity(ZODA_VSS_CHECKS);
-    for m in 0..ZODA_VSS_CHECKS {
-        let mut coeffs = Vec::with_capacity(cfg.k);
-        for d in 0..cfg.k {
-            coeffs.push(next_rand_u32(2, m, d));
+    for _ in 0..ZODA_VSS_CHECKS {
+        let mut coeffs = Vec::with_capacity(k);
+        for _ in 0..k {
+            coeffs.push(next_blind_u32());
         }
         blind_polys.push(coeffs);
     }
@@ -519,7 +571,7 @@ pub fn encode_vss_with_seed(
     for i in 0..cfg.n {
         let x = eval_point(i + 1);
         let mut sw = Vec::with_capacity(num_words);
-        for poly in &secret_polys {
+        for poly in secret_polys.chunks_exact(k) {
             sw.push(eval_poly_horner(poly, x).poly().value());
         }
         let mut bw = [0u32; ZODA_VSS_CHECKS];
@@ -530,13 +582,13 @@ pub fn encode_vss_with_seed(
         raw_blind_shards.push(bw);
     }
 
-    // 4. Commit all n shards into BLAKE3 Merkle tree -> vss_root.
+    // 4. Commit all n shards into Merkle tree -> vss_root.
     let leaves: Vec<Hash32> = (0..cfg.n)
         .map(|i| {
             vss_shard_leaf_hash(
                 i,
                 secret_len,
-                cfg.k,
+                k,
                 cfg.n,
                 &raw_secret_shards[i],
                 &raw_blind_shards[i],
@@ -548,14 +600,19 @@ pub fn encode_vss_with_seed(
     // 5. Fiat-Shamir 4 blinded check polynomials Q_m(x) = B_m(x) + sum_c alpha_{m,c} * P_c(x).
     let mut check_polys: Vec<Vec<u32>> = Vec::with_capacity(ZODA_VSS_CHECKS);
     for m in 0..ZODA_VSS_CHECKS {
-        let mut q = vec![BinaryElem32::zero(); cfg.k];
-        for d in 0..cfg.k {
+        let mut q = vec![BinaryElem32::zero(); k];
+        for d in 0..k {
             q[d] = BinaryElem32::from(blind_polys[m][d]);
         }
+        let mut blk = [0u32; 16];
         for c in 0..num_words {
-            let alpha = vss_challenge_alpha(&vss_root, m, c);
-            for d in 0..cfg.k {
-                let term = alpha.mul(&BinaryElem32::from(secret_polys[c][d]));
+            if c & 15 == 0 {
+                blk = vss_challenge_block(&vss_root, m, (c / 16) as u64);
+            }
+            let alpha = BinaryElem32::from(blk[c & 15]);
+            let base = c * k;
+            for d in 0..k {
+                let term = alpha.mul(&BinaryElem32::from(secret_polys[base + d]));
                 q[d] = q[d].add(&term);
             }
         }
@@ -645,8 +702,12 @@ pub fn verify_vss_shard(commitment: &ZodaVssCommitment, shard: &ZodaVssShard) ->
     let x = eval_point(shard.index + 1);
     for m in 0..ZODA_VSS_CHECKS {
         let mut lhs = BinaryElem32::from(shard.blind_words[m]);
+        let mut blk = [0u32; 16];
         for (c, &sw) in shard.secret_words.iter().enumerate() {
-            let alpha = vss_challenge_alpha(&commitment.vss_root, m, c);
+            if c & 15 == 0 {
+                blk = vss_challenge_block(&commitment.vss_root, m, (c / 16) as u64);
+            }
+            let alpha = BinaryElem32::from(blk[c & 15]);
             lhs = lhs.add(&alpha.mul(&BinaryElem32::from(sw)));
         }
         let rhs = eval_poly_horner(&commitment.check_polys[m], x);

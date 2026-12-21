@@ -366,28 +366,6 @@ struct ZcashAddressQuery {
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct EscrowQuantumRecoveryRequest {
-    chain: String,
-    destination_pq_addr: String,
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-struct EscrowQuantumRecoveryResponse {
-    chain: String,
-    epoch: u64,
-    profile: String,
-    qr_commitment: String,
-    sk_commitment: String,
-    destination_pq_addr: String,
-    recovering_validators: Vec<usize>,
-    recovery_shares_used: usize,
-    proof_bytes: usize,
-    prove_ms: f64,
-    verify_ms: f64,
-    verified: bool,
-}
-
-#[derive(Debug, serde::Deserialize)]
 #[allow(dead_code)]
 struct EvmDepositRequest {
     chain_id: u64,
@@ -1376,6 +1354,8 @@ struct PqHttpState {
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
     ibc_relay_submit: mpsc::UnboundedSender<PendingIbcRelay>,
     is_replicated_p2p: bool,
+    mainnet_mode: bool,
+    external_custody_only: bool,
 }
 
 fn now_unix_ms() -> u64 {
@@ -2260,6 +2240,12 @@ async fn handle_pq_sign_withdrawal(
     State(st): State<PqHttpState>,
     Json(req): Json<PqSignWithdrawalRequest>,
 ) -> std::result::Result<Json<FrostCustodySignature>, (StatusCode, String)> {
+    if st.mainnet_mode || st.external_custody_only {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "in-process withdrawal signing is disabled in mainnet / external-custody mode".to_string(),
+        ));
+    }
     let g = st
         .bridge
         .lock()
@@ -2574,6 +2560,13 @@ async fn handle_escrow_deposit(
     State(st): State<PqHttpState>,
     Json(req): Json<EscrowDepositRequest>,
 ) -> std::result::Result<Json<EscrowDepositReceipt>, (StatusCode, String)> {
+    if st.mainnet_mode || st.external_custody_only {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "unverified devnet escrow deposit endpoint is disabled in mainnet / external-custody mode"
+                .to_string(),
+        ));
+    }
     let mut g = st
         .bridge
         .lock()
@@ -2581,7 +2574,7 @@ async fn handle_escrow_deposit(
     if req.amount == 0 {
         return Err((StatusCode::BAD_REQUEST, "amount must be > 0".to_string()));
     }
-    let clean_txid = req.l1_txid.trim().to_string();
+    let clean_txid = req.l1_txid.trim().to_ascii_lowercase();
     let clean_recipient = req.recipient_pq_addr.trim().to_string();
     if clean_txid.is_empty() || clean_recipient.is_empty() {
         return Err((
@@ -2596,7 +2589,8 @@ async fn handle_escrow_deposit(
         "zcash-orchard".to_string()
     };
     let replay_key = (chain_tag.clone(), clean_txid.clone());
-    if g.seen_escrow_deposits.contains(&replay_key) {
+    let qmdb_key = format!("escrow/deposits/{chain_tag}/{clean_txid}").into_bytes();
+    if g.seen_escrow_deposits.contains(&replay_key) || g.evm_qmdb.get(&qmdb_key).is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("duplicate L1 deposit replay rejected for {chain_tag}:{clean_txid}"),
@@ -2646,6 +2640,15 @@ async fn handle_escrow_deposit(
     g.security_budget
         .check_and_record_mint(is_btc, req.amount)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    // Persist replay marker in QMDB so restart cannot allow double-mint!
+    let _ = g.evm_qmdb.put(
+        qmdb_key,
+        format!("{}:{}", req.amount, clean_recipient).into_bytes(),
+    );
+    let _ = g
+        .evm_qmdb
+        .commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     g.seen_escrow_deposits.insert(replay_key);
 
     let receipt = EscrowDepositReceipt {
@@ -2668,6 +2671,13 @@ async fn handle_escrow_withdraw(
     State(st): State<PqHttpState>,
     Json(req): Json<EscrowWithdrawRequest>,
 ) -> std::result::Result<Json<EscrowWithdrawReceipt>, (StatusCode, String)> {
+    if st.mainnet_mode || st.external_custody_only {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "unverified devnet escrow withdrawal endpoint is disabled in mainnet / external-custody mode"
+                .to_string(),
+        ));
+    }
     let mut g = st
         .bridge
         .lock()
@@ -3007,85 +3017,6 @@ async fn handle_escrow_proxy_slash(
     Ok(Json(build_escrow_info(&g)))
 }
 
-async fn handle_escrow_quantum_recovery(
-    State(st): State<PqHttpState>,
-    Json(req): Json<EscrowQuantumRecoveryRequest>,
-) -> std::result::Result<Json<EscrowQuantumRecoveryResponse>, (StatusCode, String)> {
-    let dest = req.destination_pq_addr.trim().to_string();
-    if dest.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "destination_pq_addr must be non-empty".to_string(),
-        ));
-    }
-    let is_btc = req.chain.eq_ignore_ascii_case("bitcoin") || req.chain.eq_ignore_ascii_case("btc");
-    let mut g = st
-        .bridge
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let epoch = g.pool.nullifiers.current_epoch;
-    let authorized_validators: Vec<usize> = g
-        .proxy_registry
-        .vaults
-        .keys()
-        .copied()
-        .filter(|&i| {
-            g.proxy_registry
-                .is_authorized(i, EscrowProxyScope::FROST_SIGNER, epoch)
-        })
-        .collect();
-    let frozen_anchor = blake3_hash(
-        if is_btc {
-            b"penumbra2-btc-frozen-qday-block"
-        } else {
-            b"penumbra2-zec-frozen-orchard-root"
-        },
-        &g.height.to_le_bytes(),
-    );
-    let proof = if is_btc {
-        g.bitcoin_frost
-            .execute_quantum_recovery_by_validators(&authorized_validators, frozen_anchor, dest.clone())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-    } else {
-        g.zcash_frost
-            .execute_quantum_recovery_by_validators(&authorized_validators, frozen_anchor, dest.clone())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-    };
-    let verify_ms = penumbra_consensus_simplex::verify_quantum_recovery_hvzk(&proof)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let sym = if is_btc { "pBTC" } else { "opZEC" };
-    push_tape(
-        &mut g,
-        "qr",
-        sym,
-        "PQ",
-        format!(
-            "Q-Day Recovery {} ({} shares · {:.1}KB QROM-128 · {:.1}ms)",
-            sym,
-            proof.statement.recovery_shares_used,
-            proof.proof_bytes as f64 / 1024.0,
-            verify_ms
-        ),
-        None,
-    );
-
-    Ok(Json(EscrowQuantumRecoveryResponse {
-        chain: proof.statement.chain.tag().to_string(),
-        epoch: proof.statement.epoch,
-        profile: format!("{:?}", proof.profile),
-        qr_commitment: hex::encode(proof.statement.qr_commitment),
-        sk_commitment: hex::encode(proof.statement.sk_commitment),
-        destination_pq_addr: proof.statement.destination_pq_addr,
-        recovering_validators: proof.statement.recovering_validators,
-        recovery_shares_used: proof.statement.recovery_shares_used,
-        proof_bytes: proof.proof_bytes,
-        prove_ms: proof.prove_ms,
-        verify_ms,
-        verified: true,
-    }))
-}
-
 async fn handle_evm_info(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<EvmBridgeInfoResponse>, StatusCode> {
@@ -3129,6 +3060,13 @@ async fn handle_evm_deposit(
     }
 
     let verify_live = req.verify_live_rpc.unwrap_or(false);
+    if st.mainnet_mode || (st.external_custody_only && !verify_live) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "unverified or testnet EVM deposits are disabled in mainnet / external-custody mode"
+                .to_string(),
+        ));
+    }
     let tx_hash = match req.tx_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(h) => {
             let _ = penumbra_consensus_simplex::parse_evm_tx_hash(h)
@@ -3166,6 +3104,9 @@ async fn handle_evm_deposit(
             spec.chain_id,
             &tx_hash,
             &spec.vault_contract,
+            &asset,
+            req.amount_micro,
+            &clean_recipient,
             spec.min_confirmations,
         )
         .await
@@ -3184,7 +3125,8 @@ async fn handle_evm_deposit(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let replay_key = (spec.chain_id, tx_hash.clone());
-    if g.seen_evm_deposits.contains(&replay_key) {
+    let qmdb_key = format!("ibcv2/deposits/{}/{}", spec.chain_id, tx_hash).into_bytes();
+    if g.seen_evm_deposits.contains(&replay_key) || g.evm_qmdb.get(&qmdb_key).is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("duplicate EVM deposit replay rejected for chain {} tx {}", spec.chain_id, tx_hash),
@@ -3229,7 +3171,6 @@ async fn handle_evm_deposit(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("EVM proxy quorum failed: {e}")))?;
 
     // Commit inbound deposit receipt into QMDB & mark replay key spent!
-    let qmdb_key = format!("ibcv2/deposits/{}/{}", spec.chain_id, tx_hash).into_bytes();
     let qmdb_val = format!("{}:{}:{}", asset, req.amount_micro, clean_recipient).into_bytes();
     let _ = g.evm_qmdb.put(qmdb_key, qmdb_val);
     let qmdb_root = g
@@ -3277,6 +3218,13 @@ async fn handle_evm_withdraw(
     State(st): State<PqHttpState>,
     Json(req): Json<EvmWithdrawRequest>,
 ) -> std::result::Result<Json<EvmWithdrawReceiptDto>, (StatusCode, String)> {
+    if st.mainnet_mode || st.external_custody_only {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "unverified devnet EVM withdrawal endpoint is disabled in mainnet / external-custody mode"
+                .to_string(),
+        ));
+    }
     let spec = penumbra_consensus_simplex::evm_testnet_by_id(req.chain_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let asset = req.asset.trim().to_uppercase();
@@ -8213,6 +8161,7 @@ pub async fn run_simplex_node(
 
             let mut pinned_bonsai: BTreeMap<usize, [u8; 40]> = BTreeMap::new();
             let mut active_ids: Vec<ValidatorIdentity> = Vec::new();
+            let pinned_from_file = obs.validators_public_file.is_some();
             if let Some(p) = obs.validators_public_file.as_deref() {
                 if let Ok((ids, pks)) = crate::pq::load_validators_public_bundle(p) {
                     if let Some(pks) = pks {
@@ -8238,6 +8187,13 @@ pub async fn run_simplex_node(
                 n: bootstrap_info.zoda_n.max(active_ids.len().max(1)),
             };
             let replicated_p2p = bootstrap_info.replicated_p2p;
+            let epoch_upper_depth = bootstrap_info.epoch_upper_depth;
+            let views_per_epoch = (32u64) << epoch_upper_depth;
+            // Fail-closed: NEVER allow unauthenticated resp.validators replacement when
+            // validators-public.json is pinned OR mainnet lockdown is active.
+            let allow_unauth_devnet_refresh =
+                !mainnet_mode && !pinned_from_file && !replicated_p2p;
+            let mut current_epoch = bootstrap_info.current_epoch;
             let mut seen_announces: std::collections::HashSet<(u64, usize)> =
                 std::collections::HashSet::new();
             let mut epoch_reg: BTreeMap<(u64, usize), ValidatorIdentity> = BTreeMap::new();
@@ -8298,8 +8254,22 @@ pub async fn run_simplex_node(
                     );
                     continue;
                 }
-                // Apply any valid Bonsai-signed epoch announcements using pinned 40-byte pubkeys.
+                // Apply any valid Bonsai-signed epoch announcements using pinned 40-byte pubkeys,
+                // enforcing exact replicated.rs validation & bounded memory.
+                const MAX_OBSERVER_EPOCH_REG: usize = 2048;
+                let max_allowed_epoch = current_epoch.saturating_add(2);
                 for ann in &resp.epoch_announces {
+                    if epoch_reg.len() >= MAX_OBSERVER_EPOCH_REG {
+                        break;
+                    }
+                    if ann.epoch_index == 0
+                        || ann.epoch_index > max_allowed_epoch
+                        || ann.validator_id == [0u8; 16]
+                        || ann.upper_depth as usize != epoch_upper_depth
+                        || ann.base_view != ann.epoch_index.saturating_mul(views_per_epoch)
+                    {
+                        continue;
+                    }
                     if !seen_announces.contains(&(ann.epoch_index, ann.validator_index)) {
                         if let Some(pk) = pinned_bonsai.get(&ann.validator_index) {
                             if verify_epoch_announce(ann, pk) {
@@ -8321,6 +8291,9 @@ pub async fn run_simplex_node(
                             }
                         }
                     }
+                }
+                if resp.current_epoch > current_epoch && resp.current_epoch <= max_allowed_epoch {
+                    current_epoch = resp.current_epoch;
                 }
                 let blocks = if resp.blocks.is_empty() && resp.earliest_archived_height > next_height && !tip_anchored {
                     // Upstream pruned older blocks; jump cleanly to earliest archived height.
@@ -8355,13 +8328,22 @@ pub async fn run_simplex_node(
                     }
                     if h != next_height {
                         if h > next_height && resp.earliest_archived_height > next_height {
-                            tracing::warn!(
-                                expected = next_height,
-                                earliest = resp.earliest_archived_height,
-                                "observer fell behind upstream archive window; re-anchoring"
-                            );
-                            last_hdr_digest = blk.header.parent_hash;
-                            next_height = h;
+                            if tip_anchored {
+                                tracing::warn!(
+                                    expected = next_height,
+                                    earliest = resp.earliest_archived_height,
+                                    "observer fell behind upstream archive window; re-anchoring"
+                                );
+                                last_hdr_digest = blk.header.parent_hash;
+                                next_height = h;
+                            } else {
+                                tracing::error!(
+                                    expected = next_height,
+                                    earliest = resp.earliest_archived_height,
+                                    "observer REJECTED archive gap during full-replay sync (fail-closed)"
+                                );
+                                break;
+                            }
                         } else {
                             continue;
                         }
@@ -8461,9 +8443,9 @@ pub async fn run_simplex_node(
                         &fin_votes,
                         &verify_ids,
                     );
-                    // In non-replicated single-host testnet mode, allow refreshing epoch identities
-                    // from resp.validators if the block view crossed a 512-view rotation boundary.
-                    if qc_res.is_err() && !replicated_p2p {
+                    // Unauthenticated epoch identity refresh is allowed ONLY off mainnet when
+                    // no pinned validators-public.json was provided and upstream is non-replicated devnet.
+                    if qc_res.is_err() && allow_unauth_devnet_refresh {
                         let refreshed: Vec<ValidatorIdentity> = resp
                             .validators
                             .iter()
@@ -9654,7 +9636,7 @@ pub async fn run_simplex_node(
                             let mut current_vps = p2p_handle.voting_powers();
                             for &(v_idx, new_p) in &power_deltas {
                                 if v_idx < current_vps.len() {
-                                    current_vps[v_idx] = new_p.max(1);
+                                    current_vps[v_idx] = new_p;
                                 }
                             }
                             let specs: Vec<penumbra_consensus_simplex::EpochValidatorSpec> = peers
@@ -9662,7 +9644,10 @@ pub async fn run_simplex_node(
                                 .enumerate()
                                 .filter_map(|(i, addr)| {
                                     let pk = *pks.get(i)?;
-                                    let vp = current_vps.get(i).copied().unwrap_or(1).max(1);
+                                    let vp = current_vps.get(i).copied().unwrap_or(0);
+                                    if vp == 0 {
+                                        return None;
+                                    }
                                     Some(penumbra_consensus_simplex::EpochValidatorSpec {
                                         index: i,
                                         p2p_addr: *addr,
@@ -9671,13 +9656,15 @@ pub async fn run_simplex_node(
                                     })
                                 })
                                 .collect();
-                            let sched = penumbra_consensus_simplex::EpochValidatorSetSchedule {
-                                active_epoch: p2p_handle.current_epoch().saturating_add(1),
-                                active_validator_limit: penumbra_consensus_simplex::DEFAULT_ACTIVE_VALIDATOR_LIMIT,
-                                validators: specs,
-                            };
-                            if let Err(e) = p2p_handle.schedule_epoch_validator_set(sched) {
-                                tracing::warn!(error = %e, "failed to schedule epoch-boundary validator set update");
+                            if !specs.is_empty() {
+                                let sched = penumbra_consensus_simplex::EpochValidatorSetSchedule {
+                                    active_epoch: p2p_handle.current_epoch().saturating_add(1),
+                                    active_validator_limit: penumbra_consensus_simplex::DEFAULT_ACTIVE_VALIDATOR_LIMIT,
+                                    validators: specs,
+                                };
+                                if let Err(e) = p2p_handle.schedule_epoch_validator_set(sched) {
+                                    tracing::warn!(error = %e, "failed to schedule epoch-boundary validator set update");
+                                }
                             }
                             p2p_handle.update_voting_powers(power_deltas);
                         }
@@ -10132,7 +10119,10 @@ pub async fn run_simplex_node(
                         .map_err(|_| "bridge lock poisoned".to_string())?;
                     let chain_tag = "zcash-orchard".to_string();
                     let replay_key = (chain_tag.clone(), nf_hex.clone());
-                    if g.seen_escrow_deposits.contains(&replay_key) {
+                    let qmdb_key = format!("escrow/deposits/{chain_tag}/{nf_hex}").into_bytes();
+                    if g.seen_escrow_deposits.contains(&replay_key)
+                        || g.evm_qmdb.get(&qmdb_key).is_some()
+                    {
                         return Err("already minted".to_string());
                     }
                     let att = DepositAttestation {
@@ -10185,6 +10175,13 @@ pub async fn run_simplex_node(
                         .pool
                         .insert_bridge_note_commitment(cm)
                         .map_err(|e| format!("pq pool insert failed: {e}"))?;
+                    let _ = g.evm_qmdb.put(
+                        qmdb_key,
+                        format!("{}:{}", dep.value_zat, recipient_pq_addr).into_bytes(),
+                    );
+                    g.evm_qmdb
+                        .commit()
+                        .map_err(|e| format!("qmdb commit failed: {e}"))?;
                     g.seen_escrow_deposits.insert(replay_key);
                     let receipt = EscrowDepositReceipt {
                         chain: chain_tag,
@@ -10292,6 +10289,8 @@ pub async fn run_simplex_node(
         faucet_submit: faucet_sender,
         ibc_relay_submit: ibc_relay_sender,
         is_replicated_p2p,
+        mainnet_mode,
+        external_custody_only,
     };
     let tm_http_state = pq_http_state.clone();
     let mut pq_router = Router::new()
@@ -10354,7 +10353,6 @@ pub async fn run_simplex_node(
             .route("/escrow/room/settle", post(handle_escrow_room_settle))
             .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
             .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
-            .route("/escrow/quantum-recovery", post(handle_escrow_quantum_recovery))
             .route("/evm/deposit", post(handle_evm_deposit))
             .route("/evm/withdraw", post(handle_evm_withdraw))
             .route("/migrate/pool", post(handle_migrate_pool))

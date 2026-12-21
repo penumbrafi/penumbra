@@ -179,6 +179,7 @@ pub struct SimplexJoinOptions {
     pub systemd_install: bool,
     pub pd_bin: PathBuf,
     pub force: bool,
+    pub expected_validators_hash: Option<String>,
 }
 
 fn default_moniker() -> String {
@@ -208,9 +209,31 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 }
 
 fn write_secret_file(path: &Path, content: &str) -> Result<()> {
-    std::fs::write(path, content.as_bytes())
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(path)
+        .with_context(|| format!("create secret file {}", path.display()))?;
+    f.write_all(content.as_bytes())
         .with_context(|| format!("write secret file {}", path.display()))?;
-    set_mode(path, 0o600)?;
+    f.sync_all()
+        .with_context(|| format!("fsync secret file {}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(dir) = std::fs::File::open(dir_path) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -321,11 +344,23 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
     };
     write_secret_file(&kms_env_path, &format!("PENUMBRA_KMS_RPC_TOKEN={token_hex}\n"))?;
 
-    // 4. Shared public validator set from bootstrap.
-    let validators_public_path = opts.home.join(VALIDATORS_PUBLIC_FILENAME);
+    // 4. Shared public validator set from bootstrap (verify pinned hash BEFORE writing state!).
     let validators_json = serde_json::to_string_pretty(&info.validators)
         .context("serialize validators-public.json")?;
-    std::fs::write(&validators_public_path, validators_json)
+    let validators_hash_hex = hex::encode(penumbra_pq_pool::blake3_hash(
+        b"penumbra2-validators-public-v1",
+        validators_json.as_bytes(),
+    ));
+    if let Some(ref expected) = opts.expected_validators_hash {
+        let exp_norm = expected.trim().to_ascii_lowercase();
+        if exp_norm != validators_hash_hex {
+            anyhow::bail!(
+                "validators-public.json BLAKE3 hash mismatch: expected {exp_norm}, got {validators_hash_hex}"
+            );
+        }
+    }
+    let validators_public_path = opts.home.join(VALIDATORS_PUBLIC_FILENAME);
+    std::fs::write(&validators_public_path, &validators_json)
         .with_context(|| format!("write {}", validators_public_path.display()))?;
 
     let moniker = opts
@@ -462,6 +497,7 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
     println!("  public bundle:    {}", public_bundle_path.display());
     println!("  systemd units:    {}", systemd_dir.display());
     println!("  bootstrap height: {}", info.current_height);
+    println!("  validators hash:  {}", validators_hash_hex);
     println!();
     println!("Next steps:");
     println!("  1. Start syncing immediately (no stake required):");
@@ -553,6 +589,7 @@ mod tests {
             systemd_install: false,
             pd_bin: PathBuf::from("/usr/local/bin/pd"),
             force: false,
+            expected_validators_hash: None,
         };
 
         let bundle = run_simplex_join(opts.clone()).await.unwrap();
@@ -613,9 +650,21 @@ mod tests {
         // Re-run without --force must fail.
         assert!(run_simplex_join(opts.clone()).await.is_err());
 
-        // Re-run with --force must succeed and preserve existing secrets.
+        // Re-run with mismatched --expected-validators-hash must fail closed.
+        let mut bad_hash_opts = opts.clone();
+        bad_hash_opts.force = true;
+        bad_hash_opts.expected_validators_hash = Some("00".repeat(32));
+        assert!(run_simplex_join(bad_hash_opts).await.is_err());
+
+        // Re-run with --force and matching hash must succeed and preserve existing secrets.
+        let vjson = std::fs::read_to_string(home.join(VALIDATORS_PUBLIC_FILENAME)).unwrap();
+        let expected_vhash = hex::encode(penumbra_pq_pool::blake3_hash(
+            b"penumbra2-validators-public-v1",
+            vjson.as_bytes(),
+        ));
         let mut force_opts = opts;
         force_opts.force = true;
+        force_opts.expected_validators_hash = Some(expected_vhash);
         run_simplex_join(force_opts).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(home.join(VALIDATOR_SEED_FILENAME)).unwrap(),

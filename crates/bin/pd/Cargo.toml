@@ -99,6 +99,7 @@ serde                            = { workspace = true, features = ["derive"] }
 serde_json                       = { workspace = true }
 serde_with                       = { workspace = true, features = ["hex"] }
 sha2                             = { workspace = true }
+subtle                           = "2.6"
 tar                              = "0.4.40"
 tempfile                         = { workspace = true }
 tendermint                       = { workspace = true }
@@ -123,6 +124,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "ansi"] }
 zcash_address = { version = "0.13", default-features = false }
 zcash_note_encryption = "0.4"
 zcash_protocol = { version = "0.10", default-features = false }
+zeroize = "1.8"
 url = { workspace = true }
 zip = "0.6"
 

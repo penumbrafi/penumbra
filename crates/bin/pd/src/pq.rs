@@ -19,8 +19,8 @@ use penumbra_consensus_simplex::{
     BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, DisputeClaim,
     DisputeVerdictCert, FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig, PqPoolApp,
     SimplexValidatorNode, StakeWeightedAllocation, ValidatorIdentity, ZcashChainSpec,
-    ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, ZodaShard,
-    EPOCH_UPPER_DEPTH, SEAT_ALICE, SEAT_BOB,
+    ZcashDepositTarget, ZcashFrostCommittee, ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock,
+    ZodaShard, EPOCH_UPPER_DEPTH, SEAT_ALICE, SEAT_BOB,
 };
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use rand_core::{OsRng, RngCore};
@@ -74,6 +74,18 @@ pub enum CustodySignerCommand {
         recipient: String,
         #[clap(long, default_value_t = 24)]
         min_confirmations: i64,
+        /// Exact transparent Zcash vault scriptPubKey hex (P2PKH or P2SH).
+        #[clap(long)]
+        vault_spk: Option<String>,
+        /// Expected Orchard note commitment `cmx` hex (64 hex chars).
+        #[clap(long)]
+        orchard_cmx: Option<String>,
+        /// Decrypted Orchard note value in zatoshis (required with --orchard-cmx).
+        #[clap(long)]
+        decrypted_value: Option<u64>,
+        /// Decrypted Orchard memo recipient PQ address (required with --orchard-cmx).
+        #[clap(long)]
+        decrypted_memo_recipient: Option<String>,
     },
     /// Verify a Bitcoin Mainnet Taproot (P2TR) deposit against the validator's local `bitcoind` JSON-RPC (fail-closed).
     VerifyBitcoin {
@@ -1192,14 +1204,45 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
             amount,
             recipient,
             min_confirmations,
+            vault_spk,
+            orchard_cmx,
+            decrypted_value,
+            decrypted_memo_recipient,
         } => {
             let auth = rpc_user
                 .as_deref()
                 .map(|u| (u, rpc_pass.as_deref().unwrap_or("")));
+            let target = if let Some(cmx) = orchard_cmx {
+                let decrypted_value_zat = decrypted_value.ok_or_else(|| {
+                    anyhow!("--decrypted-value is required when --orchard-cmx is set")
+                })?;
+                let decrypted_memo_recipient = decrypted_memo_recipient.ok_or_else(|| {
+                    anyhow!("--decrypted-memo-recipient is required when --orchard-cmx is set")
+                })?;
+                ZcashDepositTarget::OrchardDecryptedNote {
+                    expected_cmx_hex: cmx,
+                    decrypted_value_zat,
+                    decrypted_memo_recipient,
+                }
+            } else if let Some(spk) = vault_spk {
+                ZcashDepositTarget::TransparentVaultSpk { vault_spk_hex: spk }
+            } else {
+                anyhow::bail!(
+                    "must specify either --vault-spk (transparent) or --orchard-cmx + --decrypted-value + --decrypted-memo-recipient (Orchard)"
+                );
+            };
             let spec = ZcashChainSpec::mainnet(min_confirmations);
-            let att = verify_zcash_deposit(&zebrad_rpc, auth, &spec, &txid, amount, &recipient)
-                .await
-                .map_err(|e| anyhow!("fail-closed Zcash mainnet verification rejected: {e}"))?;
+            let att = verify_zcash_deposit(
+                &zebrad_rpc,
+                auth,
+                &spec,
+                &txid,
+                &target,
+                amount,
+                &recipient,
+            )
+            .await
+            .map_err(|e| anyhow!("fail-closed Zcash mainnet verification rejected: {e}"))?;
             let out = serde_json::json!({
                 "attestation": att,
                 "attestation_digest": hex::encode(att.digest()),

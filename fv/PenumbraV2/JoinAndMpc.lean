@@ -174,12 +174,14 @@ theorem custody_fixed_threshold_no_excess_leak
     (finalizeCustodyOutput threshold c2 true r2).verifiedSigners := by
   simp [finalizeCustodyOutput, h1, h2]
 
-/-- Theorem 9: In default PQ privacy mode (`omitRaw = true`), zero signer indices are
-    emitted on the wire regardless of committee size or responder subset. -/
-theorem custody_fixed_threshold_zero_index_leak
-    (threshold count : Nat) (rawIndices : List Nat) :
-    (finalizeCustodyOutput threshold count true rawIndices).emittedPartials = [] := by
-  by_cases h : count ≥ threshold <;> simp [finalizeCustodyOutput, h]
+/-- Theorem 9: When `≥ threshold` valid partial signatures exist and raw partials are emitted,
+    truncating to `threshold` emits exactly `threshold` verifiable signatures (leaking zero excess
+    responder count while preserving genuine cryptographic verifiability). -/
+theorem custody_quorum_truncation_exact_threshold
+    (threshold count : Nat) (rawIndices : List Nat)
+    (hcount : count ≥ threshold) (hlen : rawIndices.length ≥ threshold) :
+    (finalizeCustodyOutput threshold count false rawIndices).emittedPartials.length = threshold := by
+  simp [finalizeCustodyOutput, hcount, List.length_take, Nat.min_eq_left hlen]
 
 -- ---------------------------------------------------------------------------
 -- 5. `pd simplex-join --force` Secret-Key Preservation

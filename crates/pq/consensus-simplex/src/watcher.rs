@@ -11,6 +11,7 @@
 
 use std::time::Duration;
 
+use frost_secp256k1_tr::keys::Tweak as _;
 use ligerito_wots::consensus::{verify_notarize_batch, EpochRegistration, NotarizeVote};
 use penumbra_pq_pool::{blake3_hash, Hash32};
 use serde::{Deserialize, Serialize};
@@ -114,9 +115,31 @@ pub struct DepositAttestation {
 }
 
 impl DepositAttestation {
+    /// Deterministic attestation digest over **immutable** L1 fields only.
+    /// Intentionally excludes `confirmations` (a moving block counter) so honest validators
+    /// observing the same finalized deposit at different L1 heights agree on the exact same digest.
     pub fn digest(&self) -> Hash32 {
-        let bytes = postcard::to_allocvec(self).unwrap_or_default();
-        blake3_hash(b"penumbra2-frost-deposit-attestation-v1", &bytes)
+        #[derive(Serialize)]
+        struct CanonicalDeposit<'a> {
+            chain_tag: &'a str,
+            genesis_hash: &'a str,
+            branch_id: &'a str,
+            block_hash: &'a str,
+            txid: &'a str,
+            amount: u64,
+            recipient_pq_addr: &'a str,
+        }
+        let canon = CanonicalDeposit {
+            chain_tag: &self.chain_tag,
+            genesis_hash: &self.genesis_hash,
+            branch_id: &self.branch_id,
+            block_hash: &self.block_hash,
+            txid: &self.txid,
+            amount: self.amount,
+            recipient_pq_addr: &self.recipient_pq_addr,
+        };
+        let bytes = postcard::to_allocvec(&canon).unwrap_or_default();
+        blake3_hash(b"penumbra2-frost-deposit-attestation-v2", &bytes)
     }
 }
 
@@ -290,16 +313,117 @@ pub fn validate_p2tr_spk_hex(spk: &str) -> Result<String, WatcherError> {
     Ok(trimmed)
 }
 
+/// Canonical Bitcoin `OP_RETURN` scriptPubKey (`6a20 || blake3(recipient_pq_addr)`)
+/// binding an L1 Taproot deposit to a single Penumbra PQ recipient (prevents front-running).
+pub fn btc_recipient_op_return_hex(recipient_pq_addr: &str) -> String {
+    let tag = blake3_hash(
+        b"penumbra2-btc-deposit-recipient-v1",
+        recipient_pq_addr.trim().as_bytes(),
+    );
+    format!("6a20{}", hex::encode(tag))
+}
+
+/// Fail-closed target specifying what a Zcash deposit transaction MUST actually pay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ZcashDepositTarget {
+    /// Transparent deposit paying ONLY to the exact pinned vault P2PKH/P2SH `scriptPubKey`
+    /// plus an `OP_RETURN` commitment binding `recipient_pq_addr`.
+    TransparentVaultSpk { vault_spk_hex: String },
+    /// Shielded Orchard deposit verified against a decrypted note belonging to the vault's
+    /// viewing key: `expected_cmx_hex` MUST appear in `tx.orchard.actions[*].cmx`,
+    /// `decrypted_value_zat >= expected_amount_zat`, and `decrypted_memo_recipient` MUST match
+    /// `recipient_pq_addr`.
+    OrchardDecryptedNote {
+        expected_cmx_hex: String,
+        decrypted_value_zat: u64,
+        decrypted_memo_recipient: String,
+    },
+}
+
+/// Strictly validate a Zcash transparent vault `scriptPubKey` (P2PKH `76a914<40hex>88ac`
+/// or P2SH `a914<40hex>87`).
+pub fn validate_zec_vault_spk_hex(spk: &str) -> Result<String, WatcherError> {
+    let trimmed = spk.trim().to_ascii_lowercase();
+    let is_p2pkh = trimmed.len() == 50
+        && trimmed.starts_with("76a914")
+        && trimmed.ends_with("88ac")
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_p2sh = trimmed.len() == 46
+        && trimmed.starts_with("a914")
+        && trimmed.ends_with("87")
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_p2pkh && !is_p2sh {
+        return Err(WatcherError::InvalidScriptPubKey(spk.trim().to_string()));
+    }
+    Ok(trimmed)
+}
+
+/// Canonical per-recipient BIP-341 Taproot tweak commitment (`merkle_root`) binding a Bitcoin
+/// Taproot deposit output directly to a single Penumbra PQ recipient without requiring `OP_RETURN`.
+pub fn btc_recipient_taproot_merkle_root(recipient_pq_addr: &str) -> [u8; 32] {
+    blake3_hash(
+        b"penumbra2-btc-taproot-recipient-tweak-v1",
+        recipient_pq_addr.trim().as_bytes(),
+    )
+}
+
+/// Derive the unique per-recipient BIP-341 Taproot P2TR `scriptPubKey` (`5120<32B x-only pk>`)
+/// by tweaking the committee `VerifyingKey` with `btc_recipient_taproot_merkle_root(recipient)`.
+pub fn derive_btc_recipient_p2tr_spk_hex(
+    committee_verifying_key: &frost_secp256k1_tr::VerifyingKey,
+    recipient_pq_addr: &str,
+) -> Result<String, WatcherError> {
+    let clean_recip = recipient_pq_addr.trim();
+    if clean_recip.is_empty() {
+        return Err(WatcherError::InvalidScriptPubKey(
+            "recipient_pq_addr must be non-empty".to_string(),
+        ));
+    }
+    let merkle_root = btc_recipient_taproot_merkle_root(clean_recip);
+    let pkg = frost_secp256k1_tr::keys::PublicKeyPackage::new(
+        std::collections::BTreeMap::new(),
+        *committee_verifying_key,
+        None,
+    );
+    let tweaked = pkg.tweak(Some(&merkle_root));
+    let bytes = tweaked
+        .verifying_key()
+        .serialize()
+        .map_err(|e| WatcherError::InvalidScriptPubKey(format!("taproot tweak serialize: {e}")))?;
+    if bytes.len() != 33 {
+        return Err(WatcherError::InvalidScriptPubKey(format!(
+            "unexpected tweaked Taproot key length: {}",
+            bytes.len()
+        )));
+    }
+    Ok(format!("5120{}", hex::encode(&bytes[1..33])))
+}
+
+pub fn zec_recipient_op_return_hex(recipient_pq_addr: &str) -> String {
+    let tag = blake3_hash(
+        b"penumbra2-zec-deposit-recipient-v1",
+        recipient_pq_addr.trim().as_bytes(),
+    );
+    format!("6a20{}", hex::encode(tag))
+}
+
 /// Fail-closed Zcash deposit verification against a validator's own local `zebrad` RPC.
+/// Requires an explicit [`ZcashDepositTarget`]:
+/// - `OrchardDecryptedNote`: exact `cmx` present in `tx.orchard.actions`, `decrypted_value_zat >= expected_amount_zat`,
+///   and `decrypted_memo_recipient == recipient_pq_addr`.
+/// - `TransparentVaultSpk`: ONLY `vout`s paying the exact pinned vault P2PKH/P2SH `scriptPubKey`
+///   summing to `>= expected_amount_zat`, PLUS an `OP_RETURN` recipient commitment.
 pub async fn verify_zcash_deposit(
     rpc_url: &str,
     basic_auth: Option<(&str, &str)>,
     spec: &ZcashChainSpec,
     txid: &str,
+    target: &ZcashDepositTarget,
     expected_amount_zat: u64,
     recipient_pq_addr: &str,
 ) -> Result<DepositAttestation, WatcherError> {
-    if expected_amount_zat == 0 {
+    let clean_recipient = recipient_pq_addr.trim();
+    if clean_recipient.is_empty() || expected_amount_zat == 0 {
         return Err(WatcherError::OutputMismatch { expected: 1, got: 0 });
     }
     let canon_txid = canonicalize_l1_txid(txid)?;
@@ -406,6 +530,87 @@ pub async fn verify_zcash_deposit(
         });
     }
 
+    // 4. Fail-closed verification against the explicit deposit target (never sum arbitrary vouts!).
+    let attested_amount = match target {
+        ZcashDepositTarget::OrchardDecryptedNote {
+            expected_cmx_hex,
+            decrypted_value_zat,
+            decrypted_memo_recipient,
+        } => {
+            let want_cmx = expected_cmx_hex.trim().to_ascii_lowercase();
+            if want_cmx.len() != 64
+                || !want_cmx.is_ascii()
+                || !want_cmx.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(WatcherError::InvalidScriptPubKey(
+                    expected_cmx_hex.trim().to_string(),
+                ));
+            }
+            let has_matching_cmx = tx
+                .pointer("/orchard/actions")
+                .and_then(|v| v.as_array())
+                .is_some_and(|actions| {
+                    actions.iter().any(|act| {
+                        act.get("cmx")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|c| c.trim().eq_ignore_ascii_case(&want_cmx))
+                    })
+                });
+            if !has_matching_cmx || decrypted_memo_recipient.trim() != clean_recipient {
+                return Err(WatcherError::OutputMismatch {
+                    expected: expected_amount_zat,
+                    got: 0,
+                });
+            }
+            if *decrypted_value_zat < expected_amount_zat {
+                return Err(WatcherError::OutputMismatch {
+                    expected: expected_amount_zat,
+                    got: *decrypted_value_zat,
+                });
+            }
+            *decrypted_value_zat
+        }
+        ZcashDepositTarget::TransparentVaultSpk { vault_spk_hex } => {
+            let expected_vault_spk = validate_zec_vault_spk_hex(vault_spk_hex)?;
+            let zec_recip_spk = zec_recipient_op_return_hex(clean_recipient);
+            let mut has_zec_recip_commit = false;
+            let mut paid_sats = 0u64;
+            if let Some(vouts) = tx.get("vout").and_then(|v| v.as_array()) {
+                for vout in vouts {
+                    let spk = vout
+                        .pointer("/scriptPubKey/hex")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if spk == expected_vault_spk {
+                        if let Some(sats) = vout.get("value").and_then(parse_btc_value_to_sats) {
+                            paid_sats =
+                                paid_sats.checked_add(sats).ok_or(WatcherError::OutputMismatch {
+                                    expected: expected_amount_zat,
+                                    got: u64::MAX,
+                                })?;
+                        }
+                    } else if spk == zec_recip_spk {
+                        has_zec_recip_commit = true;
+                    }
+                }
+            }
+            if !has_zec_recip_commit {
+                return Err(WatcherError::OutputMismatch {
+                    expected: expected_amount_zat,
+                    got: 0,
+                });
+            }
+            if paid_sats < expected_amount_zat {
+                return Err(WatcherError::OutputMismatch {
+                    expected: expected_amount_zat,
+                    got: paid_sats,
+                });
+            }
+            paid_sats
+        }
+    };
+
     Ok(DepositAttestation {
         chain_tag: "zcash-orchard".to_string(),
         genesis_hash: genesis,
@@ -413,8 +618,8 @@ pub async fn verify_zcash_deposit(
         block_hash,
         confirmations: hdr_confs,
         txid: txid.to_string(),
-        amount: expected_amount_zat,
-        recipient_pq_addr: recipient_pq_addr.to_string(),
+        amount: attested_amount,
+        recipient_pq_addr: clean_recipient.to_string(),
     })
 }
 
@@ -428,12 +633,70 @@ pub async fn verify_bitcoin_deposit(
     expected_amount_sats: u64,
     recipient_pq_addr: &str,
 ) -> Result<DepositAttestation, WatcherError> {
-    if expected_amount_sats == 0 {
+    let clean_recipient = recipient_pq_addr.trim();
+    if clean_recipient.is_empty() || expected_amount_sats == 0 {
         return Err(WatcherError::OutputMismatch { expected: 1, got: 0 });
     }
     let canon_txid = canonicalize_l1_txid(txid)?;
     let txid = canon_txid.as_str();
     let expected_spk = validate_p2tr_spk_hex(expected_p2tr_spk_hex)?;
+    verify_bitcoin_deposit_inner(
+        rpc_url,
+        basic_auth,
+        spec,
+        txid,
+        &expected_spk,
+        expected_amount_sats,
+        clean_recipient,
+        true,
+    )
+    .await
+}
+
+/// Fail-closed Bitcoin Taproot deposit verification bound directly to `recipient_pq_addr`
+/// via the per-recipient BIP-341 Taproot tweak (`derive_btc_recipient_p2tr_spk_hex`).
+/// Does NOT require an `OP_RETURN` output because the tweaked P2TR output key itself commits
+/// to `recipient_pq_addr`.
+pub async fn verify_bitcoin_tweaked_deposit(
+    rpc_url: &str,
+    basic_auth: Option<(&str, &str)>,
+    spec: &BitcoinChainSpec,
+    txid: &str,
+    committee_verifying_key: &frost_secp256k1_tr::VerifyingKey,
+    expected_amount_sats: u64,
+    recipient_pq_addr: &str,
+) -> Result<DepositAttestation, WatcherError> {
+    let clean_recipient = recipient_pq_addr.trim();
+    if clean_recipient.is_empty() || expected_amount_sats == 0 {
+        return Err(WatcherError::OutputMismatch { expected: 1, got: 0 });
+    }
+    let canon_txid = canonicalize_l1_txid(txid)?;
+    let txid = canon_txid.as_str();
+    let expected_spk = derive_btc_recipient_p2tr_spk_hex(committee_verifying_key, clean_recipient)?;
+    verify_bitcoin_deposit_inner(
+        rpc_url,
+        basic_auth,
+        spec,
+        txid,
+        &expected_spk,
+        expected_amount_sats,
+        clean_recipient,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_bitcoin_deposit_inner(
+    rpc_url: &str,
+    basic_auth: Option<(&str, &str)>,
+    spec: &BitcoinChainSpec,
+    txid: &str,
+    expected_spk: &str,
+    expected_amount_sats: u64,
+    clean_recipient: &str,
+    require_op_return: bool,
+) -> Result<DepositAttestation, WatcherError> {
     let client = build_watcher_http_client()?;
 
     // 1. Verify mainnet & not in IBD
@@ -511,8 +774,11 @@ pub async fn verify_bitcoin_deposit(
         });
     }
 
-    // Sum satoshis paid to the exact Taproot committee scriptPubKey (`5120<32B x-only pk>`).
+    // Sum satoshis paid to the exact Taproot committee scriptPubKey (`5120<32B x-only pk>`)
+    // AND require an `OP_RETURN` recipient commitment (`6a20<blake3(recipient_pq_addr)>`) to prevent front-running.
+    let expected_recip_op_return = btc_recipient_op_return_hex(clean_recipient);
     let mut paid_sats = 0u64;
+    let mut has_recipient_commit = !require_op_return;
     if let Some(vouts) = tx.get("vout").and_then(|v| v.as_array()) {
         for vout in vouts {
             let spk = vout
@@ -527,8 +793,16 @@ pub async fn verify_bitcoin_deposit(
                         got: u64::MAX,
                     })?;
                 }
+            } else if require_op_return && spk == expected_recip_op_return {
+                has_recipient_commit = true;
             }
         }
+    }
+    if !has_recipient_commit {
+        return Err(WatcherError::OutputMismatch {
+            expected: expected_amount_sats,
+            got: 0,
+        });
     }
     if paid_sats < expected_amount_sats {
         return Err(WatcherError::OutputMismatch {
@@ -545,7 +819,7 @@ pub async fn verify_bitcoin_deposit(
         confirmations: hdr_confs,
         txid: txid.to_string(),
         amount: paid_sats,
-        recipient_pq_addr: recipient_pq_addr.to_string(),
+        recipient_pq_addr: clean_recipient.to_string(),
     })
 }
 
@@ -595,8 +869,109 @@ mod tests {
         let zec_spec = ZcashChainSpec::mainnet(24);
         let btc_spec = BitcoinChainSpec::mainnet(6);
 
-        // 1. Valid Zcash mainnet zebrad (NU8 branch 42e13092, 30 confs on active chain)
-        let good_zec_rpc = spawn_mock_rpc(|m, _| match m {
+        // 1. Valid Zcash mainnet zebrad (NU8 branch 42e13092, 30 confs, verified Orchard note cmx + memo)
+        let alice_cmx = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let wrong_cmx = "ffeeddccbbaa00998877665544332211ffeeddccbbaa00998877665544332211";
+        let good_zec_rpc = spawn_mock_rpc(move |m, _| match m {
+            "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
+            "getblockhash" => json!(ZCASH_MAINNET_GENESIS),
+            "getrawtransaction" => json!({
+                "confirmations": 30,
+                "blockhash": "0000aa",
+                "consensusbranchid": "42e13092",
+                "orchard": {
+                    "actions": [{"cmx": alice_cmx, "cv": "00"}],
+                    "valueBalanceZat": -50_000
+                }
+            }),
+            "getblockheader" => json!({"confirmations": 30}),
+            _ => json!(null),
+        })
+        .await;
+        let zec_txid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let alice_orchard_target = ZcashDepositTarget::OrchardDecryptedNote {
+            expected_cmx_hex: alice_cmx.to_string(),
+            decrypted_value_zat: 50_000,
+            decrypted_memo_recipient: "penumbra2_alice".to_string(),
+        };
+        let att = verify_zcash_deposit(
+            &good_zec_rpc,
+            None,
+            &zec_spec,
+            zec_txid,
+            &alice_orchard_target,
+            50_000,
+            "penumbra2_alice",
+        )
+        .await
+        .expect("valid mainnet ZEC Orchard note deposit must pass");
+        assert_eq!(att.confirmations, 30);
+        // Confirmations is a moving counter and MUST NOT alter the attestation digest!
+        let mut att_later = att.clone();
+        att_later.confirmations = 45;
+        assert_eq!(att_later.digest(), att.digest());
+        // Uppercase vs lowercase txid canonicalize identically (blocks replay via casing)
+        let att_upper = verify_zcash_deposit(
+            &good_zec_rpc,
+            None,
+            &zec_spec,
+            &zec_txid.to_uppercase(),
+            &alice_orchard_target,
+            50_000,
+            "penumbra2_alice",
+        )
+        .await
+        .expect("uppercase txid must canonicalize");
+        assert_eq!(att_upper.digest(), att.digest());
+        // Underpaid decrypted note MUST fail closed!
+        assert!(matches!(
+            verify_zcash_deposit(
+                &good_zec_rpc,
+                None,
+                &zec_spec,
+                zec_txid,
+                &alice_orchard_target,
+                50_001,
+                "penumbra2_alice",
+            )
+            .await,
+            Err(WatcherError::OutputMismatch { .. })
+        ));
+        // Wrong cmx (stranger Orchard tx) MUST fail closed!
+        let stranger_cmx_target = ZcashDepositTarget::OrchardDecryptedNote {
+            expected_cmx_hex: wrong_cmx.to_string(),
+            decrypted_value_zat: 50_000,
+            decrypted_memo_recipient: "penumbra2_alice".to_string(),
+        };
+        assert!(matches!(
+            verify_zcash_deposit(
+                &good_zec_rpc,
+                None,
+                &zec_spec,
+                zec_txid,
+                &stranger_cmx_target,
+                50_000,
+                "penumbra2_alice",
+            )
+            .await,
+            Err(WatcherError::OutputMismatch { .. })
+        ));
+        // Attacker front-running memo recipient MUST fail closed!
+        assert!(matches!(
+            verify_zcash_deposit(
+                &good_zec_rpc,
+                None,
+                &zec_spec,
+                zec_txid,
+                &alice_orchard_target,
+                50_000,
+                "penumbra2_attacker",
+            )
+            .await,
+            Err(WatcherError::OutputMismatch { .. })
+        ));
+        // Arbitrary confirmed tx with zero Orchard actions and no vault vout MUST fail closed!
+        let empty_zec_rpc = spawn_mock_rpc(|m, _| match m {
             "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
             "getblockhash" => json!(ZCASH_MAINNET_GENESIS),
             "getrawtransaction" => json!({"confirmations": 30, "blockhash": "0000aa", "consensusbranchid": "42e13092"}),
@@ -604,19 +979,98 @@ mod tests {
             _ => json!(null),
         })
         .await;
-        let zec_txid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let att = verify_zcash_deposit(&good_zec_rpc, None, &zec_spec, zec_txid, 50_000, "penumbra2_alice")
-            .await
-            .expect("valid mainnet ZEC deposit must pass");
-        assert_eq!(att.confirmations, 30);
-        // Uppercase vs lowercase txid canonicalize identically (blocks replay via casing)
-        let att_upper = verify_zcash_deposit(&good_zec_rpc, None, &zec_spec, &zec_txid.to_uppercase(), 50_000, "penumbra2_alice")
-            .await
-            .expect("uppercase txid must canonicalize");
-        assert_eq!(att_upper.digest(), att.digest());
         assert!(matches!(
-            verify_zcash_deposit(&good_zec_rpc, None, &zec_spec, "not-a-txid", 50_000, "penumbra2_alice").await,
+            verify_zcash_deposit(
+                &empty_zec_rpc,
+                None,
+                &zec_spec,
+                zec_txid,
+                &alice_orchard_target,
+                50_000,
+                "penumbra2_alice",
+            )
+            .await,
+            Err(WatcherError::OutputMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_zcash_deposit(
+                &good_zec_rpc,
+                None,
+                &zec_spec,
+                "not-a-txid",
+                &alice_orchard_target,
+                50_000,
+                "penumbra2_alice",
+            )
+            .await,
             Err(WatcherError::InvalidTxid(_))
+        ));
+
+        // 1b. Transparent Zcash vault SPK check: only exact vault SPK + matching OP_RETURN passes!
+        let zec_vault_spk = "76a9140123456789abcdef0123456789abcdef0123456788ac";
+        let zec_stranger_spk = "76a914deadbeefdeadbeefdeadbeefdeadbeefdeadbeef88ac";
+        let zec_recip_spk = zec_recipient_op_return_hex("penumbra2_alice");
+        let zec_t_target = ZcashDepositTarget::TransparentVaultSpk {
+            vault_spk_hex: zec_vault_spk.to_string(),
+        };
+        let zec_t_rpc = spawn_mock_rpc(move |m, _| match m {
+            "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
+            "getblockhash" => json!(ZCASH_MAINNET_GENESIS),
+            "getrawtransaction" => json!({
+                "confirmations": 30,
+                "blockhash": "0000bb",
+                "consensusbranchid": "42e13092",
+                "vout": [
+                    {"value": 0.005, "scriptPubKey": {"hex": zec_vault_spk}},
+                    {"value": 0.0, "scriptPubKey": {"hex": zec_recip_spk}}
+                ]
+            }),
+            "getblockheader" => json!({"confirmations": 30}),
+            _ => json!(null),
+        })
+        .await;
+        let tatt = verify_zcash_deposit(
+            &zec_t_rpc,
+            None,
+            &zec_spec,
+            zec_txid,
+            &zec_t_target,
+            500_000,
+            "penumbra2_alice",
+        )
+        .await
+        .expect("valid transparent ZEC vault deposit must pass");
+        assert_eq!(tatt.amount, 500_000);
+        // Wrong OP_RETURN recipient MUST fail closed!
+        assert!(matches!(
+            verify_zcash_deposit(
+                &zec_t_rpc,
+                None,
+                &zec_spec,
+                zec_txid,
+                &zec_t_target,
+                500_000,
+                "penumbra2_attacker",
+            )
+            .await,
+            Err(WatcherError::OutputMismatch { .. })
+        ));
+        // Stranger vout paying another address + valid OP_RETURN MUST fail closed!
+        let zec_stranger_target = ZcashDepositTarget::TransparentVaultSpk {
+            vault_spk_hex: zec_stranger_spk.to_string(),
+        };
+        assert!(matches!(
+            verify_zcash_deposit(
+                &zec_t_rpc,
+                None,
+                &zec_spec,
+                zec_txid,
+                &zec_stranger_target,
+                500_000,
+                "penumbra2_alice",
+            )
+            .await,
+            Err(WatcherError::OutputMismatch { .. })
         ));
 
         // 5-of-7 PQ validator quorum over the verified Zcash deposit attestation!
@@ -681,7 +1135,7 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_zcash_deposit(&testnet_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 50_000, "penumbra2_alice").await,
+            verify_zcash_deposit(&testnet_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &alice_orchard_target, 50_000, "penumbra2_alice").await,
             Err(WatcherError::WrongNetwork { .. })
         ));
 
@@ -693,7 +1147,7 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_zcash_deposit(&fork_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 50_000, "penumbra2_alice").await,
+            verify_zcash_deposit(&fork_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &alice_orchard_target, 50_000, "penumbra2_alice").await,
             Err(WatcherError::GenesisHashMismatch { .. })
         ));
 
@@ -707,12 +1161,13 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_zcash_deposit(&reorg_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 50_000, "penumbra2_alice").await,
+            verify_zcash_deposit(&reorg_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &alice_orchard_target, 50_000, "penumbra2_alice").await,
             Err(WatcherError::InsufficientConfirmations { .. })
         ));
 
-        // 5. Valid Bitcoin mainnet Taproot P2TR deposit (6 confs, exact 5120... scriptPubKey)
+        // 5. Valid Bitcoin mainnet Taproot P2TR deposit (6 confs, exact 5120... scriptPubKey + OP_RETURN recipient)
         let spk = "5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let btc_recip_spk = btc_recipient_op_return_hex("penumbra2_alice");
         let btc_txid = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let good_btc_rpc = spawn_mock_rpc(move |m, _| match m {
             "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false}),
@@ -720,7 +1175,10 @@ mod tests {
             "getrawtransaction" => json!({
                 "confirmations": 6,
                 "blockhash": "00000000000000000001abc",
-                "vout": [{"value": 0.005, "scriptPubKey": {"hex": spk}}]
+                "vout": [
+                    {"value": 0.005, "scriptPubKey": {"hex": spk}},
+                    {"value": 0.0, "scriptPubKey": {"hex": btc_recip_spk}}
+                ]
             }),
             "getblockheader" => json!({"confirmations": 6}),
             _ => json!(null),
@@ -730,6 +1188,12 @@ mod tests {
             .await
             .expect("valid mainnet BTC P2TR deposit must pass");
         assert_eq!(batt.amount, 500_000);
+
+        // Front-running attempt with different recipient_pq_addr MUST be rejected!
+        assert!(matches!(
+            verify_bitcoin_deposit(&good_btc_rpc, None, &btc_spec, btc_txid, spk, 500_000, "penumbra2_attacker").await,
+            Err(WatcherError::OutputMismatch { .. })
+        ));
 
         // Empty or malformed P2TR scriptPubKey MUST be rejected!
         assert!(matches!(
@@ -747,6 +1211,57 @@ mod tests {
                 "5120bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 500_000,
                 "penumbra2_alice"
+            )
+            .await,
+            Err(WatcherError::OutputMismatch { .. })
+        ));
+
+        // 6. Per-recipient BIP-341 Taproot tweak binding (no OP_RETURN needed!)
+        let committee = crate::custody::BitcoinTaprootCommittee::run_dkg(0, 5, 7)
+            .expect("bitcoin taproot DKG");
+        let committee_vk = committee.pubkeys.verifying_key();
+        let alice_tweaked_spk = derive_btc_recipient_p2tr_spk_hex(committee_vk, "penumbra2_alice")
+            .expect("alice tweaked spk");
+        let attacker_tweaked_spk =
+            derive_btc_recipient_p2tr_spk_hex(committee_vk, "penumbra2_attacker")
+                .expect("attacker tweaked spk");
+        assert_ne!(alice_tweaked_spk, attacker_tweaked_spk);
+        let tweaked_btc_rpc = spawn_mock_rpc(move |m, _| match m {
+            "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false}),
+            "getblockhash" => json!(BITCOIN_MAINNET_GENESIS),
+            "getrawtransaction" => json!({
+                "confirmations": 6,
+                "blockhash": "00000000000000000001def",
+                "vout": [
+                    {"value": 0.005, "scriptPubKey": {"hex": alice_tweaked_spk}}
+                ]
+            }),
+            "getblockheader" => json!({"confirmations": 6}),
+            _ => json!(null),
+        })
+        .await;
+        let tw_att = verify_bitcoin_tweaked_deposit(
+            &tweaked_btc_rpc,
+            None,
+            &btc_spec,
+            btc_txid,
+            committee_vk,
+            500_000,
+            "penumbra2_alice",
+        )
+        .await
+        .expect("tweaked BTC deposit must pass for exact recipient");
+        assert_eq!(tw_att.amount, 500_000);
+        // Claiming Alice's tweaked Taproot output for attacker MUST fail closed!
+        assert!(matches!(
+            verify_bitcoin_tweaked_deposit(
+                &tweaked_btc_rpc,
+                None,
+                &btc_spec,
+                btc_txid,
+                committee_vk,
+                500_000,
+                "penumbra2_attacker",
             )
             .await,
             Err(WatcherError::OutputMismatch { .. })

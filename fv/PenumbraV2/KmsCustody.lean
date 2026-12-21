@@ -298,4 +298,218 @@ theorem custody_67_of_100_safety {q1 q2 : Fin 100 → Bool}
   have h := custody_quorum_intersection h1 h2
   omega
 
+/-! ### Part C: Iteration 2 Hardening (`CanonicalVote` Binding, Confirmations Invariance, EVM Log Binding) -/
+
+/-- Decoded protobuf vote fields compared against request metadata in `kms_signer.rs`. -/
+structure DecodedVote where
+  chainId : Nat
+  height : Nat
+  round : Nat
+  voteType : Nat
+  deriving DecidableEq
+
+def kmsAcceptVoteMeta (expectedChain : Nat) (req : DecodedVote) (decoded : DecodedVote) : Bool :=
+  (decoded.chainId == expectedChain) &&
+  (req.chainId == expectedChain) &&
+  (decoded.height > 0) &&
+  (decoded.height == req.height) &&
+  (decoded.round == req.round) &&
+  ((decoded.voteType == 1) || (decoded.voteType == 2)) &&
+  (decoded.voteType == req.voteType)
+
+/-- **Theorem (`kms_canonical_vote_binding_prevents_coord_spoof`):**
+    If `kms_signer.rs` accepts a sign request, the decoded `CanonicalVote` protobuf MUST match
+    both `expectedChain` and every coordinate `(chainId, height, round, voteType)` checked by
+    the anti-double-sign watermark — spoofing metadata around the watermark is impossible. -/
+theorem kms_canonical_vote_binding_prevents_coord_spoof
+    (expectedChain : Nat) (req decoded : DecodedVote)
+    (h : kmsAcceptVoteMeta expectedChain req decoded = true) :
+    decoded = req ∧ decoded.chainId = expectedChain ∧ decoded.height > 0 := by
+  cases req; cases decoded
+  simp only [kmsAcceptVoteMeta, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨hc1, hc2⟩, hpos⟩, hh⟩, hr⟩, _⟩, ht⟩ := h
+  exact ⟨by subst hc1 hc2 hh hr ht; rfl, hc1, hpos⟩
+
+/-- Deposit attestation fields distinguishing immutable L1 data from moving `confirmations`. -/
+structure DepositAtt where
+  chainTag : Nat
+  genesisHash : Nat
+  branchId : Nat
+  blockHash : Nat
+  confirmations : Nat
+  txid : Nat
+  amount : Nat
+  recipient : Nat
+  deriving DecidableEq
+
+def canonicalDepositFields (a : DepositAtt) :
+    Nat × Nat × Nat × Nat × Nat × Nat × Nat :=
+  (a.chainTag, a.genesisHash, a.branchId, a.blockHash, a.txid, a.amount, a.recipient)
+
+/-- **Theorem (`deposit_attestation_digest_confirmation_invariant`):**
+    Two `DepositAttestation` records differing only in the moving `confirmations` block counter
+    produce the exact same canonical digest input, so honest validators observing the same
+    finalized deposit at different L1 heights always agree on one quorum digest. -/
+theorem deposit_attestation_digest_confirmation_invariant
+    (a : DepositAtt) (c1 c2 : Nat) :
+    canonicalDepositFields { a with confirmations := c1 } =
+    canonicalDepositFields { a with confirmations := c2 } := rfl
+
+/-- EVM `Deposited(bytes32,bytes32,uint256)` event-log binding check in `evm_bridge.rs`. -/
+structure EvmLogBinding where
+  topic0 : Nat
+  assetTopic : Nat
+  recipientTopic : Nat
+  loggedAmount : Nat
+  deriving DecidableEq
+
+def evmDepositLogValid (wantTopic0 wantAsset wantRecipient expectedAmt : Nat)
+    (log : EvmLogBinding) : Bool :=
+  (expectedAmt > 0) &&
+  (log.topic0 == wantTopic0) &&
+  (log.assetTopic == wantAsset) &&
+  (log.recipientTopic == wantRecipient) &&
+  (log.loggedAmount >= expectedAmt)
+
+/-- **Theorem (`evm_deposit_log_requires_full_binding`):**
+    An EVM deposit log is accepted only when `topic0`, `assetTopic`, and `recipientTopic` all
+    match the expected deposit and `loggedAmount ≥ expectedAmt > 0` (blocks wrong-event,
+    wrong-asset, underfunded, and recipient front-running attacks). -/
+theorem evm_deposit_log_requires_full_binding
+    (wantTopic0 wantAsset wantRecipient expectedAmt : Nat) (log : EvmLogBinding)
+    (h : evmDepositLogValid wantTopic0 wantAsset wantRecipient expectedAmt log = true) :
+    log.topic0 = wantTopic0 ∧
+    log.assetTopic = wantAsset ∧
+    log.recipientTopic = wantRecipient ∧
+    log.loggedAmount ≥ expectedAmt ∧
+    expectedAmt > 0 := by
+  simp only [evmDepositLogValid, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hpos, ht0⟩, ht1⟩, ht2⟩, hamt⟩ := h
+  exact ⟨ht0, ht1, ht2, hamt, hpos⟩
+
+/-! ### Part D: Edges #1, #3, #5, #6 (Mainnet Bridge Gate, QMDB Replay Persistence, Recipient Binding, IBC Removal) -/
+
+/-- Edge #1: Mainnet / external-custody bridge endpoint gate. -/
+def allowBridgeMint (mainnetMode externalCustodyOnly verifyLiveRpc isDemoEndpoint : Bool) : Bool :=
+  (!isDemoEndpoint) && (!mainnetMode) && ((!externalCustodyOnly) || verifyLiveRpc)
+
+/-- **Theorem (`mainnet_bridge_gate_rejects_unverified`):**
+    In mainnet mode, both demo endpoints and live-RPC testnet mint calls are rejected;
+    in external-custody mode, demo endpoints and unverified mint calls are rejected. -/
+theorem mainnet_bridge_gate_rejects_unverified
+    (mainnetMode externalCustodyOnly verifyLiveRpc isDemoEndpoint : Bool) :
+    (mainnetMode = true → allowBridgeMint mainnetMode externalCustodyOnly verifyLiveRpc isDemoEndpoint = false) ∧
+    (isDemoEndpoint = true → allowBridgeMint mainnetMode externalCustodyOnly verifyLiveRpc isDemoEndpoint = false) ∧
+    (externalCustodyOnly = true → verifyLiveRpc = false →
+      allowBridgeMint mainnetMode externalCustodyOnly verifyLiveRpc isDemoEndpoint = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hm; subst hm; simp [allowBridgeMint]
+  · intro hd; subst hd; simp [allowBridgeMint]
+  · intro he hv; subst he hv; simp [allowBridgeMint]
+
+/-- Edge #3: Persistent QMDB deposit replay ledger surviving process restarts. -/
+structure QmdbReplayState where
+  persisted : List Nat
+  minted : List Nat
+
+def NoDuplicateMints (ids : List Nat) : Prop := ids.Nodup
+
+def qmdbInit : QmdbReplayState := { persisted := [], minted := [] }
+
+inductive QmdbReplayStep : QmdbReplayState → QmdbReplayState → Prop where
+  | mintFresh (s : QmdbReplayState) (id : Nat) (hfresh : id ∉ s.persisted) :
+      QmdbReplayStep s { persisted := id :: s.persisted, minted := id :: s.minted }
+  | restartClearRam (s : QmdbReplayState) :
+      QmdbReplayStep s { persisted := s.persisted, minted := s.minted }
+  | rejectReplay (s : QmdbReplayState) (id : Nat) (hseen : id ∈ s.persisted) :
+      QmdbReplayStep s s
+
+inductive QmdbReplayReachable : QmdbReplayState → QmdbReplayState → Prop where
+  | refl (s : QmdbReplayState) : QmdbReplayReachable s s
+  | step {s1 s2 s3 : QmdbReplayState}
+      (h12 : QmdbReplayReachable s1 s2) (h23 : QmdbReplayStep s2 s3) :
+      QmdbReplayReachable s1 s3
+
+/-- **Theorem (`qmdb_deposit_replay_persists_across_restart`):**
+    Because replay markers are committed into persistent QMDB before minting, no deposit id
+    can ever be minted twice across arbitrary mints, restarts, and replay attempts. -/
+theorem qmdb_deposit_replay_persists_across_restart {s : QmdbReplayState}
+    (hreach : QmdbReplayReachable qmdbInit s) :
+    NoDuplicateMints s.minted := by
+  suffices (∀ x, x ∈ s.minted → x ∈ s.persisted) ∧ s.minted.Nodup from this.2
+  induction hreach with
+  | refl =>
+    exact ⟨fun _ h => h, List.nodup_nil⟩
+  | step _ hstep ih =>
+    obtain ⟨hsub, hnd⟩ := ih
+    cases hstep with
+    | restartClearRam => exact ⟨hsub, hnd⟩
+    | rejectReplay _ _ => exact ⟨hsub, hnd⟩
+    | mintFresh id hfresh =>
+      refine ⟨?_, ?_⟩
+      · intro x hx
+        rcases List.mem_cons.mp hx with rfl | hx'
+        · exact List.mem_cons_self
+        · exact List.mem_cons_of_mem _ (hsub x hx')
+      · exact List.nodup_cons.mpr ⟨fun hmem => hfresh (hsub id hmem), hnd⟩
+
+/-- Edge #5: Fail-closed target verification for tweaked Bitcoin P2TR & Zcash Orchard/vault deposits. -/
+def targetDepositAccepted (wantVault gotVault wantRecipient gotRecipient expectedAmt paidAmt : Nat) : Bool :=
+  (expectedAmt > 0) &&
+  (gotVault == wantVault) &&
+  (gotRecipient == wantRecipient) &&
+  (paidAmt >= expectedAmt)
+
+/-- **Theorem (`btc_tweaked_and_zcash_note_bind_recipient`):**
+    Target deposit acceptance implies exact vault/commitment match, exact recipient match
+    (rejecting any front-runner `r' ≠ wantRecipient`), and `paidAmt ≥ expectedAmt > 0`. -/
+theorem btc_tweaked_and_zcash_note_bind_recipient
+    (wantVault gotVault wantRecipient gotRecipient expectedAmt paidAmt : Nat)
+    (h : targetDepositAccepted wantVault gotVault wantRecipient gotRecipient expectedAmt paidAmt = true) :
+    gotVault = wantVault ∧
+    gotRecipient = wantRecipient ∧
+    paidAmt ≥ expectedAmt ∧
+    expectedAmt > 0 ∧
+    (∀ r', r' ≠ wantRecipient →
+      targetDepositAccepted wantVault gotVault wantRecipient r' expectedAmt paidAmt = false) := by
+  simp only [targetDepositAccepted, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨hpos, hv⟩, hr⟩, hamt⟩ := h
+  refine ⟨hv, hr, hamt, hpos, ?_⟩
+  intro r' hne
+  simp [targetDepositAccepted, hne]
+
+/-- Edge #6: Validator entry with stable `slotIndex` preserved across zero-power removals. -/
+structure ValEntry where
+  slotIndex : Nat
+  pubKey : Nat
+  power : Nat
+  deriving DecidableEq
+
+def applyZeroPowerRemoval (targetPk : Nat) (entries : List ValEntry) : List ValEntry :=
+  let kept := entries.filter (fun v => !(v.pubKey == targetPk))
+  if kept.length > 0 then kept else entries
+
+/-- **Theorem (`ibc_zero_power_removal_excludes_and_preserves_slots`):**
+    Removing a zero-power validator (when at least one other validator remains) excludes
+    `targetPk`, preserves the exact `slotIndex` of every surviving entry (because survivors
+    are taken verbatim from `entries`), and guarantees a non-empty active validator set. -/
+theorem ibc_zero_power_removal_excludes_and_preserves_slots
+    (targetPk : Nat) (entries : List ValEntry)
+    (hkeep : (entries.filter (fun v => !(v.pubKey == targetPk))).length > 0) :
+    let out := applyZeroPowerRemoval targetPk entries
+    out.length > 0 ∧
+    (∀ v ∈ out, v.pubKey ≠ targetPk) ∧
+    (∀ v ∈ out, v ∈ entries) := by
+  intro out
+  have hout : out = entries.filter (fun v => !(v.pubKey == targetPk)) := by
+    simp [out, applyZeroPowerRemoval, hkeep]
+  rw [hout]
+  refine ⟨hkeep, ?_, ?_⟩
+  · intro v hv
+    have hp := (List.mem_filter.mp hv).2
+    simp only [Bool.not_eq_true', beq_eq_false_iff_ne] at hp
+    exact hp
+  · intro v hv
+    exact (List.mem_filter.mp hv).1
+
 end PenumbraV2.KmsCustody

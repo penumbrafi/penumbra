@@ -86,6 +86,7 @@ pub struct PreparedFinalizedBlock {
 
 /// A single Simplex validator's Ed25519 consensus signer used for `07-tendermint` commit co-signing.
 struct SimplexConsensusValidator {
+    slot_index: usize,
     signer: ValidatorSignerBackend,
     info: ValidatorInfo,
 }
@@ -155,7 +156,7 @@ impl SimplexTendermintBridge {
 
         let mut validators = Vec::with_capacity(key_specs.len());
         let mut infos = Vec::with_capacity(key_specs.len());
-        for spec in key_specs {
+        for (idx, spec) in key_specs.into_iter().enumerate() {
             let (signer, vk_bytes, vp, name) = match spec {
                 ValidatorKeySpec::LocalSeed {
                     seed,
@@ -203,7 +204,11 @@ impl SimplexTendermintBridge {
                 proposer_priority: 0.into(),
             };
             infos.push(info.clone());
-            validators.push(SimplexConsensusValidator { signer, info });
+            validators.push(SimplexConsensusValidator {
+                slot_index: idx,
+                signer,
+                info,
+            });
         }
         let proposer_info = infos[0].clone();
         let proposer_address = proposer_info.address;
@@ -258,21 +263,33 @@ impl SimplexTendermintBridge {
         }
         let mut applied = 0usize;
         let mut power_deltas = Vec::new();
+        let mut to_remove: Vec<PublicKey> = Vec::new();
+        let total_validators = self.validators.len();
         for upd in updates {
             let new_power: u64 = upd.power.value();
-            for (idx, v) in self.validators.iter_mut().enumerate() {
+            for v in self.validators.iter_mut() {
                 if v.info.pub_key == upd.pub_key {
-                    let clamped = new_power.max(1);
-                    if v.info.power.value() != clamped {
-                        if let Ok(p) = Power::try_from(clamped) {
+                    if new_power == 0 {
+                        if total_validators.saturating_sub(to_remove.len()) > 1
+                            && !to_remove.contains(&upd.pub_key)
+                        {
+                            to_remove.push(upd.pub_key);
+                            applied += 1;
+                            power_deltas.push((v.slot_index, 0));
+                        }
+                    } else if v.info.power.value() != new_power {
+                        if let Ok(p) = Power::try_from(new_power) {
                             v.info.power = p;
                             applied += 1;
-                            power_deltas.push((idx, clamped));
+                            power_deltas.push((v.slot_index, new_power));
                         }
                     }
                     break;
                 }
             }
+        }
+        if !to_remove.is_empty() {
+            self.validators.retain(|v| !to_remove.contains(&v.info.pub_key));
         }
         if applied > 0 {
             let infos: Vec<ValidatorInfo> = self.validators.iter().map(|v| v.info.clone()).collect();
@@ -362,6 +379,7 @@ impl SimplexTendermintBridge {
             };
             infos.push(info.clone());
             validators.push(SimplexConsensusValidator {
+                slot_index: idx,
                 signer: ValidatorSignerBackend::Local(signing_key),
                 info,
             });
@@ -1206,6 +1224,44 @@ mod tests {
         for t in tasks {
             t.abort();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_validator_updates_removes_zero_power_validator() -> Result<()> {
+        let mut bridge = SimplexTendermintBridge::new("penumbra-2-test", 4)?;
+        let hash_before = bridge.validators_hash();
+        let target_pk_1 = bridge.validators[1].info.pub_key;
+        let target_pk_3 = bridge.validators[3].info.pub_key;
+
+        let remove_1 = tendermint::validator::Update {
+            pub_key: target_pk_1,
+            power: Power::from(0u32),
+        };
+        let (applied_1, deltas_1) = bridge.apply_validator_updates(&[remove_1]);
+        assert_eq!(applied_1, 1);
+        assert_eq!(deltas_1, vec![(1, 0)]);
+        assert_eq!(bridge.validator_set().validators().len(), 3);
+        assert!(bridge
+            .validator_set()
+            .validators()
+            .iter()
+            .all(|v| v.pub_key != target_pk_1));
+        assert_ne!(bridge.validators_hash(), hash_before);
+
+        let remove_3 = tendermint::validator::Update {
+            pub_key: target_pk_3,
+            power: Power::from(0u32),
+        };
+        let (applied_3, deltas_3) = bridge.apply_validator_updates(&[remove_3]);
+        assert_eq!(applied_3, 1);
+        assert_eq!(deltas_3, vec![(3, 0)]);
+        assert_eq!(bridge.validator_set().validators().len(), 2);
+        assert!(bridge
+            .validator_set()
+            .validators()
+            .iter()
+            .all(|v| v.pub_key != target_pk_3));
         Ok(())
     }
 }

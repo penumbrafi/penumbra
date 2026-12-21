@@ -825,6 +825,7 @@ async fn main() -> anyhow::Result<()> {
             systemd_install,
             pd_bin,
             force,
+            expected_validators_hash,
         } => {
             pd::simplex_join::run_simplex_join(pd::simplex_join::SimplexJoinOptions {
                 bootstrap_url,
@@ -839,6 +840,7 @@ async fn main() -> anyhow::Result<()> {
                 systemd_install,
                 pd_bin,
                 force,
+                expected_validators_hash,
             })
             .await?;
         }

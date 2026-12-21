@@ -44,6 +44,9 @@ import PenumbraV2
 #print axioms PenumbraV2.KmsCustody.custody_signer_no_equivocation
 #print axioms PenumbraV2.KmsCustody.custody_quorum_intersection
 #print axioms PenumbraV2.KmsCustody.custody_67_of_100_safety
+#print axioms PenumbraV2.KmsCustody.kms_canonical_vote_binding_prevents_coord_spoof
+#print axioms PenumbraV2.KmsCustody.deposit_attestation_digest_confirmation_invariant
+#print axioms PenumbraV2.KmsCustody.evm_deposit_log_requires_full_binding
 #print axioms PenumbraV2.PolkadotBridge.beefy_quorum_intersection_gt_one_third
 #print axioms PenumbraV2.PolkadotBridge.beefy_accountable_safety
 #print axioms PenumbraV2.PolkadotBridge.polkadot_step_preserves_inv
@@ -135,7 +138,7 @@ import PenumbraV2
 #print axioms PenumbraV2.JoinAndMpc.zoda_mpc_char2_beaver_exact
 #print axioms PenumbraV2.JoinAndMpc.zoda_mpc_bar_ilan_inversion_exact
 #print axioms PenumbraV2.JoinAndMpc.custody_fixed_threshold_no_excess_leak
-#print axioms PenumbraV2.JoinAndMpc.custody_fixed_threshold_zero_index_leak
+#print axioms PenumbraV2.JoinAndMpc.custody_quorum_truncation_exact_threshold
 #print axioms PenumbraV2.JoinAndMpc.simplex_join_force_preserves_existing_keys
 #print axioms PenumbraV2.SecretSharingPrivacy.shamir_t_privacy_bijection
 #print axioms PenumbraV2.SecretSharingPrivacy.zoda_vss_joint_t_privacy_bijection
@@ -143,3 +146,13 @@ import PenumbraV2
 #print axioms PenumbraV2.SecretSharingPrivacy.bar_ilan_open_nonzero_zero_leak_bijection
 #print axioms PenumbraV2.SecretSharingPrivacy.bar_ilan_zero_input_forces_zero_open
 #print axioms PenumbraV2.SecretSharingPrivacy.beaver_sacrifice_detects_corrupted_triple
+#print axioms PenumbraV2.SecretSharingPrivacy.shamir_t_privacy_poly_degree_preserved
+#print axioms PenumbraV2.SecretSharingPrivacy.wots_checksum_forbids_strict_advance
+#print axioms PenumbraV2.SecretSharingPrivacy.masked_reshare_zero_leak_bijection
+#print axioms PenumbraV2.SecretSharingPrivacy.spn7_bijection_gcd_gf32
+#print axioms PenumbraV2.SecretSharingPrivacy.wots_onetime_watermark_forbids_reuse
+#print axioms PenumbraV2.SecretSharingPrivacy.wots_256bit_checksum_bound
+#print axioms PenumbraV2.KmsCustody.mainnet_bridge_gate_rejects_unverified
+#print axioms PenumbraV2.KmsCustody.qmdb_deposit_replay_persists_across_restart
+#print axioms PenumbraV2.KmsCustody.btc_tweaked_and_zcash_note_bind_recipient
+#print axioms PenumbraV2.KmsCustody.ibc_zero_power_removal_excludes_and_preserves_slots

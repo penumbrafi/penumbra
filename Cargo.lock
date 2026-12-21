@@ -5291,6 +5291,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sha2 0.10.8",
+ "subtle",
  "tar",
  "tempfile",
  "tendermint 0.40.3",
@@ -5317,6 +5318,7 @@ dependencies = [
  "zcash_address",
  "zcash_note_encryption",
  "zcash_protocol",
+ "zeroize",
  "zip",
 ]
 
@@ -5393,9 +5395,11 @@ dependencies = [
  "reqwest 0.12.9",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
