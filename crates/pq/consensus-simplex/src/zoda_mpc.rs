@@ -380,8 +380,102 @@ pub fn open_verified(shares: &[MpcShare], cfg: ZodaMpcConfig) -> Result<Vec<u32>
     Ok(out)
 }
 
+/// Locate a clean subset of `k = degree + 1` share indices whose interpolated degree-`degree`
+/// polynomial agrees with at least `quorum` shares across EVERY word simultaneously.
+fn find_consistent_subset_indices(
+    unique: &[&MpcShare],
+    width: usize,
+    degree: usize,
+    quorum: usize,
+) -> Option<Vec<usize>> {
+    let k = degree + 1;
+    let m = unique.len();
+    if m < k || m < quorum {
+        return None;
+    }
+
+    let check_all_words = |idxs: &[usize]| -> bool {
+        let pts: Vec<BinaryElem32> = idxs.iter().map(|&i| party_x(unique[i].party_index)).collect();
+        // Precompute Lagrange weights for every party point once across all words.
+        let weights_per_party: Vec<Vec<BinaryElem32>> = unique
+            .iter()
+            .map(|s| lagrange_weights_at(&pts, party_x(s.party_index)))
+            .collect();
+        let mut agree = 0usize;
+        for (p_pos, s) in unique.iter().enumerate() {
+            let wp = &weights_per_party[p_pos];
+            let mut all_match = true;
+            for w in 0..width {
+                let mut acc = BinaryElem32::zero();
+                for (j, &idx) in idxs.iter().enumerate() {
+                    acc = acc.add(&wp[j].mul(&BinaryElem32::from(unique[idx].words[w])));
+                }
+                if acc.poly().value() != s.words[w] {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                agree += 1;
+            }
+        }
+        agree >= quorum
+    };
+
+    let first: Vec<usize> = (0..k).collect();
+    if check_all_words(&first) {
+        return Some(first);
+    }
+
+    let mut stack: Vec<usize> = Vec::with_capacity(k);
+    let mut tries = 0usize;
+    const MAX_TRIES: usize = 512;
+
+    fn dfs(
+        start: usize,
+        m: usize,
+        k: usize,
+        stack: &mut Vec<usize>,
+        tries: &mut usize,
+        check: &dyn Fn(&[usize]) -> bool,
+    ) -> Option<Vec<usize>> {
+        if *tries >= MAX_TRIES {
+            return None;
+        }
+        if stack.len() == k {
+            *tries += 1;
+            return if check(stack) {
+                Some(stack.clone())
+            } else {
+                None
+            };
+        }
+        let need = k - stack.len();
+        if start + need > m {
+            return None;
+        }
+        for i in start..=(m - need) {
+            stack.push(i);
+            if let Some(found) = dfs(i + 1, m, k, stack, tries, check) {
+                return Some(found);
+            }
+            stack.pop();
+            if *tries >= MAX_TRIES {
+                return None;
+            }
+        }
+        None
+    }
+
+    dfs(0, m, k, &mut stack, &mut tries, &check_all_words)
+}
+
 /// Dealerless key-preserving resharing from committee `old_cfg` to `new_cfg` without ever
 /// reconstructing the underlying secret.
+///
+/// Byzantine-hardened: requires `>= 2 * old_cfg.t + 1` input shares and selects a verified
+/// consistent `k = old_cfg.t + 1` subset matching `>= 2 * old_cfg.t + 1` shares across ALL
+/// words before Lagrange re-sharing, rejecting any inconsistent committee state fail-closed.
 pub fn reshare_mpc_shares(
     old_shares: &[MpcShare],
     old_cfg: ZodaMpcConfig,
@@ -390,14 +484,20 @@ pub fn reshare_mpc_shares(
     old_cfg.validate()?;
     new_cfg.validate()?;
     let (width, unique) = dedup_shares(old_shares, old_cfg)?;
-    let k_old = old_cfg.threshold_k();
-    if unique.len() < k_old {
+    let quorum = old_cfg.robust_open_quorum();
+    if unique.len() < quorum {
         return Err(ZodaMpcError::InsufficientShares {
-            needed: k_old,
+            needed: quorum,
             got: unique.len(),
         });
     }
-    let active = &unique[..k_old];
+    let clean_idxs = find_consistent_subset_indices(&unique, width, old_cfg.t, quorum).ok_or(
+        ZodaMpcError::InconsistentShares {
+            needed: quorum,
+            degree: old_cfg.t,
+        },
+    )?;
+    let active: Vec<&MpcShare> = clean_idxs.into_iter().map(|i| unique[i]).collect();
     let old_pts: Vec<BinaryElem32> = active.iter().map(|s| party_x(s.party_index)).collect();
     let weights = lagrange_weights_at(&old_pts, BinaryElem32::zero());
 
@@ -464,6 +564,9 @@ fn deal_random_shared_words(
     let mut rng = rand::rngs::OsRng;
     let mut accum: Vec<Vec<u32>> = vec![vec![0u32; width]; cfg.n];
     // Sum of (t + 1) independent ZODA-VSS deals: secret unknown to any t colluders.
+    // Note: when `nonzero = true` (Bar-Ilan-Beaver masking), the XOR sum of independent nonzero
+    // words still equals 0 with probability ~2^-32; `mpc_inv_gf32` fails closed with
+    // `ZodaMpcError::ZeroInversion` if `x * r == 0` is ever observed (see `SecretSharingPrivacy.lean`).
     for _ in 0..cfg.threshold_k() {
         let mut r = Vec::with_capacity(width);
         for _ in 0..width {
@@ -487,8 +590,7 @@ fn deal_random_shared_words(
         .collect())
 }
 
-/// Dealerlessly generate `width` Beaver multiplication triples `[a], [b], [c = a * b]` over `GF(2^32)`.
-pub fn generate_beaver_triples(
+fn generate_beaver_triples_unchecked(
     width: usize,
     cfg: ZodaMpcConfig,
 ) -> Result<Vec<BeaverTripleShare>, ZodaMpcError> {
@@ -524,6 +626,133 @@ pub fn generate_beaver_triples(
         });
     }
     Ok(out)
+}
+
+/// Maliciously verify a primary Beaver triple `(a, b, c)` by sacrificing an independent check
+/// triple `(a', b', c')` under a fresh random nonzero `GF(2^32)` challenge `α`:
+///
+/// - Open `ρ = α·a ⊕ a'` and `τ = b ⊕ b'` via `open_verified`.
+/// - Open `σ = α·c ⊕ c' ⊕ ρ·b' ⊕ τ·a' ⊕ ρ·τ` via `open_verified`.
+/// - As proved in `SecretSharingPrivacy.beaver_sacrifice_detects_corrupted_triple`,
+///   `σ = α·(c ⊕ a·b)`, so any corrupted triple is rejected with probability `1 - 2^-32`
+///   per check.
+pub fn verify_beaver_triples_sacrifice(
+    primary: &[BeaverTripleShare],
+    check: &[BeaverTripleShare],
+    cfg: ZodaMpcConfig,
+) -> Result<(), ZodaMpcError> {
+    cfg.validate()?;
+    let mut p_map: BTreeMap<usize, &BeaverTripleShare> = BTreeMap::new();
+    let mut c_map: BTreeMap<usize, &BeaverTripleShare> = BTreeMap::new();
+    for tr in primary {
+        p_map.insert(tr.party_index, tr);
+    }
+    for tr in check {
+        c_map.insert(tr.party_index, tr);
+    }
+    let mut common = Vec::new();
+    let mut width: Option<usize> = None;
+    for (&idx, p) in &p_map {
+        let Some(chk) = c_map.get(&idx) else {
+            continue;
+        };
+        if p.a.len() != p.b.len()
+            || p.a.len() != p.c.len()
+            || chk.a.len() != p.a.len()
+            || chk.b.len() != p.a.len()
+            || chk.c.len() != p.a.len()
+        {
+            return Err(ZodaMpcError::DimensionMismatch {
+                expected: p.a.len(),
+                got: chk.a.len(),
+            });
+        }
+        width = Some(p.a.len());
+        common.push((idx, *p, *chk));
+    }
+    let quorum = cfg.robust_open_quorum();
+    if common.len() < quorum {
+        return Err(ZodaMpcError::InsufficientShares {
+            needed: quorum,
+            got: common.len(),
+        });
+    }
+    let w = width.unwrap_or(0);
+    let mut rng = rand::rngs::OsRng;
+    let alpha_u32 = {
+        let v = rng.next_u32();
+        if v == 0 { 1 } else { v }
+    };
+    let alpha = BinaryElem32::from(alpha_u32);
+
+    let mut rho_shares = Vec::with_capacity(common.len());
+    let mut tau_shares = Vec::with_capacity(common.len());
+    for &(idx, p, chk) in &common {
+        let mut rho_w = Vec::with_capacity(w);
+        let mut tau_w = Vec::with_capacity(w);
+        for j in 0..w {
+            let r = alpha
+                .mul(&BinaryElem32::from(p.a[j]))
+                .add(&BinaryElem32::from(chk.a[j]))
+                .poly()
+                .value();
+            let t = p.b[j] ^ chk.b[j];
+            rho_w.push(r);
+            tau_w.push(t);
+        }
+        rho_shares.push(MpcShare {
+            party_index: idx,
+            words: rho_w,
+        });
+        tau_shares.push(MpcShare {
+            party_index: idx,
+            words: tau_w,
+        });
+    }
+    let rho_open = open_verified(&rho_shares, cfg)?;
+    let tau_open = open_verified(&tau_shares, cfg)?;
+
+    let mut sigma_shares = Vec::with_capacity(common.len());
+    for &(idx, p, chk) in &common {
+        let mut sigma_w = Vec::with_capacity(w);
+        for j in 0..w {
+            let r = BinaryElem32::from(rho_open[j]);
+            let t = BinaryElem32::from(tau_open[j]);
+            let s = alpha
+                .mul(&BinaryElem32::from(p.c[j]))
+                .add(&BinaryElem32::from(chk.c[j]))
+                .add(&r.mul(&BinaryElem32::from(chk.b[j])))
+                .add(&t.mul(&BinaryElem32::from(chk.a[j])))
+                .add(&r.mul(&t))
+                .poly()
+                .value();
+            sigma_w.push(s);
+        }
+        sigma_shares.push(MpcShare {
+            party_index: idx,
+            words: sigma_w,
+        });
+    }
+    let sigma_open = open_verified(&sigma_shares, cfg)?;
+    if sigma_open.iter().any(|&v| v != 0) {
+        return Err(ZodaMpcError::InconsistentShares {
+            needed: quorum,
+            degree: cfg.t,
+        });
+    }
+    Ok(())
+}
+
+/// Dealerlessly generate `width` maliciously verified Beaver multiplication triples
+/// `[a], [b], [c = a * b]` over `GF(2^32)` (verified via a sacrificed check triple).
+pub fn generate_beaver_triples(
+    width: usize,
+    cfg: ZodaMpcConfig,
+) -> Result<Vec<BeaverTripleShare>, ZodaMpcError> {
+    let primary = generate_beaver_triples_unchecked(width, cfg)?;
+    let check = generate_beaver_triples_unchecked(width, cfg)?;
+    verify_beaver_triples_sacrifice(&primary, &check, cfg)?;
+    Ok(primary)
 }
 
 /// 1-round Beaver multiplication `[z] = [x * y]` over `GF(2^32)` with Byzantine-robust openings.
@@ -1178,5 +1407,44 @@ mod tests {
         bad_root[0] ^= 0x01;
         assert!(verify_fixed_threshold_custody_proof(&p2, &bad_root, &digest, 2).is_err());
         assert!(verify_fixed_threshold_custody_proof(&p2, &root, &digest, 3).is_err());
+    }
+
+    #[test]
+    fn test_zoda_mpc_reshare_resists_byzantine_corruption_and_fails_closed() {
+        let old_cfg = ZodaMpcConfig { n: 7, t: 2 };
+        let new_cfg = ZodaMpcConfig { n: 7, t: 2 };
+        let secret = vec![0xcafe_babeu32, 0x1337_c0de];
+        let (_, mut old_shares) = share_secret_words(&secret, old_cfg).unwrap();
+
+        // Corrupt t = 2 Byzantine shares (including index 0 so naive [..k] slice would fail!).
+        old_shares[0].words[0] ^= 0xffff_0001;
+        old_shares[1].words[1] ^= 0x0000_beef;
+        let reshared = reshare_mpc_shares(&old_shares, old_cfg, new_cfg).unwrap();
+        let recovered = open_verified(&reshared, new_cfg).unwrap();
+        assert_eq!(recovered, secret);
+
+        // Corrupt t + 1 = 3 shares -> fewer than 2t + 1 = 5 consistent shares -> fail closed!
+        old_shares[2].words[0] ^= 0x1234_5678;
+        assert!(matches!(
+            reshare_mpc_shares(&old_shares, old_cfg, new_cfg),
+            Err(ZodaMpcError::InconsistentShares { .. })
+        ));
+    }
+
+    #[test]
+    fn test_zoda_mpc_beaver_sacrifice_catches_corrupted_triple() {
+        let cfg = ZodaMpcConfig { n: 7, t: 2 };
+        let mut primary = generate_beaver_triples_unchecked(2, cfg).unwrap();
+        let check = generate_beaver_triples_unchecked(2, cfg).unwrap();
+        assert!(verify_beaver_triples_sacrifice(&primary, &check, cfg).is_ok());
+
+        // Shift c consistently across all parties by +1 (c' = c ^ 1 != a * b).
+        for s in &mut primary {
+            s.c[0] ^= 1;
+        }
+        assert!(matches!(
+            verify_beaver_triples_sacrifice(&primary, &check, cfg),
+            Err(ZodaMpcError::InconsistentShares { .. })
+        ));
     }
 }

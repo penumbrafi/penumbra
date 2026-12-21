@@ -117,9 +117,10 @@ pub use zoda_mpc::{
     add_public_const, add_shares, compute_custody_manifest_root, generate_beaver_triples,
     mpc_inv_gf32, mpc_mul_beaver, mpc_threshold_sign_1of1, mpc_vision_gf32_prf, open_verified,
     prove_fixed_threshold_custody, reshare_mpc_shares, scale_share, share_secret_words,
-    verify_fixed_threshold_custody_proof, verify_mpc_threshold_sig, vision_gf32_prf,
-    BeaverTripleShare, FixedThresholdCustodyProof, MpcShare, MpcThresholdSignature,
-    ZodaMpcConfig, ZodaMpcError, VISION_ROUNDS, VISION_STATE_WORDS,
+    verify_beaver_triples_sacrifice, verify_fixed_threshold_custody_proof,
+    verify_mpc_threshold_sig, vision_gf32_prf, BeaverTripleShare, FixedThresholdCustodyProof,
+    MpcShare, MpcThresholdSignature, ZodaMpcConfig, ZodaMpcError, VISION_ROUNDS,
+    VISION_STATE_WORDS,
 };
 
 #[cfg(test)]

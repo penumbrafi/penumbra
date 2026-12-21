@@ -62,20 +62,26 @@ matching Simplex BFT's exact honest-supermajority assumption ($f = t < n/3$).
   parties in `0..n`, interpolates a degree-$t$ polynomial over `GF(2^32)`, and
   accepts only if at least $2t + 1$ shares agree — tolerating up to $t$
   Byzantine corrupted shares and failing closed otherwise.
-- **Dealerless key-preserving resharing (`reshare_mpc_shares`):** Any $t + 1$
-  old parties independently re-share their local shares under `new_cfg` via
-  `ZODA-VSS`; each new party combines the sub-shares linearly with Lagrange
-  weights $\lambda_j(0)$, preserving the secret without reconstructing it.
+- **Dealerless key-preserving resharing (`reshare_mpc_shares`):** Requires
+  $\ge 2t + 1$ input shares, selects a verified consistent $k = t + 1$ subset
+  matching $\ge 2t + 1$ shares across **every** word (filtering out up to $t$
+  Byzantine shares and failing closed otherwise), and re-shares linearly via
+  Lagrange weights $\lambda_j(0)$ without reconstructing the secret.
 
 ### 1.3 Dealerless Beaver Multiplication & Bar-Ilan–Beaver Inversion
 
-- **Beaver triples (`generate_beaver_triples`):**
+- **Beaver triples (`generate_beaver_triples` + `verify_beaver_triples_sacrifice`):**
   1. Generate random shared vectors $[a], [b]$ by summing $t + 1$ independent
      `ZODA-VSS` deals (secret unknown to any coalition of size $\le t$).
   2. Each party computes the local degree-$2t$ product $a_i \cdot b_i$.
   3. BGW/DN degree reduction (`degree_reduce_2t_to_t`) re-shares each local
      product with degree $t$ and combines across $2t + 1$ parties using Lagrange
      weights at $X = 0$, yielding degree-$t$ shares $[c = a \cdot b]$.
+  4. **Malicious sacrifice check:** Consumes an independent check triple
+     $([a'], [b'], [c'])$ under a fresh random nonzero $\alpha \in \mathbb{F}_{2^{32}}$:
+     opens $\rho = \alpha a \oplus a'$, $\tau = b \oplus b'$, and
+     $\sigma = \alpha c \oplus c' \oplus \rho b' \oplus \tau a' \oplus \rho\tau = \alpha(c \oplus ab)$,
+     rejecting any corrupted triple fail-closed if $\sigma \ne 0$.
 - **1-round Beaver multiplication (`mpc_mul_beaver`):**
   Given $[x], [y]$ and triple $([a], [b], [c])$:
   1. Open $d = x \oplus a$ and $e = y \oplus b$ via `open_verified`.
@@ -157,10 +163,12 @@ stake-gated validator rotation identically on testnet and mainnet:
 
 ---
 
-## 4. Formal Verification (Lean 4 Wave 5 — `fv/PenumbraV2/JoinAndMpc.lean`)
+## 4. Formal Verification (Lean 4 — `JoinAndMpc.lean` & `SecretSharingPrivacy.lean`)
 
-All 10 Wave 5 capstone theorems are proved in pure Lean 4 (zero Mathlib, zero
-`sorryAx`, zero custom axioms), bringing the suite to **134/134** theorems:
+All 16 theorems across both modules are proved in pure Lean 4 (zero Mathlib,
+zero `sorryAx`, zero custom axioms), bringing the suite to **140/140** theorems:
+
+### Wave 5 (`fv/PenumbraV2/JoinAndMpc.lean`)
 
 | Theorem | Property Proved |
 |---|---|
@@ -174,6 +182,17 @@ All 10 Wave 5 capstone theorems are proved in pure Lean 4 (zero Mathlib, zero
 | `custody_fixed_threshold_no_excess_leak` | Default PQ custody output clamps `verifiedSigners` to exact `threshold` |
 | `custody_fixed_threshold_zero_index_leak` | Default PQ custody output emits `[]` for `partial_signatures` |
 | `simplex_join_force_preserves_existing_keys` | `pd simplex-join --force` preserves existing `validator.seed` and `kms.key` |
+
+### Information-Theoretic Non-Leakage (`fv/PenumbraV2/SecretSharingPrivacy.lean`)
+
+| Theorem | Property Proved |
+|---|---|
+| `shamir_t_privacy_bijection` | Vanishing-poly shift is a bijection sending `P(0) = s1` to `s2` with all `|xs|` adversary shares unchanged |
+| `zoda_vss_joint_t_privacy_bijection` | Joint map `(P, B) ↦ (P + Δ, B + αΔ)` keeps all adversary secret/blinding shares AND the entire public check polynomial `Q(x)` identical |
+| `beaver_open_zero_leak_bijection` | Masking map `(a, b) ↦ (x + a, y + b)` is a bijection on `α × α` (0 bits leaked) |
+| `bar_ilan_open_nonzero_zero_leak_bijection` | `r ↦ x · r` is a bijection on `F^\times` for nonzero `x` (0 bits leaked) |
+| `bar_ilan_zero_input_forces_zero_open` | `0 · r = 0` for all `r` — proves exact 1-bit zero-input leakage boundary requiring fail-closed abort |
+| `beaver_sacrifice_detects_corrupted_triple` | `σ = α·(c + ab)` is `0` iff honest for every nonzero `α` |
 
 ---
 

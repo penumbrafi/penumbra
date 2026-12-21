@@ -137,3 +137,9 @@ import PenumbraV2
 #print axioms PenumbraV2.JoinAndMpc.custody_fixed_threshold_no_excess_leak
 #print axioms PenumbraV2.JoinAndMpc.custody_fixed_threshold_zero_index_leak
 #print axioms PenumbraV2.JoinAndMpc.simplex_join_force_preserves_existing_keys
+#print axioms PenumbraV2.SecretSharingPrivacy.shamir_t_privacy_bijection
+#print axioms PenumbraV2.SecretSharingPrivacy.zoda_vss_joint_t_privacy_bijection
+#print axioms PenumbraV2.SecretSharingPrivacy.beaver_open_zero_leak_bijection
+#print axioms PenumbraV2.SecretSharingPrivacy.bar_ilan_open_nonzero_zero_leak_bijection
+#print axioms PenumbraV2.SecretSharingPrivacy.bar_ilan_zero_input_forces_zero_open
+#print axioms PenumbraV2.SecretSharingPrivacy.beaver_sacrifice_detects_corrupted_triple
