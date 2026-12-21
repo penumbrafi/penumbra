@@ -67,3 +67,11 @@ assumptions of the external L1 asset itself:
 - Because custody identities, share commitments, and `custody_epoch` are
   versioned in `CustodyOperatorManifest`, threshold backends can be rotated as
   external L1 chains adopt post-quantum signature schemes.
+
+## Threshold Privacy & ZODA-VSS MPC
+
+In default `zcash-pq-bonsai` mode, `pd custody-coordinator` omits raw partial
+signatures and signer indices and emits a fixed-`t` Ligerito `Qrom128` HVZK
+proof (`FixedThresholdCustodyProof`) clamped to exact `threshold`. For true
+constant-size 1-of-1 PQ threshold signatures eliminating both signer-subset and
+threshold-vs-single leaks, see [ZODA-VSS MPC & Threshold Privacy](./zoda_mpc.md).

@@ -20,6 +20,7 @@ pub mod simplex;
 pub mod tournament;
 pub mod watcher;
 pub mod zoda;
+pub mod zoda_mpc;
 
 pub use chat::{
     ChannelSnapshot, ChatError, ChatMessageView, OwnershipTierProof, TieredSyndicateChat,
@@ -69,10 +70,13 @@ pub use p2p::{
 };
 pub use replicated::{
     epoch_announce_digest, epoch_seed_for, spawn_replicated_simplex_driver,
-    validator_bonsai_keypair_from_seed, validator_bonsai_pk_from_seed, verify_consensus_fault,
-    verify_epoch_announce, ArchivedReplicatedBlock, ConsensusFaultEvidence, EpochAnnouncePayload,
+    validate_epoch_validator_set_schedule, validator_bonsai_keypair_from_seed,
+    validator_bonsai_pk_from_seed, verify_consensus_fault, verify_epoch_announce,
+    verify_observer_block_qc, ArchivedReplicatedBlock, ConsensusFaultEvidence,
+    EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec,
     ReplicatedConsensusHandle, ReplicatedFinalizedBlock, ReplicatedP2pConfig, ReplicatedWireMsg,
-    effective_max_block_pq_bytes, effective_max_block_pq_txs, MAX_BLOCK_PQ_BYTES, MAX_BLOCK_PQ_TXS,
+    effective_max_block_pq_bytes, effective_max_block_pq_txs, DEFAULT_ACTIVE_VALIDATOR_LIMIT,
+    MAX_BLOCK_PQ_BYTES, MAX_BLOCK_PQ_TXS,
 };
 pub use perps::{
     PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,
@@ -108,6 +112,14 @@ pub use zoda::{
     encode_block_da, encode_vss, encode_vss_with_seed, reconstruct_and_verify, reconstruct_vss,
     verify_shard, verify_vss_shard, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard,
     ZodaVssCommitment, ZodaVssDeal, ZodaVssShard, ZODA_VSS_CHECKS,
+};
+pub use zoda_mpc::{
+    add_public_const, add_shares, compute_custody_manifest_root, generate_beaver_triples,
+    mpc_inv_gf32, mpc_mul_beaver, mpc_threshold_sign_1of1, mpc_vision_gf32_prf, open_verified,
+    prove_fixed_threshold_custody, reshare_mpc_shares, scale_share, share_secret_words,
+    verify_fixed_threshold_custody_proof, verify_mpc_threshold_sig, vision_gf32_prf,
+    BeaverTripleShare, FixedThresholdCustodyProof, MpcShare, MpcThresholdSignature,
+    ZodaMpcConfig, ZodaMpcError, VISION_ROUNDS, VISION_STATE_WORDS,
 };
 
 #[cfg(test)]

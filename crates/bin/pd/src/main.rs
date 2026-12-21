@@ -812,6 +812,36 @@ async fn main() -> anyhow::Result<()> {
         RootCommand::CustodySigner { cmd } => {
             pd::pq::run_custody_signer(cmd).await?;
         }
+        RootCommand::SimplexJoin {
+            bootstrap_url,
+            home,
+            moniker,
+            external_address,
+            p2p_bind,
+            grpc_bind,
+            pq_rpc_bind,
+            kms_bind,
+            systemd_user,
+            systemd_install,
+            pd_bin,
+            force,
+        } => {
+            pd::simplex_join::run_simplex_join(pd::simplex_join::SimplexJoinOptions {
+                bootstrap_url,
+                home,
+                moniker,
+                external_address,
+                p2p_bind,
+                grpc_bind,
+                pq_rpc_bind,
+                kms_bind,
+                systemd_user,
+                systemd_install,
+                pd_bin,
+                force,
+            })
+            .await?;
+        }
         RootCommand::SimplexStart {
             home,
             chain_id,
@@ -820,6 +850,8 @@ async fn main() -> anyhow::Result<()> {
             slot_ms,
             validators,
             seed_dex,
+            bootstrap_url,
+            observer,
             validator_index,
             p2p_bind,
             peers,
@@ -831,42 +863,131 @@ async fn main() -> anyhow::Result<()> {
             epoch_upper_depth,
             unsafe_devnet,
         } => {
-            let p2p_opts = if let Some(idx) = validator_index {
-                let bind = p2p_bind.ok_or_else(|| {
+            let file_cfg = match home.as_deref() {
+                Some(dir) => pd::simplex_join::SimplexNodeConfig::load_from_home(dir)?,
+                None => None,
+            };
+            let resolve_cfg_path = |p: Option<std::path::PathBuf>, fallback: Option<std::path::PathBuf>| -> Option<std::path::PathBuf> {
+                if p.is_some() {
+                    return p;
+                }
+                match (home.as_deref(), fallback) {
+                    (Some(dir), Some(rel)) => {
+                        Some(pd::simplex_join::SimplexNodeConfig::resolve_path(dir, &rel))
+                    }
+                    (_, other) => other,
+                }
+            };
+            let eff_chain_id = chain_id
+                .or_else(|| file_cfg.as_ref().map(|c| c.chain_id.clone()))
+                .unwrap_or_else(|| "penumbra-1".to_string());
+            let eff_grpc_bind = grpc_bind
+                .or_else(|| file_cfg.as_ref().map(|c| c.grpc_bind))
+                .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 8080)));
+            let eff_pq_rpc_bind = pq_rpc_bind
+                .or_else(|| file_cfg.as_ref().map(|c| c.pq_rpc_bind))
+                .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 26657)));
+            let eff_slot_ms = slot_ms
+                .or_else(|| file_cfg.as_ref().map(|c| c.slot_ms))
+                .unwrap_or(3000);
+            let eff_validators = validators
+                .or_else(|| file_cfg.as_ref().map(|c| c.validators))
+                .unwrap_or(7);
+            let eff_zoda_k = zoda_k
+                .or_else(|| file_cfg.as_ref().map(|c| c.zoda_k))
+                .unwrap_or(3);
+            let eff_genesis_unix_ms = genesis_unix_ms
+                .or_else(|| file_cfg.as_ref().map(|c| c.genesis_unix_ms))
+                .unwrap_or(0);
+            let eff_nullify_timeout_ms = nullify_timeout_ms
+                .or_else(|| file_cfg.as_ref().map(|c| c.nullify_timeout_ms))
+                .unwrap_or(2000);
+            let eff_epoch_upper_depth = epoch_upper_depth
+                .or_else(|| file_cfg.as_ref().and_then(|c| c.epoch_upper_depth));
+            let eff_validator_index = validator_index
+                .or_else(|| file_cfg.as_ref().and_then(|c| c.validator_index));
+            let eff_p2p_bind = p2p_bind
+                .or_else(|| file_cfg.as_ref().and_then(|c| c.p2p_bind));
+            let eff_peers = if !peers.is_empty() {
+                peers
+            } else {
+                file_cfg
+                    .as_ref()
+                    .map(|c| c.peers.clone())
+                    .unwrap_or_default()
+            };
+            let eff_validator_seed_file = resolve_cfg_path(
+                validator_seed_file,
+                file_cfg.as_ref().and_then(|c| c.validator_seed_file.clone()),
+            );
+            let eff_validators_public_file = resolve_cfg_path(
+                validators_public_file,
+                file_cfg
+                    .as_ref()
+                    .and_then(|c| c.validators_public_file.clone()),
+            );
+            let eff_bootstrap_url = bootstrap_url
+                .or_else(|| file_cfg.as_ref().and_then(|c| c.bootstrap_url.clone()));
+            let eff_unsafe_devnet =
+                unsafe_devnet || file_cfg.as_ref().map(|c| c.unsafe_devnet).unwrap_or(false);
+            let cfg_observer = file_cfg
+                .as_ref()
+                .map(|c| c.role == "observer")
+                .unwrap_or(false);
+
+            let (p2p_opts, observer_opts) = if let Some(idx) = eff_validator_index {
+                let bind = eff_p2p_bind.ok_or_else(|| {
                     anyhow::anyhow!(
                         "--p2p-bind is required when --validator-index is set for replicated P2P mode"
                     )
                 })?;
-                if peers.len() < 4 {
+                if eff_peers.len() < 4 {
                     anyhow::bail!(
                         "--peers must list at least 4 validator socket addresses in replicated P2P mode (got {})",
-                        peers.len()
+                        eff_peers.len()
                     );
                 }
-                Some(pd::simplex_node::SimplexP2pOptions {
-                    validator_index: idx,
-                    p2p_bind: bind,
-                    peers,
-                    zoda_k,
-                    genesis_unix_ms,
-                    nullify_timeout_ms,
-                    validator_seed_file,
-                    validators_public_file,
-                    epoch_upper_depth,
-                })
+                (
+                    Some(pd::simplex_node::SimplexP2pOptions {
+                        validator_index: idx,
+                        p2p_bind: bind,
+                        peers: eff_peers,
+                        zoda_k: eff_zoda_k,
+                        genesis_unix_ms: eff_genesis_unix_ms,
+                        nullify_timeout_ms: eff_nullify_timeout_ms,
+                        validator_seed_file: eff_validator_seed_file,
+                        validators_public_file: eff_validators_public_file,
+                        epoch_upper_depth: eff_epoch_upper_depth,
+                    }),
+                    None,
+                )
+            } else if observer || cfg_observer || eff_bootstrap_url.is_some() {
+                let url = eff_bootstrap_url.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--bootstrap-url (or bootstrap_url in node.toml) is required in observer mode"
+                    )
+                })?;
+                (
+                    None,
+                    Some(pd::simplex_node::SimplexObserverOptions {
+                        bootstrap_url: url,
+                        validators_public_file: eff_validators_public_file,
+                    }),
+                )
             } else {
-                None
+                (None, None)
             };
             pd::simplex_node::run_simplex_node(
                 home,
-                chain_id,
-                grpc_bind,
-                pq_rpc_bind,
-                slot_ms,
-                validators,
+                eff_chain_id,
+                eff_grpc_bind,
+                eff_pq_rpc_bind,
+                eff_slot_ms,
+                eff_validators,
                 seed_dex,
                 p2p_opts,
-                unsafe_devnet,
+                observer_opts,
+                eff_unsafe_devnet,
             )
             .await?;
         }

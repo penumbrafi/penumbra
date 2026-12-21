@@ -17,6 +17,7 @@ pub mod migrate;
 pub mod network;
 pub mod pq;
 pub mod simplex_ibc;
+pub mod simplex_join;
 pub mod simplex_node;
 pub mod zcash_scanner;
 pub mod zipserve;

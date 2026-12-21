@@ -48,19 +48,42 @@ curl -fsS https://pq.penumbra2.rotko.net/status | jq '{height, epoch, slot_ms, m
    forgeries or malformed proofs immediately at the HTTP edge before entering
    the mempool.
 
-## 2. Running a 4-Node Replicated PQ3 P2P Testnet
+## 2. Permissionless Join & Sync (Two Commands)
+
+Any operator can join `penumbra2-testnet` (or mainnet, with the exact same
+flow) with **zero stake and zero peer whitelisting**:
+
+```bash
+# 1. Fetch /network/bootstrap, generate 0600 keys, node.toml, and systemd units
+pd simplex-join https://pq.penumbra2.rotko.net \
+  --home /var/lib/penumbra2 \
+  --moniker my-node
+
+# 2. Start syncing immediately in QC-verified observer mode
+pd simplex-start --home /var/lib/penumbra2
+```
+
+Read-only bootstrap and block-sync endpoints (always mounted on both testnet
+and mainnet):
+
+- `GET /network/bootstrap` — chain ID, slot timing, ZODA `(k, n)`, active validator set, `replicated_p2p`, peers, and Bonsai-signed `epoch_announces`.
+- `GET /consensus/blocks?from=<H>&limit=<N>` — archived finalized block headers, transaction batches, and full `NotarizeVote` + `FinalizeFastVote` quorum certificates (`limit <= 64`).
+
+Observers verify every block's ZODA DA commitment, `> 2/3` stake-weighted
+Simplex quorum certificate, and strict `parent_hash` chain linkage before
+accepting it. `pd simplex-join` never calls a faucet or requests free tokens;
+validator promotion uses standard on-chain `ValidatorDefinition` upload and
+delegation.
+
+### Running a 4-Node Replicated PQ3 P2P Cluster (Manual / Local)
 
 > [!NOTE]
 > **Validator Onboarding Status:** The live `https://pq.penumbra2.rotko.net`
 > endpoint currently runs in single-host simulated 7-validator mode while the
-> multi-operator public PQ3 P2P testnet genesis and peer manifest are being
-> prepared. Keen validators can test today by:
-> 1. Inspecting the live RPC/UI endpoints listed above;
-> 2. Pre-generating a Bonsai-160 validator key (`pd pq-keygen`) and external
->    Ed25519 KMS key (`pd kms-keygen`) ahead of the public P2P genesis ceremony;
-> 3. Running a local 4-node replicated PQ3 P2P cluster via
->    `scripts/soak-shadow-mainnet.sh` (`cargo build --release -p pd` works
->    standalone directly from crates.io).
+> multi-operator public PQ3 P2P testnet genesis is finalized. Operators can
+> sync live today with `pd simplex-join` + `pd simplex-start` above, or run a
+> local 4-node replicated PQ3 P2P cluster via `scripts/soak-shadow-mainnet.sh`
+> (`cargo build --release -p pd` works standalone directly from crates.io).
 
 For real multi-process consensus (separate validator processes communicating
 over mutually Bonsai-authenticated `ML-KEM-768 + X25519` streams), launch each
