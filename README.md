@@ -1,8 +1,10 @@
 ![Penumbra logo](docs/images/penumbra-dark.svg#gh-dark-mode-only)
 ![Penumbra logo](docs/images/penumbra-light-bw.svg#gh-light-mode-only)
 
-[Penumbra] is a fully shielded zone for the Cosmos ecosystem, allowing anyone to securely transact,
-stake, swap, or marketmake without broadcasting their personal information to the world.
+[Penumbra] is the privacy and interoperability layer for all of crypto — a
+fully shielded proof-of-stake network and decentralized exchange bridging
+Bitcoin, Zcash, Ethereum and L2s, BNB Chain, Polkadot, and IBC networks so
+anyone can transact, stake, swap, or marketmake privately.
 
 ## Getting involved
 

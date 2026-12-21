@@ -20,12 +20,13 @@ use axum::{
 use cnidarium::Storage;
 use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, spawn_replicated_simplex_driver,
-    verify_deposit_quorum_via_proxy, verify_finality_cert, BatchFillReceipt, BatchOrder,
+    validator_bonsai_pk_from_seed, verify_deposit_quorum_via_proxy, verify_epoch_announce,
+    verify_finality_cert, verify_observer_block_qc, BatchFillReceipt, BatchOrder,
     BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent, ChannelSnapshot,
     CharterMode, ConsensusFaultEvidence, CurveType, CustodyChain, CustodyEpochInfo,
     DepositAttestation, DepositQuorumCert, DerivativeKind, DisputeClaim, DisputeVerdictCert,
-    EscrowProxyRegistry, EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault,
-    FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
+    EscrowProxyRegistry, EscrowProxyScope, EscrowSecurityBudget,
+    EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
     OnChainRegistrySnapshot, OwnershipTierProof, ReplicatedP2pConfig, SimplexBlockHeader,
     SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, TieredSyndicateChat,
     effective_max_block_pq_bytes, effective_max_block_pq_txs,
@@ -811,6 +812,24 @@ struct PqBridgeState {
     app_version: u64,
     chain_halted: bool,
     next_upgrade_height: Option<u64>,
+    chain_id: String,
+    node_role: String,
+    genesis_unix_ms: u64,
+    nullify_timeout_ms: u64,
+    epoch_upper_depth: usize,
+    last_header_digest: Hash32,
+    active_validator_entries: Vec<crate::pq::ValidatorPublicEntry>,
+    archived_blocks: BTreeMap<u64, crate::simplex_join::ArchivedBlockDto>,
+    verified_blocks: u64,
+}
+
+/// Options for running `pd simplex-start` as a permissionless, stake-free observer / full node
+/// that syncs blocks from any bootstrap RPC endpoint and cryptographically verifies every block's
+/// ZODA DA commitment and `> 2/3` PQ Simplex quorum certificate.
+#[derive(Clone, Debug)]
+pub struct SimplexObserverOptions {
+    pub bootstrap_url: String,
+    pub validators_public_file: Option<PathBuf>,
 }
 
 /// Options for running `pd simplex-start` as one isolated-secret validator in a real
@@ -1351,6 +1370,7 @@ struct PqHttpState {
     custody_rpc_url: Option<String>,
     custody_rpc_token: Option<String>,
     replicated_handle: Option<penumbra_consensus_simplex::ReplicatedConsensusHandle>,
+    observer_bootstrap_url: Option<String>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
     v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
@@ -1615,22 +1635,22 @@ async fn seed_initial_dex_liquidity(
         count += 2;
     }
 
-    // 2. opZEC / USDC orderbook: bids $44..$47, asks $49..$52
+    // 2. opZEC / USDC orderbook (8-dec opZEC vs 6-dec USDC -> $47 = 47/100 uusdc/zat): bids $44..$47, asks $49..$52
     let pzec_to_usdc = DirectedTradingPair::new(pzec.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = next_pos(pzec_to_usdc, 20, 47 - i, 1, 0, 50_000 * 1_000_000);
+        let bid = next_pos(pzec_to_usdc, 20, 47 - i, 100, 0, 50_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = next_pos(pzec_to_usdc, 20, 49 + i, 1, 1_000 * 1_000_000, 0);
+        let ask = next_pos(pzec_to_usdc, 20, 49 + i, 100, 1_000 * 100_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
 
-    // 3. pBTC / USDC orderbook: bids $91k..$94k, asks $96k..$99k
+    // 3. pBTC / USDC orderbook (8-dec pBTC vs 6-dec USDC -> $94k = 94_000/100 uusdc/sat): bids $91k..$94k, asks $96k..$99k
     let pbtc_to_usdc = DirectedTradingPair::new(pbtc.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = next_pos(pbtc_to_usdc, 20, 94_000 - i * 1_000, 1, 0, 200_000 * 1_000_000);
+        let bid = next_pos(pbtc_to_usdc, 20, 94_000 - i * 1_000, 100, 0, 200_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = next_pos(pbtc_to_usdc, 20, 96_000 + i * 1_000, 1, 5 * 1_000_000, 0);
+        let ask = next_pos(pbtc_to_usdc, 20, 96_000 + i * 1_000, 100, 5 * 100_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
@@ -1683,6 +1703,204 @@ async fn handle_pq_notes(
     })))
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ConsensusBlocksQuery {
+    #[serde(default)]
+    from: u64,
+    limit: Option<usize>,
+}
+
+const MAX_OBSERVER_ARCHIVE_BLOCKS: usize = 512;
+
+fn record_archived_block_dto(
+    map: &mut BTreeMap<u64, crate::simplex_join::ArchivedBlockDto>,
+    dto: crate::simplex_join::ArchivedBlockDto,
+) {
+    map.insert(dto.header.height, dto);
+    while map.len() > MAX_OBSERVER_ARCHIVE_BLOCKS {
+        if let Some(&oldest) = map.keys().next() {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+fn build_validator_public_entries(
+    identities: &[ValidatorIdentity],
+    bonsai_pks: &[[u8; 40]],
+    voting_powers: &[u64],
+) -> Vec<crate::pq::ValidatorPublicEntry> {
+    identities
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut entry = if let Some(pk) = bonsai_pks.get(i) {
+                crate::pq::ValidatorPublicEntry::from_identity_with_bonsai(id, pk)
+            } else {
+                crate::pq::ValidatorPublicEntry::from_identity(id)
+            };
+            if let Some(&vp) = voting_powers.get(i) {
+                entry.voting_power = vp;
+            }
+            entry
+        })
+        .collect()
+}
+
+fn archived_replicated_to_dto(
+    blk: penumbra_consensus_simplex::ArchivedReplicatedBlock,
+) -> crate::simplex_join::ArchivedBlockDto {
+    use base64::Engine as _;
+    let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    crate::simplex_join::ArchivedBlockDto {
+        header: blk.header,
+        slot_time_ms: blk.slot_time_ms,
+        da_mode: "replicated".to_string(),
+        v1_txs_b64: blk.v1_txs.iter().map(|t| enc(t)).collect(),
+        pq_txs_b64: blk.pq_txs.iter().map(|t| enc(t)).collect(),
+        notarize_votes_b64: blk
+            .notarize_votes
+            .iter()
+            .map(|(idx, v)| (*idx, enc(v)))
+            .collect(),
+        finalize_votes_b64: blk
+            .finalize_votes
+            .iter()
+            .map(|(idx, v)| (*idx, enc(v)))
+            .collect(),
+        post_app_hash_hex: String::new(),
+    }
+}
+
+async fn handle_network_bootstrap(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<crate::simplex_join::NetworkBootstrapInfo>, StatusCode> {
+    let (chain_id, current_height, current_view, current_epoch, app_hash, hdr_digest, slot_ms, genesis_unix_ms, nullify_timeout_ms, epoch_upper_depth, zoda_cfg, active_entries) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (
+            g.chain_id.clone(),
+            g.height,
+            g.view,
+            g.pool.nullifiers.current_epoch,
+            g.last_app_hash,
+            g.last_header_digest,
+            g.slot_ms,
+            g.genesis_unix_ms,
+            g.nullify_timeout_ms,
+            g.epoch_upper_depth,
+            g.zoda_cfg,
+            g.active_validator_entries.clone(),
+        )
+    };
+    if let Some(ref handle) = st.replicated_handle {
+        let ids = handle.current_identities();
+        let pks = handle.bonsai_pks();
+        let powers = handle.voting_powers();
+        let validators = build_validator_public_entries(&ids, pks, &powers);
+        let zcfg = handle.zoda_cfg();
+        return Ok(Json(crate::simplex_join::NetworkBootstrapInfo {
+            schema_version: 1,
+            chain_id,
+            genesis_unix_ms: handle.genesis_unix_ms(),
+            slot_ms: handle.slot_ms(),
+            nullify_timeout_ms: handle.nullify_timeout_ms(),
+            epoch_upper_depth: handle.epoch_upper_depth(),
+            zoda_k: zcfg.k,
+            zoda_n: zcfg.n,
+            current_height,
+            current_view,
+            current_epoch: handle.current_epoch(),
+            latest_app_hash_hex: hex::encode(app_hash),
+            latest_header_digest_hex: hex::encode(hdr_digest),
+            replicated_p2p: true,
+            peers: handle.peers().iter().map(|p| p.to_string()).collect(),
+            validators,
+            epoch_announces: handle.epoch_announces(),
+        }));
+    }
+    Ok(Json(crate::simplex_join::NetworkBootstrapInfo {
+        schema_version: 1,
+        chain_id,
+        genesis_unix_ms,
+        slot_ms,
+        nullify_timeout_ms,
+        epoch_upper_depth,
+        zoda_k: zoda_cfg.k,
+        zoda_n: zoda_cfg.n,
+        current_height,
+        current_view,
+        current_epoch,
+        latest_app_hash_hex: hex::encode(app_hash),
+        latest_header_digest_hex: hex::encode(hdr_digest),
+        replicated_p2p: false,
+        peers: Vec::new(),
+        validators: active_entries,
+        epoch_announces: Vec::new(),
+    }))
+}
+
+async fn handle_consensus_blocks(
+    State(st): State<PqHttpState>,
+    Query(q): Query<ConsensusBlocksQuery>,
+) -> std::result::Result<Json<crate::simplex_join::ConsensusBlocksResponse>, StatusCode> {
+    let limit = q.limit.unwrap_or(32).clamp(1, 64);
+    if let Some(ref handle) = st.replicated_handle {
+        let (chain_id, latest_height) = {
+            let g = st
+                .bridge
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (g.chain_id.clone(), g.height)
+        };
+        let (earliest, raw_blocks) = handle.archived_blocks_from(q.from, limit);
+        let ids = handle.current_identities();
+        let pks = handle.bonsai_pks();
+        let powers = handle.voting_powers();
+        let validators = build_validator_public_entries(&ids, pks, &powers);
+        let zcfg = handle.zoda_cfg();
+        return Ok(Json(crate::simplex_join::ConsensusBlocksResponse {
+            chain_id,
+            latest_height,
+            earliest_archived_height: earliest,
+            current_epoch: handle.current_epoch(),
+            zoda_k: zcfg.k,
+            zoda_n: zcfg.n,
+            validators,
+            epoch_announces: handle.epoch_announces(),
+            blocks: raw_blocks
+                .into_iter()
+                .map(archived_replicated_to_dto)
+                .collect(),
+        }));
+    }
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let earliest = g.archived_blocks.keys().next().copied().unwrap_or(0);
+    let blocks: Vec<crate::simplex_join::ArchivedBlockDto> = g
+        .archived_blocks
+        .range(q.from..)
+        .take(limit)
+        .map(|(_, b)| b.clone())
+        .collect();
+    Ok(Json(crate::simplex_join::ConsensusBlocksResponse {
+        chain_id: g.chain_id.clone(),
+        latest_height: g.height,
+        earliest_archived_height: earliest,
+        current_epoch: g.pool.nullifiers.current_epoch,
+        zoda_k: g.zoda_cfg.k,
+        zoda_n: g.zoda_cfg.n,
+        validators: g.active_validator_entries.clone(),
+        epoch_announces: Vec::new(),
+        blocks,
+    }))
+}
+
 async fn handle_consensus_validators(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
@@ -1712,6 +1930,7 @@ async fn handle_consensus_validators(
             "total_voting_power": total_vp,
             "quorum_voting_power": quorum_vp,
             "validators": validators,
+            "pending_epoch_schedules": handle.pending_epoch_schedules(),
         })));
     }
     let g = st
@@ -1810,6 +2029,13 @@ async fn handle_pq_status(
             .collect(),
         zcash_escrow_pk: hex::encode(g.zcash_frost.group_key_bytes()),
         bitcoin_escrow_pk: hex::encode(g.bitcoin_frost.group_key_bytes()),
+        chain_id: Some(g.chain_id.clone()),
+        role: Some(g.node_role.clone()),
+        verified_blocks: if g.node_role == "observer" {
+            Some(g.verified_blocks)
+        } else {
+            None
+        },
     }))
 }
 
@@ -1848,6 +2074,44 @@ async fn handle_pq_submit_tx(
             finalize_bytes: 0,
             error: Some("submit_tx rate limit exceeded; retry shortly".to_string()),
         });
+    }
+    if let Some(ref upstream) = st.observer_bootstrap_url {
+        let url = format!("{}/submit_tx", upstream.trim_end_matches('/'));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        return match client.post(&url).json(&req).send().await {
+            Ok(resp) => match resp.json::<PqSubmitTxResponse>().await {
+                Ok(parsed) => Json(parsed),
+                Err(e) => Json(PqSubmitTxResponse {
+                    ok: false,
+                    height: 0,
+                    view: 0,
+                    epoch: 0,
+                    first_output_pos: 0,
+                    output_count: 0,
+                    block_ms: 0.0,
+                    zoda_root: String::new(),
+                    notarize_bytes: 0,
+                    finalize_bytes: 0,
+                    error: Some(format!("observer forward decode failed: {e}")),
+                }),
+            },
+            Err(e) => Json(PqSubmitTxResponse {
+                ok: false,
+                height: 0,
+                view: 0,
+                epoch: 0,
+                first_output_pos: 0,
+                output_count: 0,
+                block_ms: 0.0,
+                zoda_root: String::new(),
+                notarize_bytes: 0,
+                finalize_bytes: 0,
+                error: Some(format!("observer forward to {url} failed: {e}")),
+            }),
+        };
     }
     let tx_bytes = match hex::decode(req.tx_hex.trim()) {
         Ok(b) => b,
@@ -6368,6 +6632,7 @@ pub async fn run_simplex_node(
     validators: usize,
     seed_dex: bool,
     p2p_opts: Option<SimplexP2pOptions>,
+    observer_opts: Option<SimplexObserverOptions>,
     unsafe_devnet: bool,
 ) -> Result<()> {
     let data_dir = match home {
@@ -6382,65 +6647,114 @@ pub async fn run_simplex_node(
 
     // Resolve validator set & keys BEFORE genesis so multi-process P2P validators derive a
     // bit-for-bit identical v1+v2 genesis JMT root without sharing any private keys.
-    let (validators, mut simplex_nodes, mut identities, zoda_cfg, p2p_loaded) =
-        if let Some(ref opts) = p2p_opts {
-            let n = opts.peers.len();
-            let validator_seed = match opts.validator_seed_file.as_deref() {
-                Some(p) => Some(crate::pq::load_validator_seed_file(p, mainnet_mode)?),
-                None => None,
-            };
-            let (validator_identities, validator_bonsai_pks) =
-                match opts.validators_public_file.as_deref() {
-                    Some(p) => {
-                        let (ids, pks) = crate::pq::load_validators_public_bundle(p)?;
-                        (Some(ids), pks)
-                    }
-                    None => (None, None),
-                };
-            let pub_ids: Vec<ValidatorIdentity> = if let Some(ref ids) = validator_identities {
-                ids.clone()
-            } else {
-                (0..n)
-                    .map(|i| {
-                        SimplexValidatorNode::new(
-                            i,
-                            [0x10u8.wrapping_add(i as u8); 32],
-                            0,
-                            EPOCH_UPPER_DEPTH,
-                        )
-                        .public_identity()
-                    })
-                    .collect()
-            };
-            let zoda = ZodaConfig {
-                k: opts.zoda_k.clamp(1, n),
-                n,
-            };
-            // ZERO other validators' private signers in memory in P2P mode!
-            (
-                n,
-                Vec::new(),
-                pub_ids,
-                zoda,
-                Some((
-                    opts.clone(),
-                    validator_seed,
-                    validator_identities,
-                    validator_bonsai_pks,
-                )),
-            )
-        } else {
-            let nodes: Vec<SimplexValidatorNode> = (0..validators)
-                .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 4))
-                .collect();
-            let ids: Vec<ValidatorIdentity> =
-                nodes.iter().map(|n| n.public_identity()).collect();
-            let zoda = ZodaConfig {
-                k: 3.min(validators),
-                n: validators,
-            };
-            (validators, nodes, ids, zoda, None)
+    let (
+        validators,
+        mut simplex_nodes,
+        mut identities,
+        zoda_cfg,
+        p2p_loaded,
+        initial_validator_entries,
+        node_genesis_unix_ms,
+        node_nullify_timeout_ms,
+        node_epoch_upper_depth,
+    ) = if let Some(ref opts) = p2p_opts {
+        let n = opts.peers.len();
+        let validator_seed = match opts.validator_seed_file.as_deref() {
+            Some(p) => Some(crate::pq::load_validator_seed_file(p, mainnet_mode)?),
+            None => None,
         };
+        let (validator_identities, validator_bonsai_pks) =
+            match opts.validators_public_file.as_deref() {
+                Some(p) => {
+                    let (ids, pks) = crate::pq::load_validators_public_bundle(p)?;
+                    (Some(ids), pks)
+                }
+                None => (None, None),
+            };
+        let pub_ids: Vec<ValidatorIdentity> = if let Some(ref ids) = validator_identities {
+            ids.clone()
+        } else {
+            (0..n)
+                .map(|i| {
+                    SimplexValidatorNode::new(
+                        i,
+                        [0x10u8.wrapping_add(i as u8); 32],
+                        0,
+                        EPOCH_UPPER_DEPTH,
+                    )
+                    .public_identity()
+                })
+                .collect()
+        };
+        let entries = build_validator_public_entries(
+            &pub_ids,
+            validator_bonsai_pks.as_deref().unwrap_or(&[]),
+            &[],
+        );
+        let zoda = ZodaConfig {
+            k: opts.zoda_k.clamp(1, n),
+            n,
+        };
+        // ZERO other validators' private signers in memory in P2P mode!
+        (
+            n,
+            Vec::new(),
+            pub_ids,
+            zoda,
+            Some((
+                opts.clone(),
+                validator_seed,
+                validator_identities,
+                validator_bonsai_pks,
+            )),
+            entries,
+            opts.genesis_unix_ms,
+            opts.nullify_timeout_ms,
+            opts.epoch_upper_depth.unwrap_or(EPOCH_UPPER_DEPTH),
+        )
+    } else if let Some(ref obs) = observer_opts {
+        let (ids, entries) = if let Some(p) = obs.validators_public_file.as_deref() {
+            let (ids, pks) = crate::pq::load_validators_public_bundle(p)?;
+            let entries = build_validator_public_entries(&ids, pks.as_deref().unwrap_or(&[]), &[]);
+            (ids, entries)
+        } else {
+            let ids: Vec<ValidatorIdentity> = (0..validators)
+                .map(|i| {
+                    SimplexValidatorNode::new(i, [0x10u8.wrapping_add(i as u8); 32], 0, 4)
+                        .public_identity()
+                })
+                .collect();
+            let entries = build_validator_public_entries(&ids, &[], &[]);
+            (ids, entries)
+        };
+        let n = ids.len().max(1);
+        let zoda = ZodaConfig {
+            k: 3.min(n),
+            n,
+        };
+        (n, Vec::new(), ids, zoda, None, entries, 0, 2000, 4)
+    } else {
+        let nodes: Vec<SimplexValidatorNode> = (0..validators)
+            .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 4))
+            .collect();
+        let ids: Vec<ValidatorIdentity> = nodes.iter().map(|n| n.public_identity()).collect();
+        let bpks: Vec<[u8; 40]> = (0..validators)
+            .map(|i| validator_bonsai_pk_from_seed(&[0x10u8 + i as u8; 32]))
+            .collect();
+        let entries = build_validator_public_entries(&ids, &bpks, &[]);
+        let zoda = ZodaConfig {
+            k: 3.min(validators),
+            n: validators,
+        };
+        (validators, nodes, ids, zoda, None, entries, 0, 2000, 4)
+    };
+    let node_role = if observer_opts.is_some() {
+        "observer".to_string()
+    } else if p2p_loaded.is_some() {
+        "validator".to_string()
+    } else {
+        "devnet".to_string()
+    };
 
     let storage = Storage::load(rocksdb_dir, SUBSTORE_PREFIXES.to_vec())
         .await
@@ -6607,7 +6921,7 @@ pub async fn run_simplex_node(
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
     let external_custody_only =
-        mainnet_mode || (replicated_driver.is_some() && !allow_devnet_custody);
+        mainnet_mode || observer_opts.is_some() || (replicated_driver.is_some() && !allow_devnet_custody);
 
     let (zcash_vault, zcash_frost) = if external_custody_only {
         tracing::info!(
@@ -7658,7 +7972,7 @@ pub async fn run_simplex_node(
             }
         }
         SimplexTendermintBridge::from_validator_specs(&chain_id, parsed_specs)?
-    } else if mainnet_mode {
+    } else if mainnet_mode && observer_opts.is_none() {
         anyhow::bail!(
             "mainnet lockdown mode is active for chain_id={chain_id} but PENUMBRA_VALIDATOR_KEYS_FILE is not set; refusing to boot with deterministic devnet validator keys (pass --unsafe-devnet for local devnet only)"
         );
@@ -7741,6 +8055,15 @@ pub async fn run_simplex_node(
         app_version: initial_app_version,
         chain_halted: false,
         next_upgrade_height: initial_next_upgrade_height,
+        chain_id: chain_id.clone(),
+        node_role: node_role.clone(),
+        genesis_unix_ms: node_genesis_unix_ms,
+        nullify_timeout_ms: node_nullify_timeout_ms,
+        epoch_upper_depth: node_epoch_upper_depth,
+        last_header_digest: [0u8; 32],
+        active_validator_entries: initial_validator_entries,
+        archived_blocks: BTreeMap::new(),
+        verified_blocks: 0,
     }));
 
     // Load persisted multi-timeframe DEX candle rollup archive and catch up from Cnidarium in background.
@@ -7839,11 +8162,431 @@ pub async fn run_simplex_node(
         })
         .expect("spawn pq-sidecar-persist thread");
     let replicated_handle_for_http = replicated_driver.as_ref().map(|(h, _)| h.clone());
+    let observer_bootstrap_url_for_http =
+        observer_opts.as_ref().map(|o| o.bootstrap_url.clone());
     let driver_storage = storage.clone();
     let driver_proxy = proxy_state.clone();
     let driver_bridge = pq_bridge.clone();
     let driver_chain_id = chain_id.clone();
+    let observer_opts_for_task = observer_opts.clone();
     tokio::spawn(async move {
+        if let Some(obs) = observer_opts_for_task {
+            use base64::Engine as _;
+            let base = obs.bootstrap_url.trim().trim_end_matches('/').to_string();
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+
+            // 1. Fetch bootstrap metadata & verify chain_id matches (fail-closed).
+            let bootstrap_info = loop {
+                let url = format!("{base}/network/bootstrap");
+                match http.get(&url).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        match r.json::<crate::simplex_join::NetworkBootstrapInfo>().await {
+                            Ok(info) => {
+                                if info.chain_id != driver_chain_id {
+                                    tracing::error!(
+                                        expected = %driver_chain_id,
+                                        got = %info.chain_id,
+                                        "observer bootstrap chain_id mismatch; retrying"
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    continue;
+                                }
+                                break info;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "observer failed to decode /network/bootstrap");
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        tracing::warn!(status = %r.status(), "observer /network/bootstrap returned non-2xx");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, url = %url, "observer failed to reach /network/bootstrap");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+
+            let mut pinned_bonsai: BTreeMap<usize, [u8; 40]> = BTreeMap::new();
+            let mut active_ids: Vec<ValidatorIdentity> = Vec::new();
+            if let Some(p) = obs.validators_public_file.as_deref() {
+                if let Ok((ids, pks)) = crate::pq::load_validators_public_bundle(p) {
+                    if let Some(pks) = pks {
+                        for (i, pk) in pks.into_iter().enumerate() {
+                            pinned_bonsai.insert(i, pk);
+                        }
+                    }
+                    active_ids = ids;
+                }
+            }
+            if active_ids.is_empty() {
+                for entry in &bootstrap_info.validators {
+                    if let Ok(id) = entry.to_identity() {
+                        if let Ok(Some(pk)) = entry.bonsai_pk() {
+                            pinned_bonsai.insert(entry.index, pk);
+                        }
+                        active_ids.push(id);
+                    }
+                }
+            }
+            let zoda_cfg = ZodaConfig {
+                k: bootstrap_info.zoda_k.max(1),
+                n: bootstrap_info.zoda_n.max(active_ids.len().max(1)),
+            };
+            let replicated_p2p = bootstrap_info.replicated_p2p;
+            let mut seen_announces: std::collections::HashSet<(u64, usize)> =
+                std::collections::HashSet::new();
+            let mut epoch_reg: BTreeMap<(u64, usize), ValidatorIdentity> = BTreeMap::new();
+            let mut last_hdr_digest = [0u8; 32];
+            let mut tip_anchored = false;
+            let mut next_height = current_height.saturating_add(1);
+            let mut verified_count = 0u64;
+
+            if let Ok(mut bg) = driver_bridge.lock() {
+                bg.zoda_cfg = zoda_cfg;
+                bg.slot_ms = bootstrap_info.slot_ms;
+                bg.genesis_unix_ms = bootstrap_info.genesis_unix_ms;
+                bg.nullify_timeout_ms = bootstrap_info.nullify_timeout_ms;
+                bg.epoch_upper_depth = bootstrap_info.epoch_upper_depth;
+                bg.active_validator_entries = bootstrap_info.validators.clone();
+            }
+
+            tracing::info!(
+                bootstrap_url = %base,
+                chain_id = %driver_chain_id,
+                replicated_p2p,
+                remote_height = bootstrap_info.current_height,
+                validators = active_ids.len(),
+                "observer sync started (permissionless QC-verified mode)"
+            );
+
+            let poll_ms = (bootstrap_info.slot_ms / 2).clamp(500, 2000);
+            let mut poll = tokio::time::interval(Duration::from_millis(poll_ms));
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                poll.tick().await;
+                let url = format!("{base}/consensus/blocks?from={next_height}&limit=32");
+                let resp = match http.get(&url).send().await {
+                    Ok(r) if r.status().is_success() => {
+                        match r.json::<crate::simplex_join::ConsensusBlocksResponse>().await {
+                            Ok(b) => b,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "observer failed to decode /consensus/blocks");
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        tracing::warn!(status = %r.status(), "observer /consensus/blocks returned non-2xx");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "observer failed to poll /consensus/blocks");
+                        continue;
+                    }
+                };
+                if resp.chain_id != driver_chain_id {
+                    tracing::error!(
+                        expected = %driver_chain_id,
+                        got = %resp.chain_id,
+                        "observer /consensus/blocks chain_id mismatch"
+                    );
+                    continue;
+                }
+                // Apply any valid Bonsai-signed epoch announcements using pinned 40-byte pubkeys.
+                for ann in &resp.epoch_announces {
+                    if !seen_announces.contains(&(ann.epoch_index, ann.validator_index)) {
+                        if let Some(pk) = pinned_bonsai.get(&ann.validator_index) {
+                            if verify_epoch_announce(ann, pk) {
+                                let vp = active_ids
+                                    .iter()
+                                    .find(|v| v.index == ann.validator_index)
+                                    .map(|v| v.voting_power)
+                                    .unwrap_or(1);
+                                let id = ValidatorIdentity::from_public_parts(
+                                    ann.validator_index,
+                                    ann.validator_id,
+                                    ann.epoch_root,
+                                    ann.base_view,
+                                    ann.upper_depth,
+                                    vp,
+                                );
+                                epoch_reg.insert((ann.epoch_index, ann.validator_index), id);
+                                seen_announces.insert((ann.epoch_index, ann.validator_index));
+                            }
+                        }
+                    }
+                }
+                let blocks = if resp.blocks.is_empty() && resp.earliest_archived_height > next_height && !tip_anchored {
+                    // Upstream pruned older blocks; jump cleanly to earliest archived height.
+                    let jump_url = format!(
+                        "{base}/consensus/blocks?from={}&limit=32",
+                        resp.earliest_archived_height
+                    );
+                    match http.get(&jump_url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            match r.json::<crate::simplex_join::ConsensusBlocksResponse>().await {
+                                Ok(b) => b.blocks,
+                                Err(_) => continue,
+                            }
+                        }
+                        _ => continue,
+                    }
+                } else {
+                    resp.blocks.clone()
+                };
+
+                for blk in blocks {
+                    let h = blk.header.height;
+                    if !tip_anchored && h > 1 && current_height == 0 {
+                        tracing::info!(
+                            anchor_height = h,
+                            earliest_archived = resp.earliest_archived_height,
+                            "observer anchoring at earliest archived upstream block (full history pruned upstream)"
+                        );
+                        last_hdr_digest = blk.header.parent_hash;
+                        tip_anchored = true;
+                        next_height = h;
+                    }
+                    if h != next_height {
+                        if h > next_height && resp.earliest_archived_height > next_height {
+                            tracing::warn!(
+                                expected = next_height,
+                                earliest = resp.earliest_archived_height,
+                                "observer fell behind upstream archive window; re-anchoring"
+                            );
+                            last_hdr_digest = blk.header.parent_hash;
+                            next_height = h;
+                        } else {
+                            continue;
+                        }
+                    }
+                    if h > 1 && tip_anchored && blk.header.parent_hash != last_hdr_digest {
+                        tracing::warn!(
+                            height = h,
+                            "observer rejected block: parent_hash chain linkage mismatch"
+                        );
+                        break;
+                    }
+
+                    // Decode txs & votes.
+                    let dec = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).ok();
+                    let mut v1_txs: Vec<Vec<u8>> = Vec::with_capacity(blk.v1_txs_b64.len());
+                    let mut decode_ok = true;
+                    for s in &blk.v1_txs_b64 {
+                        match dec(s) {
+                            Some(b) => v1_txs.push(b),
+                            None => {
+                                decode_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    let mut pq_txs: Vec<Vec<u8>> = Vec::with_capacity(blk.pq_txs_b64.len());
+                    if decode_ok {
+                        for s in &blk.pq_txs_b64 {
+                            match dec(s) {
+                                Some(b) => pq_txs.push(b),
+                                None => {
+                                    decode_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut not_votes: Vec<(usize, Vec<u8>)> =
+                        Vec::with_capacity(blk.notarize_votes_b64.len());
+                    if decode_ok {
+                        for (idx, s) in &blk.notarize_votes_b64 {
+                            match dec(s) {
+                                Some(b) => not_votes.push((*idx, b)),
+                                None => {
+                                    decode_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut fin_votes: Vec<(usize, Vec<u8>)> =
+                        Vec::with_capacity(blk.finalize_votes_b64.len());
+                    if decode_ok {
+                        for (idx, s) in &blk.finalize_votes_b64 {
+                            match dec(s) {
+                                Some(b) => fin_votes.push((*idx, b)),
+                                None => {
+                                    decode_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !decode_ok {
+                        tracing::warn!(height = h, "observer rejected block: invalid base64 payload");
+                        break;
+                    }
+
+                    let da_payload = if blk.da_mode == "replicated" {
+                        postcard::to_allocvec(&(&v1_txs, &pq_txs)).unwrap_or_default()
+                    } else {
+                        let mut combined: Vec<Vec<u8>> = Vec::with_capacity(v1_txs.len() + pq_txs.len());
+                        combined.extend(v1_txs.iter().cloned());
+                        combined.extend(pq_txs.iter().cloned());
+                        postcard::to_allocvec(&combined).unwrap_or_default()
+                    };
+
+                    // Pick validator identities covering `blk.header.view`.
+                    let mut verify_ids: Vec<ValidatorIdentity> = active_ids
+                        .iter()
+                        .map(|base_id| {
+                            epoch_reg
+                                .iter()
+                                .find(|((_, idx), reg_id)| {
+                                    *idx == base_id.index && reg_id.registration.contains(blk.header.view)
+                                })
+                                .map(|(_, reg_id)| reg_id.clone())
+                                .unwrap_or_else(|| base_id.clone())
+                        })
+                        .collect();
+
+                    let mut qc_res = verify_observer_block_qc(
+                        &blk.header,
+                        &da_payload,
+                        zoda_cfg,
+                        &not_votes,
+                        &fin_votes,
+                        &verify_ids,
+                    );
+                    // In non-replicated single-host testnet mode, allow refreshing epoch identities
+                    // from resp.validators if the block view crossed a 512-view rotation boundary.
+                    if qc_res.is_err() && !replicated_p2p {
+                        let refreshed: Vec<ValidatorIdentity> = resp
+                            .validators
+                            .iter()
+                            .filter_map(|e| e.to_identity().ok())
+                            .collect();
+                        if !refreshed.is_empty()
+                            && refreshed.iter().any(|v| v.registration.contains(blk.header.view))
+                        {
+                            qc_res = verify_observer_block_qc(
+                                &blk.header,
+                                &da_payload,
+                                zoda_cfg,
+                                &not_votes,
+                                &fin_votes,
+                                &refreshed,
+                            );
+                            if qc_res.is_ok() {
+                                active_ids = refreshed.clone();
+                                verify_ids = refreshed;
+                                if let Ok(mut bg) = driver_bridge.lock() {
+                                    bg.active_validator_entries = resp.validators.clone();
+                                }
+                            }
+                        }
+                    }
+
+                    let digest = match qc_res {
+                        Ok(d) => d,
+                        Err(err) => {
+                            tracing::warn!(
+                                height = h,
+                                view = blk.header.view,
+                                error = %err,
+                                "observer REJECTED block (QC/ZODA verification failed)"
+                            );
+                            break;
+                        }
+                    };
+                    let _ = verify_ids;
+
+                    // Full state replay when syncing continuously from height 0 (genesis);
+                    // tip-follow mode records QC-verified headers & hashes without corrupting local JMT.
+                    let post_app_hash = if !tip_anchored && h == current_height + 1 {
+                        if let Ok(begin_req) = make_begin_block(
+                            &driver_chain_id,
+                            h,
+                            blk.slot_time_ms,
+                            blk.header.app_state_root,
+                            &v1_commit_votes,
+                        ) {
+                            let _ = app.begin_block(&begin_req).await;
+                            for tx_bytes in &v1_txs {
+                                let _ = app.deliver_tx_bytes(tx_bytes).await;
+                            }
+                            let _ = app.end_block(&request::EndBlock { height: h as i64 }).await;
+                            let root = app.commit(driver_storage.clone()).await;
+                            last_app_hash = root.0;
+                            current_height = h;
+                            last_app_hash
+                        } else {
+                            blk.header.app_state_root
+                        }
+                    } else {
+                        current_height = h;
+                        if let Ok(raw) = hex::decode(blk.post_app_hash_hex.trim()) {
+                            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                                last_app_hash = arr;
+                            } else {
+                                last_app_hash = blk.header.app_state_root;
+                            }
+                        } else {
+                            last_app_hash = blk.header.app_state_root;
+                        }
+                        last_app_hash
+                    };
+
+                    last_hdr_digest = digest;
+                    tip_anchored = true;
+                    verified_count = verified_count.saturating_add(1);
+                    next_height = h.saturating_add(1);
+
+                    let mut combined: Vec<Vec<u8>> = Vec::with_capacity(v1_txs.len() + pq_txs.len());
+                    combined.extend(v1_txs);
+                    combined.extend(pq_txs);
+                    if let Ok(mut pg) = driver_proxy.write() {
+                        pg.latest_height = h;
+                        pg.blocks.insert(
+                            h,
+                            BlockRecord {
+                                height: h,
+                                block_hash: digest,
+                                app_hash: post_app_hash,
+                                timestamp_ms: blk.slot_time_ms,
+                                txs: combined,
+                            },
+                        );
+                        if pg.blocks.len() > 4096 {
+                            let cutoff = h.saturating_sub(4096);
+                            pg.blocks.retain(|&bh, _| bh > cutoff);
+                        }
+                    }
+                    if let Ok(mut bg) = driver_bridge.lock() {
+                        bg.height = h;
+                        bg.view = blk.header.view;
+                        bg.last_header_digest = digest;
+                        bg.last_app_hash = post_app_hash;
+                        bg.last_block_time_ms = blk.slot_time_ms;
+                        bg.last_block_tx_count = blk.header.tx_count as usize;
+                        bg.last_zoda_root = blk.header.zoda_root;
+                        bg.verified_blocks = verified_count;
+                        record_archived_block_dto(&mut bg.archived_blocks, blk);
+                    }
+                    if verified_count <= 3 || verified_count % 10 == 0 {
+                        tracing::info!(
+                            height = h,
+                            verified_blocks = verified_count,
+                            app_hash = %hex::encode(post_app_hash),
+                            "observer verified and followed Simplex block"
+                        );
+                    }
+                }
+            }
+        }
         let kms_http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(4))
             .build()
@@ -8103,6 +8846,8 @@ pub async fn run_simplex_node(
             }
 
             let mut included_tx_blobs: Vec<Vec<u8>> = Vec::new();
+            let mut included_v1_txs: Vec<Vec<u8>> = Vec::new();
+            let mut included_pq_txs: Vec<Vec<u8>> = Vec::new();
 
             // 1. Execute standard Penumbra transactions against real App
             for (tx_bytes, reply) in v1_batch {
@@ -8110,6 +8855,7 @@ pub async fn run_simplex_node(
                 match res {
                     Ok(events) => {
                         block_ibc_events.extend(events);
+                        included_v1_txs.push(tx_bytes.clone());
                         included_tx_blobs.push(tx_bytes);
                         if let Some(r) = reply {
                             let _ = r.send(Ok(()));
@@ -8583,6 +9329,7 @@ pub async fn run_simplex_node(
                                                     _ => {}
                                                 }
                                             }
+                                            included_pq_txs.push(pq_tx_bytes.clone());
                                             included_tx_blobs.push(pq_tx_bytes);
                                             Ok((first_pos, out_count))
                                         }
@@ -8902,6 +9649,36 @@ pub async fn run_simplex_node(
                             }
                         }
                         if let Some((ref p2p_handle, _)) = replicated_driver {
+                            let peers = p2p_handle.peers();
+                            let pks = p2p_handle.bonsai_pks();
+                            let mut current_vps = p2p_handle.voting_powers();
+                            for &(v_idx, new_p) in &power_deltas {
+                                if v_idx < current_vps.len() {
+                                    current_vps[v_idx] = new_p.max(1);
+                                }
+                            }
+                            let specs: Vec<penumbra_consensus_simplex::EpochValidatorSpec> = peers
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, addr)| {
+                                    let pk = *pks.get(i)?;
+                                    let vp = current_vps.get(i).copied().unwrap_or(1).max(1);
+                                    Some(penumbra_consensus_simplex::EpochValidatorSpec {
+                                        index: i,
+                                        p2p_addr: *addr,
+                                        bonsai_pk: pk,
+                                        voting_power: vp,
+                                    })
+                                })
+                                .collect();
+                            let sched = penumbra_consensus_simplex::EpochValidatorSetSchedule {
+                                active_epoch: p2p_handle.current_epoch().saturating_add(1),
+                                active_validator_limit: penumbra_consensus_simplex::DEFAULT_ACTIVE_VALIDATOR_LIMIT,
+                                validators: specs,
+                            };
+                            if let Err(e) = p2p_handle.schedule_epoch_validator_set(sched) {
+                                tracing::warn!(error = %e, "failed to schedule epoch-boundary validator set update");
+                            }
                             p2p_handle.update_voting_powers(power_deltas);
                         }
                     }
@@ -8918,6 +9695,8 @@ pub async fn run_simplex_node(
                 block_nullified_slots,
                 block_faults,
                 local_encoded_da,
+                local_archived_block,
+                local_active_entries,
             ) = if let Some((
                 p2p_header_digest,
                 p2p_zoda_root,
@@ -8936,6 +9715,8 @@ pub async fn run_simplex_node(
                     p2p_finalize_bytes,
                     p2p_nullified,
                     p2p_faults,
+                    None,
+                    None,
                     None,
                 )
             } else {
@@ -8958,15 +9739,19 @@ pub async fn run_simplex_node(
                     };
 
                     // Rotate EpochTree cleanly every 512 views (16 subtrees * 32 views) so devnet runs indefinitely!
+                    let mut rotated_bpks: Option<Vec<[u8; 40]>> = None;
                     if view > 0 && view % 512 == 0 {
                         let epoch_idx = view / 512;
+                        let mut bpks = Vec::with_capacity(simplex_nodes.len());
                         for (i, node) in simplex_nodes.iter_mut().enumerate() {
                             let seed = blake3_hash(
                                 b"penumbra2-simplex-epoch-seed",
                                 format!("{i}:{epoch_idx}").as_bytes(),
                             );
+                            bpks.push(validator_bonsai_pk_from_seed(&seed));
                             *node = SimplexValidatorNode::new(i, seed, view, 4);
                         }
+                        rotated_bpks = Some(bpks);
                     }
 
                     let mut notarizations = Vec::with_capacity(simplex_nodes.len());
@@ -8994,7 +9779,39 @@ pub async fn run_simplex_node(
                     let zroot = encoded_da.zoda_root;
                     let nb = cert.notarize_wire_bytes();
                     let fb = cert.finalize_wire_bytes();
-                    (zroot, nb, fb, 0u64, Vec::new(), Some(encoded_da))
+                    use base64::Engine as _;
+                    let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+                    let archived_dto = crate::simplex_join::ArchivedBlockDto {
+                        header,
+                        slot_time_ms,
+                        da_mode: "single_host".to_string(),
+                        v1_txs_b64: included_v1_txs.iter().map(|t| enc(t)).collect(),
+                        pq_txs_b64: included_pq_txs.iter().map(|t| enc(t)).collect(),
+                        notarize_votes_b64: cert
+                            .notarizations
+                            .iter()
+                            .map(|(i, v)| (*i, enc(&v.to_bytes())))
+                            .collect(),
+                        finalize_votes_b64: cert
+                            .finalizations
+                            .iter()
+                            .map(|(i, v)| (*i, enc(&v.to_bytes())))
+                            .collect(),
+                        post_app_hash_hex: hex::encode(last_app_hash),
+                    };
+                    let entries_update = rotated_bpks
+                        .as_deref()
+                        .map(|bpks| build_validator_public_entries(&identities, bpks, &[]));
+                    (
+                        zroot,
+                        nb,
+                        fb,
+                        0u64,
+                        Vec::new(),
+                        Some(encoded_da),
+                        Some(archived_dto),
+                        entries_update,
+                    )
                 };
             let zoda_bft_ms = t_zoda_bft.elapsed().as_secs_f64() * 1000.0;
             let block_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -9049,12 +9866,19 @@ pub async fn run_simplex_node(
                 bg.view = view;
                 bg.nullified_slots = block_nullified_slots;
                 bg.last_app_hash = last_app_hash;
+                bg.last_header_digest = last_header_digest;
                 bg.last_block_time_ms = slot_time_ms;
                 bg.last_block_tx_count = included_tx_blobs.len();
                 bg.last_zoda_root = final_zoda_root;
                 bg.last_notarize_bytes = notarize_bytes;
                 bg.last_finalize_bytes = finalize_bytes;
                 bg.last_block_ms = block_ms;
+                if let Some(entries) = local_active_entries {
+                    bg.active_validator_entries = entries;
+                }
+                if let Some(dto) = local_archived_block {
+                    record_archived_block_dto(&mut bg.archived_blocks, dto);
+                }
                 for fault in block_faults {
                     let (fview, fvidx, fkind) = fault.dedup_key();
                     push_tape(
@@ -9462,6 +10286,7 @@ pub async fn run_simplex_node(
         custody_rpc_url,
         custody_rpc_token,
         replicated_handle: replicated_handle_for_http,
+        observer_bootstrap_url: observer_bootstrap_url_for_http,
         pq_submit: pq_tx_sender,
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
@@ -9472,6 +10297,8 @@ pub async fn run_simplex_node(
     let mut pq_router = Router::new()
         .route("/status", get(handle_pq_status))
         .route("/upgrade/status", get(handle_upgrade_status))
+        .route("/network/bootstrap", get(handle_network_bootstrap))
+        .route("/consensus/blocks", get(handle_consensus_blocks))
         .route("/consensus/validators", get(handle_consensus_validators))
         .route("/consensus/faults", get(handle_consensus_faults))
         .route("/compute/market", get(handle_compute_market))

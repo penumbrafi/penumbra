@@ -1,9 +1,11 @@
 # Penumbra
 
-Penumbra is a shielded proof-of-stake network and decentralized exchange for the
-Cosmos ecosystem. All transactions, balances, and positions are private by
-default, with consensus verifying zero-knowledge proofs over a multi-asset
-shielded pool rather than cleartext accounts.
+Penumbra is the privacy and interoperability layer for all of crypto — a
+shielded proof-of-stake network and decentralized exchange bridging Bitcoin,
+Zcash, Ethereum and L2s, BNB Chain, Polkadot, and IBC networks. All
+transactions, balances, and positions are private by default, with consensus
+verifying zero-knowledge proofs over a multi-asset shielded pool rather than
+cleartext accounts.
 
 **Penumbra v2 (`penumbra-2`)** replaces the elliptic-curve and pairing-based
 cryptography of `penumbra-1` with a post-quantum construction requiring no

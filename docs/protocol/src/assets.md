@@ -3,8 +3,9 @@
 Penumbra can record arbitrary assets.  These assets either originate on Penumbra
 itself, or, more commonly, originate on other IBC-connected chains.  To record
 arbitrary assets and enforce value balance between them, we draw on
-[ideas][multi_asset] originally proposed for Zcash and adapt them to the Cosmos
-context.
+[ideas][multi_asset] originally proposed for Zcash and adapt them to a
+cross-chain multi-asset context spanning Bitcoin, Zcash, Ethereum/L2s, BNB
+Chain, Polkadot, and IBC networks.
 
 ## Asset types and asset IDs
 

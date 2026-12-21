@@ -11,6 +11,7 @@
   - [Bonsai-160 & PQ3 Transport](./consensus_v2/bonsai_pq3.md)
   - [IBC Continuity & External KMS](./consensus_v2/ibc_kms.md)
   - [67-of-100 Threshold Custody](./consensus_v2/threshold_custody.md)
+  - [ZODA-VSS MPC & Threshold Privacy](./consensus_v2/zoda_mpc.md)
   - [Bridges & Cross-Chain](./consensus_v2/bridges.md)
   - [Continuous Upgrades](./consensus_v2/upgrades.md)
   - [Joining & Operating Testnet](./consensus_v2/join_testnet.md)

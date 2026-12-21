@@ -352,6 +352,107 @@ pub struct ReplicatedFinalizedBlock {
     pub commit_ack: oneshot::Sender<Hash32>,
 }
 
+/// Hard protocol cap on the active epoch validator set size.
+pub const DEFAULT_ACTIVE_VALIDATOR_LIMIT: usize = 100;
+
+mod bonsai_pk_serde {
+    use super::BONSAI_PK_BYTES;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(pk: &[u8; BONSAI_PK_BYTES], s: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        s.serialize_bytes(pk)
+    }
+
+    pub fn deserialize<'de, D>(d: D) -> Result<[u8; BONSAI_PK_BYTES], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let v: Vec<u8> = Vec::deserialize(d)?;
+        v.as_slice()
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("bonsai_pk must be exactly 40 bytes"))
+    }
+}
+
+/// Scheduled validator entry for dynamic epoch-boundary admission (`E -> E + 1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochValidatorSpec {
+    pub index: usize,
+    pub p2p_addr: SocketAddr,
+    #[serde(with = "bonsai_pk_serde")]
+    pub bonsai_pk: [u8; BONSAI_PK_BYTES],
+    pub voting_power: u64,
+}
+
+/// Dynamic epoch-boundary validator set schedule with mandatory 1-epoch activation delay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochValidatorSetSchedule {
+    pub active_epoch: u64,
+    pub active_validator_limit: usize,
+    pub validators: Vec<EpochValidatorSpec>,
+}
+
+/// Validate and deterministically rank a scheduled epoch validator set update.
+///
+/// Enforces:
+/// - 1-epoch activation delay (`schedule.active_epoch > current_epoch`)
+/// - Bounded active limit (`4..=DEFAULT_ACTIVE_VALIDATOR_LIMIT`)
+/// - Non-zero, unique Bonsai root keys and non-zero voting powers
+/// - Deterministic ranking by `(voting_power DESC, bonsai_pk ASC)` truncated to `active_validator_limit`.
+pub fn validate_epoch_validator_set_schedule(
+    current_epoch: u64,
+    schedule: &EpochValidatorSetSchedule,
+) -> Result<Vec<EpochValidatorSpec>, String> {
+    if schedule.active_epoch <= current_epoch {
+        return Err(format!(
+            "epoch validator set activation delay violated: active_epoch={} must exceed current_epoch={}",
+            schedule.active_epoch, current_epoch
+        ));
+    }
+    if schedule.active_validator_limit < 4
+        || schedule.active_validator_limit > DEFAULT_ACTIVE_VALIDATOR_LIMIT
+    {
+        return Err(format!(
+            "active_validator_limit={} out of bounds (4..={DEFAULT_ACTIVE_VALIDATOR_LIMIT})",
+            schedule.active_validator_limit
+        ));
+    }
+    let mut seen_pks = HashSet::new();
+    let mut ranked = Vec::with_capacity(schedule.validators.len());
+    for v in &schedule.validators {
+        if v.bonsai_pk == [0u8; BONSAI_PK_BYTES] {
+            return Err(format!("validator {} has all-zero bonsai_pk", v.index));
+        }
+        if !seen_pks.insert(v.bonsai_pk) {
+            return Err(format!("duplicate bonsai_pk for validator {}", v.index));
+        }
+        if v.voting_power == 0 {
+            return Err(format!("validator {} has zero voting_power", v.index));
+        }
+        ranked.push(v.clone());
+    }
+    ranked.sort_by(|a, b| {
+        b.voting_power
+            .cmp(&a.voting_power)
+            .then_with(|| a.bonsai_pk.cmp(&b.bonsai_pk))
+    });
+    ranked.truncate(schedule.active_validator_limit);
+    if ranked.len() < 4 {
+        return Err(format!(
+            "scheduled active validator set must contain at least 4 validators (got {})",
+            ranked.len()
+        ));
+    }
+    let total_power: u128 = ranked.iter().map(|v| v.voting_power as u128).sum();
+    if total_power == 0 {
+        return Err("scheduled active validator set has zero total voting power".to_string());
+    }
+    Ok(ranked)
+}
+
 enum DriverCmd {
     Net {
         from_peer: Option<usize>,
@@ -361,6 +462,7 @@ enum DriverCmd {
     GossipPq(Vec<u8>),
     EpochAnnounceReady(u64, SimplexValidatorNode, EpochAnnouncePayload),
     UpdateVotingPowers(Vec<(usize, u64)>),
+    ApplyEpochValidatorSet(EpochValidatorSetSchedule),
     Shutdown,
 }
 
@@ -372,8 +474,17 @@ pub struct ReplicatedConsensusHandle {
     current_epoch: Arc<AtomicU64>,
     detected_faults: Arc<RwLock<Vec<ConsensusFaultEvidence>>>,
     identities: Arc<Vec<ValidatorIdentity>>,
+    shared_current_identities: Arc<RwLock<Vec<ValidatorIdentity>>>,
     bonsai_pks: Arc<Vec<[u8; BONSAI_PK_BYTES]>>,
     voting_powers: Arc<RwLock<Vec<u64>>>,
+    peers: Arc<Vec<SocketAddr>>,
+    slot_ms: u64,
+    genesis_unix_ms: u64,
+    nullify_timeout_ms: u64,
+    epoch_upper_depth: usize,
+    shared_archive: Arc<RwLock<BTreeMap<u64, ArchivedReplicatedBlock>>>,
+    shared_epoch_announces: Arc<RwLock<Vec<EpochAnnouncePayload>>>,
+    shared_pending_schedules: Arc<RwLock<Vec<EpochValidatorSetSchedule>>>,
     zoda_cfg: ZodaConfig,
 }
 
@@ -391,6 +502,23 @@ impl ReplicatedConsensusHandle {
         if !updates.is_empty() {
             let _ = self.tx.send(DriverCmd::UpdateVotingPowers(updates));
         }
+    }
+
+    /// Schedule a validated epoch-boundary validator set update with mandatory 1-epoch delay (`E -> E+1`).
+    pub fn schedule_epoch_validator_set(
+        &self,
+        schedule: EpochValidatorSetSchedule,
+    ) -> Result<(), String> {
+        validate_epoch_validator_set_schedule(self.current_epoch(), &schedule)?;
+        let _ = self.tx.send(DriverCmd::ApplyEpochValidatorSet(schedule));
+        Ok(())
+    }
+
+    pub fn pending_epoch_schedules(&self) -> Vec<EpochValidatorSetSchedule> {
+        self.shared_pending_schedules
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn voting_powers(&self) -> Vec<u64> {
@@ -421,6 +549,59 @@ impl ReplicatedConsensusHandle {
 
     pub fn identities(&self) -> &[ValidatorIdentity] {
         &self.identities
+    }
+
+    pub fn current_identities(&self) -> Vec<ValidatorIdentity> {
+        self.shared_current_identities
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| (*self.identities).clone())
+    }
+
+    pub fn peers(&self) -> &[SocketAddr] {
+        &self.peers
+    }
+
+    pub fn slot_ms(&self) -> u64 {
+        self.slot_ms
+    }
+
+    pub fn genesis_unix_ms(&self) -> u64 {
+        self.genesis_unix_ms
+    }
+
+    pub fn nullify_timeout_ms(&self) -> u64 {
+        self.nullify_timeout_ms
+    }
+
+    pub fn epoch_upper_depth(&self) -> usize {
+        self.epoch_upper_depth
+    }
+
+    pub fn epoch_announces(&self) -> Vec<EpochAnnouncePayload> {
+        self.shared_epoch_announces
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Return `(earliest_archived_height, blocks)` starting at `from_height`, capped to `64`.
+    pub fn archived_blocks_from(
+        &self,
+        from_height: u64,
+        limit: usize,
+    ) -> (u64, Vec<ArchivedReplicatedBlock>) {
+        let cap = limit.clamp(1, 64);
+        let Ok(guard) = self.shared_archive.read() else {
+            return (0, Vec::new());
+        };
+        let earliest = guard.keys().next().copied().unwrap_or(0);
+        let blocks = guard
+            .range(from_height..)
+            .take(cap)
+            .map(|(_, b)| b.clone())
+            .collect();
+        (earliest, blocks)
     }
 
     pub fn zoda_cfg(&self) -> ZodaConfig {
@@ -1001,6 +1182,11 @@ pub async fn spawn_replicated_simplex_driver(
     let epoch_counter = Arc::new(AtomicU64::new(epoch_index));
     let detected_faults = Arc::new(RwLock::new(Vec::new()));
     let shared_ids = Arc::new(active_identities.clone());
+    let shared_current_identities = Arc::new(RwLock::new(active_identities.clone()));
+    let shared_peers = Arc::new(cfg.peers.clone());
+    let shared_archive = Arc::new(RwLock::new(block_archive.clone()));
+    let shared_epoch_announces = Arc::new(RwLock::new(Vec::new()));
+    let shared_pending_schedules = Arc::new(RwLock::new(Vec::new()));
     let initial_voting_powers: Vec<u64> = active_identities
         .iter()
         .map(|id| id.voting_power.max(1))
@@ -1142,8 +1328,12 @@ pub async fn spawn_replicated_simplex_driver(
         next_epoch_preparing: None,
         self_cmd_tx: cmd_tx.clone(),
         identities: active_identities,
+        shared_current_identities: shared_current_identities.clone(),
         epoch_registrations,
         verified_epoch_announces: BTreeMap::new(),
+        shared_epoch_announces: shared_epoch_announces.clone(),
+        pending_epoch_schedules: BTreeMap::new(),
+        shared_pending_schedules: shared_pending_schedules.clone(),
         hwm_path,
         blocks_dir,
         hwm,
@@ -1174,6 +1364,7 @@ pub async fn spawn_replicated_simplex_driver(
         nullified_views: restored_nullified_views,
         proposed_views: BTreeMap::new(),
         block_archive,
+        shared_archive: shared_archive.clone(),
         sync_queue: VecDeque::new(),
         peer_verified_views: BTreeMap::new(),
         sync_grace_until_ms,
@@ -1189,6 +1380,7 @@ pub async fn spawn_replicated_simplex_driver(
         actor.request_sync_from_peers();
     }
 
+    let handle_nullify_timeout_ms = actor.nullify_timeout_ms;
     tokio::spawn(async move {
         actor.run(cmd_rx).await;
     });
@@ -1200,8 +1392,17 @@ pub async fn spawn_replicated_simplex_driver(
             current_epoch: epoch_counter,
             detected_faults,
             identities: shared_ids,
+            shared_current_identities,
             bonsai_pks: shared_bonsai_pks,
             voting_powers: shared_voting_powers,
+            peers: shared_peers,
+            slot_ms,
+            genesis_unix_ms,
+            nullify_timeout_ms: handle_nullify_timeout_ms,
+            epoch_upper_depth: upper_depth,
+            shared_archive,
+            shared_epoch_announces,
+            shared_pending_schedules,
             zoda_cfg,
         },
         block_rx,
@@ -1256,8 +1457,12 @@ struct ReplicatedSimplexActor {
     next_epoch_preparing: Option<u64>,
     self_cmd_tx: mpsc::UnboundedSender<DriverCmd>,
     identities: Vec<ValidatorIdentity>,
+    shared_current_identities: Arc<RwLock<Vec<ValidatorIdentity>>>,
     epoch_registrations: BTreeMap<u64, BTreeMap<usize, ValidatorIdentity>>,
     verified_epoch_announces: BTreeMap<(u64, usize), EpochAnnouncePayload>,
+    shared_epoch_announces: Arc<RwLock<Vec<EpochAnnouncePayload>>>,
+    pending_epoch_schedules: BTreeMap<u64, EpochValidatorSetSchedule>,
+    shared_pending_schedules: Arc<RwLock<Vec<EpochValidatorSetSchedule>>>,
     hwm_path: Option<PathBuf>,
     blocks_dir: Option<PathBuf>,
     hwm: PersistedReplicatedHwm,
@@ -1290,6 +1495,7 @@ struct ReplicatedSimplexActor {
     nullified_views: BTreeMap<u64, bool>,
     proposed_views: BTreeMap<u64, bool>,
     block_archive: BTreeMap<u64, ArchivedReplicatedBlock>,
+    shared_archive: Arc<RwLock<BTreeMap<u64, ArchivedReplicatedBlock>>>,
     sync_queue: VecDeque<ArchivedReplicatedBlock>,
     /// Highest cryptographically verified view observed per authenticated validator index.
     peer_verified_views: BTreeMap<usize, u64>,
@@ -1356,6 +1562,34 @@ impl ReplicatedSimplexActor {
                                 );
                             }
                         }
+                        DriverCmd::ApplyEpochValidatorSet(sched) => {
+                            match validate_epoch_validator_set_schedule(self.epoch_index, &sched) {
+                                Ok(ranked) => {
+                                    let active_epoch = sched.active_epoch;
+                                    let normalized = EpochValidatorSetSchedule {
+                                        active_epoch,
+                                        active_validator_limit: sched.active_validator_limit,
+                                        validators: ranked,
+                                    };
+                                    self.pending_epoch_schedules.insert(active_epoch, normalized);
+                                    if let Ok(mut g) = self.shared_pending_schedules.write() {
+                                        *g = self.pending_epoch_schedules.values().cloned().collect();
+                                    }
+                                    tracing::info!(
+                                        validator = self.my_index,
+                                        active_epoch,
+                                        "scheduled epoch-boundary validator set update"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        validator = self.my_index,
+                                        error = %err,
+                                        "rejected invalid epoch validator set schedule"
+                                    );
+                                }
+                            }
+                        }
                         DriverCmd::EpochAnnounceReady(next_epoch, next_node, payload) => {
                             if self.next_epoch_preparing == Some(next_epoch) {
                                 self.next_epoch_preparing = None;
@@ -1418,12 +1652,22 @@ impl ReplicatedSimplexActor {
                 let _ = write_atomic_fsync(&p, &bytes);
             }
         }
-        self.block_archive.insert(h, blk);
+        self.block_archive.insert(h, blk.clone());
         while self.block_archive.len() > MAX_INMEM_ARCHIVE_BLOCKS {
             if let Some(&oldest) = self.block_archive.keys().next() {
                 self.block_archive.remove(&oldest);
             } else {
                 break;
+            }
+        }
+        if let Ok(mut shared) = self.shared_archive.write() {
+            shared.insert(h, blk);
+            while shared.len() > MAX_INMEM_ARCHIVE_BLOCKS {
+                if let Some(&oldest) = shared.keys().next() {
+                    shared.remove(&oldest);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -1629,6 +1873,9 @@ impl ReplicatedSimplexActor {
             .or_default()
             .insert(idx, SerializableValidatorId::from(&id));
         self.verified_epoch_announces.insert((ep, idx), payload);
+        if let Ok(mut shared) = self.shared_epoch_announces.write() {
+            *shared = self.verified_epoch_announces.values().cloned().collect();
+        }
     }
 
     fn handle_epoch_announce(&mut self, payload: EpochAnnouncePayload, max_allowed_epoch: u64) {
@@ -1734,6 +1981,35 @@ impl ReplicatedSimplexActor {
         self.node = new_node;
         self.identities =
             build_epoch_identities_vec(self.peers.len(), target_epoch, &self.epoch_registrations);
+        if let Some(sched) = self.pending_epoch_schedules.remove(&target_epoch) {
+            for spec in &sched.validators {
+                if spec.index < self.voting_powers.len()
+                    && spec.index < self.bonsai_pks.len()
+                    && self.bonsai_pks[spec.index] == spec.bonsai_pk
+                {
+                    let vp = spec.voting_power.max(1);
+                    self.voting_powers[spec.index] = vp;
+                    if let Some(id) = self.identities.get_mut(spec.index) {
+                        id.voting_power = vp;
+                    }
+                }
+            }
+            if let Ok(mut g) = self.shared_voting_powers.write() {
+                *g = self.voting_powers.clone();
+            }
+            if let Ok(mut g) = self.shared_pending_schedules.write() {
+                *g = self.pending_epoch_schedules.values().cloned().collect();
+            }
+            tracing::info!(
+                validator = self.my_index,
+                active_epoch = target_epoch,
+                voting_powers = ?self.voting_powers,
+                "applied scheduled epoch-boundary validator set update"
+            );
+        }
+        if let Ok(mut shared) = self.shared_current_identities.write() {
+            *shared = self.identities.clone();
+        }
         self.next_epoch_announce = None;
         tracing::info!(
             validator = self.my_index,
@@ -2888,6 +3164,89 @@ impl ReplicatedSimplexActor {
     }
 }
 
+/// Verify a finalized block's ZODA DA commitment and `> 2/3` stake-weighted PQ Simplex
+/// `NotarizeVote` + `FinalizeFastVote` quorum certificates for permissionless observer sync.
+pub fn verify_observer_block_qc(
+    header: &SimplexBlockHeader,
+    da_payload: &[u8],
+    zoda_cfg: ZodaConfig,
+    notarize_votes: &[(usize, Vec<u8>)],
+    finalize_votes: &[(usize, Vec<u8>)],
+    validators: &[ValidatorIdentity],
+) -> Result<Hash32, String> {
+    if da_payload.len() as u64 != header.da_payload_bytes {
+        return Err(format!(
+            "da_payload_bytes mismatch: header={} actual={}",
+            header.da_payload_bytes,
+            da_payload.len()
+        ));
+    }
+    let da = encode_block_da(da_payload, zoda_cfg)
+        .map_err(|e| format!("ZODA encode failed: {e}"))?;
+    if da.zoda_root != header.zoda_root {
+        return Err(format!(
+            "ZODA root mismatch: header={} computed={}",
+            hex::encode(header.zoda_root),
+            hex::encode(da.zoda_root)
+        ));
+    }
+    let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
+    if validators.is_empty() || total_power == 0 {
+        return Err("empty validator set or zero total voting power".to_string());
+    }
+    let quorum_power: u128 = (total_power * 2) / 3 + 1;
+    let digest = header.digest();
+    let view = header.view;
+
+    let mut n_signers = HashSet::new();
+    let mut n_power: u128 = 0;
+    for (idx, vbytes) in notarize_votes {
+        let Some(id) = validators.iter().find(|v| v.index == *idx) else {
+            continue;
+        };
+        if !id.registration.contains(view) || n_signers.contains(idx) {
+            continue;
+        }
+        let Some(vote) = NotarizeVote::from_bytes(vbytes, id.registration.path_len()) else {
+            continue;
+        };
+        if verify_notarize_batch(view, &digest, &[(&id.registration, &vote)]) {
+            n_signers.insert(*idx);
+            n_power = n_power.saturating_add(id.voting_power as u128);
+        }
+    }
+    if n_power < quorum_power {
+        return Err(format!(
+            "insufficient Notarize quorum: got={n_power} needed={quorum_power}"
+        ));
+    }
+
+    let mut f_signers = HashSet::new();
+    let mut f_power: u128 = 0;
+    for (idx, vbytes) in finalize_votes {
+        let Some(id) = validators.iter().find(|v| v.index == *idx) else {
+            continue;
+        };
+        if !id.registration.contains(view) || f_signers.contains(idx) {
+            continue;
+        }
+        let Some(vote) = FinalizeFastVote::from_bytes(vbytes, id.registration.path_len()) else {
+            continue;
+        };
+        if verify_finalize_fast(&id.registration, view, &vote) {
+            f_signers.insert(*idx);
+            f_power = f_power.saturating_add(id.voting_power as u128);
+        }
+    }
+    if f_power < quorum_power {
+        return Err(format!(
+            "insufficient Finalize quorum: got={f_power} needed={quorum_power}"
+        ));
+    }
+
+    Ok(digest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3583,5 +3942,102 @@ mod tests {
             assert_eq!(h.current_epoch(), 0);
             h.shutdown();
         }
+    }
+
+    #[test]
+    fn test_verify_observer_block_qc_accepts_valid_and_rejects_tampered() {
+        let n = 4usize;
+        let zoda_cfg = ZodaConfig { k: 2, n };
+        let mut nodes: Vec<SimplexValidatorNode> = (0..n)
+            .map(|i| SimplexValidatorNode::new(i, [0x70u8 + i as u8; 32], 0, 1))
+            .collect();
+        let ids: Vec<ValidatorIdentity> = nodes.iter().map(|v| v.public_identity()).collect();
+        let v1_txs: Vec<Vec<u8>> = vec![b"v1-tx".to_vec()];
+        let pq_txs: Vec<Vec<u8>> = vec![];
+        let payload = postcard::to_allocvec(&(&v1_txs, &pq_txs)).unwrap();
+        let encoded = encode_block_da(&payload, zoda_cfg).unwrap();
+        let header = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: [0x11u8; 32],
+            zoda_root: encoded.zoda_root,
+            da_payload_bytes: payload.len() as u64,
+            tx_count: 1,
+        };
+        let mut not_votes = Vec::new();
+        let mut fin_votes = Vec::new();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            let nv = node.verify_da_and_notarize(&header, &encoded.shards[i]).unwrap();
+            let (fv, _) = node.sign_finalize_fast(&header);
+            not_votes.push((i, nv.to_bytes()));
+            fin_votes.push((i, fv.to_bytes()));
+        }
+
+        let digest = verify_observer_block_qc(&header, &payload, zoda_cfg, &not_votes, &fin_votes, &ids)
+            .expect("valid block QC must verify");
+        assert_eq!(digest, header.digest());
+
+        // Tampered payload rejected.
+        let mut bad_payload = payload.clone();
+        bad_payload[0] ^= 0xff;
+        assert!(verify_observer_block_qc(&header, &bad_payload, zoda_cfg, &not_votes, &fin_votes, &ids).is_err());
+
+        // Insufficient quorum rejected (only 2 of 4 valid votes).
+        assert!(verify_observer_block_qc(&header, &payload, zoda_cfg, &not_votes[..2], &fin_votes, &ids).is_err());
+        assert!(verify_observer_block_qc(&header, &payload, zoda_cfg, &not_votes, &fin_votes[..2], &ids).is_err());
+
+        // Flipped vote byte rejected (leaves only 2 valid votes out of 4).
+        let mut bad_not = not_votes.clone();
+        bad_not[0].1[0] ^= 0x01;
+        bad_not[1].1[0] ^= 0x01;
+        assert!(verify_observer_block_qc(&header, &payload, zoda_cfg, &bad_not, &fin_votes, &ids).is_err());
+    }
+
+    #[test]
+    fn test_epoch_validator_set_schedule_enforces_one_epoch_delay_and_bounds() {
+        let mk = |i: usize, vp: u64| EpochValidatorSpec {
+            index: i,
+            p2p_addr: format!("127.0.0.1:{}", 27000 + i).parse().unwrap(),
+            bonsai_pk: [0x40u8 + i as u8; BONSAI_PK_BYTES],
+            voting_power: vp,
+        };
+        let vals = vec![mk(0, 10), mk(1, 50), mk(2, 30), mk(3, 20), mk(4, 40)];
+
+        // Reject activation without 1-epoch delay (active_epoch <= current_epoch).
+        let same_ep = EpochValidatorSetSchedule {
+            active_epoch: 2,
+            active_validator_limit: 4,
+            validators: vals.clone(),
+        };
+        assert!(validate_epoch_validator_set_schedule(2, &same_ep).is_err());
+        assert!(validate_epoch_validator_set_schedule(3, &same_ep).is_err());
+
+        // Reject out-of-bounds active_validator_limit.
+        let too_small = EpochValidatorSetSchedule {
+            active_epoch: 3,
+            active_validator_limit: 3,
+            validators: vals.clone(),
+        };
+        assert!(validate_epoch_validator_set_schedule(2, &too_small).is_err());
+        let too_big = EpochValidatorSetSchedule {
+            active_epoch: 3,
+            active_validator_limit: DEFAULT_ACTIVE_VALIDATOR_LIMIT + 1,
+            validators: vals.clone(),
+        };
+        assert!(validate_epoch_validator_set_schedule(2, &too_big).is_err());
+
+        // Valid schedule ranks deterministically by voting_power DESC and caps to active_validator_limit.
+        let good = EpochValidatorSetSchedule {
+            active_epoch: 3,
+            active_validator_limit: 4,
+            validators: vals,
+        };
+        let ranked = validate_epoch_validator_set_schedule(2, &good).unwrap();
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(
+            ranked.iter().map(|v| v.index).collect::<Vec<_>>(),
+            vec![1, 4, 2, 3]
+        );
     }
 }

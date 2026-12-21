@@ -129,6 +129,12 @@ pub struct PqStatusResponse {
     pub pending_withdrawals: Vec<PqWithdrawalDto>,
     pub zcash_escrow_pk: String,
     pub bitcoin_escrow_pk: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_blocks: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,6 +297,9 @@ impl DevnetState {
                 .collect(),
             zcash_escrow_pk: hex::encode(self.zcash_frost.group_key_bytes()),
             bitcoin_escrow_pk: hex::encode(self.bitcoin_frost.group_key_bytes()),
+            chain_id: None,
+            role: Some("devnet".to_string()),
+            verified_blocks: None,
         }
     }
 
@@ -579,6 +588,9 @@ async fn handle_p2p_status(
             .collect(),
         zcash_escrow_pk: "p2p-frost-epoch-0".to_string(),
         bitcoin_escrow_pk: "p2p-frost-epoch-0".to_string(),
+        chain_id: None,
+        role: Some("validator".to_string()),
+        verified_blocks: None,
     }))
 }
 

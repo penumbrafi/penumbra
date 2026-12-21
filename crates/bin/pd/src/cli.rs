@@ -260,30 +260,78 @@ pub enum RootCommand {
         #[clap(long)]
         pq_rpc: Option<String>,
     },
+    /// Join a Penumbra Simplex network with one command: fetch `/network/bootstrap`, generate
+    /// isolated `0600` keys (preserving existing secrets), write `<home>/node.toml` +
+    /// `<home>/validator-public.json` + ready-to-install systemd units with zero placeholders.
+    /// Starts in permissionless observer mode (0 stake required; never requests free tokens).
+    SimplexJoin {
+        /// Base URL of a running network node serving `GET /network/bootstrap` (e.g. `https://pq.penumbra2.rotko.net`).
+        bootstrap_url: String,
+        /// Node home directory to initialize.
+        #[clap(long, env = "PENUMBRA_PD_HOME")]
+        home: PathBuf,
+        /// Human-readable node moniker (defaults to hostname).
+        #[clap(long)]
+        moniker: Option<String>,
+        /// Optional public `IP:PORT` where peers can reach this node's P2P port when promoted to validator.
+        #[clap(long)]
+        external_address: Option<String>,
+        /// Local TCP P2P listen address for validator mode.
+        #[clap(long, default_value = "0.0.0.0:26660")]
+        p2p_bind: SocketAddr,
+        /// Bind address for Penumbra gRPC + gRPC-Web server.
+        #[clap(long, default_value = "127.0.0.1:18080")]
+        grpc_bind: SocketAddr,
+        /// Bind address for PQ HTTP RPC (`/status`, `/network/bootstrap`, `/consensus/blocks`, etc.).
+        #[clap(long, default_value = "127.0.0.1:26657")]
+        pq_rpc_bind: SocketAddr,
+        /// Local loopback bind address for the external Ed25519 KMS signer daemon.
+        #[clap(long, default_value = "127.0.0.1:26690")]
+        kms_bind: SocketAddr,
+        /// Linux user placed in generated systemd unit files.
+        #[clap(long, default_value = "penumbra")]
+        systemd_user: String,
+        /// Copy generated systemd units directly into `/etc/systemd/system/`.
+        #[clap(long)]
+        systemd_install: bool,
+        /// Path to the `pd` binary referenced by generated systemd units.
+        #[clap(long, default_value = "/usr/local/bin/pd")]
+        pd_bin: PathBuf,
+        /// Refresh `node.toml` and `validators-public.json` if already present (never overwrites private keys).
+        #[clap(long)]
+        force: bool,
+    },
     /// Start a FULL Penumbra node (`penumbra_sdk_app::App` + full gRPC/gRPC-Web `:8080` + DEX +
     /// `penumbra-2` PQ pool) driven directly by Commonware-style Simplex BFT + ZODA DA (NO CometBFT!).
+    /// When `<home>/node.toml` exists (created by `pd simplex-join`), unset flags load from it.
     SimplexStart {
         /// Storage directory for RocksDB + QMDB state (defaults to temporary dir if omitted).
         #[clap(long, env = "PENUMBRA_PD_HOME")]
         home: Option<PathBuf>,
-        /// Chain ID (use `penumbra-1` for immediate Veil registry compatibility, or `penumbra2-testnet`).
-        #[clap(long, default_value = "penumbra-1")]
-        chain_id: String,
+        /// Chain ID (defaults from `<home>/node.toml` or `penumbra-1`).
+        #[clap(long)]
+        chain_id: Option<String>,
         /// Bind address for full Penumbra gRPC + gRPC-Web server (`DexService`, `AppService`, `CompactBlock`, etc.).
-        #[clap(long, default_value = "127.0.0.1:8080")]
-        grpc_bind: SocketAddr,
+        #[clap(long)]
+        grpc_bind: Option<SocketAddr>,
         /// Bind address for `penumbra-2` PQ JSON RPC (`/status`, `/witness/:pos`, `/submit_tx`, `/sign_withdrawal`).
-        #[clap(long, default_value = "127.0.0.1:26657")]
-        pq_rpc_bind: SocketAddr,
-        /// JAM-style deterministic block slot duration in ms (default 3000 = 3s blocks).
-        #[clap(long, default_value_t = 3000)]
-        slot_ms: u64,
-        /// Number of PQ Simplex validators (default 7, f=2, BFT quorum 5/7, FROST 5-of-7, ZODA 3-of-7).
-        #[clap(long, default_value_t = 7)]
-        validators: usize,
+        #[clap(long)]
+        pq_rpc_bind: Option<SocketAddr>,
+        /// JAM-style deterministic block slot duration in ms (defaults from `node.toml` or 3000).
+        #[clap(long)]
+        slot_ms: Option<u64>,
+        /// Number of PQ Simplex validators in local devnet mode (defaults from `node.toml` or 7).
+        #[clap(long)]
+        validators: Option<usize>,
         /// Seed realistic DEX liquidity positions (UM/USDC, pZEC/USDC, pBTC/USDC, UM/pZEC) at genesis.
         #[clap(long)]
         seed_dex: bool,
+        /// Bootstrap RPC URL for permissionless QC-verified observer / full-node sync mode.
+        #[clap(long)]
+        bootstrap_url: Option<String>,
+        /// Force permissionless observer sync mode (enabled automatically when `bootstrap_url` is set without `validator_index`).
+        #[clap(long)]
+        observer: bool,
         /// Optional single-validator P2P index (`0..peers.len()-1`). When set, runs ONLY this
         /// single validator over X25519+ML-KEM-768 TCP P2P (`penumbra-consensus-simplex::p2p`)
         /// instead of running an in-process multi-validator devnet committee.
@@ -301,15 +349,15 @@ pub enum RootCommand {
         /// Path to the shared public `validators-public.json` registry (zero other validators' secrets).
         #[clap(long)]
         validators_public_file: Option<PathBuf>,
-        /// ZODA systematic shard count `k` for P2P single-validator mode (default 3).
-        #[clap(long, default_value_t = 3)]
-        zoda_k: usize,
+        /// ZODA systematic shard count `k` for P2P single-validator mode (defaults from `node.toml` or 3).
+        #[clap(long)]
+        zoda_k: Option<usize>,
         /// Shared JAM genesis Unix timestamp in ms for multi-process P2P slot alignment (`0` = align to next slot).
-        #[clap(long, default_value_t = 0)]
-        genesis_unix_ms: u64,
-        /// Nullify vote timeout in ms for P2P single-validator mode (default 2000).
-        #[clap(long, default_value_t = 2000)]
-        nullify_timeout_ms: u64,
+        #[clap(long)]
+        genesis_unix_ms: Option<u64>,
+        /// Nullify vote timeout in ms for P2P single-validator mode (defaults from `node.toml` or 2000).
+        #[clap(long)]
+        nullify_timeout_ms: Option<u64>,
         /// Optional Simplex EpochTree upper depth (`views_per_epoch = 32 << depth`; default 4 = 512 views).
         #[clap(long)]
         epoch_upper_depth: Option<usize>,

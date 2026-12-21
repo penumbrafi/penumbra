@@ -337,6 +337,10 @@ pub struct SignWithdrawalReq {
     pub asset: String,
     pub amount: u128,
     pub destination_hash: String,
+    /// When `false` (default), PQ custody mode omits raw partial signatures & signer indices
+    /// and returns only the fixed-`t` Ligerito `Qrom128` HVZK proof (zero identity/excess leak).
+    #[serde(default)]
+    pub include_raw_partials: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -388,6 +392,11 @@ pub struct CoordinatorWithdrawalSigDto {
     pub digest_hex: String,
     pub verified_signers: usize,
     pub threshold: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_merkle_root_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody_proof: Option<penumbra_consensus_simplex::FixedThresholdCustodyProof>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partial_signatures: Vec<SignerPartialSigResp>,
 }
 
@@ -1029,14 +1038,73 @@ async fn handle_coordinator_sign_withdrawal(
             ),
         ));
     }
+
+    // Build canonical custody manifest Merkle root (from pinned manifest if set, else verified signers).
+    let manifest_entries: Vec<(usize, [u8; 40])> = if let Some(ref pinned) = st.pinned_operators {
+        pinned
+            .values()
+            .filter_map(|e| {
+                let raw = hex::decode(e.bonsai_pk_hex.trim()).ok()?;
+                let pk: [u8; 40] = raw.as_slice().try_into().ok()?;
+                Some((e.signer_index, pk))
+            })
+            .collect()
+    } else {
+        partials
+            .iter()
+            .filter_map(|p| {
+                let raw = hex::decode(p.bonsai_pk_hex.trim()).ok()?;
+                let pk: [u8; 40] = raw.as_slice().try_into().ok()?;
+                Some((p.signer_index, pk))
+            })
+            .collect()
+    };
+    let custody_merkle_root =
+        penumbra_consensus_simplex::compute_custody_manifest_root(&manifest_entries);
+
+    // Select EXACTLY `st.threshold` verified partials (drops any excess responders above t).
+    let exact_partials_for_proof: Vec<(usize, [u8; 40], Vec<u8>)> = partials
+        .iter()
+        .take(st.threshold)
+        .filter_map(|p| {
+            let pk_raw = hex::decode(p.bonsai_pk_hex.trim()).ok()?;
+            let pk: [u8; 40] = pk_raw.as_slice().try_into().ok()?;
+            let sig_raw = hex::decode(p.bonsai_sig_hex.trim()).ok()?;
+            Some((p.signer_index, pk, sig_raw))
+        })
+        .collect();
+    let custody_proof = penumbra_consensus_simplex::prove_fixed_threshold_custody(
+        st.custody_epoch,
+        custody_merkle_root,
+        expected_digest,
+        st.threshold,
+        &exact_partials_for_proof,
+    )
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("fixed-t custody proof failed: {e}"),
+        )
+    })?;
+
+    // In default PQ custody mode, hide signer indices & excess responder count completely.
+    let omit_raw = st.backend == CustodyBackend::ZcashPqBonsai && !req_body.include_raw_partials;
+    let returned_partials = if omit_raw {
+        Vec::new()
+    } else {
+        partials.into_iter().take(st.threshold).collect()
+    };
+
     Ok(Json(CoordinatorWithdrawalSigDto {
         withdrawal_id: req_body.withdrawal_id,
         custody_epoch: st.custody_epoch,
         backend: st.backend.as_str().to_string(),
         digest_hex: expected_digest_hex,
-        verified_signers: verified_indices.len(),
+        verified_signers: st.threshold,
         threshold: st.threshold,
-        partial_signatures: partials,
+        custody_merkle_root_hex: Some(hex::encode(custody_merkle_root)),
+        custody_proof: Some(custody_proof),
+        partial_signatures: returned_partials,
     }))
 }
 
@@ -1305,7 +1373,7 @@ mod tests {
         assert_eq!(dep.verified_signers, 3);
         assert!(dep.zcash_unified_address.starts_with("zpqtest1"));
 
-        // 4. Authenticated /sign-withdrawal collects 3 verified Bonsai partial sigs.
+        // 4. Authenticated /sign-withdrawal returns exact threshold + fixed-t HVZK proof (hides excess & indices).
         let wsig: CoordinatorWithdrawalSigDto = client
             .post(format!("http://{coord_addr}/sign-withdrawal"))
             .bearer_auth("secret-token")
@@ -1315,6 +1383,7 @@ mod tests {
                 asset: "opZEC".to_string(),
                 amount: 100_000,
                 destination_hash: "dest-alice".to_string(),
+                include_raw_partials: false,
             })
             .send()
             .await
@@ -1322,8 +1391,39 @@ mod tests {
             .json()
             .await
             .expect("json");
-        assert_eq!(wsig.verified_signers, 3);
-        assert_eq!(wsig.partial_signatures.len(), 3);
+        assert_eq!(wsig.verified_signers, 2);
+        assert!(wsig.partial_signatures.is_empty());
+        let proof = wsig.custody_proof.as_ref().expect("custody_proof present");
+        let root_arr: [u8; 32] = hex::decode(wsig.custody_merkle_root_hex.as_ref().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let dig_arr: [u8; 32] = hex::decode(&wsig.digest_hex).unwrap().try_into().unwrap();
+        penumbra_consensus_simplex::verify_fixed_threshold_custody_proof(
+            proof, &root_arr, &dig_arr, 2,
+        )
+        .expect("fixed-t proof verifies");
+
+        // Explicit include_raw_partials=true returns exact threshold (2) partials.
+        let wsig_raw: CoordinatorWithdrawalSigDto = client
+            .post(format!("http://{coord_addr}/sign-withdrawal"))
+            .bearer_auth("secret-token")
+            .json(&SignWithdrawalReq {
+                withdrawal_id: "wd-1".to_string(),
+                sighash_hex: "0123456789abcdef0123456789abcdef".to_string(),
+                asset: "opZEC".to_string(),
+                amount: 100_000,
+                destination_hash: "dest-alice".to_string(),
+                include_raw_partials: true,
+            })
+            .send()
+            .await
+            .expect("wsig_raw")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(wsig_raw.verified_signers, 2);
+        assert_eq!(wsig_raw.partial_signatures.len(), 2);
 
         // 5. Verify fail-closed HTTP 503 when only 1 of 3 signers is reachable (< threshold 2)!
         let degraded_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1567,6 +1667,7 @@ mod tests {
             asset: "opZEC".to_string(),
             amount: 500_000,
             destination_hash: "dest-charlie".to_string(),
+            include_raw_partials: false,
         };
         let wd_resp: CoordinatorWithdrawalSigDto = client
             .post(format!("http://{coord_addr}/sign-withdrawal"))
@@ -1579,6 +1680,17 @@ mod tests {
             .await
             .expect("wd json");
         assert_eq!(wd_resp.verified_signers, 67);
+        assert!(wd_resp.partial_signatures.is_empty());
+        let wd_proof = wd_resp.custody_proof.as_ref().expect("67-of-100 custody_proof");
+        let wd_root: [u8; 32] = hex::decode(wd_resp.custody_merkle_root_hex.as_ref().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let wd_dig: [u8; 32] = hex::decode(&wd_resp.digest_hex).unwrap().try_into().unwrap();
+        penumbra_consensus_simplex::verify_fixed_threshold_custody_proof(
+            wd_proof, &wd_root, &wd_dig, 67,
+        )
+        .expect("67-of-100 fixed-t proof verifies");
         assert!(ledger0_path.exists(), "signer 0 ledger must be persisted");
 
         // Idempotent retry with identical payload MUST succeed.
