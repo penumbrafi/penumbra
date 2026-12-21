@@ -837,11 +837,15 @@ fn compute_and_check_balance(
                 }
             }
             ExternalValueFlow::DexPositionClose {
+                position_id,
                 opened_lpnft_id,
                 closed_lpnft_id,
-                ..
             } => {
-                if opened_lpnft_id == closed_lpnft_id {
+                if *position_id == [0u8; 32]
+                    || opened_lpnft_id == closed_lpnft_id
+                    || *opened_lpnft_id != crate::keys::lpnft_opened_asset_id(position_id)
+                    || *closed_lpnft_id != crate::keys::lpnft_closed_asset_id(position_id)
+                {
                     return Err(PqPoolError::InvalidSwap);
                 }
                 let e_open = visible.entry(*opened_lpnft_id).or_default();
@@ -850,15 +854,20 @@ fn compute_and_check_balance(
                 *e_closed = e_closed.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::DexPositionWithdraw {
+                position_id,
                 closed_lpnft_id,
                 withdrawn_lpnft_id,
                 asset_1,
                 asset_2,
                 r1,
                 r2,
-                ..
             } => {
-                if closed_lpnft_id == withdrawn_lpnft_id || asset_1 == asset_2 {
+                if *position_id == [0u8; 32]
+                    || closed_lpnft_id == withdrawn_lpnft_id
+                    || asset_1 == asset_2
+                    || *closed_lpnft_id != crate::keys::lpnft_closed_asset_id(position_id)
+                    || *withdrawn_lpnft_id != crate::keys::lpnft_withdrawn_asset_id(position_id)
+                {
                     return Err(PqPoolError::InvalidSwap);
                 }
                 let e_closed = visible.entry(*closed_lpnft_id).or_default();
@@ -879,17 +888,27 @@ fn compute_and_check_balance(
                 }
             }
             ExternalValueFlow::StakeDelegate {
+                validator_id,
                 um_asset_id,
                 delegation_asset_id,
                 unbonded_amount,
                 delegation_amount,
-                ..
             } => {
+                if *um_asset_id != crate::keys::asset_id_from_denom("upenumbra")
+                    || *delegation_asset_id != crate::keys::delegation_asset_id(validator_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid StakeDelegate asset id".into(),
+                    ));
+                }
                 if um_asset_id == delegation_asset_id
                     || *unbonded_amount == 0
                     || *delegation_amount == 0
                 {
                     return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if *delegation_amount != *unbonded_amount {
+                    return Err(PqPoolError::BalanceMismatch);
                 }
                 let e_um = visible.entry(*um_asset_id).or_default();
                 *e_um = e_um
@@ -901,17 +920,29 @@ fn compute_and_check_balance(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::StakeUndelegate {
+                validator_id,
                 delegation_asset_id,
                 unbonding_asset_id,
                 delegation_amount,
                 unbonding_amount,
-                ..
+                start_epoch,
             } => {
+                if *delegation_asset_id != crate::keys::delegation_asset_id(validator_id)
+                    || *unbonding_asset_id
+                        != crate::keys::unbonding_asset_id(validator_id, *start_epoch)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid StakeUndelegate asset id".into(),
+                    ));
+                }
                 if delegation_asset_id == unbonding_asset_id
                     || *delegation_amount == 0
                     || *unbonding_amount == 0
                 {
                     return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if *unbonding_amount != *delegation_amount {
+                    return Err(PqPoolError::BalanceMismatch);
                 }
                 let e_del = visible.entry(*delegation_asset_id).or_default();
                 *e_del = e_del
@@ -930,6 +961,11 @@ fn compute_and_check_balance(
                 claimed_um,
                 ..
             } => {
+                if *um_asset_id != crate::keys::asset_id_from_denom("upenumbra") {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid StakeUndelegateClaim um_asset_id".into(),
+                    ));
+                }
                 if unbonding_asset_id == um_asset_id
                     || *unbonding_amount == 0
                     || *penalty_bps > 10_000
@@ -974,6 +1010,7 @@ fn compute_and_check_balance(
                 }
             }
             ExternalValueFlow::DutchAuctionSchedule {
+                auction_id,
                 input_asset,
                 output_asset,
                 input_amount,
@@ -982,9 +1019,12 @@ fn compute_and_check_balance(
                 start_height,
                 end_height,
                 auction_nft_id,
-                ..
             } => {
-                if input_asset == output_asset
+                if *auction_id == [0u8; 32]
+                    || *auction_nft_id != crate::keys::auction_nft_asset_id(auction_id)
+                    || input_asset == auction_nft_id
+                    || output_asset == auction_nft_id
+                    || input_asset == output_asset
                     || *input_amount == 0
                     || *max_output < *min_output
                     || *end_height <= *start_height
@@ -1001,13 +1041,20 @@ fn compute_and_check_balance(
                 *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::DutchAuctionWithdraw {
+                auction_id,
                 auction_nft_id,
                 output_asset,
                 output_amount,
                 refunded_input_asset,
                 refunded_input_amount,
-                ..
             } => {
+                if *auction_id == [0u8; 32]
+                    || *auction_nft_id != crate::keys::auction_nft_asset_id(auction_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid Dutch auction withdraw nft id".into(),
+                    ));
+                }
                 if *output_amount == 0 && *refunded_input_amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1218,13 +1265,18 @@ fn compute_and_check_balance(
                 }
             }
             ExternalValueFlow::SyndicateSubscribe {
+                token_id_hash,
                 quote_asset_id,
                 quote_amount,
                 share_asset_id,
                 share_amount,
-                ..
             } => {
-                if *quote_amount == 0 || *share_amount == 0 || quote_asset_id == share_asset_id {
+                if *token_id_hash == [0u8; 32]
+                    || *share_asset_id != crate::keys::syndicate_share_asset_id(token_id_hash)
+                    || *quote_amount == 0
+                    || *share_amount == 0
+                    || quote_asset_id == share_asset_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid SyndicateSubscribe amounts or assets".into(),
                     ));
@@ -1239,13 +1291,18 @@ fn compute_and_check_balance(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::SyndicateRedeem {
+                token_id_hash,
                 share_asset_id,
                 share_amount,
                 quote_asset_id,
                 quote_amount,
-                ..
             } => {
-                if *share_amount == 0 || *quote_amount == 0 || quote_asset_id == share_asset_id {
+                if *token_id_hash == [0u8; 32]
+                    || *share_asset_id != crate::keys::syndicate_share_asset_id(token_id_hash)
+                    || *share_amount == 0
+                    || *quote_amount == 0
+                    || quote_asset_id == share_asset_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid SyndicateRedeem amounts or assets".into(),
                     ));
@@ -1710,11 +1767,15 @@ pub fn verify_tx_independent_with_min_profile(
                 }
             }
             ExternalValueFlow::DexPositionClose {
+                position_id,
                 opened_lpnft_id,
                 closed_lpnft_id,
-                ..
             } => {
-                if opened_lpnft_id == closed_lpnft_id {
+                if *position_id == [0u8; 32]
+                    || opened_lpnft_id == closed_lpnft_id
+                    || *opened_lpnft_id != crate::keys::lpnft_opened_asset_id(position_id)
+                    || *closed_lpnft_id != crate::keys::lpnft_closed_asset_id(position_id)
+                {
                     return Err(PqPoolError::InvalidSwap);
                 }
                 let e_open = expected_vis.entry(*opened_lpnft_id).or_default();
@@ -1723,15 +1784,20 @@ pub fn verify_tx_independent_with_min_profile(
                 *e_closed = e_closed.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::DexPositionWithdraw {
+                position_id,
                 closed_lpnft_id,
                 withdrawn_lpnft_id,
                 asset_1,
                 asset_2,
                 r1,
                 r2,
-                ..
             } => {
-                if closed_lpnft_id == withdrawn_lpnft_id || asset_1 == asset_2 {
+                if *position_id == [0u8; 32]
+                    || closed_lpnft_id == withdrawn_lpnft_id
+                    || asset_1 == asset_2
+                    || *closed_lpnft_id != crate::keys::lpnft_closed_asset_id(position_id)
+                    || *withdrawn_lpnft_id != crate::keys::lpnft_withdrawn_asset_id(position_id)
+                {
                     return Err(PqPoolError::InvalidSwap);
                 }
                 let e_closed = expected_vis.entry(*closed_lpnft_id).or_default();
@@ -1752,17 +1818,27 @@ pub fn verify_tx_independent_with_min_profile(
                 }
             }
             ExternalValueFlow::StakeDelegate {
+                validator_id,
                 um_asset_id,
                 delegation_asset_id,
                 unbonded_amount,
                 delegation_amount,
-                ..
             } => {
+                if *um_asset_id != crate::keys::asset_id_from_denom("upenumbra")
+                    || *delegation_asset_id != crate::keys::delegation_asset_id(validator_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid StakeDelegate asset id".into(),
+                    ));
+                }
                 if um_asset_id == delegation_asset_id
                     || *unbonded_amount == 0
                     || *delegation_amount == 0
                 {
                     return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if *delegation_amount != *unbonded_amount {
+                    return Err(PqPoolError::BalanceMismatch);
                 }
                 let e_um = expected_vis.entry(*um_asset_id).or_default();
                 *e_um = e_um
@@ -1774,17 +1850,29 @@ pub fn verify_tx_independent_with_min_profile(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::StakeUndelegate {
+                validator_id,
                 delegation_asset_id,
                 unbonding_asset_id,
                 delegation_amount,
                 unbonding_amount,
-                ..
+                start_epoch,
             } => {
+                if *delegation_asset_id != crate::keys::delegation_asset_id(validator_id)
+                    || *unbonding_asset_id
+                        != crate::keys::unbonding_asset_id(validator_id, *start_epoch)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid StakeUndelegate asset id".into(),
+                    ));
+                }
                 if delegation_asset_id == unbonding_asset_id
                     || *delegation_amount == 0
                     || *unbonding_amount == 0
                 {
                     return Err(PqPoolError::ZeroAmountFlow);
+                }
+                if *unbonding_amount != *delegation_amount {
+                    return Err(PqPoolError::BalanceMismatch);
                 }
                 let e_del = expected_vis.entry(*delegation_asset_id).or_default();
                 *e_del = e_del
@@ -1803,6 +1891,11 @@ pub fn verify_tx_independent_with_min_profile(
                 claimed_um,
                 ..
             } => {
+                if *um_asset_id != crate::keys::asset_id_from_denom("upenumbra") {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid StakeUndelegateClaim um_asset_id".into(),
+                    ));
+                }
                 if unbonding_asset_id == um_asset_id
                     || *unbonding_amount == 0
                     || *penalty_bps > 10_000
@@ -1847,6 +1940,7 @@ pub fn verify_tx_independent_with_min_profile(
                 }
             }
             ExternalValueFlow::DutchAuctionSchedule {
+                auction_id,
                 input_asset,
                 output_asset,
                 input_amount,
@@ -1855,9 +1949,12 @@ pub fn verify_tx_independent_with_min_profile(
                 start_height,
                 end_height,
                 auction_nft_id,
-                ..
             } => {
-                if input_asset == output_asset
+                if *auction_id == [0u8; 32]
+                    || *auction_nft_id != crate::keys::auction_nft_asset_id(auction_id)
+                    || input_asset == auction_nft_id
+                    || output_asset == auction_nft_id
+                    || input_asset == output_asset
                     || *input_amount == 0
                     || *max_output < *min_output
                     || *end_height <= *start_height
@@ -1874,13 +1971,20 @@ pub fn verify_tx_independent_with_min_profile(
                 *e_nft = e_nft.checked_add(1).ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::DutchAuctionWithdraw {
+                auction_id,
                 auction_nft_id,
                 output_asset,
                 output_amount,
                 refunded_input_asset,
                 refunded_input_amount,
-                ..
             } => {
+                if *auction_id == [0u8; 32]
+                    || *auction_nft_id != crate::keys::auction_nft_asset_id(auction_id)
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid Dutch auction withdraw nft id".into(),
+                    ));
+                }
                 if *output_amount == 0 && *refunded_input_amount == 0 {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -2091,13 +2195,18 @@ pub fn verify_tx_independent_with_min_profile(
                 }
             }
             ExternalValueFlow::SyndicateSubscribe {
+                token_id_hash,
                 quote_asset_id,
                 quote_amount,
                 share_asset_id,
                 share_amount,
-                ..
             } => {
-                if *quote_amount == 0 || *share_amount == 0 || quote_asset_id == share_asset_id {
+                if *token_id_hash == [0u8; 32]
+                    || *share_asset_id != crate::keys::syndicate_share_asset_id(token_id_hash)
+                    || *quote_amount == 0
+                    || *share_amount == 0
+                    || quote_asset_id == share_asset_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid SyndicateSubscribe amounts or assets".into(),
                     ));
@@ -2112,13 +2221,18 @@ pub fn verify_tx_independent_with_min_profile(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::SyndicateRedeem {
+                token_id_hash,
                 share_asset_id,
                 share_amount,
                 quote_asset_id,
                 quote_amount,
-                ..
             } => {
-                if *share_amount == 0 || *quote_amount == 0 || quote_asset_id == share_asset_id {
+                if *token_id_hash == [0u8; 32]
+                    || *share_asset_id != crate::keys::syndicate_share_asset_id(token_id_hash)
+                    || *share_amount == 0
+                    || *quote_amount == 0
+                    || quote_asset_id == share_asset_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid SyndicateRedeem amounts or assets".into(),
                     ));

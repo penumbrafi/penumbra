@@ -22,7 +22,7 @@ pub use keys::{
     derive_epoch_nullifier, derive_gov_vote_nullifier, escrow_nft_asset_id,
     loan_offer_nft_asset_id, lpnft_closed_asset_id, lpnft_opened_asset_id,
     lpnft_withdrawn_asset_id, margin_position_nft_asset_id, position_id_from_nonce,
-    syndicate_token_hash, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
+    syndicate_share_asset_id, syndicate_token_hash, unbonding_asset_id, AssetId, Hash32, NoteCommitment, NoteWotsAuth,
     Nullifier, PqAddress, PqFullViewingKey, PqNote, PqSpendKey,
 };
 pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
@@ -981,7 +981,6 @@ mod tests {
     #[test]
     fn test_real_shielded_lending_margin_and_syndicate_solvency() {
         let usdc = asset_id_from_denom("USDC");
-        let voc_share = asset_id_from_denom("VOC");
         let lender = PqSpendKey::from_seed([0x31u8; 32]);
         let borrower = PqSpendKey::from_seed([0x32u8; 32]);
         let mut pool = PqShieldedPool::new();
@@ -1155,6 +1154,7 @@ mod tests {
 
         // 5. Real SyndicateSubscribe: borrower spends 50 USDC into $VOC keyless treasury & receives 50,000 VOC shares!
         let voc_hash = syndicate_token_hash("voc_1602");
+        let voc_share = syndicate_share_asset_id(&voc_hash);
         let voc_note = PqNote::new(voc_share, 50_000_000_000, borrower.address(0), [10u8; 32]);
         let rem_usdc = PqNote::new(usdc, 25_000_000, borrower.address(0), [11u8; 32]);
         let (sub_tx, _) = prover
@@ -1550,6 +1550,658 @@ mod tests {
         pool.apply_tx_with_policy(&qrom_mature, TxApplyPolicy::mainnet())
             .expect("mature Qrom128 claim succeeds on mainnet policy");
         assert_ne!(root1, pool.state_commitment());
+    }
+
+    #[test]
+    fn test_wave8_value_conservation_and_mainnet_dex_lockdown() {
+        let um = asset_id_from_denom("upenumbra");
+        let opbtc = asset_id_from_denom("opBTC");
+        let usdc = asset_id_from_denom("USDC");
+        let val_id = blake3_hash(b"val", b"wave8-val-0");
+        let del_id = delegation_asset_id(&val_id);
+        let unb_e0 = unbonding_asset_id(&val_id, 0);
+        let unb_e2 = unbonding_asset_id(&val_id, 2);
+        let alice = PqSpendKey::from_seed([0x88u8; 32]);
+        let prover = PqTxProver::with_profile(SecurityProfile::Qrom128);
+
+        let mut pool = PqShieldedPool::new();
+        pool.min_security_profile = SecurityProfile::Qrom128;
+
+        // Seed alice with UM, del, and USDC notes via consensus-level bridge commitment helper.
+        let um_note = PqNote::new(um, 10_000, alice.address(0), [1u8; 32]);
+        let um_pos = pool
+            .insert_bridge_note_commitment(um_note.commitment())
+            .unwrap();
+        let del_note = PqNote::new(del_id, 1_000, alice.address(0), [2u8; 32]);
+        let del_pos = pool
+            .insert_bridge_note_commitment(del_note.commitment())
+            .unwrap();
+        let usdc_note = PqNote::new(usdc, 500, alice.address(0), [3u8; 32]);
+        let usdc_pos = pool
+            .insert_bridge_note_commitment(usdc_note.commitment())
+            .unwrap();
+        let unb_note_e2 = PqNote::new(unb_e2, 500, alice.address(0), [4u8; 32]);
+        let unb_e2_pos = pool
+            .insert_bridge_note_commitment(unb_note_e2.commitment())
+            .unwrap();
+        let unb_forged_id = blake3_hash(b"forged-unbonding", b"x");
+        let unb_forged_note = PqNote::new(unb_forged_id, 500, alice.address(0), [5u8; 32]);
+        let unb_forged_pos = pool
+            .insert_bridge_note_commitment(unb_forged_note.commitment())
+            .unwrap();
+
+        // 1a. StakeDelegate minting opBTC instead of delegation_asset_id(validator_id) MUST fail.
+        assert!(prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: um_note.clone(),
+                        position: um_pos,
+                    }],
+                    outputs: vec![PqNote::new(opbtc, 10_000, alice.address(0), [10u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeDelegate {
+                        validator_id: val_id,
+                        um_asset_id: um,
+                        delegation_asset_id: opbtc,
+                        unbonded_amount: 10_000,
+                        delegation_amount: 10_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .is_err());
+
+        // 1b. StakeDelegate with mismatched delegation_amount != unbonded_amount MUST fail.
+        assert!(matches!(
+            prover.prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: um_note.clone(),
+                        position: um_pos,
+                    }],
+                    outputs: vec![PqNote::new(del_id, 20_000, alice.address(0), [11u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeDelegate {
+                        validator_id: val_id,
+                        um_asset_id: um,
+                        delegation_asset_id: del_id,
+                        unbonded_amount: 10_000,
+                        delegation_amount: 20_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            ),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+
+        // 2a. Advance to epoch 2 so epoch 0 is strictly in the past, then try backdated start_epoch = 0.
+        pool.advance_epoch();
+        pool.advance_epoch();
+        let backdated_undel = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: del_note.clone(),
+                        position: del_pos,
+                    }],
+                    outputs: vec![PqNote::new(unb_e0, 1_000, alice.address(0), [12u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegate {
+                        validator_id: val_id,
+                        delegation_asset_id: del_id,
+                        unbonding_asset_id: unb_e0,
+                        delegation_amount: 1_000,
+                        unbonding_amount: 1_000,
+                        start_epoch: 0,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&backdated_undel, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::InvalidEpoch { expected: 2, got: 0 })
+        ));
+        assert!(matches!(
+            pool.apply_tx_with_policy(&backdated_undel, TxApplyPolicy::devnet()),
+            Err(PqPoolError::InvalidEpoch { expected: 2, got: 0 })
+        ));
+
+        // 2b. StakeUndelegate with mismatched amount or wrong delegation asset MUST fail.
+        assert!(matches!(
+            prover.prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: del_note.clone(),
+                        position: del_pos,
+                    }],
+                    outputs: vec![PqNote::new(unb_e2, 2_000, alice.address(0), [13u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegate {
+                        validator_id: val_id,
+                        delegation_asset_id: del_id,
+                        unbonding_asset_id: unb_e2,
+                        delegation_amount: 1_000,
+                        unbonding_amount: 2_000,
+                        start_epoch: 2,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            ),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+        assert!(prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: usdc_note.clone(),
+                        position: usdc_pos,
+                    }],
+                    outputs: vec![PqNote::new(unb_e2, 500, alice.address(0), [14u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegate {
+                        validator_id: val_id,
+                        delegation_asset_id: usdc,
+                        unbonding_asset_id: unb_e2,
+                        delegation_amount: 500,
+                        unbonding_amount: 500,
+                        start_epoch: 2,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .is_err());
+
+        // 3a. StakeUndelegateClaim trying to claim opBTC instead of upenumbra MUST fail.
+        assert!(prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: unb_note_e2.clone(),
+                        position: unb_e2_pos,
+                    }],
+                    outputs: vec![PqNote::new(opbtc, 500, alice.address(0), [15u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: val_id,
+                        unbonding_asset_id: unb_e2,
+                        um_asset_id: opbtc,
+                        unbonding_amount: 500,
+                        penalty_bps: 0,
+                        claimed_um: 500,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .is_err());
+
+        // 3b. StakeUndelegateClaim with forged unbonding_asset_id MUST fail even with min_unbonding_epochs = 0.
+        let forged_claim = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: unb_forged_note,
+                        position: unb_forged_pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 500, alice.address(0), [16u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: val_id,
+                        unbonding_asset_id: unb_forged_id,
+                        um_asset_id: um,
+                        unbonding_amount: 500,
+                        penalty_bps: 0,
+                        claimed_um: 500,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&forged_claim, TxApplyPolicy::devnet()),
+            Err(PqPoolError::UnbondingNotMature { .. })
+        ));
+
+        // 4a. SyndicateSubscribe trying to mint opBTC as share_asset_id MUST fail.
+        let fake_syn = syndicate_token_hash("fake_opbtc_syn");
+        assert!(prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: usdc_note.clone(),
+                        position: usdc_pos,
+                    }],
+                    outputs: vec![PqNote::new(opbtc, 500, alice.address(0), [17u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateSubscribe {
+                        token_id_hash: fake_syn,
+                        quote_asset_id: usdc,
+                        quote_amount: 500,
+                        share_asset_id: opbtc,
+                        share_amount: 500,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .is_err());
+
+        // 4b. SyndicateRedeem trying to burn upenumbra as share_asset_id MUST fail.
+        assert!(prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: um_note.clone(),
+                        position: um_pos,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 100, alice.address(0), [18u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::SyndicateRedeem {
+                        token_id_hash: fake_syn,
+                        share_asset_id: um,
+                        share_amount: 100,
+                        quote_asset_id: usdc,
+                        quote_amount: 100,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .is_err());
+
+        // 5. DexSwapClaim on TxApplyPolicy::mainnet() MUST fail with UnauthorizedPrivilegedMint.
+        let swap_cm = blake3_hash(b"swap-cm", b"wave8-mainnet");
+        let swap_claim_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(usdc, 100, alice.address(0), [19u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexSwapClaim {
+                        swap_commitment: swap_cm,
+                        asset_1: um,
+                        asset_2: usdc,
+                        lambda_1_i: 0,
+                        lambda_2_i: 100,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&swap_claim_tx, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+
+        // 6a. DexPositionClose / DexPositionWithdraw with non-canonical NFT IDs MUST fail.
+        let pos_id = position_id_from_nonce(&[0x55u8; 32]);
+        let lp_open = lpnft_opened_asset_id(&pos_id);
+        let lp_closed = lpnft_closed_asset_id(&pos_id);
+        let lp_wd = lpnft_withdrawn_asset_id(&pos_id);
+        let open_note = PqNote::new(lp_open, 1, alice.address(0), [20u8; 32]);
+        let open_pos = pool
+            .insert_bridge_note_commitment(open_note.commitment())
+            .unwrap();
+        let closed_note = PqNote::new(lp_closed, 1, alice.address(0), [21u8; 32]);
+        let closed_pos = pool
+            .insert_bridge_note_commitment(closed_note.commitment())
+            .unwrap();
+        assert!(matches!(
+            prover.prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: open_note.clone(),
+                        position: open_pos,
+                    }],
+                    outputs: vec![PqNote::new(opbtc, 1, alice.address(0), [22u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexPositionClose {
+                        position_id: pos_id,
+                        opened_lpnft_id: lp_open,
+                        closed_lpnft_id: opbtc,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            ),
+            Err(PqPoolError::InvalidSwap)
+        ));
+        assert!(matches!(
+            prover.prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: closed_note.clone(),
+                        position: closed_pos,
+                    }],
+                    outputs: vec![PqNote::new(opbtc, 1, alice.address(0), [23u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexPositionWithdraw {
+                        position_id: pos_id,
+                        closed_lpnft_id: lp_closed,
+                        withdrawn_lpnft_id: opbtc,
+                        asset_1: um,
+                        asset_2: usdc,
+                        r1: 0,
+                        r2: 0,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            ),
+            Err(PqPoolError::InvalidSwap)
+        ));
+
+        // 6b. DexPositionWithdraw on an UNCLOSED position MUST fail; non-zero withdrawal on mainnet MUST fail.
+        let wd_unclosed = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: closed_note.clone(),
+                        position: closed_pos,
+                    }],
+                    outputs: vec![PqNote::new(lp_wd, 1, alice.address(0), [24u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexPositionWithdraw {
+                        position_id: pos_id,
+                        closed_lpnft_id: lp_closed,
+                        withdrawn_lpnft_id: lp_wd,
+                        asset_1: um,
+                        asset_2: usdc,
+                        r1: 0,
+                        r2: 0,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&wd_unclosed, TxApplyPolicy::devnet()),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
+        ));
+
+        let close_ok = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: open_note,
+                        position: open_pos,
+                    }],
+                    outputs: vec![PqNote::new(lp_closed, 1, alice.address(0), [25u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexPositionClose {
+                        position_id: pos_id,
+                        opened_lpnft_id: lp_open,
+                        closed_lpnft_id: lp_closed,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        pool.apply_tx_with_policy(&close_ok, TxApplyPolicy::mainnet())
+            .expect("valid close succeeds on mainnet");
+
+        let wd_nonzero = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: closed_note,
+                        position: closed_pos,
+                    }],
+                    outputs: vec![
+                        PqNote::new(lp_wd, 1, alice.address(0), [26u8; 32]),
+                        PqNote::new(um, 100, alice.address(0), [27u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexPositionWithdraw {
+                        position_id: pos_id,
+                        closed_lpnft_id: lp_closed,
+                        withdrawn_lpnft_id: lp_wd,
+                        asset_1: um,
+                        asset_2: usdc,
+                        r1: 100,
+                        r2: 0,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&wd_nonzero, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+
+        // 7a. DutchAuctionSchedule + duplicate auction_id overwrite MUST fail.
+        let auc_id = blake3_hash(b"auction", b"wave8-auc");
+        let auc_nft = auction_nft_asset_id(&auc_id);
+        let auc_note = PqNote::new(auc_nft, 1, alice.address(0), [28u8; 32]);
+        let sched_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: um_note.clone(),
+                        position: um_pos,
+                    }],
+                    outputs: vec![
+                        auc_note.clone(),
+                        PqNote::new(um, 9_000, alice.address(0), [29u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionSchedule {
+                        auction_id: auc_id,
+                        input_asset: um,
+                        output_asset: usdc,
+                        input_amount: 1_000,
+                        min_output: 400,
+                        max_output: 600,
+                        start_height: 10,
+                        end_height: 50,
+                        auction_nft_id: auc_nft,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        pool.apply_tx_with_policy(&sched_tx, TxApplyPolicy::mainnet())
+            .expect("first auction schedule succeeds");
+        let auc_pos = pool.state_tree.len() - 2;
+        let rem_um_pos = pool.state_tree.len() - 1;
+
+        let overwrite_tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: PqNote::new(um, 9_000, alice.address(0), [29u8; 32]),
+                        position: rem_um_pos,
+                    }],
+                    outputs: vec![
+                        PqNote::new(auc_nft, 1, alice.address(0), [30u8; 32]),
+                        PqNote::new(um, 8_000, alice.address(0), [31u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionSchedule {
+                        auction_id: auc_id,
+                        input_asset: um,
+                        output_asset: usdc,
+                        input_amount: 1_000,
+                        min_output: 400,
+                        max_output: 600,
+                        start_height: 10,
+                        end_height: 50,
+                        auction_nft_id: auc_nft,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&overwrite_tx, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+
+        // 7b. DutchAuctionWithdraw on unknown auction_id MUST fail.
+        let ghost_id = blake3_hash(b"auction", b"ghost");
+        let ghost_nft = auction_nft_asset_id(&ghost_id);
+        let ghost_note = PqNote::new(ghost_nft, 1, alice.address(0), [32u8; 32]);
+        let ghost_pos = pool
+            .insert_bridge_note_commitment(ghost_note.commitment())
+            .unwrap();
+        let ghost_wd = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: ghost_note,
+                        position: ghost_pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 100, alice.address(0), [33u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionWithdraw {
+                        auction_id: ghost_id,
+                        auction_nft_id: ghost_nft,
+                        output_asset: usdc,
+                        output_amount: 0,
+                        refunded_input_asset: um,
+                        refunded_input_amount: 100,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&ghost_wd, TxApplyPolicy::devnet()),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
+        ));
+
+        // 7c. Over-refunding input_amount > locked MUST fail.
+        let over_refund = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: auc_note.clone(),
+                        position: auc_pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 1_001, alice.address(0), [34u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionWithdraw {
+                        auction_id: auc_id,
+                        auction_nft_id: auc_nft,
+                        output_asset: usdc,
+                        output_amount: 0,
+                        refunded_input_asset: um,
+                        refunded_input_amount: 1_001,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&over_refund, TxApplyPolicy::devnet()),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+
+        // 7d. Claiming output_amount > 0 on mainnet MUST fail with UnauthorizedPrivilegedMint.
+        let out_claim = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: auc_note.clone(),
+                        position: auc_pos,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 500, alice.address(0), [35u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionWithdraw {
+                        auction_id: auc_id,
+                        auction_nft_id: auc_nft,
+                        output_asset: usdc,
+                        output_amount: 500,
+                        refunded_input_asset: um,
+                        refunded_input_amount: 0,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        assert!(matches!(
+            pool.apply_tx_with_policy(&out_claim, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+
+        // 7e. Pure unfilled refund (output_amount == 0, refunded_input_amount == 1_000) SUCCEEDS on mainnet!
+        let refund_ok = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: auc_note,
+                        position: auc_pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 1_000, alice.address(0), [36u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DutchAuctionWithdraw {
+                        auction_id: auc_id,
+                        auction_nft_id: auc_nft,
+                        output_asset: usdc,
+                        output_amount: 0,
+                        refunded_input_asset: um,
+                        refunded_input_amount: 1_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap()
+            .0;
+        pool.apply_tx_with_policy(&refund_ok, TxApplyPolicy::mainnet())
+            .expect("pure unfilled Dutch auction refund succeeds on mainnet");
+        assert!(!pool.active_auctions.contains_key(&auc_id));
+        assert!(pool.withdrawn_auctions.contains(&auc_id));
     }
 
     #[test]

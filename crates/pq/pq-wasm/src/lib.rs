@@ -6,7 +6,7 @@ use penumbra_pq_pool::{
     asset_id_from_denom, auction_nft_asset_id, blake3_hash, delegation_asset_id,
     escrow_nft_asset_id, hex_decode_32, loan_offer_nft_asset_id, lpnft_closed_asset_id,
     lpnft_opened_asset_id, lpnft_withdrawn_asset_id, margin_position_nft_asset_id,
-    syndicate_token_hash, unbonding_asset_id, verify_tx_independent, DaMemoTier, ExternalValueFlow,
+    syndicate_share_asset_id, syndicate_token_hash, unbonding_asset_id, verify_tx_independent, DaMemoTier, ExternalValueFlow,
     GovVoteWitness, MerklePath, PqAddress, PqEncryptedMemo, PqNote, PqSpendKey, PqSwapBody,
     PqTransaction, PqTransactionPlan, PqTxProver, SecurityProfile, SpendPlan,
 };
@@ -1853,7 +1853,7 @@ pub fn pq_prove_syndicate_subscribe(
 
     let token_id_hash = syndicate_token_hash(token_id);
     let share_denom = share_symbol.trim();
-    let share_asset_id = asset_id_from_denom(share_denom);
+    let share_asset_id = syndicate_share_asset_id(&token_id_hash);
     let share_note = PqNote::new(share_asset_id, share_amount, sk.address(0), random_32());
     let change = quote_note.amount - total_needed;
     let mut outputs = vec![share_note.clone()];

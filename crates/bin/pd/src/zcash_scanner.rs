@@ -143,6 +143,9 @@ pub struct PersistedZcashVault {
     pub minted_notes: Vec<ZcashMintedNoteRecord>,
 }
 
+/// Maximum number of per-user diversified Zcash Orchard deposit routes persisted in memory/disk.
+pub const MAX_ZCASH_ROUTES: usize = 10_000;
+
 /// Live runtime state for Zcash Orchard address derivation & scanning.
 pub struct ZcashVaultRuntime {
     pub path: PathBuf,
@@ -164,6 +167,12 @@ pub struct ZcashVaultRuntime {
     pub seen_nullifiers: BTreeSet<String>,
     /// All minted `opZEC` notes from Zcash deposits.
     pub minted_notes: Vec<ZcashMintedNoteRecord>,
+}
+
+impl Drop for ZcashVaultRuntime {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.sk);
+    }
 }
 
 /// Per-user Zcash deposit address response DTO.
@@ -321,14 +330,30 @@ impl ZcashVaultRuntime {
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|e| format!("serialize zcash vault: {e}"))?;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+            file.write_all(json.as_bytes())
+                .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+            file.sync_all()
+                .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
         }
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| format!("rename {}: {e}", self.path.display()))?;
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -341,12 +366,18 @@ impl ZcashVaultRuntime {
         if clean.is_empty() {
             return Err("recipient Penumbra address is required".to_string());
         }
+        if penumbra_pq_pool::PqAddress::from_penumbra2_string(clean).is_none() {
+            return Err("invalid Penumbra penumbra2 recipient address".to_string());
+        }
         let idx = diversifier_index_for_recipient(clean);
         let addr = self
             .fvk
             .address_at(DiversifierIndex::from(idx), Scope::External);
         let raw = addr.to_raw_address_bytes();
         let ua = encode_orchard_ua(raw, self.network)?;
+        if !self.routes.contains_key(&raw) && self.routes.len() >= MAX_ZCASH_ROUTES {
+            return Err("zcash deposit route registry capacity reached".to_string());
+        }
         if self.routes.get(&raw).map(|s| s.as_str()) != Some(clean) {
             self.routes.insert(raw, clean.to_string());
             let _ = self.save();
@@ -377,8 +408,9 @@ impl ZcashVaultRuntime {
 }
 
 /// Cryptographically trial-decrypt a single Zcash compact action (Orchard V2 or Ironwood V3)
-/// using `ivk_ext`, and verify `cmx == ExtractedNoteCommitment(note.commitment())` so a
-/// malicious zidecar server can NEVER forge a deposit.
+/// using `ivk_ext`, and verify `cmx == ExtractedNoteCommitment(note.commitment())` for
+/// ciphertext-to-commitment consistency. Note: this check alone does NOT prove Zcash PoW block
+/// inclusion; confirmation depth and external threshold custody are required on mainnet.
 pub fn decrypt_compact_action(
     ivk_ext: &PreparedIncomingViewingKey,
     action: &ZidecarCompactAction,
@@ -542,12 +574,28 @@ mod tests {
         assert!(rt.ufvk.starts_with("uviewtest1"));
 
         // 2. Per-user diversified UA is unique, deterministic, and persisted across reload
-        let alice_pq = "penumbra2_alice_test_addr_0001";
+        let alice_pq = penumbra_pq_pool::PqSpendKey::from_seed([1u8; 32])
+            .address(0)
+            .to_penumbra2_string();
         let info = rt
-            .get_or_register_user_address(alice_pq)
+            .get_or_register_user_address(&alice_pq)
             .expect("register alice");
         assert!(info.unified_address.starts_with("utest1"));
         assert_ne!(info.unified_address, rt.default_ua);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&rt.path)
+                .expect("stat vault file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "vault file must be created atomically with 0o600");
+        }
+
+        // Invalid address MUST be rejected.
+        assert!(rt.get_or_register_user_address("not_a_valid_penumbra2_addr").is_err());
 
         let rt_reloaded = ZcashVaultRuntime::load_or_create(
             dir.path(),
@@ -592,7 +640,7 @@ mod tests {
         assert_eq!(dec.pool, "orchard");
         assert_eq!(
             rt_reloaded.routes.get(&dec.recipient_raw).map(|s| s.as_str()),
-            Some(alice_pq)
+            Some(alice_pq.as_str())
         );
 
         // 5. Anti-forgery: corrupting `cmx` MUST reject the note!
@@ -602,5 +650,25 @@ mod tests {
             decrypt_compact_action(&rt_reloaded.ivk_ext, &forged, 4_721_500, false).is_none(),
             "corrupted cmx must be rejected"
         );
+    }
+
+    #[test]
+    fn test_zcash_route_registry_capacity_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut rt = ZcashVaultRuntime::load_or_create(
+            dir.path(),
+            "test",
+            "http://127.0.0.1:50051".to_string(),
+        )
+        .expect("init vault");
+        for i in 0..MAX_ZCASH_ROUTES {
+            let mut key = [0u8; 43];
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            rt.routes.insert(key, "dummy".to_string());
+        }
+        let bob_pq = penumbra_pq_pool::PqSpendKey::from_seed([2u8; 32])
+            .address(0)
+            .to_penumbra2_string();
+        assert!(rt.get_or_register_user_address(&bob_pq).is_err());
     }
 }

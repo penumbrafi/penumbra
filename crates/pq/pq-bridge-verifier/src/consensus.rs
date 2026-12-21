@@ -194,13 +194,17 @@ pub fn verify_bridge_packet_against_app_root(
 }
 
 /// Verify a [`BridgePacketProof`] against an explicitly committed `qmdb_root` after verifying
-/// Simplex finality over `packet.finality.header`.
+/// Simplex finality over `packet.finality.header`, enforcing
+/// `header.app_state_root == *expected_qmdb_root`.
 pub fn verify_bridge_packet_with_qmdb_root(
     packet: &BridgePacketProof,
     validators: &[ValidatorEntry],
     expected_qmdb_root: &Hash32,
 ) -> Result<(SimplexHeader, Vec<u8>, Vec<u8>), VerifyError> {
-    let _app_state_root = verify_simplex_finality(&packet.finality, validators)?;
+    let app_state_root = verify_simplex_finality(&packet.finality, validators)?;
+    if app_state_root != *expected_qmdb_root {
+        return Err(VerifyError::RootMismatch);
+    }
     verify_qmdb_inclusion(
         expected_qmdb_root,
         &packet.key,

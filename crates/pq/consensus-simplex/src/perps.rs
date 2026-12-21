@@ -489,10 +489,12 @@ impl ShieldedPerpEngine {
 
         let mut blinding = [0u8; 32];
         OsRng.fill_bytes(&mut blinding);
-        let commitment = blake3_hash(
-            b"penumbra2-perp-margin-v1",
-            format!("{pos_id}:{new_margin}:{new_liq_bucket}").as_bytes(),
-        );
+        let mut commit_input = Vec::with_capacity(56);
+        commit_input.extend_from_slice(&pos_id.to_le_bytes());
+        commit_input.extend_from_slice(&new_margin.to_le_bytes());
+        commit_input.extend_from_slice(&new_liq_bucket.to_le_bytes());
+        commit_input.extend_from_slice(&blinding);
+        let commitment = blake3_hash(b"penumbra2-perp-margin-v1", &commit_input);
         let proof = prove_and_verify_perp_hvzk(
             2,
             &market_id,
@@ -557,10 +559,13 @@ impl ShieldedPerpEngine {
 
         let mut blinding = [0u8; 32];
         OsRng.fill_bytes(&mut blinding);
-        let commitment = blake3_hash(
-            b"penumbra2-perp-close-v1",
-            format!("{}:{}:{}:{}", pos.id, mark, clamped_pnl, payout).as_bytes(),
-        );
+        let mut commit_input = Vec::with_capacity(64);
+        commit_input.extend_from_slice(&pos.id.to_le_bytes());
+        commit_input.extend_from_slice(&mark.to_le_bytes());
+        commit_input.extend_from_slice(&clamped_pnl.to_le_bytes());
+        commit_input.extend_from_slice(&payout.to_le_bytes());
+        commit_input.extend_from_slice(&blinding);
+        let commitment = blake3_hash(b"penumbra2-perp-close-v1", &commit_input);
         let proof = prove_and_verify_perp_hvzk(
             3,
             &pos.market_id,
@@ -748,6 +753,16 @@ mod tests {
         let unchanged = engine.positions.iter().find(|p| p.id == pos.id).unwrap();
         assert_eq!(unchanged.margin_micro, margin_before);
         assert_eq!(unchanged.liq_price_bucket_micro, liq_before);
+
+        // 3b. add_margin commitments are properly blinded with OsRng (never deterministic!)
+        let mut eng_a = engine.clone();
+        let mut eng_b = engine.clone();
+        let a1 = eng_a.add_margin(pos.id, 1_000).expect("add_margin 1");
+        let a2 = eng_b.add_margin(pos.id, 1_000).expect("add_margin 2");
+        assert_ne!(
+            a1.position_commitment, a2.position_commitment,
+            "add_margin commitments must incorporate random blinding"
+        );
 
         // 4. compute_liq_bucket on large u64 notional/entry stays strictly ordered without wrap
         let large_entry = u64::MAX / 2;

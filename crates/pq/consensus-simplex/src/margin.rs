@@ -711,60 +711,121 @@ impl LendingMarginEngine {
             .saturating_sub(self.positions[pos_idx].opened_height)
             .max(1) as u128;
 
-        // Repay each matched lender offer principal + exact accrued interest
-        let mut total_interest_micro: u64 = 0;
-        let mut reserve_cut_total: u64 = 0;
+        let mark = mkt.mark_price_micro.max(1) as u128;
         let loans = self.positions[pos_idx].matched_loans.clone();
+        let debt_principal = self.positions[pos_idx].debt_principal_micro as u128;
+        let is_long = self.positions[pos_idx].is_long;
+        let collateral_amt = self.positions[pos_idx].collateral_amount_micro as u128;
+
+        // Compute gross accrued interest across matched loans in u128.
+        let mut per_loan_interest: Vec<u128> = Vec::with_capacity(loans.len());
+        let mut total_interest_u128: u128 = 0;
         for slice in &loans {
-            let interest = ((slice.principal_micro as u128)
+            let interest = (slice.principal_micro as u128)
                 .saturating_mul(slice.apr_bps as u128)
                 .saturating_mul(blocks_elapsed)
-                / (BPS.saturating_mul(BLOCKS_PER_YEAR))) as u64;
-            let reserve_cut = interest / 10; // 10% to isolated Reserve Buffer
-            let lender_interest = interest.saturating_sub(reserve_cut);
-            total_interest_micro = total_interest_micro.saturating_add(interest);
-            reserve_cut_total = reserve_cut_total.saturating_add(reserve_cut);
+                / (BPS.saturating_mul(BLOCKS_PER_YEAR));
+            per_loan_interest.push(interest);
+            total_interest_u128 = total_interest_u128.saturating_add(interest);
+        }
+        let total_owed_u128 = debt_principal.saturating_add(total_interest_u128);
+
+        // Compute real spot collateral value available in quote terms before crediting lenders.
+        // When underwater, draw from the market's isolated reserve buffer ONLY up to what exists
+        // and cap lender repayments pro-rata so zero unbacked debt tokens are ever minted!
+        let available_from_collateral_u128: u128 = if is_long {
+            collateral_amt.saturating_mul(mark) / MICRO
+        } else {
+            // Short holds quote collateral; debt + interest are denominated in base units.
+            let debt_quote_total = total_owed_u128.saturating_mul(mark) / MICRO;
+            if collateral_amt >= debt_quote_total {
+                total_owed_u128
+            } else {
+                collateral_amt.saturating_mul(MICRO) / mark
+            }
+        };
+        let (reserve_draw_u128, reserve_cut_total_u128, lender_pool_u128, equity_quote_u128) =
+            if available_from_collateral_u128 >= total_owed_u128 {
+                let mut r_cut = 0u128;
+                for &i in &per_loan_interest {
+                    r_cut = r_cut.saturating_add(i / 10);
+                }
+                let eq = if is_long {
+                    available_from_collateral_u128.saturating_sub(total_owed_u128)
+                } else {
+                    collateral_amt.saturating_sub(total_owed_u128.saturating_mul(mark) / MICRO)
+                };
+                (0u128, r_cut, total_owed_u128.saturating_sub(r_cut), eq)
+            } else {
+                let shortfall = total_owed_u128 - available_from_collateral_u128;
+                let max_buf_quote = mkt.reserve_buffer_micro as u128;
+                let buf_avail_in_debt_unit = if is_long {
+                    max_buf_quote
+                } else {
+                    max_buf_quote.saturating_mul(MICRO) / mark
+                };
+                let draw_debt_unit = shortfall.min(buf_avail_in_debt_unit);
+                let draw_quote = if is_long {
+                    draw_debt_unit
+                } else {
+                    (draw_debt_unit.saturating_mul(mark).div_ceil(MICRO)).min(max_buf_quote)
+                };
+                (
+                    draw_quote,
+                    0u128,
+                    available_from_collateral_u128.saturating_add(draw_debt_unit),
+                    0u128,
+                )
+            };
+
+        // Distribute actual backed `lender_pool_u128` across matched lender offers.
+        let mut distributed: u128 = 0;
+        let full_lender_target = total_owed_u128.saturating_sub(reserve_cut_total_u128);
+        for (i, slice) in loans.iter().enumerate() {
+            let full_lender_int = per_loan_interest[i].saturating_sub(per_loan_interest[i] / 10);
+            let target_share = (slice.principal_micro as u128).saturating_add(full_lender_int);
+            let paid = if available_from_collateral_u128 >= total_owed_u128 {
+                target_share
+            } else if i + 1 == loans.len() {
+                lender_pool_u128.saturating_sub(distributed)
+            } else if full_lender_target > 0 {
+                lender_pool_u128.saturating_mul(target_share) / full_lender_target
+            } else {
+                0
+            };
+            distributed = distributed.saturating_add(paid);
+            let int_earned = paid.saturating_sub(slice.principal_micro as u128);
 
             if let Some(offer) = self.offers.iter_mut().find(|o| o.offer_id == slice.offer_id) {
                 offer.lent_micro = offer.lent_micro.saturating_sub(slice.principal_micro);
                 offer.available_micro = offer
                     .available_micro
-                    .saturating_add(slice.principal_micro)
-                    .saturating_add(lender_interest);
+                    .saturating_add(paid.min(u64::MAX as u128) as u64);
                 offer.interest_earned_micro = offer
                     .interest_earned_micro
-                    .saturating_add(lender_interest);
+                    .saturating_add(int_earned.min(u64::MAX as u128) as u64);
             }
         }
 
         let pos = &mut self.positions[pos_idx];
-        pos.accrued_interest_micro = total_interest_micro;
-
-        // Compute real spot equity after repaying debt + interest
-        let mark = mkt.mark_price_micro.max(1) as u128;
-        let equity_quote_micro: u64 = if pos.is_long {
-            let collateral_val_quote =
-                ((pos.collateral_amount_micro as u128).saturating_mul(mark) / MICRO) as u64;
-            collateral_val_quote
-                .saturating_sub(pos.debt_principal_micro)
-                .saturating_sub(total_interest_micro)
-        } else {
-            let debt_val_quote = (((pos.debt_principal_micro.saturating_add(total_interest_micro))
-                as u128)
-                .saturating_mul(mark)
-                / MICRO) as u64;
-            pos.collateral_amount_micro.saturating_sub(debt_val_quote)
-        };
-
-        let pnl = (equity_quote_micro as i64).saturating_sub(pos.margin_micro as i64);
-        pos.realized_pnl_micro = pnl;
+        pos.accrued_interest_micro = total_interest_u128.min(u64::MAX as u128) as u64;
+        let equity_quote_micro = equity_quote_u128.min(u64::MAX as u128) as u64;
+        let pnl_i128 = (equity_quote_micro as i128) - (pos.margin_micro as i128);
+        pos.realized_pnl_micro = pnl_i128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         pos.payout_micro = equity_quote_micro;
-        pos.status = "closed".to_string();
+        pos.status = if available_from_collateral_u128 < total_owed_u128 {
+            "liquidated".to_string()
+        } else {
+            "closed".to_string()
+        };
         let closed = pos.clone();
 
         if let Some(m) = self.markets.get_mut(&market_id) {
             m.open_positions = m.open_positions.saturating_sub(1);
-            m.reserve_buffer_micro = m.reserve_buffer_micro.saturating_add(reserve_cut_total);
+            m.reserve_buffer_micro = m
+                .reserve_buffer_micro
+                .saturating_sub(reserve_draw_u128.min(u64::MAX as u128) as u64)
+                .saturating_add(reserve_cut_total_u128.min(u64::MAX as u128) as u64);
         }
 
         Ok(closed)
@@ -966,5 +1027,48 @@ mod tests {
         assert_eq!(eng.offers[0].available_micro, 500_000_000);
         assert_eq!(eng.offers[0].lent_micro, 0);
         assert!(eng.positions.is_empty());
+    }
+
+    #[test]
+    fn test_margin_close_underwater_no_unbacked_mint_and_pnl_clamp() {
+        let mut eng = LendingMarginEngine::new();
+        eng.post_offer("UM-USDC", "lender".into(), "USDC".into(), 500_000_000, 1_000, 4.0, 0, 1)
+            .unwrap();
+        // Open 3x Long UM ($100 margin, $200 debt, $300 notional at $0.50 -> 600 UM collateral)
+        let (pos, _) = eng
+            .open_margin("UM-USDC", true, 100_000_000, 3.0, 1_500, "t".into(), 10)
+            .unwrap();
+        let avail_before_close = eng.offers[0].available_micro;
+        let reserve_before = eng.markets["UM-USDC"].reserve_buffer_micro;
+
+        // Crash mark price to $0.10 -> 600 UM collateral is worth only $60 < $200 debt!
+        eng.update_mark_price("UM-USDC", 100_000);
+        let closed = eng.close_margin(pos.id, 10_000).unwrap();
+        assert_eq!(closed.status, "liquidated");
+        assert_eq!(closed.payout_micro, 0);
+        assert_eq!(closed.realized_pnl_micro, -(pos.margin_micro as i64));
+
+        // Conservation check: lenders only receive real collateral ($60) + available reserve buffer!
+        let lender_paid = eng.offers[0].available_micro - avail_before_close;
+        let reserve_after = eng.markets["UM-USDC"].reserve_buffer_micro;
+        assert_eq!(
+            (lender_paid as u128) + (reserve_after as u128),
+            60_000_000u128 + (reserve_before as u128),
+            "underwater close must never mint unbacked lender repayment"
+        );
+        assert_eq!(reserve_after, 0);
+
+        // Large margin_micro > i64::MAX must clamp realized_pnl_micro negative without wraparound!
+        let (mut huge_pos, _) = eng
+            .open_margin("UM-USDC", true, 10_000_000, 1.0, 1_500, "huge".into(), 20)
+            .unwrap();
+        huge_pos.id = 999;
+        huge_pos.margin_micro = (i64::MAX as u64) + 50;
+        huge_pos.debt_principal_micro = 0;
+        huge_pos.matched_loans.clear();
+        huge_pos.collateral_amount_micro = 0;
+        eng.positions.push(huge_pos);
+        let closed_huge = eng.close_margin(999, 21).unwrap();
+        assert_eq!(closed_huge.realized_pnl_micro, i64::MIN);
     }
 }

@@ -192,4 +192,105 @@ theorem consensus_mint_atomic_on_tree_full
   · simp [hseen]
   · simp [hseen, hnotlt]
 
+/-! ## Wave 8 Hardening Invariants -/
+
+/-- Canonical stake flow transition check mirroring `tx.rs` + `pool.rs`:
+    1. `StakeDelegate` binds `umAsset = canonicalUm`, `delAsset = delOf val`, and `delAmt = umAmt`.
+    2. `StakeUndelegate` binds `startEpoch = currentEpoch`, `delAsset = delOf val`, `unbAsset = unbOf val startEpoch`, and `unbAmt = delAmt`.
+    3. `StakeUndelegateClaim` binds `umAsset = canonicalUm`, and `unbAsset` matches some epoch `e ≤ currentEpoch - minDelay`. -/
+def stakeClaimMature (currentEpoch minDelay claimEpoch : Nat) : Bool :=
+  decide (minDelay ≤ currentEpoch ∧ claimEpoch ≤ currentEpoch - minDelay)
+
+/-- **Theorem (`stake_flows_conserve_um_and_block_asset_forgery`):**
+    If staking binds canonical assets with 1:1 conservation, forces `startEpoch = currentEpoch`,
+    and checks unbonding maturity against `minDelay`, then:
+    (a) no non-UM asset can be claimed via `StakeUndelegateClaim`,
+    (b) `delegation_amount = unbonded_amount` and `unbonding_amount = delegation_amount`, and
+    (c) an unbonding note created in the current epoch cannot be claimed before `minDelay` epochs pass. -/
+theorem stake_flows_conserve_um_and_block_asset_forgery
+    {Asset : Type} (canonicalUm : Asset)
+    (umIn _delOut _unbOut claimOut : Asset)
+    (umAmt delAmt unbAmt : Nat)
+    (currentEpoch minDelay startEpoch claimEpoch : Nat)
+    (hdel : umIn = canonicalUm ∧ delAmt = umAmt)
+    (hundel : startEpoch = currentEpoch ∧ unbAmt = delAmt)
+    (hclaim : claimOut = canonicalUm ∧ stakeClaimMature currentEpoch minDelay claimEpoch = true) :
+    claimOut = canonicalUm ∧
+    unbAmt = umAmt ∧
+    claimEpoch + minDelay ≤ currentEpoch ∧
+    (minDelay > 0 → stakeClaimMature currentEpoch minDelay startEpoch = false) := by
+  refine ⟨hclaim.1, by rw [hundel.2, hdel.2], ?_, ?_⟩
+  · have hm := hclaim.2
+    unfold stakeClaimMature at hm
+    simp only [decide_eq_true_eq] at hm
+    omega
+  · intro hpos
+    unfold stakeClaimMature
+    simp only [decide_eq_false_iff_not, not_and]
+    intro hle
+    omega
+
+/-- **Theorem (`syndicate_canonical_share_disjoint_from_native`):**
+    Under an injective hash function and distinct domain separation tags
+    (`domainShare ≠ domainDenom`), no syndicate share `AssetId` can equal any
+    denom-derived native/bridged `AssetId` (e.g. `upenumbra`, `opBTC`, `USDC`). -/
+theorem syndicate_canonical_share_disjoint_from_native
+    {Domain Payload Hash : Type}
+    (hash : Domain → Payload → Hash)
+    (hinj : ∀ d1 p1 d2 p2, hash d1 p1 = hash d2 p2 → d1 = d2 ∧ p1 = p2)
+    (domainShare domainDenom : Domain)
+    (hne : domainShare ≠ domainDenom)
+    (tokenIdHash denom : Payload) :
+    hash domainShare tokenIdHash ≠ hash domainDenom denom := by
+  intro heq
+  exact hne (hinj domainShare tokenIdHash domainDenom denom heq).1
+
+/-- Mainnet DEX/auction admission check mirroring `TxApplyPolicy::allow_unverified_dex_claims`
+    and `DutchAuctionWithdraw` bounds in `crates/pq/pq-pool/src/pool.rs`. -/
+inductive DexClaimKind where
+  | swapClaim
+  | positionWithdraw (r1 r2 : Nat)
+  | auctionWithdraw (locked refunded outAmt : Nat)
+  deriving DecidableEq
+
+def admitDexClaim (allowUnverified : Bool) : DexClaimKind → Bool
+  | .swapClaim => allowUnverified
+  | .positionWithdraw r1 r2 => allowUnverified || (r1 == 0 && r2 == 0)
+  | .auctionWithdraw locked refunded outAmt =>
+      decide (refunded ≤ locked) && (allowUnverified || outAmt == 0)
+
+/-- **Theorem (`mainnet_policy_blocks_unverified_dex_and_auction_mints`):**
+    With `allowUnverified = false`, `admitDexClaim` rejects every `DexSwapClaim`,
+    every non-zero `DexPositionWithdraw`, and every `DutchAuctionWithdraw` with `outAmt > 0`,
+    while permitting bounded unfilled refunds (`outAmt = 0 ∧ refunded ≤ locked`). -/
+theorem mainnet_policy_blocks_unverified_dex_and_auction_mints
+    (r1 r2 locked refunded outAmt : Nat) :
+    admitDexClaim false .swapClaim = false ∧
+    (r1 > 0 ∨ r2 > 0 → admitDexClaim false (.positionWithdraw r1 r2) = false) ∧
+    (outAmt > 0 → admitDexClaim false (.auctionWithdraw locked refunded outAmt) = false) ∧
+    (refunded ≤ locked → admitDexClaim false (.auctionWithdraw locked refunded 0) = true) := by
+  refine ⟨rfl, ?_, ?_, ?_⟩
+  · intro h
+    unfold admitDexClaim
+    rcases h with h1 | h2
+    · simp [Nat.ne_of_gt h1]
+    · simp [Nat.ne_of_gt h2]
+  · intro h
+    unfold admitDexClaim
+    simp [Nat.ne_of_gt h]
+  · intro h
+    unfold admitDexClaim
+    simp [h]
+
+/-- **Theorem (`zcash_scanner_confirmation_depth_safe`):**
+    Scanning only up to `safeTip = tip - (minConf - 1)` guarantees every scanned block height `h`
+    has at least `minConf` confirmations (`tip - h + 1 ≥ minConf`). -/
+theorem zcash_scanner_confirmation_depth_safe
+    (tip minConf h : Nat)
+    (hmin : minConf ≥ 1)
+    (hdepth : minConf - 1 ≤ tip)
+    (hh : h ≤ tip - (minConf - 1)) :
+    h ≤ tip ∧ tip - h + 1 ≥ minConf := by
+  omega
+
 end PenumbraV2.PoolDeFi

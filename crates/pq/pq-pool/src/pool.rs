@@ -354,6 +354,10 @@ pub struct TxApplyPolicy {
     pub allow_public_migration: bool,
     /// Minimum required Ligerito security profile enforced by this policy.
     pub min_security_profile: SecurityProfile,
+    /// Whether public transactions may carry unverified DEX / LP-reserve / auction-output mint
+    /// claims (`DexSwapClaim`, non-zero `DexPositionWithdraw`, non-zero `output_amount` in
+    /// `DutchAuctionWithdraw`). MUST be `false` on mainnet until in-pool execution binding lands.
+    pub allow_unverified_dex_claims: bool,
 }
 
 impl TxApplyPolicy {
@@ -365,6 +369,7 @@ impl TxApplyPolicy {
             require_recorded_swap_output: true,
             allow_public_migration: false,
             min_security_profile: SecurityProfile::Qrom128,
+            allow_unverified_dex_claims: false,
         }
     }
 
@@ -376,6 +381,7 @@ impl TxApplyPolicy {
             require_recorded_swap_output: false,
             allow_public_migration: false,
             min_security_profile: SecurityProfile::Classical100,
+            allow_unverified_dex_claims: true,
         }
     }
 
@@ -387,6 +393,7 @@ impl TxApplyPolicy {
             require_recorded_swap_output: false,
             allow_public_migration: true,
             min_security_profile: SecurityProfile::Classical100,
+            allow_unverified_dex_claims: true,
         }
     }
 }
@@ -981,14 +988,21 @@ impl PqShieldedPool {
                 got: tx.body.epoch,
             });
         }
-        if policy.min_unbonding_epochs > 0 {
-            for flow in &tx.body.external_flows {
-                if let ExternalValueFlow::StakeUndelegateClaim {
+        for flow in &tx.body.external_flows {
+            match flow {
+                ExternalValueFlow::StakeUndelegate { start_epoch, .. } => {
+                    if *start_epoch != self.nullifiers.current_epoch {
+                        return Err(PqPoolError::InvalidEpoch {
+                            expected: self.nullifiers.current_epoch,
+                            got: *start_epoch,
+                        });
+                    }
+                }
+                ExternalValueFlow::StakeUndelegateClaim {
                     validator_id,
                     unbonding_asset_id,
                     ..
-                } = flow
-                {
+                } => {
                     let cur = self.nullifiers.current_epoch;
                     let max_mature = cur.checked_sub(policy.min_unbonding_epochs);
                     let is_mature = match max_mature {
@@ -1005,6 +1019,20 @@ impl PqShieldedPool {
                         });
                     }
                 }
+                ExternalValueFlow::DexSwapClaim { .. } if !policy.allow_unverified_dex_claims => {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                ExternalValueFlow::DexPositionWithdraw { r1, r2, .. }
+                    if !policy.allow_unverified_dex_claims && (*r1 > 0 || *r2 > 0) =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                ExternalValueFlow::DutchAuctionWithdraw { output_amount, .. }
+                    if !policy.allow_unverified_dex_claims && *output_amount > 0 =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                _ => {}
             }
         }
         if policy.require_recorded_swap_output {
@@ -1130,6 +1158,7 @@ impl PqShieldedPool {
         let mut seen_closed_pos: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_withdrawn_pos: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_vote_nfs: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_scheduled_auctions: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_withdrawn_auctions: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_opened_escrows: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_settled_escrows: BTreeSet<Hash32> = BTreeSet::new();
@@ -1277,6 +1306,11 @@ impl PqShieldedPool {
                     {
                         return Err(PqPoolError::NullifierAlreadySpent);
                     }
+                    if !self.closed_positions.contains(position_id) {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "position must be closed before withdrawal".into(),
+                        ));
+                    }
                 }
                 ExternalValueFlow::GovernanceDelegatorVote { vote_nullifier, .. }
                 | ExternalValueFlow::LqtVote { vote_nullifier, .. } => {
@@ -1286,11 +1320,36 @@ impl PqShieldedPool {
                         return Err(PqPoolError::NullifierAlreadySpent);
                     }
                 }
-                ExternalValueFlow::DutchAuctionWithdraw { auction_id, .. } => {
+                ExternalValueFlow::DutchAuctionSchedule { auction_id, .. } => {
+                    if self.active_auctions.contains_key(auction_id)
+                        || self.withdrawn_auctions.contains(auction_id)
+                        || !seen_scheduled_auctions.insert(*auction_id)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::DutchAuctionWithdraw {
+                    auction_id,
+                    output_asset,
+                    output_amount,
+                    refunded_input_asset,
+                    refunded_input_amount,
+                    ..
+                } => {
                     if self.withdrawn_auctions.contains(auction_id)
                         || !seen_withdrawn_auctions.insert(*auction_id)
                     {
                         return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    let rec = self.active_auctions.get(auction_id).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied("unknown active auction_id".into())
+                    })?;
+                    if *output_asset != rec.output_asset
+                        || *refunded_input_asset != rec.input_asset
+                        || *refunded_input_amount > rec.input_amount
+                        || *output_amount > rec.max_output
+                    {
+                        return Err(PqPoolError::BalanceMismatch);
                     }
                 }
                 ExternalValueFlow::EscrowOpen { escrow_id, .. } => {

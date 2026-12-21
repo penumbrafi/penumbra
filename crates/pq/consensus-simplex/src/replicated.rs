@@ -208,7 +208,7 @@ pub fn verify_consensus_fault(fault: &ConsensusFaultEvidence, id: &ValidatorIden
             digest_b,
             vote_b,
         } => {
-            if *validator_index != id.index || digest_a == digest_b {
+            if *validator_index != id.index || !id.registration.contains(*view) || digest_a == digest_b {
                 return false;
             }
             let Some(va) = NotarizeVote::from_bytes(vote_a, path_len) else {
@@ -227,7 +227,7 @@ pub fn verify_consensus_fault(fault: &ConsensusFaultEvidence, id: &ValidatorIden
             finalize_vote,
             ..
         } => {
-            if *validator_index != id.index {
+            if *validator_index != id.index || !id.registration.contains(*view) {
                 return false;
             }
             let Some(nv) = NullifyVote::from_bytes(nullify_vote, path_len) else {
@@ -718,13 +718,27 @@ fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let tmp = path.with_extension("tmp");
-    let mut f = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("create {}: {e}", tmp.display()))?;
     f.write_all(bytes)
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     f.sync_all()
         .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
     drop(f);
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 

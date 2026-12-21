@@ -156,3 +156,7 @@ import PenumbraV2
 #print axioms PenumbraV2.KmsCustody.qmdb_deposit_replay_persists_across_restart
 #print axioms PenumbraV2.KmsCustody.btc_tweaked_and_zcash_note_bind_recipient
 #print axioms PenumbraV2.KmsCustody.ibc_zero_power_removal_excludes_and_preserves_slots
+#print axioms PenumbraV2.PoolDeFi.stake_flows_conserve_um_and_block_asset_forgery
+#print axioms PenumbraV2.PoolDeFi.syndicate_canonical_share_disjoint_from_native
+#print axioms PenumbraV2.PoolDeFi.mainnet_policy_blocks_unverified_dex_and_auction_mints
+#print axioms PenumbraV2.PoolDeFi.zcash_scanner_confirmation_depth_safe

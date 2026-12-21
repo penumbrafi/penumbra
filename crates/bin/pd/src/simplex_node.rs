@@ -1088,8 +1088,9 @@ struct PreverifiedEntry {
 }
 
 struct PreverifyCache {
-    entries: HashMap<Hash32, PreverifiedEntry>,
-    order: VecDeque<Hash32>,
+    entries: HashMap<Hash32, (u64, PreverifiedEntry)>,
+    order: VecDeque<(u64, Hash32)>,
+    next_seq: u64,
     cap: usize,
 }
 
@@ -1098,24 +1099,25 @@ impl PreverifyCache {
         Self {
             entries: HashMap::with_capacity(cap.min(1024)),
             order: VecDeque::with_capacity(cap.min(1024)),
+            next_seq: 0,
             cap: cap.max(1),
         }
     }
 
     fn insert(&mut self, key: Hash32, entry: PreverifiedEntry) {
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, entry);
-            return;
-        }
-        while self.entries.len() >= self.cap {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
-            } else {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(key, (seq, entry));
+        self.order.push_back((seq, key));
+        let max_order = self.cap.saturating_mul(2);
+        while self.entries.len() > self.cap || self.order.len() > max_order {
+            let Some((old_seq, old_key)) = self.order.pop_front() else {
                 break;
+            };
+            if self.entries.get(&old_key).is_some_and(|(s, _)| *s == old_seq) {
+                self.entries.remove(&old_key);
             }
         }
-        self.order.push_back(key);
-        self.entries.insert(key, entry);
     }
 
     fn take_if_valid(
@@ -1124,7 +1126,7 @@ impl PreverifyCache {
         anchors: &std::collections::BTreeSet<Hash32>,
         min_profile: penumbra_pq_pool::SecurityProfile,
     ) -> Option<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics)> {
-        let entry = self.entries.remove(key)?;
+        let (_, entry) = self.entries.remove(key)?;
         if entry.verified_min_profile >= min_profile && anchors.contains(&entry.tx.body.anchor_root) {
             Some((entry.tx, entry.metrics))
         } else {
@@ -6078,6 +6080,12 @@ async fn handle_ibc_v1_relay(
     State(st): State<PqHttpState>,
     Json(req): Json<IbcV1RelayRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.mainnet_mode {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "local-only /ibc/v1/relay is disabled in mainnet mode".to_string(),
+        ));
+    }
     if st.is_replicated_p2p {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -10004,7 +10012,8 @@ pub async fn run_simplex_node(
         .into_axum_router()
         .layer(CorsLayer::permissive());
 
-    if let Some(scanner_vault) = zcash_vault.clone() {
+    if !external_custody_only {
+        if let Some(scanner_vault) = zcash_vault.clone() {
         let scanner_bridge = pq_bridge.clone();
         let scanner_pq_path = data_dir.join("pq_pool_state.postcard");
         tokio::spawn(async move {
@@ -10030,9 +10039,15 @@ pub async fn run_simplex_node(
                     continue;
                 }
             };
-            // On first boot of a fresh vault, start scanning near the current tip (last 20 blocks).
+            let min_confirmations: u32 = std::env::var("ZCASH_MIN_CONFIRMATIONS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(if network_label == "main" { 10 } else { 3 })
+                .max(1);
+            let safe_tip = tip.saturating_sub(min_confirmations.saturating_sub(1));
+            // On first boot of a fresh vault, start scanning near the safe tip (last 20 blocks).
             let start = if last_scanned == 0 {
-                tip.saturating_sub(20).max(1)
+                safe_tip.saturating_sub(20).max(1)
             } else {
                 last_scanned.saturating_add(1)
             };
@@ -10045,10 +10060,10 @@ pub async fn run_simplex_node(
                     let _ = zv.save();
                 }
             }
-            if start > tip {
+            if start > safe_tip {
                 continue;
             }
-            let end = start.saturating_add(199).min(tip);
+            let end = start.saturating_add(199).min(safe_tip);
             let blocks =
                 match crate::zcash_scanner::zidecar_get_compact_blocks(&zidecar_url, start, end)
                     .await
@@ -10252,13 +10267,14 @@ pub async fn run_simplex_node(
             if let Ok(mut zv) = scanner_vault.lock() {
                 if end > zv.last_scanned_height {
                     zv.last_scanned_height = end;
-                    if minted_any || end % 20 == 0 || end == tip {
+                    if minted_any || end % 20 == 0 || end == safe_tip {
                         let _ = zv.save();
                     }
                 }
             }
         }
     });
+    }
     }
 
     let custody_rpc_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
@@ -10338,7 +10354,7 @@ pub async fn run_simplex_node(
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob));
 
-    if !is_replicated_p2p {
+    if !is_replicated_p2p && !mainnet_mode {
         pq_router = pq_router.route("/ibc/v1/relay", post(handle_ibc_v1_relay));
     }
 

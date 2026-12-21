@@ -448,6 +448,12 @@ pub fn syndicate_token_hash(token_id: &str) -> Hash32 {
     blake3_hash(b"penumbra2-syndicate-id-v1", token_id.trim().as_bytes())
 }
 
+/// Deterministic domain-separated `AssetId` for a Syndicate's shares.
+/// Disjoint from `asset_id_from_denom(...)` so a Syndicate can never mint native/bridged assets.
+pub fn syndicate_share_asset_id(token_id_hash: &Hash32) -> AssetId {
+    blake3_hash(b"penumbra2-syndicate-share-v1", token_id_hash)
+}
+
 /// Deterministic Tachyon-style epoch-scoped nullifier `BLAKE3("penumbra2-nf", nk || epoch || note_cm)`.
 pub fn derive_epoch_nullifier(nk: &[u8; 32], epoch: u64, note_cm: &NoteCommitment) -> Nullifier {
     let mut buf = [0u8; 72];

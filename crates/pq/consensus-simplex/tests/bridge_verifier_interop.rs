@@ -10,9 +10,10 @@ use penumbra_consensus_simplex::{
 };
 use penumbra_pq_bridge_verifier::{
     blake3_hash as bridge_blake3_hash, verify_bonsai_quorum, verify_bridge_packet_bytes,
-    verify_qmdb_inclusion, verify_qmdb_inclusion_bytes, verify_simplex_finality, BonsaiOperator,
-    BridgePacketProof, QmdbInclusionProof as BridgeQmdbProof, SimplexFinalityProof, SimplexHeader,
-    ValidatorEntry, VerifyError,
+    verify_bridge_packet_with_qmdb_root, verify_qmdb_inclusion, verify_qmdb_inclusion_bytes,
+    verify_simplex_finality, BonsaiOperator, BridgePacketProof,
+    QmdbInclusionProof as BridgeQmdbProof, SimplexFinalityProof, SimplexHeader, ValidatorEntry,
+    VerifyError,
 };
 use penumbra_pq_pool::{blake3_hash as pool_blake3_hash, Hash32};
 
@@ -300,6 +301,16 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
     assert_eq!(verified_hdr.app_state_root, cert.header.app_state_root);
     assert_eq!(verified_k, pkt_key);
     assert_eq!(verified_v, pkt_val);
+
+    // verify_bridge_packet_with_qmdb_root accepts matching root and rejects mismatched root.
+    verify_bridge_packet_with_qmdb_root(&packet, &validators, &cert.header.app_state_root)
+        .expect("matching expected_qmdb_root must verify");
+    let mut wrong_root = cert.header.app_state_root;
+    wrong_root[0] ^= 0x55;
+    assert_eq!(
+        verify_bridge_packet_with_qmdb_root(&packet, &validators, &wrong_root),
+        Err(VerifyError::RootMismatch)
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
