@@ -1,0 +1,67 @@
+name: PQ & Formal Verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/pq/**"
+      - "crates/util/ibc-client-*/**"
+      - "crates/bin/pd/src/**"
+      - "fv/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  push:
+    branches: [main]
+
+jobs:
+  lean4-fv:
+    name: Lean 4 FV (114/114, zero sorryAx)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: fv
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build & verify axioms
+        run: |
+          lake build
+          OUT="$(lake env lean PenumbraV2/AxiomCheck.lean 2>&1)"
+          echo "$OUT"
+          if echo "$OUT" | grep -q "sorryAx"; then
+            echo "ERROR: sorryAx detected!" >&2
+            exit 1
+          fi
+          COUNT="$(echo "$OUT" | grep -cE "depends on axioms|does not depend on any axioms")"
+          echo "Verified theorems: $COUNT"
+          test "$COUNT" -ge 114
+
+  rust-pq-and-bridges:
+    name: Rust PQ, Simplex & Bridge Suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run PQ pool & bridge verifier/client tests
+        run: |
+          cargo test -p penumbra-pq-pool --lib
+          cargo test -p penumbra-pq-bridge-contract
+          cargo test -p penumbra-ibc-client-bnb
+          cargo test -p penumbra-ibc-client-eth
+          cargo test -p penumbra-ibc-client-polkadot
+      - name: Run consensus-simplex fast unit tests
+        run: |
+          cargo test -p penumbra-consensus-simplex --lib evm_bridge
+          cargo test -p penumbra-consensus-simplex --lib watcher
+          cargo test -p penumbra-consensus-simplex --lib pq_transport
+          cargo test -p penumbra-consensus-simplex --lib custody::tests
+          cargo test -p penumbra-consensus-simplex --lib perps::tests
+          cargo test -p penumbra-consensus-simplex --lib launchpad::tests
+      - name: Run consensus-simplex P2P tests (release)
+        run: cargo test -p penumbra-consensus-simplex --release --lib p2p::tests
+      - name: Check pd compiles
+        run: cargo check -p pd

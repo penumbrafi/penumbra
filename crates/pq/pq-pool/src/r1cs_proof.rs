@@ -491,6 +491,7 @@ pub fn prove_grinded(
 }
 
 /// The prover without its satisfaction check. Tests use it as a cheating prover.
+#[cfg(test)]
 pub(crate) fn prove_core(cs: &Cs, domain: &[u8], context: &[u8], queries: usize) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
     prove_split_grinded(cs, z, domain, context, queries, 0)

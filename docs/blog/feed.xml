@@ -10,7 +10,7 @@
       <link>https://blog.penumbra.fi/posts/2026-12-21-penumbra-v2-post-quantum-and-lean4-fv.html</link>
       <guid>https://blog.penumbra.fi/posts/2026-12-21-penumbra-v2-post-quantum-and-lean4-fv.html</guid>
       <pubDate>Mon, 21 Dec 2026 03:10:00 +0000</pubDate>
-      <description>We shipped ligerito 0.10.0 and frostito 0.9.0 to crates.io, cut portable Linux testnet binaries, formalized 24 zero-sorry Lean 4 theorems, and caught three critical characteristic-2 one_hot bugs before external audit.</description>
+      <description>We shipped ligerito 0.10.0 and frostito 0.9.0 to crates.io, cut portable Linux testnet binaries, grew our zero-sorry Lean 4 suite to 114/114 theorems (29 zero-axiom), and caught over 20 security and solvency bugs before external audit.</description>
     </item>
   </channel>
 </rss>

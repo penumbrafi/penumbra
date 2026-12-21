@@ -46,6 +46,10 @@ pub enum WatcherError {
     InsufficientConfirmations { needed: i64, got: i64 },
     #[error("deposit output not found or amount {got} < expected {expected}")]
     OutputMismatch { expected: u64, got: u64 },
+    #[error("invalid L1 txid '{0}' (expected 64 ASCII hex chars)")]
+    InvalidTxid(String),
+    #[error("invalid Bitcoin P2TR scriptPubKey '{0}' (expected 5120 + 64 ASCII hex chars)")]
+    InvalidScriptPubKey(String),
     #[error("insufficient PQ validator mint quorum voting power: need {needed}, got {got}")]
     InsufficientQuorum { needed: u64, got: u64 },
     #[error("invalid PQ validator mint attestation signature")]
@@ -264,6 +268,28 @@ pub fn parse_btc_value_to_sats(val: &Value) -> Option<u64> {
         .filter(|&s| s <= 2_100_000_000_000_000)
 }
 
+/// Canonicalize an L1 txid (exact 64 ASCII hex chars -> lowercase) so case/whitespace
+/// variations cannot produce distinct `DepositAttestation::digest()` values for the same tx.
+pub fn canonicalize_l1_txid(txid: &str) -> Result<String, WatcherError> {
+    let trimmed = txid.trim();
+    if trimmed.len() != 64 || !trimmed.is_ascii() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(WatcherError::InvalidTxid(trimmed.to_string()));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Strictly validate a Bitcoin Taproot P2TR `scriptPubKey` (`5120` + 64 ASCII hex chars).
+pub fn validate_p2tr_spk_hex(spk: &str) -> Result<String, WatcherError> {
+    let trimmed = spk.trim().to_ascii_lowercase();
+    if trimmed.len() != 68
+        || !trimmed.starts_with("5120")
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(WatcherError::InvalidScriptPubKey(spk.trim().to_string()));
+    }
+    Ok(trimmed)
+}
+
 /// Fail-closed Zcash deposit verification against a validator's own local `zebrad` RPC.
 pub async fn verify_zcash_deposit(
     rpc_url: &str,
@@ -273,12 +299,11 @@ pub async fn verify_zcash_deposit(
     expected_amount_zat: u64,
     recipient_pq_addr: &str,
 ) -> Result<DepositAttestation, WatcherError> {
-    if expected_amount_zat == 0 || txid.trim().is_empty() {
-        return Err(WatcherError::OutputMismatch {
-            expected: expected_amount_zat.max(1),
-            got: 0,
-        });
+    if expected_amount_zat == 0 {
+        return Err(WatcherError::OutputMismatch { expected: 1, got: 0 });
     }
+    let canon_txid = canonicalize_l1_txid(txid)?;
+    let txid = canon_txid.as_str();
     let client = build_watcher_http_client()?;
 
     // 1. Check network, IBD state & consensus branch ID
@@ -286,7 +311,7 @@ pub async fn verify_zcash_deposit(
     if info
         .get("initialblockdownload")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+        .unwrap_or(true)
     {
         return Err(WatcherError::NodeInIbd);
     }
@@ -403,12 +428,12 @@ pub async fn verify_bitcoin_deposit(
     expected_amount_sats: u64,
     recipient_pq_addr: &str,
 ) -> Result<DepositAttestation, WatcherError> {
-    if expected_amount_sats == 0 || txid.trim().is_empty() {
-        return Err(WatcherError::OutputMismatch {
-            expected: expected_amount_sats.max(1),
-            got: 0,
-        });
+    if expected_amount_sats == 0 {
+        return Err(WatcherError::OutputMismatch { expected: 1, got: 0 });
     }
+    let canon_txid = canonicalize_l1_txid(txid)?;
+    let txid = canon_txid.as_str();
+    let expected_spk = validate_p2tr_spk_hex(expected_p2tr_spk_hex)?;
     let client = build_watcher_http_client()?;
 
     // 1. Verify mainnet & not in IBD
@@ -427,7 +452,7 @@ pub async fn verify_bitcoin_deposit(
     if info
         .get("initialblockdownload")
         .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+        .unwrap_or(true)
     {
         return Err(WatcherError::NodeInIbd);
     }
@@ -487,7 +512,6 @@ pub async fn verify_bitcoin_deposit(
     }
 
     // Sum satoshis paid to the exact Taproot committee scriptPubKey (`5120<32B x-only pk>`).
-    let expected_spk = expected_p2tr_spk_hex.trim().to_lowercase();
     let mut paid_sats = 0u64;
     if let Some(vouts) = tx.get("vout").and_then(|v| v.as_array()) {
         for vout in vouts {
@@ -498,7 +522,10 @@ pub async fn verify_bitcoin_deposit(
                 .to_lowercase();
             if spk == expected_spk {
                 if let Some(sats) = vout.get("value").and_then(parse_btc_value_to_sats) {
-                    paid_sats = paid_sats.saturating_add(sats);
+                    paid_sats = paid_sats.checked_add(sats).ok_or(WatcherError::OutputMismatch {
+                        expected: expected_amount_sats,
+                        got: u64::MAX,
+                    })?;
                 }
             }
         }
@@ -570,17 +597,27 @@ mod tests {
 
         // 1. Valid Zcash mainnet zebrad (NU8 branch 42e13092, 30 confs on active chain)
         let good_zec_rpc = spawn_mock_rpc(|m, _| match m {
-            "getblockchaininfo" => json!({"chain": "main", "consensus": {"chaintip": "42e13092"}}),
+            "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
             "getblockhash" => json!(ZCASH_MAINNET_GENESIS),
             "getrawtransaction" => json!({"confirmations": 30, "blockhash": "0000aa", "consensusbranchid": "42e13092"}),
             "getblockheader" => json!({"confirmations": 30}),
             _ => json!(null),
         })
         .await;
-        let att = verify_zcash_deposit(&good_zec_rpc, None, &zec_spec, "tx1", 50_000, "penumbra2_alice")
+        let zec_txid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let att = verify_zcash_deposit(&good_zec_rpc, None, &zec_spec, zec_txid, 50_000, "penumbra2_alice")
             .await
             .expect("valid mainnet ZEC deposit must pass");
         assert_eq!(att.confirmations, 30);
+        // Uppercase vs lowercase txid canonicalize identically (blocks replay via casing)
+        let att_upper = verify_zcash_deposit(&good_zec_rpc, None, &zec_spec, &zec_txid.to_uppercase(), 50_000, "penumbra2_alice")
+            .await
+            .expect("uppercase txid must canonicalize");
+        assert_eq!(att_upper.digest(), att.digest());
+        assert!(matches!(
+            verify_zcash_deposit(&good_zec_rpc, None, &zec_spec, "not-a-txid", 50_000, "penumbra2_alice").await,
+            Err(WatcherError::InvalidTxid(_))
+        ));
 
         // 5-of-7 PQ validator quorum over the verified Zcash deposit attestation!
         let mut nodes: Vec<SimplexValidatorNode> = (0..7)
@@ -638,31 +675,31 @@ mod tests {
 
         // 2. Zcash TESTNET node MUST be rejected!
         let testnet_zec_rpc = spawn_mock_rpc(|m, _| match m {
-            "getblockchaininfo" => json!({"chain": "test", "consensus": {"chaintip": "37519621"}}),
+            "getblockchaininfo" => json!({"chain": "test", "initialblockdownload": false, "consensus": {"chaintip": "37519621"}}),
             "getblockhash" => json!("05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38"),
             _ => json!(null),
         })
         .await;
         assert!(matches!(
-            verify_zcash_deposit(&testnet_zec_rpc, None, &zec_spec, "tx1", 50_000, "penumbra2_alice").await,
+            verify_zcash_deposit(&testnet_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 50_000, "penumbra2_alice").await,
             Err(WatcherError::WrongNetwork { .. })
         ));
 
         // 3. Spoofed fork claiming chain="main" with wrong genesis hash MUST be rejected!
         let fork_zec_rpc = spawn_mock_rpc(|m, _| match m {
-            "getblockchaininfo" => json!({"chain": "main", "consensus": {"chaintip": "42e13092"}}),
+            "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
             "getblockhash" => json!("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
             _ => json!(null),
         })
         .await;
         assert!(matches!(
-            verify_zcash_deposit(&fork_zec_rpc, None, &zec_spec, "tx1", 50_000, "penumbra2_alice").await,
+            verify_zcash_deposit(&fork_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 50_000, "penumbra2_alice").await,
             Err(WatcherError::GenesisHashMismatch { .. })
         ));
 
         // 4. Side-fork / reorged block (getblockheader returns confirmations = -1) MUST be rejected!
         let reorg_zec_rpc = spawn_mock_rpc(|m, _| match m {
-            "getblockchaininfo" => json!({"chain": "main", "consensus": {"chaintip": "42e13092"}}),
+            "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
             "getblockhash" => json!(ZCASH_MAINNET_GENESIS),
             "getrawtransaction" => json!({"confirmations": 30, "blockhash": "0000stale"}),
             "getblockheader" => json!({"confirmations": -1}),
@@ -670,12 +707,13 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_zcash_deposit(&reorg_zec_rpc, None, &zec_spec, "tx1", 50_000, "penumbra2_alice").await,
+            verify_zcash_deposit(&reorg_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 50_000, "penumbra2_alice").await,
             Err(WatcherError::InsufficientConfirmations { .. })
         ));
 
         // 5. Valid Bitcoin mainnet Taproot P2TR deposit (6 confs, exact 5120... scriptPubKey)
         let spk = "5120aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let btc_txid = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let good_btc_rpc = spawn_mock_rpc(move |m, _| match m {
             "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false}),
             "getblockhash" => json!(BITCOIN_MAINNET_GENESIS),
@@ -688,10 +726,16 @@ mod tests {
             _ => json!(null),
         })
         .await;
-        let batt = verify_bitcoin_deposit(&good_btc_rpc, None, &btc_spec, "btctx1", spk, 500_000, "penumbra2_alice")
+        let batt = verify_bitcoin_deposit(&good_btc_rpc, None, &btc_spec, btc_txid, spk, 500_000, "penumbra2_alice")
             .await
             .expect("valid mainnet BTC P2TR deposit must pass");
         assert_eq!(batt.amount, 500_000);
+
+        // Empty or malformed P2TR scriptPubKey MUST be rejected!
+        assert!(matches!(
+            verify_bitcoin_deposit(&good_btc_rpc, None, &btc_spec, btc_txid, "", 500_000, "penumbra2_alice").await,
+            Err(WatcherError::InvalidScriptPubKey(_))
+        ));
 
         // Wrong P2TR output MUST be rejected!
         assert!(matches!(
@@ -699,7 +743,7 @@ mod tests {
                 &good_btc_rpc,
                 None,
                 &btc_spec,
-                "btctx1",
+                btc_txid,
                 "5120bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 500_000,
                 "penumbra2_alice"

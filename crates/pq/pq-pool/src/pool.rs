@@ -352,6 +352,8 @@ pub struct TxApplyPolicy {
     /// `Ics20Withdrawal` on `PQ_MIGRATION_CHANNEL`, whose spends penumbra-1 has verified. A public
     /// `PoolMigrateIn` proves nothing about penumbra-1 funds. Only test fixtures enable it.
     pub allow_public_migration: bool,
+    /// Minimum required Ligerito security profile enforced by this policy.
+    pub min_security_profile: SecurityProfile,
 }
 
 impl TxApplyPolicy {
@@ -362,6 +364,7 @@ impl TxApplyPolicy {
             min_unbonding_epochs: 2,
             require_recorded_swap_output: true,
             allow_public_migration: false,
+            min_security_profile: SecurityProfile::Qrom128,
         }
     }
 
@@ -372,6 +375,7 @@ impl TxApplyPolicy {
             min_unbonding_epochs: 0,
             require_recorded_swap_output: false,
             allow_public_migration: false,
+            min_security_profile: SecurityProfile::Classical100,
         }
     }
 
@@ -382,6 +386,7 @@ impl TxApplyPolicy {
             min_unbonding_epochs: 0,
             require_recorded_swap_output: false,
             allow_public_migration: true,
+            min_security_profile: SecurityProfile::Classical100,
         }
     }
 }
@@ -941,6 +946,9 @@ impl PqShieldedPool {
     }
 
     fn check_tx_policy(&self, tx: &PqTransaction, policy: TxApplyPolicy) -> Result<(), PqPoolError> {
+        if tx.body.profile < policy.min_security_profile {
+            return Err(PqPoolError::SecurityProfileTooLow);
+        }
         if !policy.allow_privileged_mints && tx_contains_privileged_mint(tx) {
             return Err(PqPoolError::UnauthorizedPrivilegedMint);
         }

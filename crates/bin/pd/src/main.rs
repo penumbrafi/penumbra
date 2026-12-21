@@ -829,6 +829,7 @@ async fn main() -> anyhow::Result<()> {
             genesis_unix_ms,
             nullify_timeout_ms,
             epoch_upper_depth,
+            unsafe_devnet,
         } => {
             let p2p_opts = if let Some(idx) = validator_index {
                 let bind = p2p_bind.ok_or_else(|| {
@@ -865,6 +866,7 @@ async fn main() -> anyhow::Result<()> {
                 validators,
                 seed_dex,
                 p2p_opts,
+                unsafe_devnet,
             )
             .await?;
         }

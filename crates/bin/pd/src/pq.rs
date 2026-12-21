@@ -877,9 +877,12 @@ pub async fn run_pq_node(
         Some(p) => Some(load_validator_seed_file(p, mainnet_mode)?),
         None => None,
     };
-    let validator_identities = match validators_public_file.as_deref() {
-        Some(p) => Some(load_validators_public_file(p)?),
-        None => None,
+    let (validator_identities, validator_bonsai_pks) = match validators_public_file.as_deref() {
+        Some(p) => {
+            let (ids, pks) = load_validators_public_bundle(p)?;
+            (Some(ids), pks)
+        }
+        None => (None, None),
     };
     let handle = spawn_p2p_simplex_node(P2pNodeConfig {
         validator_index: validator_id,
@@ -894,6 +897,7 @@ pub async fn run_pq_node(
         zoda_retain_blocks,
         validator_seed,
         validator_identities,
+        validator_bonsai_pks,
         mainnet_mode,
     })
     .await

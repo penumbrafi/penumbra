@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod cli;
 pub mod compute_provider;
 pub mod custody_daemon;
+pub mod dex_candles;
 pub mod hub;
 pub mod kms_signer;
 pub mod migrate;

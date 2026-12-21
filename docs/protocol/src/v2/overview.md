@@ -46,9 +46,11 @@ for log sizes `16..=20`. Rather than assuming unconditional 128-bit soundness
 from a 128-bit field alone, `AdmissionPolicy::Release128` states and enforces
 that bound explicitly.
 
-`Classical100` is permitted on development networks; `Qrom128` is the minimum
-mainnet consensus profile. `AdmissionPolicy::Experimental` (`>= 80.0` bits) is
-never used for consensus admission.
+`SecurityProfile::default()` and `PqTxProver::new()` default to `Qrom128`, and
+`TxApplyPolicy::mainnet()` rejects `Classical100` unconditionally.
+`Classical100` is permitted only under explicit `--unsafe-devnet` / test
+fixtures. `AdmissionPolicy::Experimental` (`>= 80.0` bits) is never used for
+consensus admission.
 
 ## Throughput, Block Caps & Hardware Sizing
 

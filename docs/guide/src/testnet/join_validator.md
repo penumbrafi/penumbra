@@ -81,6 +81,7 @@ Environment=PENUMBRA_PQ_EPOCH_BLOCKS=1800
 Environment=PENUMBRA_FAUCET_RPM=30
 Environment=PENUMBRA_SUBMIT_RPS=256
 Environment=PENUMBRA_KMS_RPC_TOKEN=<SAME_SECRET_AS_KMS>
+Environment=PENUMBRA_VALIDATOR_KEYS_FILE=/var/lib/penumbra2/validator-kms-keys.json
 ExecStart=/usr/local/bin/pd simplex-start \
   --home /var/lib/penumbra2/data \
   --chain-id penumbra2-testnet \
@@ -90,7 +91,7 @@ ExecStart=/usr/local/bin/pd simplex-start \
   --nullify-timeout-ms 1500 \
   --validator-index <YOUR_ASSIGNED_INDEX> \
   --p2p-bind 0.0.0.0:26660 \
-  --peers "<ID0>@<HOST0>:26660,<ID1>@<HOST1>:26660,..." \
+  --peers "<IP0>:26660,<IP1>:26660,<IP2>:26660,<IP3>:26660" \
   --validator-seed-file /var/lib/penumbra2/validator.seed \
   --validators-public-file /var/lib/penumbra2/validators-public.json \
   --zoda-k 2 \
@@ -102,6 +103,11 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 ```
+
+> **Note:** `--peers` takes ordered comma-separated `SocketAddr`s (`0..n-1`), and
+> `pd simplex-start` boots in fail-closed mainnet lockdown by default (requiring
+> `PENUMBRA_VALIDATOR_KEYS_FILE` and `Qrom128`). Pass `--unsafe-devnet` only for
+> local devnets using faucet/demo routes or `Classical100`.
 
 Start and enable both services:
 

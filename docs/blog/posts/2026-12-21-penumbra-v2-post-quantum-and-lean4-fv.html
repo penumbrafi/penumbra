@@ -71,6 +71,8 @@ enforce(prefix == 1)</code></pre>
         </tbody>
       </table>
 
+      <p><strong>Update (PR #45 &amp; #46):</strong> Since the initial 24-theorem release above, the Lean 4 suite has grown to <strong>114/114 machine-checked theorems across 19 modules</strong> (<code>29</code> zero-axiom, zero <code>sorry</code>, zero custom axioms), adding <code>TxBinding</code>, <code>AdmissionPolicy</code>, <code>KmsCustody</code>, <code>PolkadotBridge</code>, <code>EthArbBridge</code>, <code>PqBridgeContract</code>, <code>PoolDeFi</code>, <code>QuantumRecovery</code>, <code>MarginSolvency</code>, <code>PerpsSolvency</code>, <code>ProxyCapability</code>, <code>LaunchpadConservation</code>, <code>ComputeCustody</code>, and <code>SecurityLockdown</code> — catching and fixing over 20 security, solvency, and fail-closed issues prior to external audit.</p>
+
       <h2>What's Next: <code>v2.1</code> (<code>NOMT + QMDB</code>) &amp; Multi-Operator PQ3 Testnet</h2>
       <p>On the protocol roadmap (<a href="https://protocol.penumbra.fi/v2/roadmap.html">protocol.penumbra.fi/v2/roadmap.html</a>), <code>v2.1</code> pairs <strong>NOMT</strong> (disk-backed random-access nullifiers and high-churn DEX state via <code>io_uring</code>) with <strong>QMDB</strong> (append-only log + BLAKE3 MMR for IBC v2 packets, epoch roots, and rolling ZODA retention) while keeping a thin Cnidarium JMT shim for unbroken <code>07-tendermint</code> IBC v1 continuity. On the BSC bridge, BNB Chain's upcoming <strong>Hooke / BEP-736</strong> precompiles (<code>0x71</code> ML-DSA-65, <code>0x72</code> SLH-DSA-SHA2-128s) let us put <em>contract vault custody</em> behind pure post-quantum keys immediately using compact <code>bytes32</code> slots.</p>
 

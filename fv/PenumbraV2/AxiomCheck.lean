@@ -109,3 +109,11 @@ import PenumbraV2
 #print axioms PenumbraV2.ComputeCustody.compute_credit_conservation
 #print axioms PenumbraV2.ComputeCustody.compute_backing_exact_invariant
 #print axioms PenumbraV2.ComputeCustody.compute_exit_requires_zero_liabilities
+#print axioms PenumbraV2.SecurityLockdown.mainnet_default_fail_closed
+#print axioms PenumbraV2.SecurityLockdown.mainnet_rejects_classical100
+#print axioms PenumbraV2.SecurityLockdown.p2p_auth_requires_known_peer_key
+#print axioms PenumbraV2.SecurityLockdown.ibc_relay_replicated_no_fee_burn
+#print axioms PenumbraV2.SecurityLockdown.watcher_txid_canonical_no_replay
+#print axioms PenumbraV2.SecurityLockdown.watcher_p2tr_spk_nonempty_required
+#print axioms PenumbraV2.SecurityLockdown.wallet_select_notes_exact_conservation
+#print axioms PenumbraV2.SecurityLockdown.wallet_record_note_dedup_unique_positions

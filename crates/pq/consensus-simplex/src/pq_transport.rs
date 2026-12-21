@@ -23,18 +23,23 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 
+#[cfg(test)]
 const MAGIC_SERVER_HELLO: [u8; 4] = *b"PQ2T";
+#[cfg(test)]
 const MAGIC_CLIENT_FINISH: [u8; 4] = *b"PQ2C";
 const MAGIC_AUTH_SERVER_HELLO: [u8; 4] = *b"PQ3S";
 const MAGIC_AUTH_CLIENT_FINISH: [u8; 4] = *b"PQ3C";
 const ML_KEM_768_EK_LEN: usize = 1184;
 const ML_KEM_768_CT_LEN: usize = 1088;
 const X25519_PK_LEN: usize = 32;
+#[cfg(test)]
 const SERVER_HELLO_LEN: usize = 4 + ML_KEM_768_EK_LEN + X25519_PK_LEN;
+#[cfg(test)]
 const CLIENT_FINISH_LEN: usize = 4 + ML_KEM_768_CT_LEN + X25519_PK_LEN;
 const AUTH_SERVER_HELLO_LEN: usize = 4 + 4 + ML_KEM_768_EK_LEN + X25519_PK_LEN;
 const AUTH_CLIENT_FINISH_HDR_LEN: usize = 4 + 4 + ML_KEM_768_CT_LEN + X25519_PK_LEN;
 
+#[cfg(test)]
 fn derive_session_keys(
     ss_pq: &[u8],
     ss_x25519: &[u8],
@@ -68,8 +73,9 @@ fn seq_nonce(seq: u64) -> [u8; 12] {
     n
 }
 
-/// Perform the client side of the `X25519 + ML-KEM-768` PQ handshake and transmit one
-/// `ChaCha20-Poly1305` encrypted frame to a validator peer.
+/// Perform the client side of the legacy unauthenticated `X25519 + ML-KEM-768` PQ handshake.
+/// Restricted to tests: production P2P MUST use mutually Bonsai-authenticated [`PqAuthSession`].
+#[cfg(test)]
 pub async fn send_pq_encrypted_frame(stream: &mut TcpStream, plaintext: &[u8]) -> Result<(), String> {
     // 1. Read ServerHello (`PQ2T || ml_kem_768_ek || x25519_pk`)
     let mut hello = vec![0u8; SERVER_HELLO_LEN];
@@ -154,8 +160,9 @@ pub async fn send_pq_encrypted_frame(stream: &mut TcpStream, plaintext: &[u8]) -
     Ok(())
 }
 
-/// Perform the server side of the `X25519 + ML-KEM-768` PQ handshake and decrypt incoming
-/// `ChaCha20-Poly1305` authenticated frames.
+/// Perform the server side of the legacy unauthenticated `X25519 + ML-KEM-768` PQ handshake.
+/// Restricted to tests: production P2P MUST use mutually Bonsai-authenticated [`PqAuthSession`].
+#[cfg(test)]
 pub async fn accept_pq_encrypted_frame(
     stream: &mut TcpStream,
     max_frame_bytes: usize,

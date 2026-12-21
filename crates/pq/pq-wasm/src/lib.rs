@@ -90,14 +90,11 @@ fn random_32() -> [u8; 32] {
 
 fn prover_for(qrom: bool) -> (PqTxProver, &'static str) {
     if qrom {
-        (
-            PqTxProver::with_profile(SecurityProfile::Qrom128),
-            "Qrom128 (q=220)",
-        )
+        (PqTxProver::with_profile(SecurityProfile::Qrom128), "Qrom128")
     } else {
         (
             PqTxProver::with_profile(SecurityProfile::Classical100),
-            "Classical100 (q=148)",
+            "Classical100",
         )
     }
 }
