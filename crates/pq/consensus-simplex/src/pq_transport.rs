@@ -268,6 +268,8 @@ pub async fn accept_pq_encrypted_frame(
 fn derive_auth_session_keys(
     server_index: u32,
     client_index: u32,
+    server_bonsai_pk: &[u8; BONSAI_PK_BYTES],
+    client_bonsai_pk: &[u8; BONSAI_PK_BYTES],
     ss_pq: &[u8],
     ss_x25519: &[u8],
     server_ek: &[u8],
@@ -276,10 +278,19 @@ fn derive_auth_session_keys(
     client_x25519: &[u8],
 ) -> (Hash32, Hash32, Hash32) {
     let mut t_in = Vec::with_capacity(
-        8 + server_ek.len() + server_x25519.len() + client_ct.len() + client_x25519.len(),
+        8 + 8
+            + 2 * BONSAI_PK_BYTES
+            + server_ek.len()
+            + server_x25519.len()
+            + client_ct.len()
+            + client_x25519.len(),
     );
+    t_in.extend_from_slice(&MAGIC_AUTH_SERVER_HELLO);
+    t_in.extend_from_slice(&MAGIC_AUTH_CLIENT_FINISH);
     t_in.extend_from_slice(&server_index.to_le_bytes());
     t_in.extend_from_slice(&client_index.to_le_bytes());
+    t_in.extend_from_slice(server_bonsai_pk);
+    t_in.extend_from_slice(client_bonsai_pk);
     t_in.extend_from_slice(server_ek);
     t_in.extend_from_slice(server_x25519);
     t_in.extend_from_slice(client_ct);
@@ -307,8 +318,11 @@ pub struct PqAuthWriter {
 
 impl PqAuthWriter {
     pub async fn send_frame(&mut self, plaintext: &[u8]) -> Result<(), String> {
+        if plaintext.len() > (u32::MAX as usize).saturating_sub(16) {
+            return Err("PQ frame exceeds u32 length".to_string());
+        }
         let seq = self.seq;
-        self.seq = self
+        let next_seq = self
             .seq
             .checked_add(1)
             .ok_or_else(|| "PQ stream tx nonce exhausted".to_string())?;
@@ -323,6 +337,7 @@ impl PqAuthWriter {
                 },
             )
             .map_err(|_| "PQ stream AEAD encrypt failed".to_string())?;
+        self.seq = next_seq;
         let ct_len = u32::try_from(ciphertext.len())
             .map_err(|_| "PQ frame exceeds u32 length".to_string())?;
         self.writer
@@ -367,12 +382,13 @@ impl PqAuthReader {
             .await
             .map_err(|e| format!("read PQ stream body: {e}"))?;
         let seq = self.seq;
-        self.seq = self
+        let next_seq = self
             .seq
             .checked_add(1)
             .ok_or_else(|| "PQ stream rx nonce exhausted".to_string())?;
         let nonce_bytes = seq_nonce(seq);
-        self.cipher
+        let plaintext = self
+            .cipher
             .decrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -380,7 +396,9 @@ impl PqAuthReader {
                     aad: &self.transcript,
                 },
             )
-            .map_err(|_| "PQ stream AEAD authentication failed".to_string())
+            .map_err(|_| "PQ stream AEAD authentication failed".to_string())?;
+        self.seq = next_seq;
+        Ok(plaintext)
     }
 }
 
@@ -402,9 +420,19 @@ impl PqAuthSession {
         peer_bonsai_pks: &[[u8; BONSAI_PK_BYTES]],
     ) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
-        if expected_peer_index >= peer_bonsai_pks.len() {
-            return Err(format!("peer_index {expected_peer_index} out of range"));
+        if my_index >= peer_bonsai_pks.len()
+            || expected_peer_index >= peer_bonsai_pks.len()
+            || my_index == expected_peer_index
+        {
+            return Err(format!(
+                "invalid PQ3 peer indices: my_index={my_index}, expected_peer_index={expected_peer_index}, len={}",
+                peer_bonsai_pks.len()
+            ));
         }
+        let my_index_u32 = u32::try_from(my_index)
+            .map_err(|_| "PQ3 my_index exceeds u32".to_string())?;
+        let expected_peer_u32 = u32::try_from(expected_peer_index)
+            .map_err(|_| "PQ3 expected_peer_index exceeds u32".to_string())?;
 
         // 1. Read ServerHello (`PQ3S || server_index || ml_kem_768_ek || x25519_pk`)
         let mut hello = vec![0u8; AUTH_SERVER_HELLO_LEN];
@@ -441,6 +469,9 @@ impl PqAuthSession {
             .compute_public_key()
             .map_err(|_| "X25519 pubkey failed".to_string())?;
         let client_x_bytes = client_x_pub.as_ref().to_vec();
+        if client_x_bytes.len() != X25519_PK_LEN {
+            return Err("unexpected client X25519 pubkey len".to_string());
+        }
         let ss_x25519: Vec<u8> = agree_ephemeral(
             client_x_priv,
             &UnparsedPublicKey::new(&X25519, server_x25519),
@@ -448,9 +479,12 @@ impl PqAuthSession {
             |km| Ok(km.to_vec()),
         )?;
 
+        let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
         let (transcript, key_c2s, key_s2c) = derive_auth_session_keys(
-            server_index as u32,
-            my_index as u32,
+            expected_peer_u32,
+            my_index_u32,
+            &peer_bonsai_pks[server_index],
+            &my_bonsai_pk,
             ss_pq.as_ref(),
             &ss_x25519,
             server_ek,
@@ -561,6 +595,11 @@ impl PqAuthSession {
         peer_bonsai_pks: &[[u8; BONSAI_PK_BYTES]],
     ) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
+        if my_index >= peer_bonsai_pks.len() {
+            return Err(format!("PQ3 server my_index {my_index} out of range"));
+        }
+        let my_index_u32 = u32::try_from(my_index)
+            .map_err(|_| "PQ3 server my_index exceeds u32".to_string())?;
         // 1. Ephemeral ML-KEM-768 + X25519 ServerHello
         let dk = DecapsulationKey::generate(&ML_KEM_768)
             .map_err(|_| "ML-KEM-768 keygen failed".to_string())?;
@@ -577,10 +616,13 @@ impl PqAuthSession {
             .compute_public_key()
             .map_err(|_| "X25519 pubkey failed".to_string())?;
         let server_x_bytes = server_x_pub.as_ref().to_vec();
+        if ek_bytes.as_ref().len() != ML_KEM_768_EK_LEN || server_x_bytes.len() != X25519_PK_LEN {
+            return Err("unexpected server PQ3 handshake key length".to_string());
+        }
 
         let mut hello = Vec::with_capacity(AUTH_SERVER_HELLO_LEN);
         hello.extend_from_slice(&MAGIC_AUTH_SERVER_HELLO);
-        hello.extend_from_slice(&(my_index as u32).to_le_bytes());
+        hello.extend_from_slice(&my_index_u32.to_le_bytes());
         hello.extend_from_slice(ek_bytes.as_ref());
         hello.extend_from_slice(&server_x_bytes);
         stream
@@ -633,9 +675,12 @@ impl PqAuthSession {
             |km| Ok(km.to_vec()),
         )?;
 
+        let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
         let (transcript, key_c2s, key_s2c) = derive_auth_session_keys(
-            my_index as u32,
+            my_index_u32,
             client_index as u32,
+            &my_bonsai_pk,
+            &peer_bonsai_pks[client_index],
             ss_pq.as_ref(),
             &ss_x25519,
             ek_bytes.as_ref(),
@@ -865,5 +910,88 @@ mod tests {
             srv_task2.await.expect("join2").is_err(),
             "server must reject imposter Bonsai signature"
         );
+    }
+
+    #[tokio::test]
+    async fn test_pq3_rejects_self_dial_and_oob_indices() {
+        let kp0 = BonsaiKeyPair::from_seed(&[0x31u8; 32]);
+        let kp1 = BonsaiKeyPair::from_seed(&[0x32u8; 32]);
+        let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        // Self-dial (`my_index == expected_peer_index`) MUST fail immediately.
+        let s1 = TcpStream::connect(addr).await.expect("connect");
+        assert!(PqAuthSession::connect_client(s1, 0, 0, &kp0, &pks)
+            .await
+            .is_err());
+        // Out-of-bounds `my_index` or `expected_peer_index` MUST fail immediately.
+        let s2 = TcpStream::connect(addr).await.expect("connect2");
+        assert!(PqAuthSession::connect_client(s2, 2, 0, &kp0, &pks)
+            .await
+            .is_err());
+        let s3 = TcpStream::connect(addr).await.expect("connect3");
+        assert!(PqAuthSession::connect_client(s3, 0, 2, &kp0, &pks)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn test_pq3_transcript_binds_static_bonsai_pks() {
+        let spk_a = [0x11u8; BONSAI_PK_BYTES];
+        let spk_b = [0x22u8; BONSAI_PK_BYTES];
+        let cpk_a = [0x33u8; BONSAI_PK_BYTES];
+        let cpk_b = [0x44u8; BONSAI_PK_BYTES];
+        let ek = [1u8; ML_KEM_768_EK_LEN];
+        let ct = [2u8; ML_KEM_768_CT_LEN];
+        let sx = [3u8; X25519_PK_LEN];
+        let cx = [4u8; X25519_PK_LEN];
+        let ss = [5u8; 32];
+
+        let t_base = derive_auth_session_keys(0, 1, &spk_a, &cpk_a, &ss, &ss, &ek, &sx, &ct, &cx);
+        let t_srv = derive_auth_session_keys(0, 1, &spk_b, &cpk_a, &ss, &ss, &ek, &sx, &ct, &cx);
+        let t_cli = derive_auth_session_keys(0, 1, &spk_a, &cpk_b, &ss, &ss, &ek, &sx, &ct, &cx);
+
+        assert_ne!(t_base.0, t_srv.0, "transcript must bind server Bonsai pk");
+        assert_ne!(t_base.1, t_srv.1, "c2s key must bind server Bonsai pk");
+        assert_ne!(t_base.2, t_srv.2, "s2c key must bind server Bonsai pk");
+        assert_ne!(t_base.0, t_cli.0, "transcript must bind client Bonsai pk");
+        assert_ne!(t_base.1, t_cli.1, "c2s key must bind client Bonsai pk");
+        assert_ne!(t_base.2, t_cli.2, "s2c key must bind client Bonsai pk");
+    }
+
+    #[tokio::test]
+    async fn test_pq3_failed_decrypt_preserves_rx_seq() {
+        let kp0 = BonsaiKeyPair::from_seed(&[0x41u8; 32]);
+        let kp1 = BonsaiKeyPair::from_seed(&[0x42u8; 32]);
+        let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_kp = kp0.clone();
+        let srv_pks = pks.clone();
+        let srv_task = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.expect("accept");
+            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks)
+                .await
+                .expect("accept");
+            assert_eq!(sess.reader.seq, 1);
+            // Tampered ciphertext MUST return Err and leave `sess.reader.seq == 1`.
+            assert!(sess.reader.recv_frame(1024 * 1024).await.is_err());
+            assert_eq!(sess.reader.seq, 1, "failed decrypt must not advance rx seq");
+        });
+
+        let c_stream = TcpStream::connect(addr).await.expect("connect");
+        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks)
+            .await
+            .expect("connect");
+        // Write a forged encrypted frame (length 32 + 32 junk bytes).
+        let mut forged = Vec::with_capacity(36);
+        forged.extend_from_slice(&32u32.to_le_bytes());
+        forged.extend_from_slice(&[0xEEu8; 32]);
+        c_sess.writer.writer.write_all(&forged).await.expect("write");
+        c_sess.writer.writer.flush().await.expect("flush");
+        srv_task.await.expect("join");
     }
 }
