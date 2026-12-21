@@ -10,6 +10,10 @@ import PenumbraV2.PqBridgeContract
 import PenumbraV2.PoolDeFi
 import PenumbraV2.QuantumRecovery
 import PenumbraV2.MarginSolvency
+import PenumbraV2.PerpsSolvency
+import PenumbraV2.ProxyCapability
+import PenumbraV2.LaunchpadConservation
+import PenumbraV2.ComputeCustody
 import PenumbraV2.SimplexBft
 import PenumbraV2.PoolTurnstile
 import PenumbraV2.CrossCheck

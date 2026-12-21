@@ -214,8 +214,9 @@ impl ComputeMarket {
         if p.exited {
             return Err(bad("provider exited"));
         }
+        let next_seq = p.nft_seq.checked_add(1).ok_or(bad("provider NFT sequence overflow"))?;
         if *nft_in != provider_nft_asset_id(provider_id, p.nft_seq)
-            || *nft_out != provider_nft_asset_id(provider_id, p.nft_seq + 1)
+            || *nft_out != provider_nft_asset_id(provider_id, next_seq)
         {
             return Err(bad("provider NFT is not the current one"));
         }
@@ -266,7 +267,10 @@ impl ComputeMarket {
                     return Err(bad("sku terms must be positive"));
                 }
                 // the whole backlog must be representable as one u64 UM amount
-                if credits_value_um(capacity_per_epoch.saturating_mul(BACKLOG_EPOCHS), *price_um).is_none() {
+                let cap = capacity_per_epoch
+                    .checked_mul(BACKLOG_EPOCHS)
+                    .ok_or(bad("price * capacity overflows"))?;
+                if credits_value_um(cap, *price_um).is_none() {
                     return Err(bad("price * capacity overflows"));
                 }
             }
@@ -293,13 +297,17 @@ impl ComputeMarket {
                 if *credits == 0 || credits_value_um(*credits, s.price_um) != Some(*um_out) {
                     return Err(bad("um_out must equal credits * price"));
                 }
-                if *credits > s.outstanding {
+                if *credits > s.outstanding || (*um_out as u128) > s.backing_um {
                     return Err(bad("refund exceeds outstanding"));
                 }
             }
             F::ComputeChannelOpen { channel_id, sku_id, credit_asset_id: credit, credits, expiry_height, channel_nft_id, .. } => {
-                if !self.skus.contains_key(sku_id) || *credit != credit_asset_id(sku_id) {
+                let s = self.skus.get(sku_id).ok_or(bad("unknown sku or asset mismatch"))?;
+                if *credit != credit_asset_id(sku_id) {
                     return Err(bad("unknown sku or asset mismatch"));
+                }
+                if self.providers.get(&s.provider_id).map_or(true, |p| p.exited) {
+                    return Err(bad("provider exited"));
                 }
                 if self.channels.contains_key(channel_id) || self.closed_channels.contains(channel_id) {
                     return Err(bad("channel id already used"));
@@ -344,6 +352,9 @@ impl ComputeMarket {
                 }
                 if um_asset_id != um || credits_value_um(*units, s.price_um) != Some(*um_out) {
                     return Err(bad("um_out must equal units * price"));
+                }
+                if *units > s.outstanding || (*um_out as u128) > s.backing_um {
+                    return Err(bad("settlement exceeds sku outstanding/backing"));
                 }
             }
             F::ComputeChannelClose { channel_id, channel_nft_id, credit_asset_id: credit, credits_back } => {
@@ -840,5 +851,119 @@ mod tests {
         assert!(m.check(&close, &um).is_err());
         m.height = 21;
         assert!(m.check(&close, &um).is_ok());
+    }
+
+    #[test]
+    fn compute_fv_regression_overflow_backing_and_exited_provider() {
+        let um = asset_id_from_denom("upenumbra");
+        let pid = [0x10; 32];
+        let sid = [0x20; 32];
+        let mid = [0x30; 32];
+        let cid = [0x40; 32];
+        let mut m = ComputeMarket::default();
+        m.models.insert(
+            mid,
+            ModelRecord {
+                model_id: mid,
+                name: "m".into(),
+                license: "mit".into(),
+                format: "gguf".into(),
+                total_bytes: 1,
+                parent_model_id: None,
+                published_height: 0,
+            },
+        );
+        m.providers.insert(
+            pid,
+            ComputeProvider {
+                provider_id: pid,
+                nft_seq: u64::MAX,
+                bond_um: MIN_PROVIDER_BOND_UM,
+                skus: vec![sid],
+                exited: false,
+                endpoint: None,
+                registered_height: 0,
+                settled_units: 0,
+                settled_um: 0,
+                channels_settled: 0,
+                channels_expired: 0,
+                exit_height: None,
+                bond_claimed: false,
+            },
+        );
+        // 1. provider_authority at nft_seq == u64::MAX returns Err instead of panicking
+        let ep_flow = F::ComputeProviderEndpoint {
+            provider_id: pid,
+            provider_nft_in: provider_nft_asset_id(&pid, u64::MAX),
+            provider_nft_out: provider_nft_asset_id(&pid, 0),
+            endpoint: "https://example.com".into(),
+        };
+        assert!(m.check(&ep_flow, &um).is_err());
+
+        // 2. ComputeSkuRegister rejects capacity_per_epoch = u64::MAX, price_um = 1
+        m.providers.get_mut(&pid).unwrap().nft_seq = 0;
+        let sku_flow = F::ComputeSkuRegister {
+            provider_id: pid,
+            provider_nft_in: provider_nft_asset_id(&pid, 0),
+            provider_nft_out: provider_nft_asset_id(&pid, 1),
+            sku_id: sid,
+            model_id: mid,
+            credit_asset_id: credit_asset_id(&sid),
+            ai_tokens_per_credit: 1,
+            price_um: 1,
+            capacity_per_epoch: u64::MAX,
+        };
+        assert!(m.check(&sku_flow, &um).is_err());
+
+        // 3. ComputeChannelSettle rejects units > s.outstanding
+        m.skus.insert(
+            sid,
+            ComputeSku {
+                sku_id: sid,
+                provider_id: pid,
+                model_id: mid,
+                ai_tokens_per_credit: 1,
+                price_um: 10,
+                capacity_per_epoch: 100,
+                outstanding: 5,
+                backing_um: 50,
+            },
+        );
+        let seed = [0x55; 32];
+        m.channels.insert(
+            cid,
+            ComputeChannel {
+                channel_id: cid,
+                sku_id: sid,
+                credits: 10,
+                hash_root: chain_hash(&seed, 10),
+                expiry_height: 100,
+                settled_units: None,
+            },
+        );
+        let settle = F::ComputeChannelSettle {
+            channel_id: cid,
+            provider_id: pid,
+            provider_nft_in: provider_nft_asset_id(&pid, 0),
+            provider_nft_out: provider_nft_asset_id(&pid, 1),
+            preimage: payword_token(&seed, 10, 6),
+            units: 6,
+            um_asset_id: um,
+            um_out: 60,
+        };
+        assert!(m.check(&settle, &um).is_err());
+
+        // 4. ComputeChannelOpen against exited provider is rejected
+        m.providers.get_mut(&pid).unwrap().exited = true;
+        let open = F::ComputeChannelOpen {
+            channel_id: [0x41; 32],
+            sku_id: sid,
+            credit_asset_id: credit_asset_id(&sid),
+            credits: 1,
+            hash_root: [0; 32],
+            expiry_height: 100,
+            channel_nft_id: channel_nft_asset_id(&[0x41; 32]),
+        };
+        assert!(m.check(&open, &um).is_err());
     }
 }

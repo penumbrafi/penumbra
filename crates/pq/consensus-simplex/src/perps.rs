@@ -225,21 +225,21 @@ fn compute_liq_bucket(
     notional_micro: u64,
     margin_micro: u64,
 ) -> u64 {
-    let maint = notional_micro.saturating_mul(MAINTENANCE_MARGIN_BPS) / 10_000;
-    let buffer = margin_micro.saturating_sub(maint);
-    let move_bps = ((buffer as u128).saturating_mul(10_000) / (notional_micro.max(1) as u128))
-        .min(9_900) as u64;
-    let bucket_step = (entry_price_micro / 100).max(1);
+    let maint = ((notional_micro as u128) * (MAINTENANCE_MARGIN_BPS as u128)) / 10_000;
+    let buffer = (margin_micro as u128).saturating_sub(maint);
+    let move_bps = (buffer.saturating_mul(10_000) / (notional_micro.max(1) as u128)).min(9_900);
+    let bucket_step = ((entry_price_micro / 100).max(1)) as u128;
+    let delta = ((entry_price_micro as u128) * move_bps) / 10_000;
     if is_long {
-        let raw = entry_price_micro.saturating_sub(entry_price_micro.saturating_mul(move_bps) / 10_000);
+        let raw = (entry_price_micro as u128).saturating_sub(delta);
         // Round UP to conservative bucket (liquidate slightly earlier, never under-collateralized)
-        let b = ((raw + bucket_step - 1) / bucket_step).saturating_mul(bucket_step);
-        b.min(entry_price_micro).max(1)
+        let b = raw.div_ceil(bucket_step).saturating_mul(bucket_step);
+        b.min(entry_price_micro as u128).max(1) as u64
     } else {
-        let raw = entry_price_micro.saturating_add(entry_price_micro.saturating_mul(move_bps) / 10_000);
+        let raw = (entry_price_micro as u128).saturating_add(delta);
         // Round DOWN to conservative bucket
         let b = (raw / bucket_step).saturating_mul(bucket_step);
-        b.max(entry_price_micro)
+        b.max(entry_price_micro as u128).min(u64::MAX as u128) as u64
     }
 }
 
@@ -271,7 +271,7 @@ impl ShieldedPerpEngine {
         };
         engine.register_market("UM-USDC", "UM", "USDC", 500_000, 10, None);
         engine.register_market("opZEC-USDC", "opZEC", "USDC", 40_000_000, 10, None);
-        engine.register_market("pBTC-USDC", "pBTC", "USDC", 80_000_000_000, 20, None);
+        engine.register_market("pBTC-USDC", "pBTC", "USDC", 80_000_000_000, 16, None);
         engine
     }
 
@@ -292,7 +292,7 @@ impl ShieldedPerpEngine {
                 quote_symbol: quote_symbol.to_string(),
                 mark_price_micro: mark_price_micro.max(1),
                 index_price_micro: mark_price_micro.max(1),
-                max_leverage: max_leverage.clamp(2, 25),
+                max_leverage: max_leverage.clamp(2, 16),
                 total_long_oi_micro: 0,
                 total_short_oi_micro: 0,
                 funding_rate_bps_8h: 1,
@@ -355,9 +355,22 @@ impl ShieldedPerpEngine {
         }
 
         let entry = mkt.mark_price_micro.max(1);
-        let notional = ((margin_micro as f64) * leverage_x).round() as u64;
-        let fee = notional.saturating_mul(PERP_FEE_BPS) / 10_000;
-        let net_margin = margin_micro.saturating_sub(fee).max(1);
+        let raw_notional = (margin_micro as f64) * leverage_x;
+        if !raw_notional.is_finite() || raw_notional < 1.0 || raw_notional > (u64::MAX as f64) {
+            return Err(PerpError::InvalidParams("notional overflows u64".into()));
+        }
+        let notional = raw_notional.round() as u64;
+        let fee = (((notional as u128) * (PERP_FEE_BPS as u128)) / 10_000) as u64;
+        let net_margin = margin_micro
+            .checked_sub(fee)
+            .filter(|&m| m > 0)
+            .ok_or_else(|| PerpError::InvalidParams("margin does not cover open fee".into()))?;
+        let maint = ((notional as u128) * (MAINTENANCE_MARGIN_BPS as u128)) / 10_000;
+        if (net_margin as u128) <= maint {
+            return Err(PerpError::InvalidParams(
+                "net margin does not exceed maintenance margin".into(),
+            ));
+        }
         let size_base_micro = ((notional as u128).saturating_mul(MICRO as u128) / (entry as u128))
             .min(u64::MAX as u128) as u64;
         let liq_bucket = compute_liq_bucket(is_long, entry, notional, net_margin);
@@ -393,15 +406,20 @@ impl ShieldedPerpEngine {
         } else {
             mkt.total_short_oi_micro = mkt.total_short_oi_micro.saturating_add(notional);
         }
+        let syndicate_share = if mkt.syndicate_token_id.is_some() {
+            fee / 2
+        } else {
+            0
+        };
         mkt.total_volume_micro = mkt.total_volume_micro.saturating_add(notional);
-        mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_add(fee);
+        mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_add(fee - syndicate_share);
         mkt.open_positions += 1;
         Self::recompute_funding_rate(mkt);
 
         let syndicate_fee_credit = mkt
             .syndicate_token_id
             .clone()
-            .map(|tid| (tid, fee / 2));
+            .map(|tid| (tid, syndicate_share));
 
         let id = self.next_position_id;
         self.next_position_id += 1;
@@ -441,41 +459,59 @@ impl ShieldedPerpEngine {
         if added_margin_micro == 0 {
             return Err(PerpError::InvalidParams("added_margin_micro must be > 0".into()));
         }
-        let pos = self
+        let idx = self
             .positions
-            .iter_mut()
-            .find(|p| p.id == position_id && p.status == "open")
+            .iter()
+            .position(|p| p.id == position_id && p.status == "open")
             .ok_or(PerpError::PositionNotFound(position_id))?;
-        pos.margin_micro = pos.margin_micro.saturating_add(added_margin_micro);
-        pos.leverage_x = (pos.notional_micro as f64) / (pos.margin_micro.max(1) as f64);
-        pos.liq_price_bucket_micro = compute_liq_bucket(
-            pos.is_long,
-            pos.entry_price_micro,
-            pos.notional_micro,
-            pos.margin_micro,
+        let (pos_id, market_id, is_long, size_base_micro, entry_price_micro, notional_micro, cur_margin) = {
+            let p = &self.positions[idx];
+            (
+                p.id,
+                p.market_id.clone(),
+                p.is_long,
+                p.size_base_micro,
+                p.entry_price_micro,
+                p.notional_micro,
+                p.margin_micro,
+            )
+        };
+        let new_margin = cur_margin
+            .checked_add(added_margin_micro)
+            .ok_or_else(|| PerpError::InvalidParams("margin overflow".into()))?;
+        let new_leverage = (notional_micro as f64) / (new_margin.max(1) as f64);
+        let new_liq_bucket = compute_liq_bucket(
+            is_long,
+            entry_price_micro,
+            notional_micro,
+            new_margin,
         );
 
         let mut blinding = [0u8; 32];
         OsRng.fill_bytes(&mut blinding);
         let commitment = blake3_hash(
             b"penumbra2-perp-margin-v1",
-            format!("{}:{}:{}", pos.id, pos.margin_micro, pos.liq_price_bucket_micro).as_bytes(),
+            format!("{pos_id}:{new_margin}:{new_liq_bucket}").as_bytes(),
         );
         let proof = prove_and_verify_perp_hvzk(
             2,
-            &pos.market_id,
+            &market_id,
             &commitment,
-            pos.is_long,
-            pos.size_base_micro,
-            pos.entry_price_micro,
-            pos.margin_micro,
-            pos.liq_price_bucket_micro,
+            is_long,
+            size_base_micro,
+            entry_price_micro,
+            new_margin,
+            new_liq_bucket,
             &blinding,
         )?;
         self.total_proofs_verified += 1;
         self.total_prove_ms += proof.prove_ms;
         self.total_verify_ms += proof.verify_ms;
 
+        let pos = &mut self.positions[idx];
+        pos.margin_micro = new_margin;
+        pos.leverage_x = new_leverage;
+        pos.liq_price_bucket_micro = new_liq_bucket;
         pos.position_commitment = proof.commitment;
         pos.proof_verified = proof.verified;
         pos.proof_bytes = proof.proof_bytes;
@@ -508,7 +544,7 @@ impl ShieldedPerpEngine {
             (pos.entry_price_micro as i128) - (mark as i128)
         };
         let price_pnl: i128 = (pos.size_base_micro as i128) * delta_p / MICRO;
-        let funding_delta = (cum_funding - pos.entry_funding_micro) as i128;
+        let funding_delta = (cum_funding as i128) - (pos.entry_funding_micro as i128);
         let funding_owed: i128 = if pos.is_long {
             (pos.notional_micro as i128) * funding_delta / MICRO
         } else {
@@ -517,7 +553,7 @@ impl ShieldedPerpEngine {
         let max_loss = -(pos.margin_micro as i128);
         let raw_pnl = price_pnl - funding_owed;
         let clamped_pnl = raw_pnl.max(max_loss);
-        let payout = ((pos.margin_micro as i128) + clamped_pnl).max(0) as u64;
+        let payout = ((pos.margin_micro as i128) + clamped_pnl).clamp(0, u64::MAX as i128) as u64;
 
         let mut blinding = [0u8; 32];
         OsRng.fill_bytes(&mut blinding);
@@ -600,7 +636,7 @@ impl ShieldedPerpEngine {
             };
             if breached {
                 pos.status = "liquidated".to_string();
-                pos.realized_pnl_micro = -(pos.margin_micro as i64);
+                pos.realized_pnl_micro = -(pos.margin_micro.min(i64::MAX as u64) as i64);
                 pos.payout_micro = 0;
                 // Residual maintenance buffer flows into the Insurance Fund
                 mkt.insurance_fund_micro = mkt
@@ -673,5 +709,62 @@ mod tests {
         assert_eq!(liq_state.status, "liquidated");
         assert_eq!(liq_state.realized_pnl_micro, -(short_pos.margin_micro as i64));
         assert_eq!(liq_state.payout_micro, 0);
+    }
+
+    #[test]
+    fn test_perps_fv_regression_solvency_fee_conservation_and_overflow() {
+        let mut engine = ShieldedPerpEngine::new();
+        // 1. pBTC-USDC max_leverage clamped to 16 so opening > 16x (e.g. 20x) is rejected
+        assert!(matches!(
+            engine.open_position("pBTC-USDC", true, 10_000_000, 20.0, 1),
+            Err(PerpError::ExcessiveLeverage { max_x: 16, .. })
+        ));
+        // 2. Syndicate perp fee conservation: insurance_delta + syndicate_share == fee
+        engine.register_market(
+            "SYN-USDC",
+            "SYN",
+            "USDC",
+            1_000_000,
+            10,
+            Some("syn-token".into()),
+        );
+        let ins_before = engine.markets["SYN-USDC"].insurance_fund_micro;
+        let (pos, syn_credit) = engine
+            .open_position("SYN-USDC", true, 10_000_000, 5.0, 2)
+            .expect("open syndicate perp");
+        let fee = (((pos.notional_micro as u128) * (PERP_FEE_BPS as u128)) / 10_000) as u64;
+        let ins_delta = engine.markets["SYN-USDC"].insurance_fund_micro - ins_before;
+        let (_, syn_amt) = syn_credit.expect("syndicate fee credit");
+        assert_eq!(ins_delta + syn_amt, fee);
+        assert!(pos.liq_price_bucket_micro < pos.entry_price_micro);
+
+        // 3. add_margin overflow rejected without mutating existing position
+        let margin_before = pos.margin_micro;
+        let liq_before = pos.liq_price_bucket_micro;
+        assert!(matches!(
+            engine.add_margin(pos.id, u64::MAX),
+            Err(PerpError::InvalidParams(_))
+        ));
+        let unchanged = engine.positions.iter().find(|p| p.id == pos.id).unwrap();
+        assert_eq!(unchanged.margin_micro, margin_before);
+        assert_eq!(unchanged.liq_price_bucket_micro, liq_before);
+
+        // 4. compute_liq_bucket on large u64 notional/entry stays strictly ordered without wrap
+        let large_entry = u64::MAX / 2;
+        let large_notional = u64::MAX - 10_000;
+        let large_margin = large_notional / 5; // 20% margin >> 5% maint
+        assert!(compute_liq_bucket(true, large_entry, large_notional, large_margin) < large_entry);
+        assert!(compute_liq_bucket(false, large_entry, large_notional, large_margin) > large_entry);
+
+        // 5. update_mark_and_sweep on margin > i64::MAX clamps realized_pnl_micro negative
+        let mut huge_pos = pos.clone();
+        huge_pos.id = 999;
+        huge_pos.margin_micro = (i64::MAX as u64) + 123;
+        huge_pos.liq_price_bucket_micro = 900_000;
+        engine.positions.push(huge_pos);
+        let liqs = engine.update_mark_and_sweep("SYN-USDC", 500_000).unwrap();
+        assert!(liqs.contains(&999));
+        let liq999 = engine.positions.iter().find(|p| p.id == 999).unwrap();
+        assert_eq!(liq999.realized_pnl_micro, -i64::MAX);
     }
 }

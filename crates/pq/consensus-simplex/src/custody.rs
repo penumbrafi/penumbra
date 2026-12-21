@@ -81,13 +81,60 @@ pub struct StakeWeightedAllocation {
 }
 
 impl StakeWeightedAllocation {
+    /// Compute the strict `> 2/3` BFT supermajority threshold without `u32` overflow.
+    pub fn bft_threshold(total_shares: u32) -> Result<u32, CustodyError> {
+        if total_shares == 0 {
+            return Err(CustodyError::InvalidAllocation(
+                "total_shares must be > 0".into(),
+            ));
+        }
+        Ok((((total_shares as u64) * 2) / 3 + 1) as u32)
+    }
+
     /// Apportion `total_shares` (e.g. `100` for `67-of-100`, `200` for `134-of-200`) across validators
     /// proportionally to their bonded stake using deterministic Hamilton (largest-remainder) apportionment.
     ///
     /// Threshold defaults to `(2 * total_shares) / 3 + 1` (strict `> 2/3` BFT supermajority).
     pub fn from_stakes(stakes: &[(usize, u64)], total_shares: u32) -> Result<Self, CustodyError> {
-        let threshold = (2 * total_shares) / 3 + 1;
+        let threshold = Self::bft_threshold(total_shares)?;
         Self::from_stakes_with_threshold(stakes, total_shares, threshold)
+    }
+
+    /// Verify internal invariants: valid threshold bounds and exact bijection between `1..=total_shares`
+    /// and `(validator_shares, share_owner)`.
+    pub fn validate(&self) -> Result<(), CustodyError> {
+        if self.total_shares == 0 || self.threshold == 0 || self.threshold > self.total_shares {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "invalid threshold {}/{}",
+                self.threshold, self.total_shares
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for (&val_id, indices) in &self.validator_shares {
+            for &idx in indices {
+                if idx == 0 || idx > self.total_shares || !seen.insert(idx) {
+                    return Err(CustodyError::InvalidAllocation(format!(
+                        "invalid or duplicate share index {idx} for validator {val_id}"
+                    )));
+                }
+                if self.share_owner.get(&idx) != Some(&val_id) {
+                    return Err(CustodyError::InvalidAllocation(format!(
+                        "share_owner mismatch for share index {idx}"
+                    )));
+                }
+            }
+        }
+        if seen.len() != self.total_shares as usize
+            || self.share_owner.len() != self.total_shares as usize
+        {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "incomplete share mapping: got {} shares and {} owners, expected {}",
+                seen.len(),
+                self.share_owner.len(),
+                self.total_shares
+            )));
+        }
+        Ok(())
     }
 
     /// Apportion `total_shares` proportionally to stake with an explicit threshold `t`.
@@ -328,6 +375,7 @@ impl ZcashFrostCommittee {
         epoch: u64,
         allocation: StakeWeightedAllocation,
     ) -> Result<Self, CustodyError> {
+        allocation.validate()?;
         let mut rng = OsRng;
         let threshold = allocation.threshold;
         let total_shares = allocation.total_shares;
@@ -525,6 +573,26 @@ impl ZcashFrostCommittee {
         new_allocation: StakeWeightedAllocation,
         dealer_set: &[u32],
     ) -> Result<Self, CustodyError> {
+        if new_epoch <= self.epoch {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "reshare epoch {new_epoch} must exceed current epoch {}",
+                self.epoch
+            )));
+        }
+        new_allocation.validate()?;
+        let unique_dealers: Vec<u32> = dealer_set
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_dealers.len() < self.threshold as usize {
+            return Err(CustodyError::InsufficientSigners {
+                needed: self.threshold as usize,
+                got: unique_dealers.len(),
+            });
+        }
+        let dealer_set = &unique_dealers[..self.threshold as usize];
         let mut rng = OsRng;
         let new_t = new_allocation.threshold;
         let new_n = new_allocation.total_shares;
@@ -757,6 +825,7 @@ impl BitcoinTaprootCommittee {
         epoch: u64,
         allocation: StakeWeightedAllocation,
     ) -> Result<Self, CustodyError> {
+        allocation.validate()?;
         let mut rng = OsRng;
         let threshold = allocation.threshold;
         let total_shares = allocation.total_shares;
@@ -909,14 +978,26 @@ impl BitcoinTaprootCommittee {
         new_allocation: StakeWeightedAllocation,
         dealer_validators: &[usize],
     ) -> Result<Self, CustodyError> {
+        if new_epoch <= self.epoch {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "reshare epoch {new_epoch} must exceed current epoch {}",
+                self.epoch
+            )));
+        }
+        new_allocation.validate()?;
         let dealer_shares = self.allocation.share_indices_for_validators(dealer_validators);
-        if dealer_shares.len() < self.threshold as usize {
+        let unique_dealers: Vec<u32> = dealer_shares
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_dealers.len() < self.threshold as usize {
             return Err(CustodyError::InsufficientSigners {
                 needed: self.threshold as usize,
-                got: dealer_shares.len(),
+                got: unique_dealers.len(),
             });
         }
-        let dealer_set = &dealer_shares[..self.threshold as usize];
+        let dealer_set = &unique_dealers[..self.threshold as usize];
         let mut rng = OsRng;
         let new_t = new_allocation.threshold;
         let new_n = new_allocation.total_shares;
@@ -1094,5 +1175,42 @@ impl BitcoinTaprootCommittee {
             signature_bytes: sig_bytes,
             verified: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_custody_fv_regression_bft_threshold_validate_and_reshare_epoch() {
+        // 1. bft_threshold avoids u32 overflow at u32::MAX and rejects 0
+        assert!(StakeWeightedAllocation::bft_threshold(0).is_err());
+        assert_eq!(StakeWeightedAllocation::bft_threshold(100).unwrap(), 67);
+        assert_eq!(
+            StakeWeightedAllocation::bft_threshold(u32::MAX).unwrap(),
+            2_863_311_531
+        );
+
+        // 2. Crafted invalid allocation (threshold == 0 or duplicate share) rejected by validate & DKG
+        let mut bad = StakeWeightedAllocation::equal_weight(3, 2).unwrap();
+        bad.threshold = 0;
+        assert!(bad.validate().is_err());
+        assert!(ZcashFrostCommittee::run_stake_weighted_dkg(1, bad.clone()).is_err());
+        assert!(BitcoinTaprootCommittee::run_stake_weighted_dkg(1, bad).is_err());
+
+        let mut dup = StakeWeightedAllocation::equal_weight(3, 2).unwrap();
+        dup.validator_shares.insert(2, vec![1]);
+        assert!(dup.validate().is_err());
+
+        // 3. Non-QR Zcash & Bitcoin reshare reject new_epoch <= self.epoch
+        let zec = ZcashFrostCommittee::run_dkg(5, 2, 3).unwrap();
+        assert!(zec.reshare(5, 2, 3).is_err());
+        assert!(zec.reshare(4, 2, 3).is_err());
+
+        let alloc3 = StakeWeightedAllocation::equal_weight(3, 2).unwrap();
+        let btc = BitcoinTaprootCommittee::run_stake_weighted_dkg(5, alloc3.clone()).unwrap();
+        assert!(btc.reshare_stake_weighted(5, alloc3.clone(), &[1, 2]).is_err());
+        assert!(btc.reshare_stake_weighted(4, alloc3, &[1, 2]).is_err());
     }
 }

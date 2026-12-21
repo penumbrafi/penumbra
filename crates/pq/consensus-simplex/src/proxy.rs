@@ -138,7 +138,8 @@ impl EscrowSecurityBudget {
         let nested = self
             .zec_usd_cents_ceil(nested_zec_zat)
             .saturating_add(self.btc_usd_cents_ceil(nested_btc_sat));
-        let nested_weighted = (nested * (self.nested_room_weight_bps as u128)).div_ceil(10_000);
+        let nested_weighted =
+            (nested * (self.nested_room_weight_bps.clamp(1_000, 10_000) as u128)).div_ceil(10_000);
         pooled.saturating_add(nested_weighted)
     }
 
@@ -205,13 +206,18 @@ impl EscrowSecurityBudget {
                 max_cents: max_tvl,
             });
         }
+        let next_seq = if is_btc {
+            self.pbtc_mint_seq.checked_add(1).ok_or(ProxyError::InvalidAmount)?
+        } else {
+            self.pzec_mint_seq.checked_add(1).ok_or(ProxyError::InvalidAmount)?
+        };
         self.escrowed_pzec_zat = new_pzec;
         self.escrowed_pbtc_sat = new_pbtc;
         if is_btc {
-            self.pbtc_mint_seq = self.pbtc_mint_seq.saturating_add(1);
+            self.pbtc_mint_seq = next_seq;
             Ok(self.pbtc_mint_seq)
         } else {
-            self.pzec_mint_seq = self.pzec_mint_seq.saturating_add(1);
+            self.pzec_mint_seq = next_seq;
             Ok(self.pzec_mint_seq)
         }
     }
@@ -436,6 +442,24 @@ impl EscrowProxyRegistry {
         voting_power: u64,
     ) -> Hash32 {
         let vault_id = derive_keyless_vault_id(&validator_root_id);
+        if let Some(existing) = self.vaults.get_mut(&validator_index) {
+            existing.voting_power = voting_power;
+            if existing.validator_root_id != validator_root_id {
+                existing.validator_root_id = validator_root_id;
+                existing.vault_id = vault_id;
+                existing.current_generation = existing.current_generation.saturating_add(1);
+                if let Some(prev) = existing.active_nft.take() {
+                    existing.unbonding_nfts.push(UnbondingOperatorNft {
+                        slashable_until_epoch: prev.issued_epoch.saturating_add(1),
+                        nft: prev,
+                    });
+                }
+                existing.pending_announcement = None;
+            } else if let Some(active) = existing.active_nft.as_mut() {
+                active.proxy_identity.voting_power = voting_power;
+            }
+            return existing.vault_id;
+        }
         self.vaults.insert(
             validator_index,
             KeylessEscrowVault {
@@ -707,11 +731,14 @@ impl EscrowProxyRegistry {
             });
         }
         let expected_asset =
-            derive_operator_nft_asset_id(&vault.vault_id, nft.generation, nft.scope);
-        if nft.nft_asset_id != expected_asset || active.nft_asset_id != nft.nft_asset_id {
+            derive_operator_nft_asset_id(&vault.vault_id, active.generation, active.scope);
+        if nft.vault_id != vault.vault_id
+            || nft.nft_asset_id != expected_asset
+            || active.nft_asset_id != nft.nft_asset_id
+        {
             return Err(ProxyError::InvalidNftAssetId);
         }
-        if let Some(exp) = nft.expires_epoch {
+        if let Some(exp) = active.expires_epoch {
             if current_epoch > exp {
                 return Err(ProxyError::NftExpired {
                     expired_at: exp,
@@ -719,10 +746,16 @@ impl EscrowProxyRegistry {
                 });
             }
         }
-        if !nft.scope.contains(required_scope) {
+        if nft.scope != active.scope
+            || nft.expires_epoch != active.expires_epoch
+            || nft.proxy_identity.validator_id != active.proxy_identity.validator_id
+        {
+            return Err(ProxyError::InvalidNftAssetId);
+        }
+        if !active.scope.contains(required_scope) {
             return Err(ProxyError::InsufficientScope {
                 required: required_scope,
-                granted: nft.scope.0,
+                granted: active.scope.0,
             });
         }
         Ok(vault.voting_power)
@@ -961,6 +994,65 @@ mod tests {
             Err(ProxyError::MintingPaused)
         ));
         budget.record_burn(true, 10_000_000);
+        assert_eq!(budget.escrowed_pbtc_sat, 0);
+    }
+
+    #[test]
+    fn test_proxy_fv_regression_metadata_binding_reregister_and_mint_seq() {
+        let mut reg = EscrowProxyRegistry::new();
+        let root_id = [0x42u8; 16];
+        reg.register_validator_vault(0, root_id, 100);
+        let hot = SimplexValidatorNode::new(0, [0x11u8; 32], 0, 2);
+        let nft = reg
+            .mint_operator_nft(0, EscrowProxyScope::OPERATOR_DEFAULT, hot.public_identity(), 0, Some(5), "box-0")
+            .unwrap();
+
+        // 1. Forging expires_epoch = None or Some(u64::MAX) on an expired NFT MUST fail with NftExpired
+        let mut forged_none = nft.clone();
+        forged_none.expires_epoch = None;
+        assert!(matches!(
+            reg.verify_nft_capability(&forged_none, EscrowProxyScope::DEPOSIT_WATCH, 6),
+            Err(ProxyError::NftExpired { expired_at: 5, current: 6 })
+        ));
+        let mut forged_max = nft.clone();
+        forged_max.expires_epoch = Some(u64::MAX);
+        assert!(matches!(
+            reg.verify_nft_capability(&forged_max, EscrowProxyScope::DEPOSIT_WATCH, 6),
+            Err(ProxyError::NftExpired { expired_at: 5, current: 6 })
+        ));
+
+        // 2. Forging vault_id MUST fail with InvalidNftAssetId
+        let mut forged_vault = nft.clone();
+        forged_vault.vault_id = [0x99u8; 32];
+        assert!(matches!(
+            reg.verify_nft_capability(&forged_vault, EscrowProxyScope::DEPOSIT_WATCH, 1),
+            Err(ProxyError::InvalidNftAssetId)
+        ));
+
+        // 3. Re-registering vault preserves current_generation, unbonding_nfts, and slash_history
+        reg.apply_escrow_slash(
+            0,
+            1,
+            1,
+            EscrowSlashFault::LivenessOffline { epoch: 1, missed_rounds: 3 },
+        )
+        .unwrap();
+        let gen_before = reg.vaults[&0].current_generation;
+        let slashes_before = reg.vaults[&0].slash_history.len();
+        reg.register_validator_vault(0, [0x43u8; 16], 99);
+        let v = &reg.vaults[&0];
+        assert!(v.current_generation > gen_before);
+        assert_eq!(v.slash_history.len(), slashes_before);
+        assert_eq!(v.unbonding_nfts.len(), 1);
+        assert!(v.active_nft.is_none());
+
+        // 4. pbtc_mint_seq == u64::MAX rejects mint without mutating escrowed_pbtc_sat
+        let mut budget = EscrowSecurityBudget::default_devnet(1_000_000);
+        budget.pbtc_mint_seq = u64::MAX;
+        assert!(matches!(
+            budget.check_and_record_mint(true, 1_000),
+            Err(ProxyError::InvalidAmount)
+        ));
         assert_eq!(budget.escrowed_pbtc_sat, 0);
     }
 }

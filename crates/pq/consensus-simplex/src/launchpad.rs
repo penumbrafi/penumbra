@@ -577,10 +577,12 @@ impl TokenLaunchpad {
         slot_height: u64,
         timestamp_sec: u64,
     ) -> Result<Vec<BatchFillReceipt>, LaunchpadError> {
-        let token = self
+        let mut working = self
             .tokens
-            .get_mut(token_id)
-            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+            .get(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?
+            .clone();
+        let token = &mut working;
 
         let prev_spot = token.spot_price_micro;
         let mut slot_volume_quote: u64 = 0;
@@ -736,7 +738,8 @@ impl TokenLaunchpad {
             slot_high = slot_high.max(uniform_price);
             slot_low = slot_low.min(uniform_price);
             for s in &sells {
-                let gross = ((s.amount_in as u128) * total_gross_quote / total_tokens_in) as u64;
+                let gross = (((s.amount_in as u128) * total_gross_quote) / total_tokens_in)
+                    .min(u64::MAX as u128) as u64;
                 let fee = ((gross as u128) * (token.fee_bps as u128) / 10_000) as u64;
                 let net_out = gross.saturating_sub(fee);
                 token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(fee);
@@ -807,6 +810,10 @@ impl TokenLaunchpad {
             }
         }
         token.recent_fills.truncate(30);
+        *self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))? = working;
         Ok(receipts)
     }
 
@@ -966,18 +973,47 @@ impl TokenLaunchpad {
 
         let note = match action {
             GovernanceAction::BuybackAndBurn { quote_amount } => {
+                if quote_amount == 0 {
+                    return Err(LaunchpadError::InvalidParams(
+                        "quote_amount must be > 0".into(),
+                    ));
+                }
                 if token.treasury_quote_balance < quote_amount {
                     return Err(LaunchpadError::InsufficientTreasury {
                         needed: quote_amount,
                         have: token.treasury_quote_balance,
                     });
                 }
+                let mut rem = quote_amount as u128;
+                let mut burned: u64 = 0;
+                for tr in &mut token.tranches {
+                    if rem == 0 || tr.token_reserve == 0 {
+                        continue;
+                    }
+                    let max_aff = rem / (tr.price_micro_quote.max(1) as u128);
+                    if max_aff == 0 {
+                        continue;
+                    }
+                    let take = max_aff.min(tr.token_reserve as u128) as u64;
+                    let cost = (take as u128) * (tr.price_micro_quote.max(1) as u128);
+                    tr.token_reserve -= take;
+                    tr.quote_reserve =
+                        tr.quote_reserve.saturating_add(cost.min(u64::MAX as u128) as u64);
+                    rem -= cost;
+                    burned = burned.saturating_add(take);
+                }
+                if burned == 0 {
+                    return Err(LaunchpadError::InsufficientLiquidity);
+                }
                 token.treasury_quote_balance -= quote_amount;
-                let max_burnable = token.total_supply.saturating_sub(token.burned_supply);
-                let burned = (quote_amount / token.spot_price_micro.max(1))
-                    .max(1)
-                    .min(max_burnable);
                 token.burned_supply = token.burned_supply.saturating_add(burned);
+                token.spot_price_micro = token
+                    .tranches
+                    .iter()
+                    .find(|t| t.token_reserve > 0)
+                    .map(|t| t.price_micro_quote)
+                    .unwrap_or(token.end_price_micro);
+                token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
                 if token.total_supply > 0 {
                     token.progress_pct = ((token
                         .circulating_supply
@@ -996,6 +1032,11 @@ impl TokenLaunchpad {
                 recipient_label,
                 quote_amount,
             } => {
+                if quote_amount == 0 {
+                    return Err(LaunchpadError::InvalidParams(
+                        "quote_amount must be > 0".into(),
+                    ));
+                }
                 if token.treasury_quote_balance < quote_amount {
                     return Err(LaunchpadError::InsufficientTreasury {
                         needed: quote_amount,
@@ -1021,13 +1062,23 @@ impl TokenLaunchpad {
                 )
             }
             GovernanceAction::DeclareDividend { quote_amount } => {
+                if quote_amount == 0 {
+                    return Err(LaunchpadError::InvalidParams(
+                        "quote_amount must be > 0".into(),
+                    ));
+                }
+                if token.circulating_supply == 0 {
+                    return Err(LaunchpadError::InvalidParams(
+                        "no circulating shares eligible for dividend".into(),
+                    ));
+                }
                 if token.treasury_quote_balance < quote_amount {
                     return Err(LaunchpadError::InsufficientTreasury {
                         needed: quote_amount,
                         have: token.treasury_quote_balance,
                     });
                 }
-                let eligible = token.circulating_supply.max(1);
+                let eligible = token.circulating_supply;
                 let per_share = quote_amount / eligible;
                 token.treasury_quote_balance -= quote_amount;
                 let div_id = self.next_dividend_id;
@@ -1082,6 +1133,11 @@ impl TokenLaunchpad {
                 asset_symbol,
                 quote_amount,
             } => {
+                if quote_amount == 0 {
+                    return Err(LaunchpadError::InvalidParams(
+                        "quote_amount must be > 0".into(),
+                    ));
+                }
                 let Some((canon_sym, asset_name, asset_class, mark_price)) =
                     treasury_asset_spec(&asset_symbol)
                 else {
@@ -1095,10 +1151,17 @@ impl TokenLaunchpad {
                         have: token.treasury_quote_balance,
                     });
                 }
+                let qty_u128 = (quote_amount as u128).saturating_mul(1_000_000)
+                    / (mark_price.max(1) as u128);
+                if qty_u128 == 0 || qty_u128 > (u64::MAX as u128) {
+                    return Err(LaunchpadError::InvalidParams(
+                        "quote_amount too small for 1 micro-unit of treasury asset".into(),
+                    ));
+                }
+                let qty_micro = qty_u128 as u64;
                 token.treasury_quote_balance -= quote_amount;
-                let qty_micro = ((quote_amount as u128).saturating_mul(1_000_000)
-                    / (mark_price.max(1) as u128))
-                    .max(1) as u64;
+                let added_val = ((qty_micro as u128).saturating_mul(mark_price as u128) / 1_000_000)
+                    .min(u64::MAX as u128) as u64;
                 if let Some(existing) = token
                     .treasury_holdings
                     .iter_mut()
@@ -1110,7 +1173,8 @@ impl TokenLaunchpad {
                     existing.mark_price_quote_micro = mark_price;
                     existing.value_quote_micro = ((existing.quantity_micro as u128)
                         .saturating_mul(mark_price as u128)
-                        / 1_000_000) as u64;
+                        / 1_000_000)
+                        .min(u64::MAX as u128) as u64;
                 } else {
                     token.treasury_holdings.push(TreasuryHolding {
                         symbol: canon_sym.to_string(),
@@ -1119,7 +1183,7 @@ impl TokenLaunchpad {
                         quantity_micro: qty_micro,
                         cost_basis_quote_micro: quote_amount,
                         mark_price_quote_micro: mark_price,
-                        value_quote_micro: quote_amount,
+                        value_quote_micro: added_val,
                     });
                 }
                 Self::recompute_nav(token);
@@ -1170,7 +1234,11 @@ impl TokenLaunchpad {
                 "quote_amount too small for 1 share at issue price".into(),
             ));
         }
-        let max_avail = token.total_supply.saturating_sub(token.circulating_supply);
+        let max_avail: u64 = token
+            .tranches
+            .iter()
+            .map(|t| t.token_reserve)
+            .fold(0u64, |acc, r| acc.saturating_add(r));
         let alloc_shares = shares.min(max_avail);
         if alloc_shares == 0 {
             return Err(LaunchpadError::InsufficientLiquidity);
@@ -1271,18 +1339,28 @@ impl TokenLaunchpad {
         } else {
             strike_price_micro
         };
-        let notional = shares.saturating_mul(strike);
+        let notional_u128 = (shares as u128) * (strike as u128);
+        if notional_u128 > u64::MAX as u128 {
+            return Err(LaunchpadError::InvalidParams("derivative notional overflows u64".into()));
+        }
 
         // Enforce strict isolated collateral minimums (zero under-collateralized systemic insolvency!)
-        let min_collateral = match kind {
+        let min_collateral_u128 = match kind {
             // 150% isolated initial margin on short sales (1609 Bear Raid, limited liability!)
-            DerivativeKind::ShortSale => shares.saturating_mul(spot).saturating_mul(3) / 2,
+            DerivativeKind::ShortSale => (shares as u128) * (spot.max(strike) as u128) * 3 / 2,
             // 100% fully cash-secured put / covered call
-            DerivativeKind::CashSecuredPut | DerivativeKind::CoveredCall => notional,
+            DerivativeKind::CashSecuredPut | DerivativeKind::CoveredCall => notional_u128,
             // 50% isolated margin on forwards
-            DerivativeKind::ForwardLong | DerivativeKind::ForwardShort => (notional / 2).max(1),
+            DerivativeKind::ForwardLong => (notional_u128 / 2).max(1),
+            DerivativeKind::ForwardShort => ((shares as u128) * (spot.max(strike) as u128) / 2).max(1),
         }
         .max(1);
+        if min_collateral_u128 > u64::MAX as u128 {
+            return Err(LaunchpadError::InvalidParams(
+                "required isolated collateral overflows u64".into(),
+            ));
+        }
+        let min_collateral = min_collateral_u128 as u64;
 
         if collateral_micro < min_collateral {
             return Err(LaunchpadError::InsufficientCollateral {
@@ -1292,8 +1370,14 @@ impl TokenLaunchpad {
         }
 
         // 50 bps borrow / exchange fee flows directly into the company's Permanent Keyless Treasury!
-        let treasury_fee = ((notional as u128) * 50 / 10_000) as u64;
-        let locked_collateral = collateral_micro.saturating_sub(treasury_fee).max(1);
+        let treasury_fee = ((notional_u128 * 50) / 10_000) as u64;
+        let locked_collateral = collateral_micro
+            .checked_sub(treasury_fee)
+            .filter(|&v| v > 0)
+            .ok_or(LaunchpadError::InsufficientCollateral {
+                needed: treasury_fee.saturating_add(1),
+                provided: collateral_micro,
+            })?;
         token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(treasury_fee);
 
         // Exact isolated liquidation price where loss == locked_collateral (strict limited liability!)
@@ -1476,10 +1560,17 @@ impl TokenLaunchpad {
                 have: token.treasury_quote_balance,
             });
         }
+        let qty_u128 = (quote_amount as u128).saturating_mul(1_000_000)
+            / (mark_price.max(1) as u128);
+        if qty_u128 == 0 || qty_u128 > (u64::MAX as u128) {
+            return Err(LaunchpadError::InvalidParams(
+                "quote_amount too small for 1 micro-unit of treasury asset".into(),
+            ));
+        }
+        let qty_micro = qty_u128 as u64;
         token.treasury_quote_balance -= quote_amount;
-        let qty_micro = ((quote_amount as u128).saturating_mul(1_000_000)
-            / (mark_price.max(1) as u128))
-            .max(1) as u64;
+        let added_val = ((qty_micro as u128).saturating_mul(mark_price as u128) / 1_000_000)
+            .min(u64::MAX as u128) as u64;
         if let Some(existing) = token
             .treasury_holdings
             .iter_mut()
@@ -1491,7 +1582,8 @@ impl TokenLaunchpad {
             existing.mark_price_quote_micro = mark_price;
             existing.value_quote_micro = ((existing.quantity_micro as u128)
                 .saturating_mul(mark_price as u128)
-                / 1_000_000) as u64;
+                / 1_000_000)
+                .min(u64::MAX as u128) as u64;
         } else {
             token.treasury_holdings.push(TreasuryHolding {
                 symbol: canon_sym.to_string(),
@@ -1500,7 +1592,7 @@ impl TokenLaunchpad {
                 quantity_micro: qty_micro,
                 cost_basis_quote_micro: quote_amount,
                 mark_price_quote_micro: mark_price,
-                value_quote_micro: quote_amount,
+                value_quote_micro: added_val,
             });
         }
         Self::recompute_nav(token);
@@ -1709,5 +1801,119 @@ mod tests {
             settled_short.realized_pnl_micro,
             -(short_pos.collateral_locked_micro as i64)
         );
+    }
+
+    #[test]
+    fn test_launchpad_fv_regression_dust_nav_supply_atomicity_and_short_collateral() {
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "FV Test Syndicate".into(),
+                    symbol: "FVSYN".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 10_000,
+                    start_price_micro: 1_000,
+                    end_price_micro: 5_000,
+                    curve: CurveType::Linear,
+                    num_positions: 10,
+                    fee_bps: 100,
+                    charter_mode: CharterMode::PermanentCapital,
+                    subscription_target_quote: Some(10_000_000),
+                    permanent_treasury_bps: Some(7_000),
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+
+        // 1. Atomic mixed buy+sell slot rollback: 2 equal buyers buy 1 token total -> each gets floor(0.5)=0
+        // tokens (dust refunded, circulating_supply stays 0), then sell leg fails -> buy fees/volume/fills MUST roll back!
+        let before_circ = lp.tokens[&tok.token_id].circulating_supply;
+        let before_treas = lp.tokens[&tok.token_id].treasury_quote_balance;
+        let before_vol = lp.tokens[&tok.token_id].volume_quote;
+        let before_fills = lp.tokens[&tok.token_id].recent_fills.len();
+        assert!(matches!(
+            lp.execute_uniform_slot_batch_at(
+                &tok.token_id,
+                &[
+                    BatchOrder { trader: "alice".into(), is_buy: true, amount_in: 600 },
+                    BatchOrder { trader: "carol".into(), is_buy: true, amount_in: 600 },
+                    BatchOrder { trader: "bob".into(), is_buy: false, amount_in: 100 },
+                ],
+                1,
+                1_700_000_005,
+            ),
+            Err(LaunchpadError::InsufficientLiquidity)
+        ));
+        assert_eq!(lp.tokens[&tok.token_id].circulating_supply, before_circ);
+        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, before_treas);
+        assert_eq!(lp.tokens[&tok.token_id].volume_quote, before_vol);
+        assert_eq!(lp.tokens[&tok.token_id].recent_fills.len(), before_fills);
+
+        // 2. Fund treasury via IPO subscription, then verify dust & zero allocations are rejected
+        lp.subscribe_voc_ipo(&tok.token_id, "seed".into(), 1_000_000, 1).unwrap();
+        assert!(matches!(
+            lp.allocate_treasury_asset(&tok.token_id, "pBTC", 1),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+        let p_zero = lp
+            .create_proposal(
+                &tok.token_id,
+                "Zero alloc".into(),
+                "must fail".into(),
+                GovernanceAction::AllocateTreasuryAsset {
+                    asset_symbol: "pBTC".into(),
+                    quote_amount: 0,
+                },
+            )
+            .unwrap();
+        lp.cast_shielded_vote(&tok.token_id, p_zero.id, [1u8; 32], 500, true).unwrap();
+        assert!(matches!(
+            lp.execute_proposal(&tok.token_id, p_zero.id),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+
+        // 3. BuybackAndBurn conserves sum(tranche.token_reserve) + circulating + burned == total_supply
+        let p_burn = lp
+            .create_proposal(
+                &tok.token_id,
+                "Burn".into(),
+                "burn from tranches".into(),
+                GovernanceAction::BuybackAndBurn { quote_amount: 100_000 },
+            )
+            .unwrap();
+        lp.cast_shielded_vote(&tok.token_id, p_burn.id, [2u8; 32], 500, true).unwrap();
+        lp.execute_proposal(&tok.token_id, p_burn.id).unwrap();
+        let st = &lp.tokens[&tok.token_id];
+        let reserve_sum: u64 = st.tranches.iter().map(|t| t.token_reserve).sum();
+        assert_eq!(reserve_sum + st.circulating_supply + st.burned_supply, st.total_supply);
+
+        // subscribe_voc_ipo cannot allocate burned supply
+        let sub_rem = lp
+            .subscribe_voc_ipo(&tok.token_id, "whale".into(), 100_000_000, 2)
+            .unwrap();
+        assert_eq!(sub_rem.shares_allocated, reserve_sum);
+        let st2 = &lp.tokens[&tok.token_id];
+        let reserve_sum2: u64 = st2.tranches.iter().map(|t| t.token_reserve).sum();
+        assert_eq!(reserve_sum2, 0);
+        assert_eq!(st2.circulating_supply + st2.burned_supply, st2.total_supply);
+
+        // 4. Short sale with inflated strike (1000 * spot) is rejected instead of minting phantom fee
+        let spot = st2.spot_price_micro;
+        let treas_before = st2.treasury_quote_balance;
+        assert!(matches!(
+            lp.open_derivative(
+                &tok.token_id,
+                DerivativeKind::ShortSale,
+                "attacker".into(),
+                100,
+                spot * 1_000,
+                100 * spot * 2,
+                100,
+                5,
+            ),
+            Err(LaunchpadError::InsufficientCollateral { .. })
+        ));
+        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, treas_before);
     }
 }

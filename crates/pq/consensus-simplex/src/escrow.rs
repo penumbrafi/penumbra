@@ -291,6 +291,7 @@ struct NestedOuterKeygen<P: CurvePoint> {
 fn run_nested_2_of_3_dkg<P: CurvePoint>(
     allocation: &StakeWeightedAllocation,
 ) -> Result<NestedOuterKeygen<P>, EscrowError> {
+    allocation.validate()?;
     let mut rng = OsRng;
     let inner_n = allocation.total_shares;
     let inner_t = allocation.threshold;
