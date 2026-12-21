@@ -15,7 +15,7 @@ on:
 
 jobs:
   lean4-fv:
-    name: Lean 4 FV (114/114, zero sorryAx)
+    name: Lean 4 FV (124/124, zero sorryAx)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -37,7 +37,7 @@ jobs:
           fi
           COUNT="$(echo "$OUT" | grep -cE "depends on axioms|does not depend on any axioms")"
           echo "Verified theorems: $COUNT"
-          test "$COUNT" -ge 114
+          test "$COUNT" -ge 124
 
   rust-pq-and-bridges:
     name: Rust PQ, Simplex & Bridge Suites
@@ -61,7 +61,9 @@ jobs:
           cargo test -p penumbra-consensus-simplex --lib custody::tests
           cargo test -p penumbra-consensus-simplex --lib perps::tests
           cargo test -p penumbra-consensus-simplex --lib launchpad::tests
-      - name: Run consensus-simplex P2P tests (release)
-        run: cargo test -p penumbra-consensus-simplex --release --lib p2p::tests
+      - name: Run consensus-simplex P2P & replicated tests (release)
+        run: |
+          cargo test -p penumbra-consensus-simplex --release --lib p2p::tests
+          cargo test -p penumbra-consensus-simplex --release --lib replicated::tests
       - name: Check pd compiles
         run: cargo check -p pd

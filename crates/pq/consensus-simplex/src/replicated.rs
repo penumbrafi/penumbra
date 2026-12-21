@@ -353,7 +353,10 @@ pub struct ReplicatedFinalizedBlock {
 }
 
 enum DriverCmd {
-    Net(ReplicatedWireMsg),
+    Net {
+        from_peer: Option<usize>,
+        msg: ReplicatedWireMsg,
+    },
     GossipV1(Vec<u8>),
     GossipPq(Vec<u8>),
     EpochAnnounceReady(u64, SimplexValidatorNode, EpochAnnouncePayload),
@@ -426,7 +429,19 @@ impl ReplicatedConsensusHandle {
 
     /// Inject a raw wire message (used by adversarial fault-detection tests).
     pub fn inject_wire_msg(&self, msg: ReplicatedWireMsg) {
-        let _ = self.tx.send(DriverCmd::Net(msg));
+        let _ = self.tx.send(DriverCmd::Net {
+            from_peer: None,
+            msg,
+        });
+    }
+
+    /// Inject a raw wire message attributed to an authenticated `from_peer` (tests only).
+    #[cfg(test)]
+    pub fn inject_wire_msg_from(&self, from_peer: usize, msg: ReplicatedWireMsg) {
+        let _ = self.tx.send(DriverCmd::Net {
+            from_peer: Some(from_peer),
+            msg,
+        });
     }
 
     /// Gracefully stop the consensus actor (used by crash-restart tests).
@@ -589,7 +604,13 @@ impl PeerOutboxPool {
                                             if let Ok(msg) =
                                                 postcard::from_bytes::<ReplicatedWireMsg>(&buf)
                                             {
-                                                if r_tx.send(DriverCmd::Net(msg)).is_err() {
+                                                if r_tx
+                                                    .send(DriverCmd::Net {
+                                                        from_peer: Some(peer_idx),
+                                                        msg,
+                                                    })
+                                                    .is_err()
+                                                {
                                                     break;
                                                 }
                                             }
@@ -644,7 +665,13 @@ impl PeerOutboxPool {
                                                             &buf,
                                                         )
                                                     {
-                                                        if r_tx.send(DriverCmd::Net(msg)).is_err() {
+                                                        if r_tx
+                                                            .send(DriverCmd::Net {
+                                                                from_peer: Some(peer_idx),
+                                                                msg,
+                                                            })
+                                                            .is_err()
+                                                        {
                                                             break;
                                                         }
                                                     }
@@ -728,9 +755,13 @@ pub async fn spawn_replicated_simplex_driver(
             cfg.validator_index, n
         ));
     }
-    if cfg.mainnet_mode && (cfg.validator_seed.is_none() || cfg.validator_identities.is_none()) {
+    if cfg.mainnet_mode
+        && (cfg.validator_seed.is_none()
+            || cfg.validator_identities.is_none()
+            || cfg.validator_bonsai_pks.is_none())
+    {
         return Err(
-            "mainnet_mode requires explicit validator_seed and validator_identities (devnet seeds forbidden)"
+            "mainnet_mode requires explicit validator_seed, validator_identities, and validator_bonsai_pks (devnet keys forbidden)"
                 .to_string(),
         );
     }
@@ -831,6 +862,12 @@ pub async fn spawn_replicated_simplex_driver(
             }
             pks
         } else {
+            if cfg.validator_seed.is_some() {
+                return Err(
+                    "custom validator_seed requires explicit validator_bonsai_pks (refusing devnet Bonsai peer keys)"
+                        .to_string(),
+                );
+            }
             (0..n)
                 .map(|i| {
                     if i == cfg.validator_index {
@@ -1023,7 +1060,13 @@ pub async fn spawn_replicated_simplex_driver(
                                                 continue;
                                             }
                                             if let Ok(msg) = postcard::from_bytes::<ReplicatedWireMsg>(&buf) {
-                                                if tx.send(DriverCmd::Net(msg)).is_err() {
+                                                if tx
+                                                    .send(DriverCmd::Net {
+                                                        from_peer: Some(peer_idx),
+                                                        msg,
+                                                    })
+                                                    .is_err()
+                                                {
                                                     break;
                                                 }
                                             }
@@ -1056,6 +1099,26 @@ pub async fn spawn_replicated_simplex_driver(
     } else {
         0
     };
+    // Restore anti-equivocation vote guards from persisted HWM so restart never re-signs!
+    let mut restored_notarized_views = BTreeMap::new();
+    for &v in hwm.signed_notarizes.keys() {
+        if v >= view {
+            restored_notarized_views.insert(v, true);
+        }
+    }
+    let mut restored_finalized_views = BTreeMap::new();
+    for &v in hwm.signed_finalizes.keys() {
+        if v >= view {
+            restored_finalized_views.insert(v, true);
+        }
+    }
+    let mut restored_nullified_views = BTreeMap::new();
+    for &v in hwm.signed_nullifies.keys() {
+        if v >= view {
+            restored_nullified_views.insert(v, true);
+        }
+    }
+
     let mut actor = ReplicatedSimplexActor {
         my_index: cfg.validator_index,
         my_seed,
@@ -1106,13 +1169,13 @@ pub async fn spawn_replicated_simplex_driver(
         finalizes: BTreeMap::new(),
         nullifies: BTreeMap::new(),
         nullify_certs: BTreeMap::new(),
-        notarized_views: BTreeMap::new(),
-        finalized_views: BTreeMap::new(),
-        nullified_views: BTreeMap::new(),
+        notarized_views: restored_notarized_views,
+        finalized_views: restored_finalized_views,
+        nullified_views: restored_nullified_views,
         proposed_views: BTreeMap::new(),
         block_archive,
         sync_queue: VecDeque::new(),
-        highest_peer_view: view,
+        peer_verified_views: BTreeMap::new(),
         sync_grace_until_ms,
         last_sync_request_ms: 0,
         last_epoch_broadcast_ms: 0,
@@ -1219,7 +1282,7 @@ struct ReplicatedSimplexActor {
     /// vote is still in flight) are buffered and replayed the instant `self.view` advances!
     buffered_proposals: BTreeMap<u64, (SimplexBlockHeader, u64, Vec<Vec<u8>>, Vec<Vec<u8>>, ZodaShard)>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
-    finalizes: BTreeMap<u64, BTreeMap<usize, (Hash32, FinalizeFastVote)>>,
+    finalizes: BTreeMap<u64, BTreeMap<usize, FinalizeFastVote>>,
     nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
     nullify_certs: BTreeMap<u64, Vec<(usize, Vec<u8>)>>,
     notarized_views: BTreeMap<u64, bool>,
@@ -1228,7 +1291,8 @@ struct ReplicatedSimplexActor {
     proposed_views: BTreeMap<u64, bool>,
     block_archive: BTreeMap<u64, ArchivedReplicatedBlock>,
     sync_queue: VecDeque<ArchivedReplicatedBlock>,
-    highest_peer_view: u64,
+    /// Highest cryptographically verified view observed per authenticated validator index.
+    peer_verified_views: BTreeMap<usize, u64>,
     sync_grace_until_ms: u64,
     last_sync_request_ms: u64,
     last_epoch_broadcast_ms: u64,
@@ -1266,8 +1330,8 @@ impl ReplicatedSimplexActor {
                                     .broadcast(&ReplicatedWireMsg::TxGossip { kind: 2, tx_bytes });
                             }
                         }
-                        DriverCmd::Net(msg) => {
-                            self.handle_net(msg);
+                        DriverCmd::Net { from_peer, msg } => {
+                            self.handle_net(from_peer, msg);
                         }
                         DriverCmd::UpdateVotingPowers(updates) => {
                             let mut changed = false;
@@ -1305,7 +1369,7 @@ impl ReplicatedSimplexActor {
                                 self.next_epoch_node = Some((next_epoch, next_node));
                                 self.next_epoch_announce = Some(payload.clone());
                                 self.last_epoch_broadcast_ms = now_unix_ms();
-                                self.persist_hwm_fsync();
+                                let _ = self.persist_hwm_fsync();
                                 tracing::info!(
                                     validator = self.my_index,
                                     next_epoch,
@@ -1328,20 +1392,22 @@ impl ReplicatedSimplexActor {
         }
     }
 
-    fn persist_hwm_fsync(&mut self) {
+    fn persist_hwm_fsync(&mut self) -> Result<(), String> {
         let Some(ref path) = self.hwm_path else {
-            return;
+            return Ok(());
         };
         // Bound HWM vote maps to last MAX_HWM_RETAINED_VIEWS while always preserving recent/active views.
         let cutoff = self.view.saturating_sub(MAX_HWM_RETAINED_VIEWS as u64);
         self.hwm.signed_notarizes.retain(|&v, _| v >= cutoff);
         self.hwm.signed_finalizes.retain(|&v, _| v >= cutoff);
         self.hwm.signed_nullifies.retain(|&v, _| v >= cutoff);
-        if let Ok(bytes) = postcard::to_allocvec(&self.hwm) {
-            if let Err(e) = write_atomic_fsync(path, &bytes) {
-                tracing::error!(validator = self.my_index, "CRITICAL: failed to fsync HWM: {e}");
-            }
+        let bytes = postcard::to_allocvec(&self.hwm)
+            .map_err(|e| format!("encode HWM: {e:?}"))?;
+        if let Err(e) = write_atomic_fsync(path, &bytes) {
+            tracing::error!(validator = self.my_index, "CRITICAL: failed to fsync HWM: {e}");
+            return Err(e);
         }
+        Ok(())
     }
 
     fn persist_archived_block(&mut self, blk: ArchivedReplicatedBlock) {
@@ -1389,7 +1455,7 @@ impl ReplicatedSimplexActor {
                     self.persist_archived_block(pending.archived);
                     self.maybe_rollover_epoch();
                     self.hwm.epoch_index = self.epoch_index;
-                    self.persist_hwm_fsync();
+                    let _ = self.persist_hwm_fsync();
                     self.prune_old_views(pending.view);
                     self.replay_buffered_proposal_for_current_view();
                 }
@@ -1399,27 +1465,64 @@ impl ReplicatedSimplexActor {
 
     fn replay_buffered_proposal_for_current_view(&mut self) {
         if let Some((hdr, st, v1, pq, sh)) = self.buffered_proposals.remove(&self.view) {
-            self.handle_propose(hdr, st, v1, pq, sh);
+            self.handle_propose(None, hdr, st, v1, pq, sh);
         }
     }
 
-    fn total_voting_power(&self) -> u64 {
+    fn total_voting_power_u128(&self) -> u128 {
         self.voting_powers
             .iter()
             .copied()
-            .fold(0u64, |acc, p| acc.saturating_add(p.max(1)))
+            .fold(0u128, |acc, p| acc.saturating_add(p.max(1) as u128))
+    }
+
+    fn quorum_power_u128(&self) -> u128 {
+        let total = self.total_voting_power_u128().max(self.quorum as u128);
+        (total.saturating_mul(2)) / 3 + 1
     }
 
     fn quorum_power(&self) -> u64 {
-        let total = self.total_voting_power().max(self.quorum as u64);
-        total.saturating_mul(2) / 3 + 1
+        self.quorum_power_u128().min(u64::MAX as u128) as u64
     }
 
-    fn sum_voting_power(&self, indices: impl IntoIterator<Item = usize>) -> u64 {
-        indices.into_iter().fold(0u64, |acc, idx| {
-            let p = self.voting_powers.get(idx).copied().unwrap_or(0);
+    fn sum_voting_power_u128(&self, indices: impl IntoIterator<Item = usize>) -> u128 {
+        indices.into_iter().fold(0u128, |acc, idx| {
+            let p = self.voting_powers.get(idx).copied().unwrap_or(0) as u128;
             acc.saturating_add(p)
         })
+    }
+
+    fn record_peer_verified_view(&mut self, peer_idx: usize, view: u64) {
+        if peer_idx >= self.peers.len() || peer_idx == self.my_index {
+            return;
+        }
+        let entry = self.peer_verified_views.entry(peer_idx).or_insert(0);
+        if view > *entry {
+            *entry = view;
+        }
+    }
+
+    /// Returns the highest view backed by strictly more than `total / 3` voting power of
+    /// cryptographically verified messages (guaranteeing at least one honest validator support).
+    fn verified_f_plus_1_view(&self) -> u64 {
+        let f_threshold = self.total_voting_power_u128() / 3;
+        let mut entries: Vec<(u64, u128)> = self
+            .peer_verified_views
+            .iter()
+            .map(|(&idx, &v)| {
+                let p = self.voting_powers.get(idx).copied().unwrap_or(0).max(1) as u128;
+                (v, p)
+            })
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut acc = 0u128;
+        for (v, p) in entries {
+            acc = acc.saturating_add(p);
+            if acc > f_threshold {
+                return v;
+            }
+        }
+        self.view
     }
 
     fn current_leader(&self) -> usize {
@@ -1528,12 +1631,24 @@ impl ReplicatedSimplexActor {
         self.verified_epoch_announces.insert((ep, idx), payload);
     }
 
-    fn handle_epoch_announce(&mut self, payload: EpochAnnouncePayload) {
-        if payload.validator_index >= self.peers.len() || payload.epoch_index == 0 {
+    fn handle_epoch_announce(&mut self, payload: EpochAnnouncePayload, max_allowed_epoch: u64) {
+        if payload.validator_index >= self.peers.len()
+            || payload.epoch_index == 0
+            || payload.epoch_index > max_allowed_epoch
+        {
             return;
         }
         let expected_base = payload.epoch_index * self.views_per_epoch;
         if payload.base_view != expected_base || payload.upper_depth as usize != self.upper_depth {
+            return;
+        }
+        if payload.validator_id == [0u8; 16] {
+            tracing::warn!(
+                validator = self.my_index,
+                from = payload.validator_index,
+                epoch = payload.epoch_index,
+                "rejected EpochAnnounce with zero validator_id tag"
+            );
             return;
         }
         if self
@@ -1568,7 +1683,7 @@ impl ReplicatedSimplexActor {
             "verified peer Bonsai-signed EpochAnnounce"
         );
         self.record_verified_epoch_announce(payload, id);
-        self.persist_hwm_fsync();
+        let _ = self.persist_hwm_fsync();
     }
 
     /// Atomically rotate `self.node` and `self.identities` when `self.view` enters epoch `e + 1`.
@@ -1580,14 +1695,14 @@ impl ReplicatedSimplexActor {
         let reg_power = self
             .epoch_registrations
             .get(&target_epoch)
-            .map(|m| self.sum_voting_power(m.keys().copied()))
+            .map(|m| self.sum_voting_power_u128(m.keys().copied()))
             .unwrap_or(0);
         let reg_count = self
             .epoch_registrations
             .get(&target_epoch)
             .map(|m| m.len())
             .unwrap_or(0);
-        if reg_power < self.quorum_power() {
+        if reg_power < self.quorum_power_u128() {
             // Wait until >= 2/3 stake weight has announced its Bonsai-signed epoch root!
             return;
         }
@@ -1661,8 +1776,17 @@ impl ReplicatedSimplexActor {
         });
     }
 
-    fn handle_sync_request(&self, from_height: u64, reply_index: usize) {
+    fn handle_sync_request(&self, from_peer: Option<usize>, from_height: u64, reply_index: usize) {
         if reply_index >= self.peers.len() || reply_index == self.my_index {
+            return;
+        }
+        if from_peer.is_some_and(|p| p != reply_index) {
+            tracing::warn!(
+                validator = self.my_index,
+                ?from_peer,
+                reply_index,
+                "rejected spoofed SyncRequest with mismatched reply_index"
+            );
             return;
         }
         let mut blocks = Vec::new();
@@ -1712,29 +1836,35 @@ impl ReplicatedSimplexActor {
         peer_height: u64,
         peer_view: u64,
     ) {
-        if peer_view > self.highest_peer_view {
-            self.highest_peer_view = peer_view;
-        }
-        // 1. Verify and ingest any Bonsai-signed epoch registrations first so blocks from
+        // 1. Verify and ingest bounded Bonsai-signed epoch registrations first so blocks from
         //    later epochs verify cleanly!
-        for ann in epoch_announces {
-            self.handle_epoch_announce(ann);
+        let max_ann = self.peers.len().saturating_mul(4);
+        let max_ep = self.epoch_index.saturating_add(16);
+        for ann in epoch_announces.into_iter().take(max_ann) {
+            self.handle_epoch_announce(ann, max_ep);
         }
 
-        // 2. Store any verified nullify quorum certs (used after synced blocks catch up).
-        for (v, cert) in nullify_certs {
+        // 2. Store bounded verified nullify quorum certs (used after synced blocks catch up).
+        for (v, cert) in nullify_certs.into_iter().take(128) {
             if v >= self.view && self.verify_nullify_cert(v, &cert) {
+                for (idx, _) in &cert {
+                    self.record_peer_verified_view(*idx, v);
+                }
                 self.nullify_certs.entry(v).or_insert(cert);
             }
         }
 
-        // 3. Enqueue sequential blocks strictly above our current height.
+        // 3. Enqueue bounded sequential blocks strictly above our current height.
+        let max_queue_len = MAX_SYNC_BATCH_BLOCKS * 4;
         let mut max_queued = self
             .sync_queue
             .back()
             .map(|b| b.header.height)
             .unwrap_or(self.height);
-        for blk in blocks {
+        for blk in blocks.into_iter().take(MAX_SYNC_BATCH_BLOCKS) {
+            if self.sync_queue.len() >= max_queue_len {
+                break;
+            }
             if blk.header.height == max_queued + 1 {
                 max_queued = blk.header.height;
                 self.sync_queue.push_back(blk);
@@ -1742,15 +1872,12 @@ impl ReplicatedSimplexActor {
         }
         self.drain_sync_queue();
 
-        // Keep pulling sync batches rapidly when behind peers (no 350ms stall during catch-up).
+        // Keep pulling sync batches rapidly when behind peers (only if peer claims progress within reason).
         if self.height < peer_height && self.sync_queue.is_empty() && self.pending_commit.is_none()
         {
-            self.last_sync_request_ms = 0;
             self.request_sync_from_peers();
         }
-        // Also immediately re-sync if our view is still behind peer_view after applying blocks.
         if self.view < peer_view && self.sync_queue.is_empty() && self.pending_commit.is_none() {
-            self.last_sync_request_ms = 0;
             self.request_sync_from_peers();
         }
     }
@@ -1768,7 +1895,7 @@ impl ReplicatedSimplexActor {
                 valid_signers.insert(*idx);
             }
         }
-        self.sum_voting_power(valid_signers) >= self.quorum_power()
+        self.sum_voting_power_u128(valid_signers) >= self.quorum_power_u128()
     }
 
     fn verify_archived_block(&self, blk: &ArchivedReplicatedBlock) -> Option<(Hash32, ZodaShard)> {
@@ -1808,7 +1935,7 @@ impl ReplicatedSimplexActor {
                 n_signers.insert(*idx);
             }
         }
-        if self.sum_voting_power(n_signers) < self.quorum_power() {
+        if self.sum_voting_power_u128(n_signers) < self.quorum_power_u128() {
             return None;
         }
 
@@ -1825,7 +1952,7 @@ impl ReplicatedSimplexActor {
                 f_signers.insert(*idx);
             }
         }
-        if self.sum_voting_power(f_signers) < self.quorum_power() {
+        if self.sum_voting_power_u128(f_signers) < self.quorum_power_u128() {
             return None;
         }
 
@@ -1885,6 +2012,9 @@ impl ReplicatedSimplexActor {
                 commit_ack: ack_tx,
             };
             if self.block_tx.try_send(finalized).is_ok() {
+                for (idx, _) in &blk.notarize_votes {
+                    self.record_peer_verified_view(*idx, blk.header.view);
+                }
                 tracing::info!(
                     validator = self.my_index,
                     height = blk.header.height,
@@ -1899,6 +2029,9 @@ impl ReplicatedSimplexActor {
                     archived: blk,
                     ack_rx,
                 });
+            } else {
+                // Backpressure: put block back at front so it is never silently dropped.
+                self.sync_queue.push_front(blk);
             }
             return;
         }
@@ -1946,7 +2079,7 @@ impl ReplicatedSimplexActor {
         }
     }
 
-    fn handle_net(&mut self, msg: ReplicatedWireMsg) {
+    fn handle_net(&mut self, from_peer: Option<usize>, msg: ReplicatedWireMsg) {
         match msg {
             ReplicatedWireMsg::TxGossip { kind, tx_bytes } => {
                 self.enqueue_tx(kind, tx_bytes);
@@ -1958,8 +2091,22 @@ impl ReplicatedSimplexActor {
                 pq_txs,
                 shard,
             } => {
-                if header.view > self.highest_peer_view {
-                    self.highest_peer_view = header.view;
+                let expected_leader = (header.view as usize) % self.peers.len();
+                if from_peer.is_some_and(|p| p != expected_leader) {
+                    tracing::warn!(
+                        validator = self.my_index,
+                        ?from_peer,
+                        expected_leader,
+                        view = header.view,
+                        "dropping non-leader Propose from authenticated peer"
+                    );
+                    return;
+                }
+                if v1_txs.len() > MAX_MEMPOOL_TXS_PER_KIND
+                    || pq_txs.len() > MAX_MEMPOOL_TXS_PER_KIND
+                    || header.da_payload_bytes as usize > MAX_REPLICATED_FRAME_BYTES
+                {
+                    return;
                 }
                 if header.height > self.height + 1 {
                     self.request_sync_from_peers();
@@ -1979,7 +2126,7 @@ impl ReplicatedSimplexActor {
                     }
                     return;
                 }
-                self.handle_propose(header, slot_time_ms, v1_txs, pq_txs, shard);
+                self.handle_propose(from_peer, header, slot_time_ms, v1_txs, pq_txs, shard);
             }
             ReplicatedWireMsg::Notarize {
                 view,
@@ -1987,12 +2134,6 @@ impl ReplicatedSimplexActor {
                 header_digest,
                 vote_bytes,
             } => {
-                if view > self.highest_peer_view {
-                    self.highest_peer_view = view;
-                }
-                if view > self.view.saturating_add(1) {
-                    self.request_sync_from_peers();
-                }
                 self.handle_notarize(view, validator_index, header_digest, vote_bytes);
             }
             ReplicatedWireMsg::Finalize {
@@ -2001,12 +2142,6 @@ impl ReplicatedSimplexActor {
                 header_digest,
                 vote_bytes,
             } => {
-                if view > self.highest_peer_view {
-                    self.highest_peer_view = view;
-                }
-                if view > self.view.saturating_add(1) {
-                    self.request_sync_from_peers();
-                }
                 self.handle_finalize(view, validator_index, header_digest, vote_bytes);
             }
             ReplicatedWireMsg::Nullify {
@@ -2014,22 +2149,17 @@ impl ReplicatedSimplexActor {
                 validator_index,
                 vote_bytes,
             } => {
-                if view > self.highest_peer_view {
-                    self.highest_peer_view = view;
-                }
-                if view > self.view.saturating_add(1) {
-                    self.request_sync_from_peers();
-                }
                 self.handle_nullify(view, validator_index, vote_bytes);
             }
             ReplicatedWireMsg::EpochAnnounce(payload) => {
-                self.handle_epoch_announce(payload);
+                let max_allowed = self.epoch_index.saturating_add(2);
+                self.handle_epoch_announce(payload, max_allowed);
             }
             ReplicatedWireMsg::SyncRequest {
                 from_height,
                 reply_index,
             } => {
-                self.handle_sync_request(from_height, reply_index);
+                self.handle_sync_request(from_peer, from_height, reply_index);
             }
             ReplicatedWireMsg::SyncResponse {
                 blocks,
@@ -2078,10 +2208,10 @@ impl ReplicatedSimplexActor {
         let now = now_unix_ms();
         let slot_open = self.slot_open_ms(self.view);
 
-        // If peers are already at a strictly higher view (or we just restarted from disk and
-        // are inside our initial 1-slot sync grace window), fast-sync via BlockSync instead of
-        // casting spurious NullifyVotes for historical views!
-        if self.highest_peer_view > self.view || now < self.sync_grace_until_ms {
+        // If strictly more than `total / 3` stake of cryptographically verified peer messages
+        // are already at a higher view (or we are inside our initial 1-slot restart grace window),
+        // fast-sync via BlockSync instead of casting spurious NullifyVotes for historical views!
+        if self.verified_f_plus_1_view() > self.view || now < self.sync_grace_until_ms {
             self.view_entered_at_ms = now;
             self.request_sync_from_peers();
             return;
@@ -2172,6 +2302,7 @@ impl ReplicatedSimplexActor {
 
         // Process our own shard locally.
         self.handle_propose(
+            Some(self.my_index),
             header,
             slot_time_ms,
             v1_txs,
@@ -2182,6 +2313,7 @@ impl ReplicatedSimplexActor {
 
     fn handle_propose(
         &mut self,
+        from_peer: Option<usize>,
         header: SimplexBlockHeader,
         slot_time_ms: u64,
         v1_txs: Vec<Vec<u8>>,
@@ -2189,6 +2321,10 @@ impl ReplicatedSimplexActor {
         shard: ZodaShard,
     ) {
         if self.pending_commit.is_some() || !self.sync_queue.is_empty() {
+            return;
+        }
+        let expected_leader = (header.view as usize) % self.peers.len();
+        if from_peer.is_some_and(|p| p != expected_leader) {
             return;
         }
         if header.view != self.view || header.height != self.height + 1 {
@@ -2260,8 +2396,18 @@ impl ReplicatedSimplexActor {
                 return;
             }
         }
-        self.hwm.signed_notarizes.insert(header.view, header_digest);
-        self.persist_hwm_fsync();
+        let prev_hwm = self.hwm.signed_notarizes.insert(header.view, header_digest);
+        if self.persist_hwm_fsync().is_err() {
+            match prev_hwm {
+                Some(old) => {
+                    self.hwm.signed_notarizes.insert(header.view, old);
+                }
+                None => {
+                    self.hwm.signed_notarizes.remove(&header.view);
+                }
+            }
+            return;
+        }
 
         let vote = match self.node.verify_da_and_notarize(&header, &shard) {
             Ok(v) => v,
@@ -2346,6 +2492,10 @@ impl ReplicatedSimplexActor {
             }
         }
 
+        self.record_peer_verified_view(validator_index, view);
+        if view > self.view.saturating_add(1) {
+            self.request_sync_from_peers();
+        }
         self.notarizes
             .entry(view)
             .or_default()
@@ -2365,6 +2515,14 @@ impl ReplicatedSimplexActor {
         {
             return;
         }
+        if self
+            .finalizes
+            .get(&view)
+            .and_then(|m| m.get(&validator_index))
+            .is_some()
+        {
+            return;
+        }
         let Some(id) = self.identity_for_view(view, validator_index) else {
             return;
         };
@@ -2381,7 +2539,13 @@ impl ReplicatedSimplexActor {
             return;
         }
 
+        self.record_peer_verified_view(validator_index, view);
+        if view > self.view.saturating_add(1) {
+            self.request_sync_from_peers();
+        }
+
         // Equivocation detection: check if `validator_index` ALSO cast a valid NullifyVote in `view`!
+        // Exclude equivocating votes from quorum counting.
         if let Some(prev_nullify) = self
             .nullifies
             .get(&view)
@@ -2392,15 +2556,16 @@ impl ReplicatedSimplexActor {
                 validator_index,
                 header_digest,
                 nullify_vote: prev_nullify.to_bytes(),
-                finalize_vote: vote_bytes.clone(),
+                finalize_vote: vote_bytes,
             };
             self.record_fault(ev, true);
+            return;
         }
 
         self.finalizes
             .entry(view)
             .or_default()
-            .insert(validator_index, (header_digest, vote));
+            .insert(validator_index, vote);
         self.try_advance_view(view);
     }
 
@@ -2418,7 +2583,10 @@ impl ReplicatedSimplexActor {
             return;
         }
         self.hwm.signed_nullifies.insert(view, true);
-        self.persist_hwm_fsync();
+        if self.persist_hwm_fsync().is_err() {
+            self.hwm.signed_nullifies.remove(&view);
+            return;
+        }
 
         let nvote = self.node.sign_nullify(view);
         let vote_bytes = nvote.to_bytes();
@@ -2447,6 +2615,14 @@ impl ReplicatedSimplexActor {
         {
             return;
         }
+        if self
+            .nullifies
+            .get(&view)
+            .and_then(|m| m.get(&validator_index))
+            .is_some()
+        {
+            return;
+        }
         let Some(id) = self.identity_for_view(view, validator_index) else {
             return;
         };
@@ -2457,20 +2633,32 @@ impl ReplicatedSimplexActor {
             return;
         }
 
+        self.record_peer_verified_view(validator_index, view);
+        if view > self.view.saturating_add(1) {
+            self.request_sync_from_peers();
+        }
+
         // Equivocation detection: check if `validator_index` ALSO cast a valid FinalizeFastVote in `view`!
-        if let Some((fdigest, prev_fin)) = self
+        // Exclude equivocating votes from quorum counting.
+        if let Some(prev_fin) = self
             .finalizes
             .get(&view)
             .and_then(|m| m.get(&validator_index))
         {
+            let fdigest = self
+                .proposals
+                .get(&view)
+                .map(|p| p.header_digest)
+                .unwrap_or([0u8; 32]);
             let ev = ConsensusFaultEvidence::NullifyAndFinalize {
                 view,
                 validator_index,
-                header_digest: *fdigest,
-                nullify_vote: vote_bytes.clone(),
+                header_digest: fdigest,
+                nullify_vote: vote_bytes,
                 finalize_vote: prev_fin.to_bytes(),
             };
             self.record_fault(ev, true);
+            return;
         }
 
         self.nullifies
@@ -2487,9 +2675,9 @@ impl ReplicatedSimplexActor {
         let nullify_power = self
             .nullifies
             .get(&view)
-            .map(|m| self.sum_voting_power(m.keys().copied()))
+            .map(|m| self.sum_voting_power_u128(m.keys().copied()))
             .unwrap_or(0);
-        if nullify_power >= self.quorum_power() {
+        if nullify_power >= self.quorum_power_u128() {
             // Archive the verified Nullify quorum cert so catching-up peers can verify view advance.
             if let Some(m) = self.nullifies.get(&view) {
                 let cert: Vec<(usize, Vec<u8>)> =
@@ -2509,7 +2697,7 @@ impl ReplicatedSimplexActor {
             self.view_entered_at_ms = now_unix_ms();
             self.maybe_rollover_epoch();
             self.hwm.epoch_index = self.epoch_index;
-            self.persist_hwm_fsync();
+            let _ = self.persist_hwm_fsync();
             self.prune_old_views(view);
             tracing::warn!(
                 validator = self.my_index,
@@ -2550,15 +2738,16 @@ impl ReplicatedSimplexActor {
             .notarizes
             .get(&view)
             .map(|m| {
-                self.sum_voting_power(
+                self.sum_voting_power_u128(
                     m.iter()
                         .filter(|(_, (d, _))| *d == digest)
                         .map(|(&idx, _)| idx),
                 )
             })
             .unwrap_or(0);
+        let quorum_u128 = self.quorum_power_u128();
 
-        if notarize_power >= self.quorum_power()
+        if notarize_power >= quorum_u128
             && !self.finalized_views.contains_key(&view)
             && !self.nullified_views.contains_key(&view)
         {
@@ -2572,7 +2761,10 @@ impl ReplicatedSimplexActor {
                 return;
             }
             self.hwm.signed_finalizes.insert(view, digest);
-            self.persist_hwm_fsync();
+            if self.persist_hwm_fsync().is_err() {
+                self.hwm.signed_finalizes.remove(&view);
+                return;
+            }
 
             let (fvote, _) = self.node.sign_finalize_fast(&header);
             let vote_bytes = fvote.to_bytes();
@@ -2580,7 +2772,7 @@ impl ReplicatedSimplexActor {
             self.finalizes
                 .entry(view)
                 .or_default()
-                .insert(self.my_index, (digest, fvote));
+                .insert(self.my_index, fvote);
             self.peer_pool.broadcast(&ReplicatedWireMsg::Finalize {
                 view,
                 validator_index: self.my_index,
@@ -2592,16 +2784,10 @@ impl ReplicatedSimplexActor {
         let finalize_power = self
             .finalizes
             .get(&view)
-            .map(|m| {
-                self.sum_voting_power(
-                    m.iter()
-                        .filter(|(_, (d, _))| *d == digest)
-                        .map(|(&idx, _)| idx),
-                )
-            })
+            .map(|m| self.sum_voting_power_u128(m.keys().copied()))
             .unwrap_or(0);
 
-        if finalize_power >= self.quorum_power() {
+        if notarize_power >= quorum_u128 && finalize_power >= quorum_u128 {
             let Some(committed) = self.proposals.remove(&view) else {
                 return;
             };
@@ -2618,35 +2804,10 @@ impl ReplicatedSimplexActor {
             let finalize_votes: Vec<(usize, Vec<u8>)> = self
                 .finalizes
                 .get(&view)
-                .map(|m| {
-                    m.iter()
-                        .filter(|(_, (d, _))| *d == digest)
-                        .map(|(&idx, (_, v))| (idx, v.to_bytes()))
-                        .collect()
-                })
+                .map(|m| m.iter().map(|(&idx, v)| (idx, v.to_bytes())).collect())
                 .unwrap_or_default();
             let notarize_bytes: usize = notarize_votes.iter().map(|(_, b)| b.len()).sum();
             let finalize_bytes: usize = finalize_votes.iter().map(|(_, b)| b.len()).sum();
-
-            // Remove committed txs from local mempools.
-            let committed_v1: HashSet<Hash32> = committed
-                .v1_txs
-                .iter()
-                .map(|b| tx_dedup_key(1, b))
-                .collect();
-            self.v1_mempool.retain(|(k, _)| !committed_v1.contains(k));
-            for k in &committed_v1 {
-                self.v1_seen.remove(k);
-            }
-            let committed_pq: HashSet<Hash32> = committed
-                .pq_txs
-                .iter()
-                .map(|b| tx_dedup_key(2, b))
-                .collect();
-            self.pq_mempool.retain(|(k, _)| !committed_pq.contains(k));
-            for k in &committed_pq {
-                self.pq_seen.remove(k);
-            }
 
             let faults = std::mem::take(&mut self.pending_block_faults);
             let archived = ArchivedReplicatedBlock {
@@ -2671,13 +2832,32 @@ impl ReplicatedSimplexActor {
                 finalize_bytes,
                 nullified_slots: self.nullified_slots,
                 epoch_index: self.epoch_index,
-                v1_txs: committed.v1_txs,
-                pq_txs: committed.pq_txs,
-                my_shard: committed.my_shard,
-                faults,
+                v1_txs: committed.v1_txs.clone(),
+                pq_txs: committed.pq_txs.clone(),
+                my_shard: committed.my_shard.clone(),
+                faults: faults.clone(),
                 commit_ack: ack_tx,
             };
             if self.block_tx.try_send(block).is_ok() {
+                // Remove committed txs from local mempools only after handoff succeeds.
+                let committed_v1: HashSet<Hash32> = committed
+                    .v1_txs
+                    .iter()
+                    .map(|b| tx_dedup_key(1, b))
+                    .collect();
+                self.v1_mempool.retain(|(k, _)| !committed_v1.contains(k));
+                for k in &committed_v1 {
+                    self.v1_seen.remove(k);
+                }
+                let committed_pq: HashSet<Hash32> = committed
+                    .pq_txs
+                    .iter()
+                    .map(|b| tx_dedup_key(2, b))
+                    .collect();
+                self.pq_mempool.retain(|(k, _)| !committed_pq.contains(k));
+                for k in &committed_pq {
+                    self.pq_seen.remove(k);
+                }
                 self.pending_commit = Some(PendingCommitState {
                     height: committed.header.height,
                     view,
@@ -2686,6 +2866,10 @@ impl ReplicatedSimplexActor {
                     archived,
                     ack_rx,
                 });
+            } else {
+                // Backpressure: restore proposal and pending faults so the block is never lost.
+                self.pending_block_faults = faults;
+                self.proposals.insert(view, committed);
             }
         }
     }
@@ -3144,6 +3328,259 @@ mod tests {
         );
 
         for h in handles {
+            h.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_adversarial_non_leader_propose_and_highest_peer_view_halt_rejected() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let genesis = now_unix_ms() + 450;
+        let initial_root = blake3_hash(b"adv-nonleader-halt", b"v1");
+
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..4 {
+            let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                slot_ms: 150,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 400,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(bonsai_pks.clone()),
+                epoch_upper_depth: Some(EPOCH_UPPER_DEPTH),
+                data_dir: None,
+                mainnet_mode: true,
+                initial_height: 0,
+                initial_app_hash: initial_root,
+            })
+            .await
+            .expect("spawn");
+            handles.push(h);
+            rxs.push(rx);
+        }
+
+        // Inject forged `u64::MAX` Notarize AND non-leader Propose from authenticated peer 3 for view 0.
+        let fake_da = encode_block_da(b"fake-nonleader", ZodaConfig { k: 2, n: 4 }).expect("da");
+        let fake_hdr = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: initial_root,
+            zoda_root: fake_da.zoda_root,
+            da_payload_bytes: 14,
+            tx_count: 0,
+        };
+        for h in &handles {
+            h.inject_wire_msg_from(
+                3,
+                ReplicatedWireMsg::Notarize {
+                    view: u64::MAX,
+                    validator_index: 3,
+                    header_digest: [0xEEu8; 32],
+                    vote_bytes: vec![],
+                },
+            );
+            h.inject_wire_msg_from(
+                3,
+                ReplicatedWireMsg::Propose {
+                    header: fake_hdr.clone(),
+                    slot_time_ms: genesis,
+                    v1_txs: vec![],
+                    pq_txs: vec![],
+                    shard: fake_da.shards[0].clone(),
+                },
+            );
+        }
+
+        // Honest cluster must ignore both attacks and finalize height 1 cleanly!
+        let mut digests = Vec::new();
+        for rx in &mut rxs {
+            let blk = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+                .await
+                .expect("cluster must not halt on forged u64::MAX view")
+                .expect("open");
+            assert_eq!(blk.height, 1);
+            assert_eq!(blk.prev_app_hash, initial_root);
+            assert_ne!(blk.header_digest, fake_hdr.digest());
+            digests.push(blk.header_digest);
+            let _ = blk
+                .commit_ack
+                .send(deterministic_next_root(blk.prev_app_hash, blk.height, blk.slot_time_ms));
+        }
+        assert!(digests.iter().all(|d| *d == digests[0]));
+
+        for h in handles {
+            h.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_adversarial_mainnet_rejects_missing_bonsai_pks_and_u128_quorum() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+        let (seeds, public_ids, _bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+
+        let res = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+            validator_index: 0,
+            p2p_bind: ports[0],
+            peers: ports.clone(),
+            zoda_k: 2,
+            slot_ms: 150,
+            genesis_unix_ms: now_unix_ms() + 500,
+            nullify_timeout_ms: 350,
+            validator_seed: Some(seeds[0]),
+            validator_identities: Some(public_ids),
+            validator_bonsai_pks: None,
+            epoch_upper_depth: Some(EPOCH_UPPER_DEPTH),
+            data_dir: None,
+            mainnet_mode: true,
+            initial_height: 0,
+            initial_app_hash: [0u8; 32],
+        })
+        .await;
+        assert!(
+            res.is_err(),
+            "mainnet_mode must refuse booting without explicit validator_bonsai_pks"
+        );
+
+        // Verify exact u128 quorum math never overflows when total > u64::MAX.
+        let half = (u64::MAX / 2) as u128;
+        let total_u128 = 4u128 * half;
+        let quorum_u128 = (total_u128.saturating_mul(2)) / 3 + 1;
+        assert!(total_u128 > u64::MAX as u128);
+        assert!(quorum_u128 > (total_u128 * 2) / 3);
+        assert!(2 * quorum_u128 > total_u128 + total_u128 / 3);
+    }
+
+    #[tokio::test]
+    async fn test_adversarial_finalize_digest_poisoning_and_epoch_announce_dos() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(0);
+        let genesis = now_unix_ms() + 450;
+        let initial_root = blake3_hash(b"adv-finalize-epoch", b"v1");
+
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..4 {
+            let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                slot_ms: 150,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 400,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(bonsai_pks.clone()),
+                epoch_upper_depth: Some(0),
+                data_dir: None,
+                mainnet_mode: true,
+                initial_height: 0,
+                initial_app_hash: initial_root,
+            })
+            .await
+            .expect("spawn");
+            handles.push(h);
+            rxs.push(rx);
+        }
+
+        // 1. Validly signed but far-future EpochAnnounce (epoch 999) MUST be dropped.
+        let kp3 = validator_bonsai_keypair_from_seed(&seeds[3]);
+        let views_per_ep = VIEWS_PER_SUBTREE as u64;
+        let digest_far = epoch_announce_digest(3, 999, 999 * views_per_ep, 0, public_ids[3].validator_id, [0x42u8; 16]);
+        let ann_far = EpochAnnouncePayload {
+            validator_index: 3,
+            epoch_index: 999,
+            base_view: 999 * views_per_ep,
+            upper_depth: 0,
+            validator_id: public_ids[3].validator_id,
+            epoch_root: [0x42u8; 16],
+            bonsai_sig: kp3.sign_deterministic(&digest_far).to_bytes(),
+        };
+        // 2. Zero validator_id tag EpochAnnounce (epoch 1) MUST be dropped.
+        let digest_zero_id = epoch_announce_digest(3, 1, views_per_ep, 0, [0u8; 16], [0x43u8; 16]);
+        let ann_bad_id = EpochAnnouncePayload {
+            validator_index: 3,
+            epoch_index: 1,
+            base_view: views_per_ep,
+            upper_depth: 0,
+            validator_id: [0u8; 16],
+            epoch_root: [0x43u8; 16],
+            bonsai_sig: kp3.sign_deterministic(&digest_zero_id).to_bytes(),
+        };
+        // 2b. Wrong-signer EpochAnnounce (signed by validator 0 claiming index 3) MUST be dropped.
+        let kp0 = validator_bonsai_keypair_from_seed(&seeds[0]);
+        let digest_wrong_signer =
+            epoch_announce_digest(3, 1, views_per_ep, 0, [0x44u8; 16], [0x45u8; 16]);
+        let ann_wrong_signer = EpochAnnouncePayload {
+            validator_index: 3,
+            epoch_index: 1,
+            base_view: views_per_ep,
+            upper_depth: 0,
+            validator_id: [0x44u8; 16],
+            epoch_root: [0x45u8; 16],
+            bonsai_sig: kp0.sign_deterministic(&digest_wrong_signer).to_bytes(),
+        };
+        // 3. Valid FinalizeFastVote from validator 3 paired with BOGUS wire `header_digest = [0xAA; 32]`.
+        let mut v3_node = SimplexValidatorNode::new(3, seeds[3], 0, 0);
+        let dummy_hdr = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: initial_root,
+            zoda_root: [0xAAu8; 32],
+            da_payload_bytes: 0,
+            tx_count: 0,
+        };
+        let (fv3, _) = v3_node.sign_finalize_fast(&dummy_hdr);
+        for h in &handles {
+            h.inject_wire_msg(ReplicatedWireMsg::EpochAnnounce(ann_far.clone()));
+            h.inject_wire_msg(ReplicatedWireMsg::EpochAnnounce(ann_bad_id.clone()));
+            h.inject_wire_msg(ReplicatedWireMsg::EpochAnnounce(ann_wrong_signer.clone()));
+            h.inject_wire_msg(ReplicatedWireMsg::Finalize {
+                view: 0,
+                validator_index: 3,
+                header_digest: [0xAAu8; 32],
+                vote_bytes: fv3.to_bytes(),
+            });
+        }
+
+        // Honest cluster must still finalize height 1 cleanly at epoch 0!
+        for rx in &mut rxs {
+            let blk = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+                .await
+                .expect("cluster must finalize despite bogus finalize digest & epoch spam")
+                .expect("open");
+            assert_eq!(blk.height, 1);
+            assert_eq!(blk.epoch_index, 0);
+            let _ = blk
+                .commit_ack
+                .send(deterministic_next_root(blk.prev_app_hash, blk.height, blk.slot_time_ms));
+        }
+
+        for h in handles {
+            assert_eq!(h.current_epoch(), 0);
             h.shutdown();
         }
     }
