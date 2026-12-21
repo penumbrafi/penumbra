@@ -1487,7 +1487,7 @@ mod tests {
             .0;
         assert!(matches!(
             pool.apply_tx_with_policy(&cls_claim, TxApplyPolicy::mainnet()),
-            Err(PqPoolError::UnbondingNotMature { .. })
+            Err(PqPoolError::SecurityProfileTooLow)
         ));
 
         // 4. Advance 2 epochs (unbonding delay) -> Classical100 STILL rejected for SecurityProfileTooLow,

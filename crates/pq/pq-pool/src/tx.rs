@@ -569,7 +569,7 @@ pub enum SecurityProfile {
 
 impl Default for SecurityProfile {
     fn default() -> Self {
-        Self::Classical100
+        Self::Qrom128
     }
 }
 
@@ -1325,7 +1325,7 @@ impl Default for PqTxProver {
 
 impl PqTxProver {
     pub fn new() -> Self {
-        Self::with_profile(SecurityProfile::Classical100)
+        Self::with_profile(SecurityProfile::default())
     }
 
     pub fn with_profile(profile: SecurityProfile) -> Self {
@@ -2580,7 +2580,9 @@ mod forgery_tests {
             swaps: vec![],
             external_flows: vec![ExternalValueFlow::PoolMigrateIn { asset_id: um, amount: 500, penumbra1_nullifier: [1u8; 32] }],
         };
-        let (tx, _) = PqTxProver::new().prove_tx(&plan, &pool.state_tree, &alice).unwrap();
+        let (tx, _) = PqTxProver::with_profile(SecurityProfile::Classical100)
+            .prove_tx(&plan, &pool.state_tree, &alice)
+            .unwrap();
         let anchors = [pool.state_tree.root()].into_iter().collect();
         assert!(verify_tx_independent(&tx, &anchors, |_| false).is_ok(), "honest migration must verify");
 
@@ -2668,7 +2670,9 @@ mod forgery_tests {
                 swaps: vec![],
                 external_flows: vec![],
             };
-            let (tx, _) = PqTxProver::new().prove_tx(&plan, &pool.state_tree, &alice).unwrap();
+            let (tx, _) = PqTxProver::with_profile(SecurityProfile::Classical100)
+            .prove_tx(&plan, &pool.state_tree, &alice)
+            .unwrap();
             pool.apply_tx(&tx).expect("owner spends the migrated note");
             assert!(PqTxProver::new().prove_tx(&plan, &pool.state_tree, &bob).is_err());
         }

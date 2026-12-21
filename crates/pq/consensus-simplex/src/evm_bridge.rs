@@ -38,6 +38,10 @@ pub enum EvmBridgeError {
     TxNotConfirmedOrReverted,
     #[error("insufficient EVM confirmations: need {needed}, got {got}")]
     InsufficientConfirmations { needed: u64, got: u64 },
+    #[error("EVM vault contract mismatch: expected {expected}, receipt targeted {got}")]
+    VaultMismatch { expected: String, got: String },
+    #[error("EVM receipt missing deposit event log from vault contract")]
+    MissingDepositLog,
 }
 
 /// Static specification of one supported EVM testnet bridged via IBC v2 + QMDB MMR.
@@ -187,21 +191,27 @@ pub struct VerifiedEvmReceipt {
     pub tx_hash: String,
     pub block_number: u64,
     pub confirmations: u64,
-    pub state_proof_hash: Hash32,
+    #[serde(alias = "state_proof_hash")]
+    pub receipt_commitment: Hash32,
 }
 
 /// Fail-closed live EVM JSON-RPC verification against Ethereum Sepolia / Base Sepolia /
 /// Arbitrum Sepolia / BNB Smart Chain Testnet:
 /// 1. Pins exact `eth_chainId == expected_chain_id`.
 /// 2. Checks `eth_getTransactionReceipt(tx_hash)` exists and `status == 0x1`.
-/// 3. Checks `eth_blockNumber` confirmation depth `>= min_confirmations`.
+/// 3. Checks `receipt.to` OR at least one log address matches `expected_vault_contract`,
+///    and requires at least one log emitted by `expected_vault_contract`.
+/// 4. Checks `eth_blockNumber` confirmation depth `>= min_confirmations`.
 pub async fn verify_evm_deposit_rpc(
     rpc_url: &str,
     expected_chain_id: u64,
     tx_hash: &str,
+    expected_vault_contract: &str,
     min_confirmations: u64,
 ) -> Result<VerifiedEvmReceipt, EvmBridgeError> {
     let _ = parse_evm_tx_hash(tx_hash)?;
+    let expected_vault_bytes = parse_evm_address(expected_vault_contract)?;
+    let expected_vault = format!("0x{}", hex::encode(expected_vault_bytes));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
@@ -225,6 +235,29 @@ pub async fn verify_evm_deposit_rpc(
     if status != 1 {
         return Err(EvmBridgeError::TxNotConfirmedOrReverted);
     }
+    let to_addr = receipt
+        .get("to")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    let logs = receipt
+        .get("logs")
+        .and_then(|v| v.as_array())
+        .ok_or(EvmBridgeError::MissingDepositLog)?;
+    let has_vault_log = logs.iter().any(|log| {
+        log.get("address")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case(&expected_vault))
+    });
+    if !to_addr.is_empty() && !to_addr.eq_ignore_ascii_case(&expected_vault) && !has_vault_log {
+        return Err(EvmBridgeError::VaultMismatch {
+            expected: expected_vault,
+            got: to_addr,
+        });
+    }
+    if !has_vault_log {
+        return Err(EvmBridgeError::MissingDepositLog);
+    }
     let tx_block = receipt
         .get("blockNumber")
         .and_then(parse_hex_u64)
@@ -245,16 +278,16 @@ pub async fn verify_evm_deposit_rpc(
         .get("blockHash")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let state_proof_hash = blake3_hash(
-        b"penumbra2-ibcv2-evm-receipt-v1",
-        format!("{expected_chain_id}:{tx_hash}:{block_hash}:{tx_block}").as_bytes(),
+    let receipt_commitment = blake3_hash(
+        b"penumbra2-ibcv2-evm-receipt-v2",
+        format!("{expected_chain_id}:{tx_hash}:{expected_vault}:{block_hash}:{tx_block}").as_bytes(),
     );
     Ok(VerifiedEvmReceipt {
         chain_id: expected_chain_id,
         tx_hash: tx_hash.trim().to_lowercase(),
         block_number: tx_block,
         confirmations: confs,
-        state_proof_hash,
+        receipt_commitment,
     })
 }
 
@@ -304,12 +337,15 @@ mod tests {
     #[tokio::test]
     async fn test_evm_testnet_rpc_verification_and_fail_closed_guards() {
         let tx_hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        let bsc_vault = "0x0097000000000000000000000000000000000002";
 
-        // 1. Valid BSC Testnet (chain_id = 97 = 0x61, 4 confirmations, status = 0x1)
-        let bsc_rpc = spawn_mock_evm_rpc(|m, _| match m {
+        // 1. Valid BSC Testnet (chain_id = 97 = 0x61, 4 confirmations, status = 0x1, matching vault log)
+        let bsc_rpc = spawn_mock_evm_rpc(move |m, _| match m {
             "eth_chainId" => json!("0x61"),
             "eth_getTransactionReceipt" => json!({
                 "status": "0x1",
+                "to": bsc_vault,
+                "logs": [{"address": bsc_vault, "topics": []}],
                 "blockNumber": "0x100",
                 "blockHash": "0xaaaa"
             }),
@@ -317,7 +353,7 @@ mod tests {
             _ => json!(null),
         })
         .await;
-        let ok = verify_evm_deposit_rpc(&bsc_rpc, CHAIN_ID_BSC_TESTNET, tx_hash, 3)
+        let ok = verify_evm_deposit_rpc(&bsc_rpc, CHAIN_ID_BSC_TESTNET, tx_hash, bsc_vault, 3)
             .await
             .expect("valid BSC testnet deposit MUST pass");
         assert_eq!(ok.chain_id, 97);
@@ -325,11 +361,45 @@ mod tests {
 
         // 2. Chain-ID spoofing (asking for Ethereum Sepolia on a BSC node) MUST fail closed!
         assert!(matches!(
-            verify_evm_deposit_rpc(&bsc_rpc, CHAIN_ID_ETH_SEPOLIA, tx_hash, 2).await,
+            verify_evm_deposit_rpc(&bsc_rpc, CHAIN_ID_ETH_SEPOLIA, tx_hash, bsc_vault, 2).await,
             Err(EvmBridgeError::ChainIdMismatch {
                 expected: 11_155_111,
                 got: 97
             })
+        ));
+
+        // 2b. Wrong vault contract / missing logs MUST fail closed!
+        let wrong_vault_rpc = spawn_mock_evm_rpc(|m, _| match m {
+            "eth_chainId" => json!("0x61"),
+            "eth_getTransactionReceipt" => json!({
+                "status": "0x1",
+                "to": "0xdead000000000000000000000000000000000000",
+                "logs": [{"address": "0xdead000000000000000000000000000000000000"}],
+                "blockNumber": "0x100"
+            }),
+            "eth_blockNumber" => json!("0x105"),
+            _ => json!(null),
+        })
+        .await;
+        assert!(matches!(
+            verify_evm_deposit_rpc(&wrong_vault_rpc, CHAIN_ID_BSC_TESTNET, tx_hash, bsc_vault, 1).await,
+            Err(EvmBridgeError::VaultMismatch { .. })
+        ));
+        let empty_logs_rpc = spawn_mock_evm_rpc(move |m, _| match m {
+            "eth_chainId" => json!("0x61"),
+            "eth_getTransactionReceipt" => json!({
+                "status": "0x1",
+                "to": bsc_vault,
+                "logs": [],
+                "blockNumber": "0x100"
+            }),
+            "eth_blockNumber" => json!("0x105"),
+            _ => json!(null),
+        })
+        .await;
+        assert!(matches!(
+            verify_evm_deposit_rpc(&empty_logs_rpc, CHAIN_ID_BSC_TESTNET, tx_hash, bsc_vault, 1).await,
+            Err(EvmBridgeError::MissingDepositLog)
         ));
 
         // 3. Reverted EVM tx (status = 0x0) MUST fail closed!
@@ -340,7 +410,7 @@ mod tests {
         })
         .await;
         assert!(matches!(
-            verify_evm_deposit_rpc(&reverted_rpc, CHAIN_ID_BASE_SEPOLIA, tx_hash, 1).await,
+            verify_evm_deposit_rpc(&reverted_rpc, CHAIN_ID_BASE_SEPOLIA, tx_hash, bsc_vault, 1).await,
             Err(EvmBridgeError::TxNotConfirmedOrReverted)
         ));
 

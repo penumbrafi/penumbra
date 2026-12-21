@@ -3,10 +3,13 @@
 > [!WARNING]
 > **Unaudited Public Testnet:** `penumbra2-testnet` is an active research and
 > engineering testnet for community testing and third-party audit preparation.
-> Do **not** deposit real mainnet value. Devnet/testnet defaults permit the
-> `Classical100` profile; mainnet activation requires `Qrom128`
-> (`AdmissionPolicy::Release128`), independent third-party cryptography audit
-> sign-off, and multi-operator ceremonies.
+> Do **not** deposit real mainnet value. `SecurityProfile::default()` and
+> `PqTxProver::new()` now default to `Qrom128` (`AdmissionPolicy::Release128`),
+> and `pd simplex-start` boots in fail-closed mainnet lockdown by default
+> (requiring `PENUMBRA_VALIDATOR_KEYS_FILE` and `Qrom128`). Local devnets,
+> faucets, and `Classical100` require explicit `--unsafe-devnet` (or
+> `PENUMBRA_UNSAFE_DEVNET=1`); mainnet activation still requires independent
+> third-party cryptography audit sign-off and multi-operator ceremonies.
 
 ## 1. Live Public Endpoints & Three-Minute Quickstart
 
@@ -64,6 +67,7 @@ over mutually Bonsai-authenticated `ML-KEM-768 + X25519` streams), launch each
 validator with explicit peer flags:
 
 ```bash
+PENUMBRA_VALIDATOR_KEYS_FILE=./validator-kms-keys.json \
 pd simplex-start \
   --home ./val0 \
   --chain-id penumbra2-testnet \
@@ -73,13 +77,17 @@ pd simplex-start \
   --nullify-timeout-ms 1500 \
   --validator-index 0 \
   --p2p-bind 0.0.0.0:26660 \
-  --peers "0@val0:26660,1@val1:26660,2@val2:26660,3@val3:26660" \
+  --peers "<IP0>:26660,<IP1>:26660,<IP2>:26660,<IP3>:26660" \
   --validator-seed-file ./val0.seed \
   --validators-public-file ./validators-public.json \
   --zoda-k 2 \
   --genesis-unix-ms <GENESIS_UNIX_MS> \
   --epoch-upper-depth 1
 ```
+
+*(Ordered comma-separated `SocketAddr`s `0..n-1`. `pd simplex-start` defaults to
+fail-closed mainnet lockdown; pass `--unsafe-devnet` only for local devnets
+using faucet/demo routes or `Classical100`.)*
 
 ### One-Command 12-Process Shadow-Mainnet Soak Drill
 

@@ -88,10 +88,10 @@ AEAD decryption succeeds, and `verify_bonsai` validates against
 
 ### Legacy Anonymous Transport (`PQ2T` / `PQ2C`)
 
-For unauthenticated bootstrap framing, the crate also provides the `PQ2T` /
-`PQ2C` variant using domain tags `penumbra2-pq-p2p-transcript-v1`,
-`penumbra2-pq-p2p-c2s-v1`, and `penumbra2-pq-p2p-s2c-v1`. Consensus validator
-meshes use mutually authenticated `PQ3`.
+The unauthenticated `PQ2T` / `PQ2C` handshake (`penumbra2-pq-p2p-transcript-v1`,
+`penumbra2-pq-p2p-c2s-v1`, `penumbra2-pq-p2p-s2c-v1`) is removed from all
+production builds (`#[cfg(test)]` only). Both `pd simplex-start` and
+`pd pq-node` unconditionally require mutually Bonsai-authenticated `PQ3`.
 
 ## Per-Peer Rate Limiting
 

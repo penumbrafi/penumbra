@@ -313,6 +313,10 @@ pub enum RootCommand {
         /// Optional Simplex EpochTree upper depth (`views_per_epoch = 32 << depth`; default 4 = 512 views).
         #[clap(long)]
         epoch_upper_depth: Option<usize>,
+        /// Explicitly allow unsafe devnet/testnet mode (faucet, demo tokens, permissive CORS, devnet policies).
+        /// Ignored when `chain_id` is `penumbra-1` or `PENUMBRA_MAINNET_MODE=1`.
+        #[clap(long)]
+        unsafe_devnet: bool,
     },
     /// Run an isolated operator threshold custody signer holding ONLY this operator's OsRng share.
     CustodyNode {

@@ -204,13 +204,13 @@ How this maps to Penumbra v2 contract storage and cross-chain finality:
    public `POST /submit_tx` payload can execute `PoolMigrateIn`,
    `FrostBridgeMint`, `IbcV1Mint`, or `IbcV2EvmMint` without consensus
    authorization.
-3. **Formal verification (`fv/`):** All **106/106** core theorems in the Lean 4
+3. **Formal verification (`fv/`):** All **114/114** core theorems in the Lean 4
    verification suite (`fv/PenumbraV2/`) compile with zero `sorry`s and zero
    custom axioms (`TxCircuit`, `TxBinding`, `AdmissionPolicy`, `KmsCustody`,
    `PolkadotBridge`, `EthArbBridge`, `PqBridgeContract`, `PoolDeFi`,
    `QuantumRecovery`, `MarginSolvency`, `PerpsSolvency`, `ProxyCapability`,
-   `LaunchpadConservation`, `ComputeCustody`, `SimplexBft`, `PoolTurnstile`,
-   `Gadgets`, `Field`, and `CrossCheck`).
+   `LaunchpadConservation`, `ComputeCustody`, `SecurityLockdown`, `SimplexBft`,
+   `PoolTurnstile`, `Gadgets`, `Field`, and `CrossCheck`).
 4. **External deployment gates:** Production multi-operator DKG/reshare
    ceremonies, private WireGuard/mTLS links between `pd` / KMS / custody
    daemons, and independent third-party audit sign-off remain mandatory before

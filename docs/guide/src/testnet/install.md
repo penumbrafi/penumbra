@@ -37,7 +37,7 @@ pcli --version
 zero sibling repo checkouts:
 
 ```bash
-git clone -b penumbra2pqpool https://github.com/penumbrafi/penumbra.git
+git clone https://github.com/penumbrafi/penumbra.git
 cd penumbra
 
 # Portable binary (safe across mixed validator fleets):
@@ -52,8 +52,9 @@ No private repositories or sibling checkouts are required.
 ## Verify Build Reproducibility / Formal Proofs (Optional)
 
 To verify the standalone zero-`sorry` Lean 4 formal verification suite
-covering `tx_circuit.rs`, `gadgets.rs`, Simplex BFT accountable safety, and
-turnstile admission invariants:
+(`114/114` theorems, `29` zero-axiom, zero custom axioms) covering
+`tx_circuit.rs`, `gadgets.rs`, Simplex BFT accountable safety, DeFi/custody
+solvency, and security lockdown invariants:
 
 ```bash
 cd fv

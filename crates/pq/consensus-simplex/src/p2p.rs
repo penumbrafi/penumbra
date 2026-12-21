@@ -32,8 +32,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::pq_transport::{accept_pq_encrypted_frame, send_pq_encrypted_frame};
+use crate::pq_transport::{BonsaiKeyPair, PqAuthSession, BONSAI_PK_BYTES};
 use crate::qmdb::QmdbStore;
+use crate::replicated::validator_bonsai_keypair_from_seed;
 use crate::simplex::{
     ConsensusApp, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexValidatorNode,
     ValidatorIdentity,
@@ -106,8 +107,11 @@ pub struct P2pNodeConfig {
     /// Public identities for all `0..peers.len()` validators (zero other validators' private keys).
     /// Required when `mainnet_mode == true` or when validators use distinct private seeds.
     pub validator_identities: Option<Vec<ValidatorIdentity>>,
+    /// Published 40-byte Bonsai 160-bit root pubkeys for mutual `PQ3` P2P authentication.
+    /// Required when `mainnet_mode == true` or when validators use distinct private seeds.
+    pub validator_bonsai_pks: Option<Vec<[u8; BONSAI_PK_BYTES]>>,
     /// Mainnet lockdown: forbids default devnet seeds, requires explicit `validator_seed` +
-    /// `validator_identities`, and enforces `SecurityProfile::Qrom128` + 10% turnstile breaker.
+    /// `validator_identities` + `validator_bonsai_pks`, and enforces `SecurityProfile::Qrom128` + 10% turnstile breaker.
     pub mainnet_mode: bool,
 }
 
@@ -256,40 +260,81 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-async fn write_frame(addr: SocketAddr, payload: Arc<Vec<u8>>) {
-    for attempt in 0..3u32 {
-        if let Ok(Ok(mut stream)) =
-            tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr)).await
-        {
-            if send_pq_encrypted_frame(&mut stream, &payload).await.is_ok() {
-                return;
-            }
+fn spawn_peer_outboxes(
+    my_index: usize,
+    peers: &[SocketAddr],
+    my_bonsai_kp: &Arc<BonsaiKeyPair>,
+    peer_bonsai_pks: &Arc<Vec<[u8; BONSAI_PK_BYTES]>>,
+) -> Vec<Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>> {
+    let mut outboxes = Vec::with_capacity(peers.len());
+    for (peer_index, &addr) in peers.iter().enumerate() {
+        if peer_index == my_index {
+            outboxes.push(None);
+            continue;
         }
-        tokio::time::sleep(Duration::from_millis(20 * (attempt as u64 + 1))).await;
-    }
-    tracing::debug!(%addr, "peer unreachable for PQ-encrypted P2P Simplex frame");
-}
-
-fn send_msg_async(addr: SocketAddr, msg: &P2pMessage) {
-    if let Ok(bytes) = postcard::to_allocvec(msg) {
-        let payload = Arc::new(bytes);
+        let (tx, mut rx) = mpsc::unbounded_channel::<Arc<Vec<u8>>>();
+        let kp = my_bonsai_kp.clone();
+        let pks = peer_bonsai_pks.clone();
         tokio::spawn(async move {
-            write_frame(addr, payload).await;
+            let mut writer: Option<crate::pq_transport::PqAuthWriter> = None;
+            while let Some(payload) = rx.recv().await {
+                let mut sent = false;
+                for attempt in 0..3u32 {
+                    if writer.is_none() {
+                        if let Ok(Ok(stream)) =
+                            tokio::time::timeout(Duration::from_millis(600), TcpStream::connect(addr)).await
+                        {
+                            if let Ok(Ok(sess)) = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                PqAuthSession::connect_client(
+                                    stream, my_index, peer_index, &kp, &pks,
+                                ),
+                            )
+                            .await
+                            {
+                                writer = Some(sess.writer);
+                            }
+                        }
+                    }
+                    if let Some(w) = writer.as_mut() {
+                        if w.send_frame(&payload).await.is_ok() {
+                            sent = true;
+                            break;
+                        }
+                        writer = None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30 * (attempt as u64 + 1))).await;
+                }
+                if !sent {
+                    tracing::debug!(%addr, peer_index, "peer unreachable for persistent PQ3 P2P frame");
+                }
+            }
         });
+        outboxes.push(Some(tx));
+    }
+    outboxes
+}
+
+fn send_msg_outbox(
+    outboxes: &[Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>],
+    peer_index: usize,
+    msg: &P2pMessage,
+) {
+    if let Some(Some(tx)) = outboxes.get(peer_index) {
+        if let Ok(bytes) = postcard::to_allocvec(msg) {
+            let _ = tx.send(Arc::new(bytes));
+        }
     }
 }
 
-fn broadcast_msg_async(peers: &[SocketAddr], my_index: usize, msg: &P2pMessage) {
+fn broadcast_msg_outbox(
+    outboxes: &[Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>],
+    msg: &P2pMessage,
+) {
     if let Ok(bytes) = postcard::to_allocvec(msg) {
         let payload = Arc::new(bytes);
-        for (i, &addr) in peers.iter().enumerate() {
-            if i == my_index {
-                continue;
-            }
-            let p = payload.clone();
-            tokio::spawn(async move {
-                write_frame(addr, p).await;
-            });
+        for tx in outboxes.iter().flatten() {
+            let _ = tx.send(payload.clone());
         }
     }
 }
@@ -332,6 +377,35 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
     let my_seed = cfg
         .validator_seed
         .unwrap_or_else(|| default_validator_seed(cfg.validator_index));
+    let my_bonsai_kp = Arc::new(validator_bonsai_keypair_from_seed(&my_seed));
+    let peer_bonsai_pks: Arc<Vec<[u8; BONSAI_PK_BYTES]>> =
+        if let Some(pks) = cfg.validator_bonsai_pks.clone() {
+            if pks.len() != n {
+                return Err(format!(
+                    "validator_bonsai_pks length {} does not match peers length {}",
+                    pks.len(),
+                    n
+                ));
+            }
+            if pks[cfg.validator_index] != my_bonsai_kp.pk.to_bytes() {
+                return Err(format!(
+                    "local validator_seed Bonsai pk at index {} does not match validator_bonsai_pks",
+                    cfg.validator_index
+                ));
+            }
+            Arc::new(pks)
+        } else if cfg.mainnet_mode || cfg.validator_seed.is_some() {
+            return Err(
+                "custom validator_seed / mainnet_mode requires validator_bonsai_pks for mutual PQ3 peer authentication"
+                    .to_string(),
+            );
+        } else {
+            Arc::new(
+                (0..n)
+                    .map(|i| validator_bonsai_keypair_from_seed(&default_validator_seed(i)).pk.to_bytes())
+                    .collect(),
+            )
+        };
     let my_node = SimplexValidatorNode::new(cfg.validator_index, my_seed, 0, EPOCH_UPPER_DEPTH);
     let my_public = my_node.public_identity();
 
@@ -521,27 +595,36 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         nullify_timeout_ms = cfg.nullify_timeout_ms,
         height,
         view,
-        "PQ Simplex P2P validator listening (X25519+ML-KEM-768+ChaCha20Poly1305)"
+        "PQ Simplex P2P validator listening (mutually Bonsai-authenticated PQ3: X25519+ML-KEM-768+ChaCha20Poly1305)"
     );
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
-    // Spawn PQ-encrypted TCP listener task (every connection uses X25519+ML-KEM-768 handshake).
+    // Spawn mutually Bonsai-authenticated PQ3 TCP listener task.
     let net_tx = cmd_tx.clone();
+    let srv_index = cfg.validator_index;
+    let srv_kp = my_bonsai_kp.clone();
+    let srv_pks = peer_bonsai_pks.clone();
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((mut stream, _remote)) => {
+                Ok((stream, _remote)) => {
                     let tx = net_tx.clone();
+                    let kp = srv_kp.clone();
+                    let pks = srv_pks.clone();
                     tokio::spawn(async move {
-                        if let Ok(Ok(buf)) = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            accept_pq_encrypted_frame(&mut stream, MAX_P2P_FRAME_BYTES),
+                        if let Ok(Ok(mut sess)) = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            PqAuthSession::accept_server(stream, srv_index, &kp, &pks),
                         )
                         .await
                         {
-                            if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
-                                let _ = tx.send(ActorCmd::Net(msg));
+                            while let Ok(buf) = sess.reader.recv_frame(MAX_P2P_FRAME_BYTES).await {
+                                if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
+                                    if tx.send(ActorCmd::Net(msg)).is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     });
@@ -553,9 +636,17 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         }
     });
 
+    let peer_outboxes = spawn_peer_outboxes(
+        cfg.validator_index,
+        &cfg.peers,
+        &my_bonsai_kp,
+        &peer_bonsai_pks,
+    );
+
     let mut actor = SimplexP2pActor {
         my_index: cfg.validator_index,
         peers: cfg.peers,
+        peer_outboxes,
         zoda_cfg,
         quorum,
         slot_ms: cfg.slot_ms,
@@ -605,6 +696,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
 struct SimplexP2pActor {
     my_index: usize,
     peers: Vec<SocketAddr>,
+    peer_outboxes: Vec<Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>>,
     zoda_cfg: ZodaConfig,
     quorum: usize,
     slot_ms: u64,
@@ -713,9 +805,8 @@ impl SimplexP2pActor {
         if self.enqueue_mempool(tx_bytes.clone()) {
             // Gossip to ALL peers so if the current slot leader is offline, the next leader
             // already holds the batched mempool after NullifyVote skips the dead slot!
-            broadcast_msg_async(
-                &self.peers,
-                self.my_index,
+            broadcast_msg_outbox(
+                &self.peer_outboxes,
                 &P2pMessage::TxGossip { tx_bytes },
             );
         }
@@ -852,9 +943,8 @@ impl SimplexP2pActor {
             leader = (view as usize) % self.peers.len(),
             "slot leader timed out -> broadcasting stateless PQ NullifyVote"
         );
-        broadcast_msg_async(
-            &self.peers,
-            self.my_index,
+        broadcast_msg_outbox(
+            &self.peer_outboxes,
             &P2pMessage::Nullify {
                 view,
                 validator_index: self.my_index,
@@ -953,7 +1043,8 @@ impl SimplexP2pActor {
                 tx_blobs: valid_blobs.clone(),
                 shard: encoded_da.shards[i].clone(),
             };
-            send_msg_async(peer_addr, &msg);
+            let _ = peer_addr;
+            send_msg_outbox(&self.peer_outboxes, i, &msg);
         }
 
         let my_shard = encoded_da.shards[self.my_index].clone();
@@ -1114,9 +1205,8 @@ impl SimplexP2pActor {
             .or_default()
             .insert(self.my_index, (header_digest, vote));
 
-        broadcast_msg_async(
-            &self.peers,
-            self.my_index,
+        broadcast_msg_outbox(
+            &self.peer_outboxes,
             &P2pMessage::Notarize {
                 view: header.view,
                 validator_index: self.my_index,
@@ -1361,9 +1451,8 @@ impl SimplexP2pActor {
                 .entry(view)
                 .or_default()
                 .insert(self.my_index, (header_digest, fast));
-            broadcast_msg_async(
-                &self.peers,
-                self.my_index,
+            broadcast_msg_outbox(
+                &self.peer_outboxes,
                 &P2pMessage::Finalize {
                     view,
                     validator_index: self.my_index,
@@ -1482,11 +1571,12 @@ mod tests {
                 blocks_per_epoch: 4,
                 slot_ms: 0,
                 genesis_unix_ms: 0,
-                nullify_timeout_ms: 500,
+                nullify_timeout_ms: 3000,
                 data_dir: None,
                 zoda_retain_blocks: 16,
                 validator_seed: None,
                 validator_identities: None,
+                validator_bonsai_pks: None,
                 mainnet_mode: false,
             })
             .await
@@ -1623,6 +1713,7 @@ mod tests {
                 zoda_retain_blocks: 16,
                 validator_seed: None,
                 validator_identities: None,
+                validator_bonsai_pks: None,
                 mainnet_mode: false,
             })
             .await
@@ -1678,6 +1769,7 @@ mod tests {
             zoda_retain_blocks: 8,
             validator_seed: None,
             validator_identities: None,
+            validator_bonsai_pks: None,
             mainnet_mode: true,
         })
         .await;
@@ -1702,6 +1794,11 @@ mod tests {
             })
             .collect();
 
+        let public_bonsai_pks: Vec<[u8; BONSAI_PK_BYTES]> = seeds
+            .iter()
+            .map(|s| validator_bonsai_keypair_from_seed(s).pk.to_bytes())
+            .collect();
+
         let mut handles = Vec::new();
         for i in 0..4 {
             let h = spawn_p2p_simplex_node(P2pNodeConfig {
@@ -1712,11 +1809,12 @@ mod tests {
                 blocks_per_epoch: 4,
                 slot_ms: 0,
                 genesis_unix_ms: 0,
-                nullify_timeout_ms: 500,
+                nullify_timeout_ms: 3000,
                 data_dir: None,
                 zoda_retain_blocks: 8,
                 validator_seed: Some(seeds[i]),
                 validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(public_bonsai_pks.clone()),
                 mainnet_mode: true,
             })
             .await

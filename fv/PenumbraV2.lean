@@ -14,6 +14,7 @@ import PenumbraV2.PerpsSolvency
 import PenumbraV2.ProxyCapability
 import PenumbraV2.LaunchpadConservation
 import PenumbraV2.ComputeCustody
+import PenumbraV2.SecurityLockdown
 import PenumbraV2.SimplexBft
 import PenumbraV2.PoolTurnstile
 import PenumbraV2.CrossCheck

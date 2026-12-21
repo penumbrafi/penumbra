@@ -58,6 +58,11 @@ impl PqWalletFile {
                 opts.mode(0o600);
             }
             let mut f = opts.open(&tmp_path).map_err(|e| format!("create wallet tmp: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
             f.write_all(txt.as_bytes()).map_err(|e| format!("write wallet tmp: {e}"))?;
             let _ = f.sync_all();
         }
@@ -83,6 +88,9 @@ impl PqWalletFile {
     }
 
     pub fn record_note(&mut self, denom: &str, note: PqNote, position: u64) {
+        if self.notes.iter().any(|n| n.position == position) {
+            return;
+        }
         self.notes.push(TrackedNote {
             denom: denom.to_string(),
             note,
@@ -108,18 +116,23 @@ impl PqWalletFile {
         denom: &str,
         needed: u64,
     ) -> Result<(Vec<SpendPlan>, Vec<usize>, u64), String> {
+        if needed == 0 {
+            return Ok((Vec::new(), Vec::new(), 0));
+        }
         let target_asset: AssetId = asset_id_from_denom(denom);
         let mut plans = Vec::new();
         let mut indices = Vec::new();
         let mut total = 0u64;
         for (i, tn) in self.notes.iter().enumerate() {
             if !tn.spent && tn.note.asset_id == target_asset {
+                total = total
+                    .checked_add(tn.note.amount)
+                    .ok_or_else(|| "selected note sum overflows u64".to_string())?;
                 plans.push(SpendPlan {
                     note: tn.note.clone(),
                     position: tn.position,
                 });
                 indices.push(i);
-                total = total.saturating_add(tn.note.amount);
                 if total >= needed {
                     break;
                 }
@@ -152,4 +165,31 @@ pub fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
             .map_err(|_| format!("invalid hex at byte {i}"))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wallet_fv_regression_zero_select_dedup_and_overflow() {
+        let mut w = PqWalletFile::generate_new([0x33u8; 32]);
+        let addr = w.default_address().unwrap();
+        let asset = asset_id_from_denom("upenumbra");
+
+        // 1. record_note deduplicates by position (rescan safety)
+        let n1 = PqNote::new(asset, 500, addr.clone(), [1u8; 32]);
+        w.record_note("upenumbra", n1.clone(), 0);
+        w.record_note("upenumbra", n1, 0);
+        assert_eq!(w.notes.len(), 1);
+        assert_eq!(w.balances()["upenumbra"], 500);
+
+        // 2. select_notes(0) selects nothing
+        let (plans, idx, total) = w.select_notes("upenumbra", 0).unwrap();
+        assert!(plans.is_empty() && idx.is_empty() && total == 0);
+
+        // 3. select_notes rejects u64 overflow instead of silently saturating
+        w.record_note("upenumbra", PqNote::new(asset, u64::MAX, addr, [2u8; 32]), 1);
+        assert!(w.select_notes("upenumbra", u64::MAX).is_err());
+    }
 }

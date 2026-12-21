@@ -12,7 +12,7 @@ use anyhow::{anyhow, Context, Result};
 use crate::simplex_ibc::{SimplexSignedHeaderDto, SimplexTendermintBridge, ValidatorKeySpec};
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -387,6 +387,7 @@ struct EscrowQuantumRecoveryResponse {
 }
 
 #[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
 struct EvmDepositRequest {
     chain_id: u64,
     asset: String,
@@ -829,14 +830,22 @@ pub struct SimplexP2pOptions {
 }
 
 /// Detect whether `pd` is running in strict Penumbra Mainnet lockdown mode.
-pub fn is_mainnet_mode(chain_id: &str) -> bool {
+///
+/// Fail-closed by default: returns `true` for every chain ID unless `--unsafe-devnet`
+/// (or `PENUMBRA_UNSAFE_DEVNET=1`) is explicitly set. `chain_id == "penumbra-1"` and
+/// `PENUMBRA_MAINNET_MODE=1` ALWAYS force strict mainnet lockdown regardless of flags.
+pub fn is_mainnet_mode(chain_id: &str, unsafe_devnet: bool) -> bool {
     if std::env::var("PENUMBRA_MAINNET_MODE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+        || chain_id.eq_ignore_ascii_case("penumbra-1")
     {
         return true;
     }
-    chain_id.eq_ignore_ascii_case("penumbra-1")
+    let env_devnet = std::env::var("PENUMBRA_UNSAFE_DEVNET")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    !(unsafe_devnet || env_devnet)
 }
 
 /// Encrypted note inbox entry exposed via `GET /pq/notes?since=<pos>` for Zafu's background scanner.
@@ -1127,9 +1136,214 @@ impl PreverifyCache {
     }
 }
 
+use crate::dex_candles::{DexCandleStore, DexExecutionRecord};
+
+fn extract_execution_record(
+    height: u64,
+    time_ms: u64,
+    start: penumbra_sdk_asset::asset::Id,
+    end: penumbra_sdk_asset::asset::Id,
+    exec: &penumbra_sdk_dex::SwapExecution,
+) -> Option<DexExecutionRecord> {
+    let input = exec.input.amount.value();
+    let output = exec.output.amount.value();
+    if input == 0 || output == 0 {
+        return None;
+    }
+    let price_float = (output as f64) / (input as f64);
+    let mut hops_hex: Vec<String> = Vec::new();
+    if let Some(trace) = exec.traces.first() {
+        for v in trace {
+            let h = hex::encode(v.asset_id.to_bytes());
+            if hops_hex.last().map(|s| s.as_str()) != Some(h.as_str()) {
+                hops_hex.push(h);
+            }
+        }
+    }
+    let asset_start_hex = hex::encode(start.to_bytes());
+    let asset_end_hex = hex::encode(end.to_bytes());
+    if hops_hex.is_empty() {
+        hops_hex.push(asset_start_hex.clone());
+        hops_hex.push(asset_end_hex.clone());
+    }
+    let direct = hops_hex.len() <= 2;
+    Some(DexExecutionRecord {
+        height,
+        time_ms,
+        asset_start_hex,
+        asset_end_hex,
+        input: input.to_string(),
+        output: output.to_string(),
+        output_f64: output as f64,
+        price_float,
+        hops_hex,
+        direct,
+    })
+}
+
+fn tendermint_time_to_ms(t: Time) -> u64 {
+    t.duration_since(Time::unix_epoch())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+async fn scan_dex_executions_prefix(
+    snap: &cnidarium::Snapshot,
+    prefix: &str,
+    tip_height: u64,
+    slot_ms: u64,
+    fixed_time_ms: Option<u64>,
+    min_height_exclusive: u64,
+) -> Vec<DexExecutionRecord> {
+    use futures::StreamExt as _;
+    use penumbra_sdk_proto::StateReadProto as _;
+    let now_ms = now_unix_ms();
+    let mut ts_cache: HashMap<u64, u64> = HashMap::new();
+    let mut out = Vec::new();
+    let mut s = snap.nonverifiable_prefix::<penumbra_sdk_dex::SwapExecution>(prefix.as_bytes());
+    while let Some(item) = s.next().await {
+        let Ok((key_bytes, exec)) = item else { continue };
+        let Ok(key) = std::str::from_utf8(&key_bytes) else { continue };
+        let mut parts = key.split('/');
+        if parts.next() != Some("dex") || parts.next() != Some("swap_execution") {
+            continue;
+        }
+        let (Some(h_s), Some(a1_s), Some(a2_s)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(height) = h_s.parse::<u64>() else { continue };
+        if min_height_exclusive > 0 && height <= min_height_exclusive {
+            continue;
+        }
+        let (Ok(a1), Ok(a2)) = (
+            a1_s.parse::<penumbra_sdk_asset::asset::Id>(),
+            a2_s.parse::<penumbra_sdk_asset::asset::Id>(),
+        ) else {
+            continue;
+        };
+        let time_ms = if let Some(t) = fixed_time_ms {
+            t
+        } else if let Some(&cached) = ts_cache.get(&height) {
+            cached
+        } else {
+            let fetched = snap
+                .get_block_timestamp(height)
+                .await
+                .ok()
+                .map(tendermint_time_to_ms)
+                .filter(|&ms| ms > 0)
+                .unwrap_or_else(|| {
+                    now_ms.saturating_sub(tip_height.saturating_sub(height).saturating_mul(slot_ms.max(2000)))
+                });
+            ts_cache.insert(height, fetched);
+            fetched
+        };
+        if let Some(rec) = extract_execution_record(height, time_ms, a1, a2, &exec) {
+            out.push(rec);
+        }
+    }
+    out
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DexExecutionsQuery {
+    base_id: Option<String>,
+    quote_id: Option<String>,
+    height: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DexCandlesQuery {
+    base_id: String,
+    quote_id: String,
+    window: String,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DexPairsQuery {
+    limit: Option<usize>,
+}
+
+async fn handle_dex_executions(
+    State(st): State<PqHttpState>,
+    Query(q): Query<DexExecutionsQuery>,
+) -> std::result::Result<Json<Vec<DexExecutionRecord>>, StatusCode> {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let base = q.base_id.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let quote = q.quote_id.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let guard = st.dex_candles.read().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(guard.query_executions(
+        base.as_deref(),
+        quote.as_deref(),
+        q.height,
+        limit,
+    )))
+}
+
+async fn handle_dex_candles(
+    State(st): State<PqHttpState>,
+    Query(q): Query<DexCandlesQuery>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let base = q.base_id.trim().to_ascii_lowercase();
+    let quote = q.quote_id.trim().to_ascii_lowercase();
+    let guard = st
+        .dex_candles
+        .read()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "dex candles lock poisoned".to_string()))?;
+    let (forward, reverse) = guard
+        .query_candles(&base, &quote, &q.window, limit)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("unsupported window '{}'", q.window)))?;
+    Ok(Json(serde_json::json!({
+        "forward": forward,
+        "reverse": reverse,
+    })))
+}
+
+async fn handle_dex_pairs(
+    State(st): State<PqHttpState>,
+    Query(q): Query<DexPairsQuery>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let limit = q.limit.unwrap_or(30).clamp(1, 200);
+    let guard = st.dex_candles.read().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (window, pairs) = guard.query_pairs(now_unix_ms(), limit);
+    Ok(Json(serde_json::json!({ "window": window, "pairs": pairs })))
+}
+
+async fn handle_dex_archive(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<impl IntoResponse, StatusCode> {
+    let (bytes, last_height, total_candles) = {
+        let guard = st.dex_candles.read().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let bytes = guard
+            .to_archive_bytes()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (bytes, guard.last_indexed_height, guard.total_candles())
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
+            (
+                header::HeaderName::from_static("x-dex-last-height"),
+                HeaderValue::from_str(&last_height.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
+            (
+                header::HeaderName::from_static("x-dex-total-candles"),
+                HeaderValue::from_str(&total_candles.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
+        ],
+        bytes,
+    ))
+}
+
 #[derive(Clone)]
 struct PqHttpState {
     bridge: Arc<Mutex<PqBridgeState>>,
+    dex_candles: Arc<RwLock<DexCandleStore>>,
     preverify_cache: Arc<Mutex<PreverifyCache>>,
     faucet_limiter: Arc<SlidingWindowLimiter>,
     submit_tx_limiter: Arc<SlidingWindowLimiter>,
@@ -1141,6 +1355,7 @@ struct PqHttpState {
     v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
     ibc_relay_submit: mpsc::UnboundedSender<PendingIbcRelay>,
+    is_replicated_p2p: bool,
 }
 
 fn now_unix_ms() -> u64 {
@@ -2686,11 +2901,12 @@ async fn handle_evm_deposit(
             rpc_url,
             spec.chain_id,
             &tx_hash,
+            &spec.vault_contract,
             spec.min_confirmations,
         )
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("EVM RPC verify failed: {e}")))?;
-        (true, verified.confirmations, hex::encode(verified.state_proof_hash))
+        (true, verified.confirmations, hex::encode(verified.receipt_commitment))
     } else {
         (
             false,
@@ -5001,6 +5217,7 @@ struct MarginCloseRequest {
 }
 
 #[derive(serde::Deserialize)]
+#[allow(dead_code)]
 struct TournamentVoteRequest {
     #[serde(default)]
     voter_label: String,
@@ -5649,6 +5866,12 @@ async fn handle_ibc_v1_relay(
     State(st): State<PqHttpState>,
     Json(req): Json<IbcV1RelayRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "local-only /ibc/v1/relay disabled in replicated P2P mode; submit IbcRelay via consensus tx".to_string(),
+        ));
+    }
     if req.messages.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "empty IBC relay batch".to_string()));
     }
@@ -6145,6 +6368,7 @@ pub async fn run_simplex_node(
     validators: usize,
     seed_dex: bool,
     p2p_opts: Option<SimplexP2pOptions>,
+    unsafe_devnet: bool,
 ) -> Result<()> {
     let data_dir = match home {
         Some(h) => h,
@@ -6154,7 +6378,7 @@ pub async fn run_simplex_node(
     std::fs::create_dir_all(&rocksdb_dir)
         .with_context(|| format!("failed to create {}", rocksdb_dir.display()))?;
 
-    let mainnet_mode = is_mainnet_mode(&chain_id);
+    let mainnet_mode = is_mainnet_mode(&chain_id, unsafe_devnet);
 
     // Resolve validator set & keys BEFORE genesis so multi-process P2P validators derive a
     // bit-for-bit identical v1+v2 genesis JMT root without sharing any private keys.
@@ -6378,11 +6602,12 @@ pub async fn run_simplex_node(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let allow_devnet_custody = std::env::var("PENUMBRA_ALLOW_DEVNET_CUSTODY")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let allow_devnet_custody = !mainnet_mode
+        && std::env::var("PENUMBRA_ALLOW_DEVNET_CUSTODY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
     let external_custody_only =
-        (mainnet_mode || replicated_driver.is_some()) && !allow_devnet_custody;
+        mainnet_mode || (replicated_driver.is_some() && !allow_devnet_custody);
 
     let (zcash_vault, zcash_frost) = if external_custody_only {
         tracing::info!(
@@ -6562,11 +6787,14 @@ pub async fn run_simplex_node(
     // Seed unified On-Chain Asset Registry (Canonical core assets + TokenFactory launches)!
     let mut registry = OnChainRegistry::with_canonical_genesis(&chain_id);
 
-    // Seed 3 live sniper-proof fair-launch tokens with realistic multi-candle OHLCV slot history!
     let mut launchpad = TokenLaunchpad::new();
+    let mut initial_tape = Vec::new();
+    let mut next_tape_id = 0u64;
     let boot_ms = now_unix_ms();
     let boot_sec = (boot_ms / 1000).max(1_700_000_000);
 
+    if !mainnet_mode {
+    // Seed 3 live sniper-proof fair-launch tokens with realistic multi-candle OHLCV slot history!
     // Helper: replay a sequence of buys/sells spaced 60s apart ending right before `boot_sec`
     let seed_candles = |lp: &mut TokenLaunchpad, token_id: &str, script: &[(bool, u64)]| {
         let len = script.len() as u64;
@@ -6997,8 +7225,6 @@ pub async fn run_simplex_node(
     }
 
     // Seed initial chain tape from the live seeded coins so the tape shows real on-chain history immediately!
-    let mut initial_tape = Vec::new();
-    let mut next_tape_id = 0u64;
     for tok in launchpad.tokens.values() {
         if let Some(last) = tok.recent_fills.first() {
             next_tape_id += 1;
@@ -7019,6 +7245,7 @@ pub async fn run_simplex_node(
                 token_id: Some(tok.token_id.clone()),
             });
         }
+    }
     }
 
     let evm_qmdb_dir = std::env::temp_dir().join(format!("penumbra2-evm-qmdb-{}", now_unix_ms()));
@@ -7431,9 +7658,9 @@ pub async fn run_simplex_node(
             }
         }
         SimplexTendermintBridge::from_validator_specs(&chain_id, parsed_specs)?
-    } else if mainnet_mode && std::env::var("PENUMBRA_ALLOW_DEVNET_KEYS").ok().as_deref() != Some("1") {
+    } else if mainnet_mode {
         anyhow::bail!(
-            "PENUMBRA_MAINNET_MODE is active for chain_id={chain_id} but PENUMBRA_VALIDATOR_KEYS_FILE is not set; refusing to boot with deterministic devnet validator keys (set PENUMBRA_VALIDATOR_KEYS_FILE, or PENUMBRA_ALLOW_DEVNET_KEYS=1 for local rehearsals only)"
+            "mainnet lockdown mode is active for chain_id={chain_id} but PENUMBRA_VALIDATOR_KEYS_FILE is not set; refusing to boot with deterministic devnet validator keys (pass --unsafe-devnet for local devnet only)"
         );
     } else {
         SimplexTendermintBridge::new(&chain_id, validators)?
@@ -7515,6 +7742,78 @@ pub async fn run_simplex_node(
         chain_halted: false,
         next_upgrade_height: initial_next_upgrade_height,
     }));
+
+    // Load persisted multi-timeframe DEX candle rollup archive and catch up from Cnidarium in background.
+    let dex_candles_path = data_dir.join("dex_candles.postcard");
+    let loaded_candles = DexCandleStore::load_or_new(&dex_candles_path);
+    let already_indexed_height = loaded_candles.last_indexed_height;
+    let loaded_candle_count = loaded_candles.total_candles();
+    tracing::info!(
+        path = %dex_candles_path.display(),
+        last_indexed_height = already_indexed_height,
+        total_candles = loaded_candle_count,
+        "loaded persisted DEX candle rollup archive"
+    );
+    let dex_candles: Arc<RwLock<DexCandleStore>> = Arc::new(RwLock::new(loaded_candles));
+    {
+        let backfill_storage = storage.clone();
+        let backfill_store = dex_candles.clone();
+        let backfill_path = dex_candles_path.clone();
+        let backfill_tip = current_height;
+        tokio::spawn(async move {
+            let snap = backfill_storage.latest_snapshot();
+            let recs = scan_dex_executions_prefix(
+                &snap,
+                penumbra_sdk_dex::state_key::swap_executions(),
+                backfill_tip,
+                slot_ms,
+                None,
+                already_indexed_height,
+            )
+            .await;
+            let (ingested, archive_bytes, total_candles, pairs_count) = {
+                match backfill_store.write() {
+                    Ok(mut g) => {
+                        let n = g.ingest_batch(recs, backfill_tip);
+                        let bytes = if n > 0 || !backfill_path.exists() {
+                            g.to_archive_bytes().ok()
+                        } else {
+                            None
+                        };
+                        (n, bytes, g.total_candles(), g.pairs.len())
+                    }
+                    Err(_) => (0, None, 0, 0),
+                }
+            };
+            if let Some(bytes) = archive_bytes {
+                let save_path = backfill_path.clone();
+                let save_res = tokio::task::spawn_blocking(move || {
+                    crate::dex_candles::write_atomic_bytes(&save_path, &bytes).map(|_| bytes.len())
+                })
+                .await;
+                if let Ok(Ok(sz)) = save_res {
+                    tracing::info!(
+                        ingested,
+                        total_candles,
+                        pairs = pairs_count,
+                        archive_bytes = sz,
+                        tip_height = backfill_tip,
+                        "persisted DEX candle rollup archive after startup catch-up"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    ingested,
+                    total_candles,
+                    pairs = pairs_count,
+                    tip_height = backfill_tip,
+                    "DEX candle rollup archive already up to date"
+                );
+            }
+        });
+    }
+    let driver_dex_candles = dex_candles.clone();
+    let driver_dex_candles_path = dex_candles_path.clone();
 
     // Spawn the Simplex BFT + ZODA driver executing BOTH real App + penumbra-2 PQ pool!
     let preverify_cache = Arc::new(Mutex::new(PreverifyCache::new(PREVERIFY_CACHE_CAP)));
@@ -8540,6 +8839,45 @@ pub async fn run_simplex_node(
             last_app_hash = jmt_root.0;
             current_height = next_height;
 
+            // Roll up any SwapExecutions produced by this committed block (O(swaps in block)).
+            // Idle blocks only bump `last_indexed_height` in RAM with zero disk I/O.
+            {
+                let block_prefix = format!("dex/swap_execution/{next_height:020}/");
+                let post_snap = driver_storage.latest_snapshot();
+                let new_execs = scan_dex_executions_prefix(
+                    &post_snap,
+                    &block_prefix,
+                    next_height,
+                    slot_ms,
+                    Some(slot_time_ms),
+                    0,
+                )
+                .await;
+                let archive_snapshot = if let Ok(mut g) = driver_dex_candles.write() {
+                    if !new_execs.is_empty() {
+                        let added = g.ingest_batch(new_execs, next_height);
+                        if added > 0 {
+                            g.to_archive_bytes().ok()
+                        } else {
+                            None
+                        }
+                    } else {
+                        g.last_indexed_height = g.last_indexed_height.max(next_height);
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(bytes) = archive_snapshot {
+                    let save_path = driver_dex_candles_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(e) = crate::dex_candles::write_atomic_bytes(&save_path, &bytes) {
+                            tracing::warn!(error = %e, "failed to persist dex_candles archive");
+                        }
+                    });
+                }
+            }
+
             // Check Penumbra governance UpgradePlan halt bit + version state after every block!
             let (post_app_version, post_chain_halted, post_next_upgrade_height) = {
                 use penumbra_sdk_governance::StateReadExt as _;
@@ -9113,8 +9451,10 @@ pub async fn run_simplex_node(
         env_usize_or("PENUMBRA_SUBMIT_RPS", DEFAULT_SUBMIT_TX_RPS),
         Duration::from_secs(1),
     ));
+    let is_replicated_p2p = replicated_handle_for_http.is_some();
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
+        dex_candles,
         preverify_cache: preverify_cache_for_http,
         faucet_limiter,
         submit_tx_limiter,
@@ -9126,6 +9466,7 @@ pub async fn run_simplex_node(
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
         ibc_relay_submit: ibc_relay_sender,
+        is_replicated_p2p,
     };
     let tm_http_state = pq_http_state.clone();
     let mut pq_router = Router::new()
@@ -9158,15 +9499,22 @@ pub async fn run_simplex_node(
         .route("/pq/solvency", get(handle_pq_solvency))
         .route("/pq/notes", get(handle_pq_notes))
         .route("/chain/tape", get(handle_chain_tape))
+        .route("/dex/executions", get(handle_dex_executions))
+        .route("/dex/candles", get(handle_dex_candles))
+        .route("/dex/pairs", get(handle_dex_pairs))
+        .route("/dex/archive.bin", get(handle_dex_archive))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/stake/delegations", get(handle_stake_delegations))
         .route("/auctions", get(handle_active_auctions))
         .route("/ibc/v1/status", get(handle_ibc_v1_status))
         .route("/ibc/v1/signed_header", get(handle_ibc_v1_signed_header))
         .route("/ibc/v1/packets", get(handle_ibc_v1_packets))
-        .route("/ibc/v1/relay", post(handle_ibc_v1_relay))
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob));
+
+    if !is_replicated_p2p {
+        pq_router = pq_router.route("/ibc/v1/relay", post(handle_ibc_v1_relay));
+    }
 
     // Gate 3 Production Lockdown: devnet/admin mutation routes are ONLY mounted off mainnet!
     if !mainnet_mode {
@@ -9231,9 +9579,34 @@ pub async fn run_simplex_node(
             .route("/ibc/v1/reset_breaker", post(handle_ibc_v1_reset_breaker));
     }
 
+    let cors_layer = if !mainnet_mode
+        || std::env::var("PENUMBRA_CORS_PERMISSIVE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    {
+        CorsLayer::permissive()
+    } else if let Ok(raw_origins) = std::env::var("PENUMBRA_CORS_ORIGINS") {
+        let origins: Vec<HeaderValue> = raw_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| HeaderValue::from_str(s).ok())
+            .collect();
+        if origins.is_empty() {
+            CorsLayer::new()
+        } else {
+            CorsLayer::new()
+                .allow_origin(tower_http::cors::AllowOrigin::list(origins))
+                .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+                .allow_headers([header::CONTENT_TYPE, header::ACCEPT])
+        }
+    } else {
+        CorsLayer::new()
+    };
+
     let pq_router = pq_router
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(cors_layer.clone())
         .with_state(pq_http_state);
 
     let tm_rpc_bind = SocketAddr::new(pq_rpc_bind.ip(), pq_rpc_bind.port().saturating_add(1));
@@ -9241,7 +9614,7 @@ pub async fn run_simplex_node(
         .route("/", post(handle_tm_jsonrpc_post))
         .route("/:method", get(handle_tm_jsonrpc_get))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(cors_layer)
         .with_state(tm_http_state);
 
     let pq_listener = tokio::net::TcpListener::bind(pq_rpc_bind)
