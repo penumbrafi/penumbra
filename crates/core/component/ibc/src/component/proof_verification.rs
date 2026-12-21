@@ -30,6 +30,8 @@ use cnidarium::StateRead;
 use num_traits::float::FloatCore;
 use sha2::{Digest, Sha256};
 
+use super::light_client::{ClientKindRead as _, LightClientKind};
+use super::{bnb, eth, polkadot};
 use super::HostInterface;
 
 // NOTE: this is underspecified.
@@ -189,6 +191,47 @@ pub trait ChannelProofVerifier: StateReadExt {
         port_id: &PortId,
         expected_channel: &ChannelEnd,
     ) -> anyhow::Result<()> {
+        let kind = self.client_kind(&connection.client_id).await?;
+        if kind != LightClientKind::Tendermint {
+            let path = ChannelEndPath::new(port_id, channel_id).to_string();
+            let value = expected_channel.clone().encode_vec();
+            return match kind {
+                LightClientKind::Bnb => {
+                    bnb::verify_proof_without_delay(
+                        self,
+                        connection,
+                        proof_height,
+                        proof,
+                        path,
+                        bnb::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Eth => {
+                    eth::verify_proof_without_delay(
+                        self,
+                        connection,
+                        proof_height,
+                        proof,
+                        path,
+                        eth::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Polkadot => {
+                    polkadot::verify_proof_without_delay(
+                        self,
+                        connection,
+                        proof_height,
+                        proof,
+                        path,
+                        polkadot::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            };
+        }
         // get the stored client state for the counterparty
         let trusted_client_state = self.get_client_state(&connection.client_id).await?;
 
@@ -306,6 +349,52 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgRecvPacket,
     ) -> anyhow::Result<()> {
+        let kind = self.client_kind(&connection.client_id).await?;
+        if kind != LightClientKind::Tendermint {
+            let path = CommitmentPath {
+                port_id: msg.packet.port_on_a.clone(),
+                channel_id: msg.packet.chan_on_a.clone(),
+                sequence: msg.packet.sequence,
+            }
+            .to_string();
+            let value = commit_packet(&msg.packet);
+            return match kind {
+                LightClientKind::Bnb => {
+                    bnb::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_a,
+                        &msg.proof_commitment_on_a,
+                        path,
+                        bnb::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Eth => {
+                    eth::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_a,
+                        &msg.proof_commitment_on_a,
+                        path,
+                        eth::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Polkadot => {
+                    polkadot::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_a,
+                        &msg.proof_commitment_on_a,
+                        path,
+                        polkadot::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            };
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,
@@ -339,6 +428,52 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgAcknowledgement,
     ) -> anyhow::Result<()> {
+        let kind = self.client_kind(&connection.client_id).await?;
+        if kind != LightClientKind::Tendermint {
+            let path = AckPath {
+                port_id: msg.packet.port_on_b.clone(),
+                channel_id: msg.packet.chan_on_b.clone(),
+                sequence: msg.packet.sequence,
+            }
+            .to_string();
+            let value = commit_acknowledgement(&msg.acknowledgement);
+            return match kind {
+                LightClientKind::Bnb => {
+                    bnb::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_b,
+                        &msg.proof_acked_on_b,
+                        path,
+                        bnb::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Eth => {
+                    eth::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_b,
+                        &msg.proof_acked_on_b,
+                        path,
+                        eth::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Polkadot => {
+                    polkadot::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_b,
+                        &msg.proof_acked_on_b,
+                        path,
+                        polkadot::Expected::Member(value),
+                    )
+                    .await
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            };
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,
@@ -372,6 +507,9 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgTimeout,
     ) -> anyhow::Result<()> {
+        if self.client_kind(&connection.client_id).await? != LightClientKind::Tendermint {
+            anyhow::bail!("ordered-channel timeouts are not supported for non-Tendermint clients");
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,
@@ -400,6 +538,51 @@ pub trait PacketProofVerifier: StateReadExt + inner::Inner {
         connection: &ConnectionEnd,
         msg: &MsgTimeout,
     ) -> anyhow::Result<()> {
+        let kind = self.client_kind(&connection.client_id).await?;
+        if kind != LightClientKind::Tendermint {
+            let path = ReceiptPath {
+                port_id: msg.packet.port_on_b.clone(),
+                channel_id: msg.packet.chan_on_b.clone(),
+                sequence: msg.packet.sequence,
+            }
+            .to_string();
+            return match kind {
+                LightClientKind::Bnb => {
+                    bnb::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_b,
+                        &msg.proof_unreceived_on_b,
+                        path,
+                        bnb::Expected::Absent,
+                    )
+                    .await
+                }
+                LightClientKind::Eth => {
+                    eth::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_b,
+                        &msg.proof_unreceived_on_b,
+                        path,
+                        eth::Expected::Absent,
+                    )
+                    .await
+                }
+                LightClientKind::Polkadot => {
+                    polkadot::verify_proof::<_, HI>(
+                        self,
+                        connection,
+                        &msg.proof_height_on_b,
+                        &msg.proof_unreceived_on_b,
+                        path,
+                        polkadot::Expected::Absent,
+                    )
+                    .await
+                }
+                LightClientKind::Tendermint => unreachable!(),
+            };
+        }
         let (trusted_client_state, trusted_consensus_state) = self
             .get_trusted_client_and_consensus_state::<HI>(
                 &connection.client_id,

@@ -24,3 +24,21 @@ pub fn pending_rolled_up_payloads() -> &'static str {
 pub fn shielded_pool_params() -> &'static str {
     "shielded_pool/params"
 }
+
+/// Persistent flag set at the `penumbra-2` upgrade height to freeze all new `penumbra-1`
+/// Groth16 outputs while keeping `Spend` open so legacy notes can migrate out.
+pub fn penumbra1_outputs_frozen() -> &'static str {
+    "shielded_pool/penumbra1_outputs_frozen"
+}
+
+/// Per-asset audited supply cap for `penumbra-1 -> penumbra-2` turnstile migrations.
+pub fn penumbra1_turnstile_cap(asset_id: &penumbra_sdk_asset::asset::Id) -> std::string::String {
+    format!("shielded_pool/turnstile_cap/{asset_id}")
+}
+
+/// Per-asset cumulative migrated amount recorded by the `penumbra-1 -> penumbra-2` turnstile.
+pub fn penumbra1_turnstile_migrated(
+    asset_id: &penumbra_sdk_asset::asset::Id,
+) -> std::string::String {
+    format!("shielded_pool/turnstile_migrated/{asset_id}")
+}

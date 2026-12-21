@@ -12,7 +12,7 @@ use cnidarium::Storage;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use pd::{
     cli::{MigrateCommand, NetworkCommand, Opt, RootCommand},
-    migrate::Migration::{IbcClientRecovery, NoOp, ReadyToStart},
+    migrate::Migration::{IbcClientRecovery, Mainnet6, NoOp, ReadyToStart},
     network::{
         config::{get_network_dir, parse_tm_address, url_has_necessary_parts},
         generate::NetworkConfig,
@@ -41,9 +41,11 @@ async fn main() -> anyhow::Result<()> {
     // Instantiate tracing layers.
     // The MetricsLayer handles enriching metrics output with labels from tracing spans.
     let metrics_layer = MetricsLayer::new();
-    // The `FmtLayer` is used to print to the console.
+    // The `FmtLayer` writes structured logs to stderr so CLI commands (`pd pq-keygen`, etc.)
+    // emit clean machine-parseable JSON on stdout without log pollution.
     let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(std::io::stdout().is_terminal())
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_target(true);
     // The `EnvFilter` layer is used to filter events based on `RUST_LOG`.
     let filter_layer = EnvFilter::try_from_default_env().or_else(|_| EnvFilter::try_new("info"))?;
@@ -689,6 +691,17 @@ async fn main() -> anyhow::Result<()> {
                         .await
                         .context("failed to perform IBC client recovery")?;
                 }
+                Some(MigrateCommand::Mainnet6) => {
+                    // Every validator must write the same genesis.json, so the genesis
+                    // time comes from the halted chain's last block, never the wall clock.
+                    let genesis_start = pd::migrate::last_block_timestamp(pd_home.clone()).await?;
+                    tracing::info!(?genesis_start, "performing mainnet-6 migration");
+                    Mainnet6
+                        .migrate(pd_home, comet_home, Some(genesis_start), force)
+                        .instrument(pd_migrate_span)
+                        .await
+                        .context("failed to perform mainnet-6 migration")?;
+                }
                 Some(MigrateCommand::NoOp { target_app_version }) => {
                     tracing::info!(target_app_version, "performing no-op migration");
                     NoOp.migrate_with_params(
@@ -704,6 +717,25 @@ async fn main() -> anyhow::Result<()> {
                     .await
                     .context("failed to perform no-op migration")?;
                 }
+                Some(MigrateCommand::SimplexUpgrade { target_app_version }) => {
+                    tracing::info!(
+                        target_app_version,
+                        "performing continuous-height Penumbra v2 Simplex upgrade migration"
+                    );
+                    pd::migrate::Migration::SimplexUpgrade
+                        .migrate_with_params(
+                            pd_home,
+                            comet_home,
+                            None,
+                            force,
+                            vec![target_app_version
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()],
+                        )
+                        .instrument(pd_migrate_span)
+                        .await
+                        .context("failed to perform simplex-upgrade migration")?;
+                }
                 None => {
                     if ready_to_start {
                         // backward compatible interface.
@@ -718,9 +750,193 @@ async fn main() -> anyhow::Result<()> {
 
                     let genesis_start = pd::migrate::last_block_timestamp(pd_home.clone()).await?;
                     tracing::info!(?genesis_start, "last block timestamp");
-                    tracing::error!("This is the wrong migration routine for APP_VERSION=12. Read the documentation, and use the IBC client recovery routine");
+                    tracing::error!("This is the wrong migration routine for APP_VERSION=12. Mainnet upgrades with `pd migrate mainnet6`");
                 }
             }
+        }
+        RootCommand::PqDevnet {
+            validators,
+            zoda_k,
+            blocks_per_epoch,
+            rpc_bind,
+        } => {
+            pd::pq::run_pq_devnet(validators, zoda_k, blocks_per_epoch, rpc_bind).await?;
+        }
+        RootCommand::PqKeygen {
+            validator_id,
+            seed_out,
+            epoch_upper_depth,
+        } => {
+            pd::pq::run_pq_keygen(validator_id, seed_out, epoch_upper_depth)?;
+        }
+        RootCommand::PqNode {
+            validator_id,
+            p2p_bind,
+            peers,
+            zoda_k,
+            blocks_per_epoch,
+            slot_ms,
+            genesis_unix_ms,
+            nullify_timeout_ms,
+            data_dir,
+            zoda_retain_blocks,
+            rpc_bind,
+            validator_seed_file,
+            validators_public_file,
+            mainnet,
+        } => {
+            pd::pq::run_pq_node(
+                validator_id,
+                p2p_bind,
+                peers,
+                zoda_k,
+                blocks_per_epoch,
+                slot_ms,
+                genesis_unix_ms,
+                nullify_timeout_ms,
+                data_dir,
+                zoda_retain_blocks,
+                rpc_bind,
+                validator_seed_file,
+                validators_public_file,
+                mainnet,
+            )
+            .await?;
+        }
+        RootCommand::ComputeProvider { bind, upstream, pq_rpc, provider_id, serve, state } => {
+            pd::compute_provider::run(bind, upstream, pq_rpc, provider_id, serve, state).await?;
+        }
+        RootCommand::HubServe { store, bind, pq_rpc } => {
+            pd::hub::serve(store, bind, pq_rpc).await?;
+        }
+        RootCommand::CustodySigner { cmd } => {
+            pd::pq::run_custody_signer(cmd).await?;
+        }
+        RootCommand::SimplexStart {
+            home,
+            chain_id,
+            grpc_bind,
+            pq_rpc_bind,
+            slot_ms,
+            validators,
+            seed_dex,
+            validator_index,
+            p2p_bind,
+            peers,
+            validator_seed_file,
+            validators_public_file,
+            zoda_k,
+            genesis_unix_ms,
+            nullify_timeout_ms,
+            epoch_upper_depth,
+        } => {
+            let p2p_opts = if let Some(idx) = validator_index {
+                let bind = p2p_bind.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--p2p-bind is required when --validator-index is set for replicated P2P mode"
+                    )
+                })?;
+                if peers.len() < 4 {
+                    anyhow::bail!(
+                        "--peers must list at least 4 validator socket addresses in replicated P2P mode (got {})",
+                        peers.len()
+                    );
+                }
+                Some(pd::simplex_node::SimplexP2pOptions {
+                    validator_index: idx,
+                    p2p_bind: bind,
+                    peers,
+                    zoda_k,
+                    genesis_unix_ms,
+                    nullify_timeout_ms,
+                    validator_seed_file,
+                    validators_public_file,
+                    epoch_upper_depth,
+                })
+            } else {
+                None
+            };
+            pd::simplex_node::run_simplex_node(
+                home,
+                chain_id,
+                grpc_bind,
+                pq_rpc_bind,
+                slot_ms,
+                validators,
+                seed_dex,
+                p2p_opts,
+            )
+            .await?;
+        }
+        RootCommand::CustodyNode {
+            signer_index,
+            bind,
+            share_file,
+            backend,
+            network,
+            epoch,
+            ledger_file,
+        } => {
+            pd::custody_daemon::run_custody_signer(
+                signer_index,
+                bind,
+                share_file,
+                backend,
+                network,
+                epoch,
+                ledger_file,
+            )
+            .await?;
+        }
+        RootCommand::CustodyKeygen {
+            signer_index,
+            share_file,
+            url,
+            operator_name,
+            backend,
+            network,
+        } => {
+            let entry = pd::custody_daemon::load_or_init_operator_entry(
+                signer_index,
+                operator_name,
+                url,
+                &share_file,
+                &backend,
+                &network,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&entry)?);
+        }
+        RootCommand::CustodyCoordinator {
+            bind,
+            signers,
+            threshold,
+            backend,
+            network,
+            epoch,
+            manifest,
+        } => {
+            pd::custody_daemon::run_custody_coordinator(
+                bind,
+                signers,
+                threshold,
+                backend,
+                network,
+                epoch,
+                manifest,
+            )
+            .await?;
+        }
+        RootCommand::KmsSigner {
+            bind,
+            key_file,
+            watermark_file,
+            chain_id,
+        } => {
+            pd::kms_signer::run_kms_signer(bind, key_file, watermark_file, chain_id).await?;
+        }
+        RootCommand::KmsKeygen { key_file } => {
+            let pk = pd::kms_signer::load_or_create_kms_pubkey(&key_file)?;
+            println!("{}", hex::encode(pk));
         }
     }
     Ok(())

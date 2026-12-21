@@ -7,7 +7,9 @@ use penumbra_sdk_governance::StateReadExt as _;
 use penumbra_sdk_num::Amount;
 use penumbra_sdk_proof_params::DELEGATOR_VOTE_PROOF_VERIFICATION_KEY;
 use penumbra_sdk_proto::{DomainType, StateWriteProto};
-use penumbra_sdk_sct::component::{clock::EpochRead as _, source::SourceContext as _};
+use penumbra_sdk_sct::component::{
+    clock::EpochRead as _, source::SourceContext as _, tree::SctRead as _,
+};
 use penumbra_sdk_sct::epoch::Epoch;
 use penumbra_sdk_stake::component::validator_handler::ValidatorDataRead as _;
 use penumbra_sdk_stake::validator::State;
@@ -52,6 +54,24 @@ async fn start_position_good_for_epoch(current: Epoch, start: Position) -> anyho
         _ => false,
     };
     anyhow::ensure!(ok, "position {start:?} is not before epoch {current:?}");
+    Ok(())
+}
+
+fn check_not_spent_before_epoch(
+    spend_height: Option<u64>,
+    current: Epoch,
+    nullifier: penumbra_sdk_sct::Nullifier,
+) -> anyhow::Result<()> {
+    if let Some(spend_height) = spend_height {
+        anyhow::ensure!(
+            spend_height >= current.start_height,
+            "nullifier {} was already spent at height {} before epoch {} began at height {}",
+            nullifier,
+            spend_height,
+            current.index,
+            current.start_height,
+        );
+    }
     Ok(())
 }
 
@@ -123,6 +143,12 @@ impl ActionHandler for ActionLiquidityTournamentVote {
             self.body.nullifier,
             current_epoch.index
         );
+        // 2b. Verify the delegation note was not spent before the current epoch began.
+        check_not_spent_before_epoch(
+            state.spend_info(nullifier).await?.map(|i| i.spend_height),
+            current_epoch,
+            nullifier,
+        )?;
         let tx_id = state
             .get_current_source()
             .expect("source transaction id should be set");
@@ -187,5 +213,35 @@ impl ActionHandler for ActionLiquidityTournamentVote {
             )
             .await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penumbra_sdk_sct::Nullifier;
+
+    fn epoch(index: u64, start_height: u64) -> Epoch {
+        Epoch {
+            index,
+            start_height,
+        }
+    }
+
+    fn nullifier() -> Nullifier {
+        Nullifier(decaf377::Fq::from(7u64))
+    }
+
+    #[test]
+    fn spent_before_epoch_is_rejected() {
+        let current = epoch(5, 1000);
+        // Spent before the epoch began: rejected.
+        assert!(check_not_spent_before_epoch(Some(999), current, nullifier()).is_err());
+        // Spent exactly at the epoch start: allowed.
+        assert!(check_not_spent_before_epoch(Some(1000), current, nullifier()).is_ok());
+        // Spent later in the epoch: allowed.
+        assert!(check_not_spent_before_epoch(Some(1500), current, nullifier()).is_ok());
+        // Never spent: allowed.
+        assert!(check_not_spent_before_epoch(None, current, nullifier()).is_ok());
     }
 }

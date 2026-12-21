@@ -18,6 +18,10 @@ async fn main() -> Result<()> {
 
     let mut opt = Opt::parse();
 
+    // Reject an output format this command cannot honour, before doing any
+    // work: no wallet, no view service, no network. Deny by default.
+    opt.cmd.check_output(opt.output)?;
+
     // Initialize tracing here, rather than when converting into an `App`, so
     // that tracing is set up even for wallet commands that don't build the `App`.
     opt.init_tracing();
@@ -52,6 +56,12 @@ async fn main() -> Result<()> {
         debug_cmd.exec(dd)?;
         return Ok(());
     }
+    // The `penumbra-2` PQ pool command uses its own PQ wallet inside `<pcli-home>`
+    // and speaks directly to `pd pq-devnet` without requiring the legacy view service.
+    if let Command::Pq(pq_cmd) = &opt.cmd {
+        pq_cmd.exec(opt.home.as_std_path(), opt.output).await?;
+        return Ok(());
+    }
 
     let (mut app, cmd) = opt.into_app().await?;
 
@@ -66,6 +76,7 @@ async fn main() -> Result<()> {
     match &cmd {
         Command::Init(_) => unreachable!("init command already executed"),
         Command::Debug(_) => unreachable!("debug command already executed"),
+        Command::Pq(_) => unreachable!("pq command already executed"),
         Command::Transaction(tx_cmd) => tx_cmd.exec(&mut app).await?,
         Command::View(view_cmd) => view_cmd.exec(&mut app).await?,
         Command::Validator(cmd) => cmd.exec(&mut app).await?,

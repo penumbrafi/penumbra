@@ -62,9 +62,9 @@ async fn asset_totals(
     while let Some((_, asset)) = stream.try_next().await? {
         let votes = relevant_votes_for_asset(state, params, epoch, asset).await?;
         tracing::debug!(?asset, ?votes, "found votes");
-        // The assets are ranked by descending power, so we can stop here.
+        // Check each ranked asset individually against the threshold.
         if create_share(votes, total_votes) < U128x128::from(params.gauge_threshold) {
-            break;
+            continue;
         }
         out.push((asset, votes));
     }

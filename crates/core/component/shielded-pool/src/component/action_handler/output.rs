@@ -6,7 +6,12 @@ use penumbra_sdk_proof_params::OUTPUT_PROOF_VERIFICATION_KEY;
 use penumbra_sdk_proto::{DomainType as _, StateWriteProto as _};
 use penumbra_sdk_sct::component::source::SourceContext;
 
-use crate::{component::NoteManager, event, output::OutputProofPublic, Output};
+use crate::{
+    component::{NoteManager, StateReadExt as _},
+    event,
+    output::OutputProofPublic,
+    Output,
+};
 
 #[async_trait]
 impl ActionHandler for Output {
@@ -26,6 +31,12 @@ impl ActionHandler for Output {
     }
 
     async fn check_and_execute<S: StateWrite>(&self, mut state: S) -> Result<()> {
+        if state.is_penumbra1_outputs_frozen().await? {
+            anyhow::bail!(
+                "penumbra-1 shielded pool outputs are frozen; migrate existing notes to penumbra-2"
+            );
+        }
+
         let source = state
             .get_current_source()
             .expect("source should be set during execution");

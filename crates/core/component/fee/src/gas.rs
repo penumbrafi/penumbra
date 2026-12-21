@@ -121,11 +121,15 @@ impl GasPrices {
 
     /// Use these gas prices to calculate the fee for a given gas vector.
     pub fn fee(&self, gas: &Gas) -> Fee {
+        // Compute each price * gas product in u128 before scaling by 1,000.
+        fn cost(price: u64, gas: u64) -> u128 {
+            (u128::from(price) * u128::from(gas)) / 1_000
+        }
         let amount = Amount::from(
-            (self.block_space_price * gas.block_space) / 1_000
-                + (self.compact_block_space_price * gas.compact_block_space) / 1_000
-                + (self.verification_price * gas.verification) / 1_000
-                + (self.execution_price * gas.execution) / 1_000,
+            cost(self.block_space_price, gas.block_space)
+                + cost(self.compact_block_space_price, gas.compact_block_space)
+                + cost(self.verification_price, gas.verification)
+                + cost(self.execution_price, gas.execution),
         );
 
         Fee(Value {
@@ -171,5 +175,64 @@ impl TryFrom<pb::GasPrices> for GasPrices {
                 .transpose()?
                 .unwrap_or_else(|| *STAKING_TOKEN_ASSET_ID),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prices(price: u64) -> GasPrices {
+        GasPrices {
+            asset_id: *STAKING_TOKEN_ASSET_ID,
+            block_space_price: price,
+            compact_block_space_price: price,
+            verification_price: price,
+            execution_price: price,
+        }
+    }
+
+    fn gas(amount: u64) -> Gas {
+        Gas {
+            block_space: amount,
+            compact_block_space: amount,
+            verification: amount,
+            execution: amount,
+        }
+    }
+
+    #[test]
+    fn fee_matches_the_old_formula_for_ordinary_values() {
+        // Mainnet-scale UM prices (60 / 1556 / 1 / 1) against a typical gas vector.
+        let prices = GasPrices {
+            asset_id: *STAKING_TOKEN_ASSET_ID,
+            block_space_price: 60,
+            compact_block_space_price: 1556,
+            verification_price: 1,
+            execution_price: 1,
+        };
+        let gas = Gas {
+            block_space: 5_000,
+            compact_block_space: 300,
+            verification: 1_000,
+            execution: 10,
+        };
+        // 300 + 466 + 1 + 0: execution's 10 * 1 / 1,000 rounds down to zero.
+        let expected = 767u64;
+        assert_eq!(prices.fee(&gas).amount(), Amount::from(expected));
+    }
+
+    #[test]
+    fn fee_handles_large_u128_products() {
+        let fee = prices(u64::MAX).fee(&gas(2));
+        let per_dimension = (u128::from(u64::MAX) * 2) / 1_000;
+        assert_eq!(fee.amount(), Amount::from(4 * per_dimension));
+    }
+
+    #[test]
+    fn fee_at_the_maximum_inputs_is_exact() {
+        let fee = prices(u64::MAX).fee(&gas(u64::MAX));
+        let per_dimension = (u128::from(u64::MAX) * u128::from(u64::MAX)) / 1_000;
+        assert_eq!(fee.amount(), Amount::from(4 * per_dimension));
     }
 }

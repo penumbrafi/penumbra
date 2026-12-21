@@ -357,8 +357,9 @@ pub trait SlashingData: StateRead {
             .unwrap_or_default();
         let start_key = state_key::penalty::for_id_in_epoch(id, start);
         let end_key = state_key::penalty::for_id_in_epoch(id, end);
+        // Include penalties across the closed epoch range [start, end].
         all_penalties
-            .range(start_key..end_key)
+            .range(start_key..=end_key)
             .map(|(_k, v)| v.to_owned())
             .collect()
     }
