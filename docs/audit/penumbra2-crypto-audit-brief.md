@@ -100,6 +100,13 @@
 3. **Production mTLS / WireGuard:** Local HTTP Bearer auth (`PENUMBRA_CUSTODY_RPC_TOKEN`, `PENUMBRA_KMS_RPC_TOKEN`) is constant-time and fail-closed; production validators MUST run coordinator↔signer and `pd`↔KMS traffic over private WireGuard/mTLS links (never unencrypted public internet).
 4. **No Independent Audit Completed Yet:** Passing the test suite below confirms engineering conformance, NOT formal third-party cryptographic assurance.
 
+### Wave 3 & Prerequisite Hardening Added (Dec 26–27, 2026)
+
+- **Pure-Rust FIPS 203 ML-KEM-768 third-party memos:** `crates/pq/pq-pool/src/memo.rs` (`PqKemEncryptedMemo`, `P2KM` envelope, deterministic `ivk`-derived decapsulation key) and `crates/pq/pq-wasm/src/lib.rs` (`pq_derive_memo_ek`, `pq_encrypt_note_memo_mlkem768`, `pq_prove_multi_send_mlkem`), compiling cleanly for `wasm32-unknown-unknown`.
+- **v1-parity Shielded Voting & Company Proposals:** `tx_circuit.rs` `VotePublic` now binds to each proposal's **`snapshot_anchor`** (blocking post-start transfer-and-revote) and enforces **`spend_nullifier = H(D_NF, nk, cm)`** in-circuit (consensus rejects notes spent prior to `start_height`). `GovProposalRegistry` (`#[serde(skip)]`, backwards-compatible empty commitment) tracks protocol and `CompanyProposalVote` snapshots atomically in Cnidarium (`pq_pool/gov_registry_snapshot`). All experimental DeFi/governance flows remain gated OFF under `TxApplyPolicy::mainnet()`.
+- **Solidity & PolkaVM hardening:** Real zero-warning `solc --storage-layout` check integrated into `scripts/verify_solidity_fv.py` (`depositCommitments` slot 4, `_reentrancyStatus` slot 7, `pendingGuardian`+`paused` slot 8); `contracts/deploy-evm-vault.sh` now defaults to `PenumbraV2BridgeVaultV2.sol`; `pq-bridge-polkavm` pins `WUM_KEY` at deploy mode `0x03` and isolates `0x01` replay storage.
+- **Lean 4 formal verification:** `fv/` (`lake build && lake env lean PenumbraV2/AxiomCheck.lean`) builds 26 jobs cleanly with zero `sorry` and standard axioms only.
+
 ---
 
 ## 5. One-Command Offline Reproduction

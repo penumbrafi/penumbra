@@ -19,6 +19,21 @@ it advances the header chain continuity tracker (`last_block_id`) through
 `advance_header_chain_without_commit` so subsequent `CanonicalVote` structures
 remain valid for light-client verification.
 
+### Delayed Validator Set Activation & Historical Queries
+
+Following CometBFT `07-tendermint` semantics (`crates/bin/pd/src/simplex_ibc.rs`):
+
+- `apply_validator_updates` stages validator power changes into
+  `next_validators` / `next_validator_set` / `next_validators_hash` for block
+  `H + 1` rather than mutating the active set immediately.
+- At both `commit_signed_block` and `advance_header_chain_without_commit`, the
+  bridge records the active `ValidatorSet` into `validator_sets_by_height`
+  (bounded to `MAX_RETAINED_HEADERS = 4096`) before promoting the staged set,
+  preserving `Header(H + 1).next_validators_hash == Header(H + 2).validators_hash`.
+- Historical `/validators?height=H` and `signed_header_dto(Some(H))` queries
+  serve the exact validator set active at height `H` and return an explicit
+  error for pruned or future heights.
+
 ## External KMS Signer (`pd kms-signer`)
 
 Validator `07-tendermint` bridge signing keys are isolated from the main `pd`

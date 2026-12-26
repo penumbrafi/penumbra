@@ -60,6 +60,37 @@ node without interactive challenge.
 Before emitting any vote, each validator persists its monotonic signing
 high-water mark with `fsync`.
 
+### Consensus Timestamp Binding & HWM Hardening (Wave 3)
+
+- **Wire-compatible timestamp binding:** `SimplexBlockHeader` keeps its exact
+  7-field layout (matching `pq-bridge-verifier::SimplexHeader` on PolkaVM and
+  Stylus). Replicated P2P consensus binds `slot_time_ms` cryptographically
+  inside `da_payload` via `encode_replicated_da_payload(slot_time_ms, &v1_txs,
+  &pq_txs)`, committed by `header.zoda_root`.
+- **Deterministic timestamp bounds:** Both `handle_propose` and
+  `verify_synced_block` enforce
+  `expected_slot_time <= slot_time_ms <= expected_slot_time + MAX_CLOCK_SKEW_MS`
+  and `slot_time_ms < u64::MAX - 10_000`, where
+  `expected_slot_time = max(slot_open_ms(view), last_slot_time_ms + 1)`. This
+  blocks both zero-equivocation timestamp forks and clock-poisoning halts.
+- **Monotonic HWM floor & stake weights:** `PersistedReplicatedHwm` persists
+  both the monotonic `pruned_below_view` floor and stake-weighted
+  `voting_powers`, with backwards-compatible V3/V2/V1 decoding via
+  `PersistedReplicatedHwm::from_postcard_compat`.
+- **DA pin commitment:** `DaPinRegistry::commitment()` is folded into
+  `PqShieldedPool::state_commitment()` and `state_root()` without changing
+  `PqShieldedPool`'s postcard layout.
+- **Transport & mempool bounds:** `pq_transport.rs` enforces exact minimal
+  bucket padding on receive; replicated P2P enforces
+  `MAX_CONCURRENT_CONNS_PER_PEER = 2`, shared per-peer rate limiting, bounded
+  internal channels, closed-waiter pruning, and strict per-tx/per-kind mempool
+  byte caps (`MAX_SINGLE_TX_BYTES = 1 MiB`, `MAX_MEMPOOL_BYTES_PER_KIND = 16 MiB`).
+- **Pre-allocation & I/O safety:** `verify_simplex_finality` and
+  `verify_bonsai_quorum` reject oversized vote arrays before allocating; QMDB
+  logs append single contiguous frames, call `sync_data()` on commit, truncate
+  torn tails on open, and write ZODA shards via atomic temp-file + `sync_all` +
+  `rename`.
+
 ## State Commitment
 
 Application state updates are serialized canonically (using deterministic

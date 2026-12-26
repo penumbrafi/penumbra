@@ -5,6 +5,8 @@
   - [R1CS Circuits & Shielded Escrow](./v2/circuits.md)
   - [Keys, Notes, Memos & Nullifiers](./v2/keys_notes_nullifiers.md)
   - [Migration & Rolling Turnstile](./v2/migration_turnstile.md)
+  - [Compute Market & ZODA Verification](./v2/compute.md)
+  - [Permanent Capital & Token Factory](./v2/token_factory.md)
   - [Protocol Roadmap (v2.0 → v2.1+)](./v2/roadmap.md)
 - [Consensus, Transport & Custody (v2)](./consensus_v2.md)
   - [Simplex BFT & ZODA DA](./consensus_v2/simplex_bft.md)

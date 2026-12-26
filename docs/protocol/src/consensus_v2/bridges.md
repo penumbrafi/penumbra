@@ -164,6 +164,40 @@ Asset Hub mainnet (`max_extrinsic` normal block weight: `1,599,875,000,000`
   appended to the QMDB BLAKE3 Merkle Mountain Range under
   `ibcv2/packets/{evm_chain_id}/{sequence}` with active-location bitmaps that
   kill stale/deleted key forgery.
+- **Wave 3 bridge contract & light-client hardening:**
+  - **PolkaVM (`pq-bridge-polkavm`) & `pq-bridge-contract`:** Constructor mode
+    `0x03 || wum[20] || state_bytes` pins `WUM_KEY` in persistent storage;
+    selectors `0x03` and `0x06` fail closed if `WUM_KEY` is unset or does not
+    match calldata. Selector `0x01` uses an isolated replay namespace
+    (`penumbra2-pvm-settle-only-v1`) so it can never burn a `wUM` withdrawal
+    replay slot. `PendingHeaderAcc` and `acc_storage_key` are bound to `epoch`,
+    `verify_and_accumulate_chunk` bounds notarization/finalization vector
+    lengths to `validators.len()`, and `verify_packet_stateless_with_root`
+    performs single-pass proof decoding inside the 512 KiB bump arena.
+  - **Solidity vaults:** `PenumbraV2BridgeVaultV2.sol` preserves
+    `depositCommitments` strictly at **slot 4**, appends `_reentrancyStatus`
+    at **slot 7** (`nonReentrant` on `depositNative`, `depositErc20`,
+    `releaseWithdrawal`, and `receive()`), packs `pendingGuardian` + `paused`
+    into **slot 8**, enforces 2-step guardian transfer, fail-closed
+    `decimals()`, and reverting `receive()`. `PenumbraWrappedUM.sol` blocks
+    direct transfers out of vault escrow (`VaultEscrowLocked`), enforces
+    `paused` on vault inflows, rejects zero mint caps, and uses a linear
+    token-bucket rate limiter.
+  - **Zcash zero-FROST light client & relayer:** `zcash_intent_light_client.rs`
+    enforces Zcash `PowLimit` (`0x1f07_ffff` mainnet / `0x2007_ffff` testnet,
+    rejecting regtest `0x207f_ffff`), validates canonical `Zip221NodeV2` leaves
+    at the exact `end_orchard_root` byte offset, and requires a non-zero
+    checkpoint before `submit_flyclient_proof`. `relay_zcash.rs` checks
+    `previousblockhash` continuity on append and rolls back up to 128 cached
+    leaves on reorg.
+  - **Replay domain separation:** `IbcV2EvmMint` rejects any `evm_chain_id` with
+    bit 63 set (reserved for `RelayerReward` replay keys).
+  - **Public relayer hardening:** `relay_wum.rs` checks `eth_chainId`, caps gas
+    price (`500 gwei`) and gas limit (`5M`), enforces `<= 64` Paseo epoch
+    rotations per pass, and verifies `BridgePacketProof` locally before sending
+    `0x03`. `fill_bridge.rs` enforces cross-asset denom matching, strict
+    `ShieldedDepositV2`, `eth_chainId`, and confirmation depth. All six
+    `handle_*_update` light-client HTTP endpoints apply `public_mutation_limiter`.
 
 ### BNB Chain Post-Quantum Upgrade Path (`BEP-713` / `BEP-736` Hooke Hard Fork)
 
@@ -213,5 +247,7 @@ How this maps to Penumbra v2 contract storage and cross-chain finality:
    `PoolTurnstile`, `Gadgets`, `Field`, and `CrossCheck`).
 4. **External deployment gates:** Production multi-operator DKG/reshare
    ceremonies, private WireGuard/mTLS links between `pd` / KMS / custody
-   daemons, and independent third-party audit sign-off remain mandatory before
-   raising bridge caps for mainnet funds.
+   daemons, redeployment of the hardened `PenumbraV2BridgeVaultV2.sol`,
+   `PenumbraWrappedUM.sol`, and `pq-bridge-polkavm` artifacts, and independent
+   third-party audit sign-off remain mandatory before raising bridge caps for
+   mainnet funds.

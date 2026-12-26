@@ -52,6 +52,29 @@ that bound explicitly.
 fixtures. `AdmissionPolicy::Experimental` (`>= 80.0` bits) is never used for
 consensus admission.
 
+## Mainnet Mode (`--mainnet`) Admission Boundary
+
+When `pd` runs in mainnet mode (`TxApplyPolicy::mainnet()`):
+
+- **Proof floor:** Only `Qrom128` (`AdmissionPolicy::Release128`) proofs are
+  admitted; `Classical100` is rejected unconditionally.
+- **Zero public privileged mints:** `allow_privileged_mints` and
+  `allow_unverified_dex_claims` are `false`; public `POST /submit_tx` cannot
+  invoke `PoolMigrateIn`, `FrostBridgeMint`, `IbcV1Mint`, or `IbcV2EvmMint`.
+- **Experimental DeFi & governance gated off:**
+  `allow_experimental_defi_flows` is `false`, disabling
+  `StakeUndelegateClaim`, `GovernanceDelegatorVote`, `LqtVote`, `Escrow*`,
+  `LoanOffer*`, `MarginPosition*`, `Syndicate*`, `DexPosition*`, and
+  `DutchAuction*` until their consensus state machines and proposal
+  `snapshot_anchor` checks are finalized.
+- **Off-consensus testnet routes unmounted:** Faucet, launchpad/VOC token
+  factory, margin/chat/tournament, raw Zcash header submission, and background
+  Orchard scanning are disabled when `mainnet_mode || is_replicated_p2p`.
+- **Key & RPC isolation:** Admin endpoints bind strictly to loopback (or
+  require bearer auth); validator consensus signing uses external
+  `pd kms-signer`; L1 threshold custody uses isolated `pd custody-node` daemons
+  and a keyless `pd custody-coordinator`; CORS wildcard headers are disabled.
+
 ## Throughput, Block Caps & Hardware Sizing
 
 Because Ligerito proof generation (`~150–300 ms` per tx) runs client-side,
@@ -94,4 +117,6 @@ for the full pipeline architecture, benchmark tables, and state-growth roadmap.
 - [R1CS Circuits & Shielded Escrow](./circuits.md) — invariants, justifications, witnesses, public inputs, and constraints for transactions, governance votes, and escrows.
 - [Keys, Notes, Memos & Nullifiers](./keys_notes_nullifiers.md) — domain tags, address encoding, fee-tiered encrypted memos, commitment trees, and nullifier semantics.
 - [Migration & Rolling Turnstile](./migration_turnstile.md) — `penumbra-1` migration notes, `TxApplyPolicy::mainnet()`, and velocity circuit breakers.
+- [Compute Market & ZODA Verification](./compute.md) — PayWord compute credits, `RouterPool` LP vaults, ZODA $\mathbb{F}_{2^{32}}$ 1-layer SwiGLU MLP auditing, and Simplex-slot Proof-of-Throughput.
+- [Permanent Capital & Token Factory](./token_factory.md) — minimal 1602 VOC permanent-capital charters, keyless treasuries, snapshot-anchored community voting, and hard `≤ 25%` epoch spend caps.
 - [Protocol Roadmap (v2.0 → v2.1+)](./roadmap.md) — v2.0 launch gates, v2.1 NOMT + QMDB dual storage engine, commitment-tree scaling, Tachyon bounded nullifiers, and block proof aggregation.

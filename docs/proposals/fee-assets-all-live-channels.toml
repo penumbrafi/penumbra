@@ -1,0 +1,75 @@
+# Variant C: routing change as in B (UM, USDC, USDC.inj; INJ dropped 2026-09-24), fee list = every 6-decimal asset on a live
+# IBC channel (USDC, USDC.inj, ATOM ch-22, TIA ch-23, OSMO ch-20, KAVA ch-21),
+# priced at USD parity with the proposal-2 USDC vector. INJ waits for u128 fees.
+id = 13
+title = "USDC.inj as routing asset; fee assets for all live 6-decimal IBC assets"
+description = """Two parameter changes on penumbra-1. No software upgrade, no restart.
+
+WHAT THE TWO LISTS DO
+
+dexParams.fixedCandidates is a routing hint. For a swap with no direct pair,
+the router searches paths through these assets; the same list drives the
+chain's end-of-block UM arbitrage, whose surplus is burned. Candidates cannot
+move balances or change positions.
+
+feeParams.fixedAltGasPrices lists the assets a transaction may pay fees in,
+each with gas prices. Only listed assets can pay fees; there is no spot-price
+fallback. Fees paid in a listed asset are swapped into UM at end of block;
+any amount that cannot be filled is discarded, so a fee asset without a UM
+pool is safe, its fees are simply burned.
+
+CHANGE 1: fixedCandidates [UM, USDC] -> [UM, USDC, USDC.inj]
+
+INJ is deliberately not a routing candidate: with little INJ liquidity on
+the DEX it would add search cost to every route without improving any.
+
+CHANGE 2: fixedAltGasPrices -> every 6-decimal asset on a LIVE IBC channel
+
+  USDC      channel-2   600 / 15560 / 10 / 10   (proposal 2 values, restored)
+  USDC.inj  channel-18  600 / 15560 / 10 / 10   (same as USDC)
+  ATOM      channel-22  340 / 8806 / 6 / 6
+  TIA       channel-23  1227 / 31820 / 20 / 20
+  OSMO      channel-20  15957 / 413830 / 266 / 266
+  KAVA      channel-21  8776 / 227585 / 146 / 146
+
+Non-USDC prices are set at USD parity with the USDC vector at prices of
+ATOM $1.767, TIA $0.489, OSMO $0.0376, KAVA $0.0684 (2026-09-25). A typical
+2-spend/2-output transaction costs about $0.006 in any of these assets.
+Price drift only scales that cost; it cannot create or destroy value.
+
+Removed: the legacy TIA (channel-3), ATOM (channel-0) and OSMO (channel-4)
+entries. Their IBC clients expired months ago, so those assets can no longer
+be deposited or withdrawn. They were also priced at zero: proposal 6 nested
+the price fields inside assetId, the chain ignores unknown JSON fields, and
+every alt fee has been free since. This proposal writes all prices in the
+correct shape (devnet-tested).
+
+Not included: INJ and other 18-decimal assets. The fee arithmetic is u64
+and a fair INJ price overflows on a 1 MiB transaction; they can be added
+once the u128 fee fix ships with the 2.1 upgrade.
+
+Preconditions pin the current on-chain values of both parameters.
+
+Proposed by rotko.net.
+"""
+kind = "parameter_change"
+
+[[preconditions]]
+component = "dexParams"
+key = "fixedCandidates"
+value = '''[{"inner":"KeqcLzNx9qSH5+lcJHBB9KNW+YPrBk5dKzvPMiypahA="},{"inner":"drPksQaBNYwSOzgfkGOEdrd4kEDkeALeh58Ps+7cjQs="}]'''
+
+[[preconditions]]
+component = "feeParams"
+key = "fixedAltGasPrices"
+value = '''[{"assetId":{"inner":"UxSzPuz9XKLpnAttHgzK/j0t1YHJUtgU+2T99R+FxBE="}},{"assetId":{"inner":"drPksQaBNYwSOzgfkGOEdrd4kEDkeALeh58Ps+7cjQs="}},{"assetId":{"inner":"B+9mATKkwyNfqyctQ9m5dSqDN7LRCFl6v/r/XyRtDw8="}},{"assetId":{"inner":"KSOgqHs6JCHxZcyFPb9zqb2vtdoNlIVktgWcsCF8RAc="}}]'''
+
+[[changes]]
+component = "dexParams"
+key = "fixedCandidates"
+value = '''[{"inner":"KeqcLzNx9qSH5+lcJHBB9KNW+YPrBk5dKzvPMiypahA="},{"inner":"drPksQaBNYwSOzgfkGOEdrd4kEDkeALeh58Ps+7cjQs="},{"inner":"16ztCNRCyQZYu3cNN7DNMevUt0v2pERpUBflNfwP+wc="}]'''
+
+[[changes]]
+component = "feeParams"
+key = "fixedAltGasPrices"
+value = '''[{"assetId":{"inner":"drPksQaBNYwSOzgfkGOEdrd4kEDkeALeh58Ps+7cjQs="},"blockSpacePrice":"600","compactBlockSpacePrice":"15560","verificationPrice":"10","executionPrice":"10"},{"assetId":{"inner":"16ztCNRCyQZYu3cNN7DNMevUt0v2pERpUBflNfwP+wc="},"blockSpacePrice":"600","compactBlockSpacePrice":"15560","verificationPrice":"10","executionPrice":"10"},{"assetId":{"inner":"njcHX/y5YWp6yxX+Bd6t6kPOvPCMoRsG4xdfM8gFBg4="},"blockSpacePrice":"340","compactBlockSpacePrice":"8806","verificationPrice":"6","executionPrice":"6"},{"assetId":{"inner":"a9wClCSO17WCBONq0Hwj5ZTwa9hoZPAXxxjk7ZNstwU="},"blockSpacePrice":"1227","compactBlockSpacePrice":"31820","verificationPrice":"20","executionPrice":"20"},{"assetId":{"inner":"u7X7v2nphA7l1Ga7pE1TTBRCbMDN1XyWi5P+wu6fnBA="},"blockSpacePrice":"15957","compactBlockSpacePrice":"413830","verificationPrice":"266","executionPrice":"266"},{"assetId":{"inner":"VD7dI7GVKShGSa7IO0uOETnYwXofS7bkYTM6DLOJrgM="},"blockSpacePrice":"8776","compactBlockSpacePrice":"227585","verificationPrice":"146","executionPrice":"146"}]'''

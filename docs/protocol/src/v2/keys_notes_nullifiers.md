@@ -131,3 +131,34 @@ and uses Encrypt-then-MAC over BLAKE3 (256-bit symmetric post-quantum security):
    $$\text{tag} = \mathsf{BLAKE3}(\text{"penumbra2-pq-memo-mac-v1"},\; K_{\text{mac}} \parallel \text{nonce} \parallel \mathrm{le32}(\text{bucket\_bytes}) \parallel \mathrm{le32}(|\text{aad}|) \parallel \text{aad} \parallel \text{ciphertext})$$
 5. Decryption checks bucket size, recomputes `tag`, compares tags in constant
    time (`ct_eq_32`), and only then decrypts and validates the length header.
+
+### Third-Party Post-Quantum Memo Encryption (FIPS 203 ML-KEM-768)
+
+Penumbra v2 supports third-party recipient encrypted memos using pure-Rust
+FIPS 203 **ML-KEM-768** (`ml-kem 0.3.2`, `no_std` + `alloc` + `zeroize`,
+verified on `wasm32-unknown-unknown`) wrapped in a `PqKemEncryptedMemo` envelope:
+
+- **Wire magic:** `MLKEM768_ENVELOPE_MAGIC = b"P2KM"` (4-byte prefix allowing
+  unambiguous detection alongside legacy symmetric memos in
+  `pq_try_decrypt_note_memo`).
+- **Deterministic viewing-key derivation:** A wallet's `PqFullViewingKey` (and
+  `PqSpendKey`) derives a 64-byte ML-KEM-768 decapsulation seed (`d || z`)
+  deterministically from `ivk`:
+  $$d = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-d-v1"},\; \mathsf{ivk}), \qquad z = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-z-v1"},\; \mathsf{ivk})$$
+  and exposes the resulting **1,184-byte** public encapsulation key via
+  `memo_encapsulation_key()` / `pq_derive_memo_ek` without exposing `ask`.
+- **Encapsulation & AAD binding (`encrypt_to_ek`):** The sender samples 32
+  bytes of randomness from `OsRng`, runs `ek.encapsulate_deterministic(&m)` to
+  produce `(ct[1088], ss)`, derives the symmetric memo key
+  $$K = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-memo-key-v1"},\; ss \parallel ct),$$
+  and encrypts the fixed-bucket `PqEncryptedMemo` with AAD bound to
+  `aad || ct`. Temporary seed and key buffers are volatile-zeroed after use.
+- **Decapsulation (`decrypt_with_ivk`):** The recipient checks
+  `|ct| == 1088`, re-derives the decapsulation key from `ivk`, recovers `ss` and
+  `K`, verifies `tag` over `aad || ct` in constant time, and decrypts.
+- **Backward compatibility:** `memo::encrypt_with_nonce` remains restricted to
+  `pub(crate)`. `pq-wasm` exports `pq_derive_memo_ek`,
+  `pq_encrypt_note_memo_mlkem768`, and `pq_prove_multi_send_mlkem`;
+  `pq_try_decrypt_note_memo` attempts `P2KM` ML-KEM-768 decapsulation first and
+  falls back to legacy symmetric decryption under `sk.ivk()` for older self-send
+  memos.

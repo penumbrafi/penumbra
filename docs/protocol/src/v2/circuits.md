@@ -62,8 +62,13 @@ public external value items, and the asset-slot count `n_slots`.
 3. `outputs: Vec<[F; 2]>` — one note commitment per created output note.
 4. Public external value items `items: Vec<{ asset, amount, inflow }>`, folded
    in as verifier-known constants.
-5. Public vote descriptors `votes: Vec<{ power, scope, allowed_assets, nullifier }>`,
-   whose nullifiers are folded in as verifier-known constants.
+5. Public vote descriptors `votes: Vec<VotePublic>`, each containing:
+   - `scope: u64` — proposal or gauge epoch scope (`COMPANY_VOTE_SCOPE_BASE ^ proposal_id` for company votes).
+   - `anchor: Digest` — proposal/epoch-specific `snapshot_anchor` Merkle root.
+   - `allowed_assets: Vec<Digest>` — non-empty eligible asset ID set.
+   - `power: u64` — note amount / voting weight.
+   - `nullifier: Digest` — proposal-scoped vote nullifier (`nf_vote`).
+   - `spend_nullifier: Digest` — canonical spend nullifier `H(D_NF, nk, cm)`.
 6. `n_slots: usize` — upper bound on distinct asset types balanced in the
    transaction.
 
@@ -128,20 +133,63 @@ balanced pairs across them; conservation still holds identically per asset.
 ## Private Governance & LQT Voting
 
 Each entry in `TxPublic::votes` proves eligibility to vote with weight `power`
-in domain `scope` without spending the underlying note:
+in domain `scope` without spending the underlying note, achieving Penumbra v1
+`DelegatorVoteProof` parity:
 
-1. Execute `owned_note` against the public `anchor`.
+1. Execute `owned_note` against the vote's own public `v.anchor`
+   (`snapshot_anchor`, **not** an arbitrary recent pool anchor).
 2. Enforce bit-for-bit equality between the note's 64-bit `amount` and public
    `power`.
 3. Enforce membership of the note's `asset` in the non-empty public set
-   `allowed_assets` using one-hot selectors $\text{sel}_k \in \{0, 1\}$:
+   `allowed_assets` using prefix-disjoint one-hot selectors
+   (`enforce_one_hot`, preventing characteristic-2 odd-parity `[1, 1, 1]`
+   forgery when `allowed_assets.len() >= 3`):
    $$\sum_k \text{sel}_k = 1, \qquad \mathsf{asset}_e = \sum_k \text{sel}_k \cdot \text{allowed}_{k,e} \quad (e \in \{0, 1\})$$
 4. Enforce equality with the public vote nullifier:
    $$\mathsf{Vision}_4(D_{\text{VOTE}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{fe}(\mathsf{scope}), \mathsf{cm}_0, \mathsf{cm}_1) = \mathsf{nf\_vote}$$
+5. Enforce equality with the canonical spend nullifier:
+   $$\mathsf{Vision}_4(D_{\text{NF}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{cm}_0, \mathsf{cm}_1) = \mathsf{spend\_nullifier}$$
+
+### Consensus Enforcement (`GovProposalRegistry`)
+
+`PqShieldedPool` maintains a consensus-backed `GovProposalRegistry` (persisted
+atomically under `pq_pool/gov_registry_snapshot`, with `commitment()` returning
+`Option<Hash32>` — `None` when empty — for backward compatibility with live
+state roots) together with `spent_nullifier_heights`:
+
+- **Voting window:** Verifies the current `block_height` falls within the
+  proposal's active `[start_height, end_height]` window.
+- **Snapshot binding:** Requires `snapshot_anchor == prop.snapshot_anchor`,
+  blocking post-start transfer-and-revote attacks.
+- **Unspent-before-start soundness:** Checks `spend_nullifier` was **not**
+  spent at or before `prop.start_height` (a note spent *after* the snapshot may
+  still cast one vote; a note spent *before* the snapshot is rejected).
+- **Eligibility & uniqueness:** Enforces `eligible_asset` match (when
+  restricted) and unique `vote_nullifier`.
 
 Because the vote nullifier uses `D_VOTE` and binds `scope`, voting never
 prevents spending the note later, and the same note cannot vote twice in the
 same proposal or gauge epoch.
+
+### Permanent Company (VOC) Governance (`CompanyProposalVote`)
+
+Share-asset holders vote on Permanent Company proposals via
+`ExternalValueFlow::CompanyProposalVote`, which reuses the exact same
+`VotePublic` snapshot-anchor + `spend_nullifier` R1CS proof with domain-separated
+scope:
+
+```rust
+COMPANY_VOTE_SCOPE_BASE = 0x434F_4D50_0000_0000;
+scope = COMPANY_VOTE_SCOPE_BASE ^ proposal_id;
+```
+
+> **Mainnet Status.** Under `TxApplyPolicy::mainnet()`
+> (`allow_experimental_defi_flows: false`), `GovernanceDelegatorVote`,
+> `LqtVote`, `CompanyProposalVote`, `StakeUndelegateClaim`, `Escrow*`,
+> `Margin*`, `LoanOffer*`, `Syndicate*`, `DexPosition*`, and `DutchAuction*`
+> remain **hard-gated OFF** pending final consensus governance rollout and
+> external audit sign-off. The `pq-wasm` wallet exposes `pq_prove_gov_vote`,
+> `pq_prove_lqt_vote`, and `pq_prove_company_vote`.
 
 ## Programmable Shielded Escrow
 
@@ -171,3 +219,7 @@ An active escrow settles at most once through either path:
    `(escrow_id, program_id, initial_state_hash)` matches the on-chain
    `ShieldedEscrowRecord`. Settlement fails closed if any binding mismatches or
    if `escrow_id` is already present in `settled_escrows`.
+
+> **Mainnet Status.** All `Escrow*` actions are gated OFF in
+> `TxApplyPolicy::mainnet()` (`allow_experimental_defi_flows: false`) pending
+> final consensus review and external audit.
