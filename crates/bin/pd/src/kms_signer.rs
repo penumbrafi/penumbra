@@ -15,6 +15,7 @@ use anyhow::{anyhow, Context, Result};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
@@ -59,8 +60,8 @@ fn vote_cache_key(height: u64, round: u32, vote_type: u8) -> String {
     format!("{height}:{round}:{vote_type}")
 }
 
-fn prune_recent_signed(map: &mut BTreeMap<String, CachedKmsVote>) {
-    while map.len() > MAX_RECENT_SIGNED_VOTES {
+fn prune_recent_signed_cap(map: &mut BTreeMap<String, CachedKmsVote>, max_cap: usize) {
+    while map.len() > max_cap {
         let oldest = map
             .keys()
             .filter_map(|k| {
@@ -79,6 +80,188 @@ fn prune_recent_signed(map: &mut BTreeMap<String, CachedKmsVote>) {
             None => break,
         }
     }
+}
+
+/// Strictly decode a length-delimited `CanonicalVote` (rejecting any trailing bytes),
+/// validate it matches `(expected_chain_id, req.height, req.round, req.vote_type)`, and return
+/// `(sign_bytes_hash_hex)`.
+pub(crate) fn validate_canonical_vote_payload(
+    expected_chain_id: &str,
+    req: &KmsSignVoteReq,
+    sign_bytes: &[u8],
+) -> std::result::Result<String, (StatusCode, String)> {
+    if req.chain_id != expected_chain_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "chain_id mismatch: expected '{}', got '{}'",
+                expected_chain_id, req.chain_id
+            ),
+        ));
+    }
+    if sign_bytes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty sign_bytes".to_string()));
+    }
+    let mut slice = sign_bytes;
+    let decoded = RawCanonicalVote::decode_length_delimited(&mut slice).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("sign_bytes is not a valid length-delimited CanonicalVote: {e}"),
+        )
+    })?;
+    if !slice.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "trailing bytes ({}) after length-delimited CanonicalVote",
+                slice.len()
+            ),
+        ));
+    }
+    if decoded.chain_id != expected_chain_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote chain_id mismatch: expected '{}', got '{}'",
+                expected_chain_id, decoded.chain_id
+            ),
+        ));
+    }
+    if decoded.height <= 0 || (decoded.height as u64) != req.height {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote height mismatch: req={}, decoded={}",
+                req.height, decoded.height
+            ),
+        ));
+    }
+    if decoded.round < 0 || (decoded.round as u32) != req.round {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote round mismatch: req={}, decoded={}",
+                req.round, decoded.round
+            ),
+        ));
+    }
+    if (decoded.r#type != 1 && decoded.r#type != 2) || (decoded.r#type as u8) != req.vote_type {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "CanonicalVote vote_type mismatch: req={}, decoded={}",
+                req.vote_type, decoded.r#type
+            ),
+        ));
+    }
+    Ok(hex::encode(blake3::hash(sign_bytes).as_bytes()))
+}
+
+pub(crate) enum WatermarkDecision {
+    Cached(String),
+    SignNew { new_wm: KmsWatermark },
+}
+
+/// Pure anti-double-sign watermark transition logic shared by the HTTP handler and formal verifier.
+pub(crate) fn check_and_prepare_watermark(
+    wm: Option<&KmsWatermark>,
+    expected_chain_id: &str,
+    req: &KmsSignVoteReq,
+    sign_bytes: &[u8],
+    max_cache: usize,
+    sign_fn: impl FnOnce(&[u8]) -> String,
+) -> std::result::Result<WatermarkDecision, (StatusCode, String)> {
+    let sign_bytes_hash_hex = validate_canonical_vote_payload(expected_chain_id, req, sign_bytes)?;
+    let cache_key = vote_cache_key(req.height, req.round, req.vote_type);
+
+    if let Some(wm) = wm {
+        if wm.chain_id != expected_chain_id {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "watermark chain_id mismatch: watermark='{}', request='{}'",
+                    wm.chain_id, expected_chain_id
+                ),
+            ));
+        }
+        if let Some(cached) = wm.recent_signed.get(&cache_key) {
+            if cached.sign_bytes_hash_hex == sign_bytes_hash_hex {
+                return Ok(WatermarkDecision::Cached(cached.signature_hex.clone()));
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "double-sign refused at height={} round={} vote_type={}",
+                    req.height, req.round, req.vote_type
+                ),
+            ));
+        }
+        if req.height < wm.last_height {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "height regression refused: {} < watermark {}",
+                    req.height, wm.last_height
+                ),
+            ));
+        }
+        if req.height == wm.last_height {
+            if req.round < wm.last_round {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "round regression refused at height {}: {} < watermark {}",
+                        req.height, req.round, wm.last_round
+                    ),
+                ));
+            }
+            if req.round == wm.last_round {
+                if req.vote_type == wm.last_vote_type {
+                    if sign_bytes_hash_hex == wm.last_sign_bytes_hash_hex {
+                        return Ok(WatermarkDecision::Cached(wm.last_signature_hex.clone()));
+                    }
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "double-sign refused at height={} round={} vote_type={}",
+                            req.height, req.round, req.vote_type
+                        ),
+                    ));
+                }
+                if req.vote_type < wm.last_vote_type {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!(
+                            "vote_type regression refused at height={} round={}",
+                            req.height, req.round
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let signature_hex = sign_fn(sign_bytes);
+    let mut recent_signed = wm.map(|w| w.recent_signed.clone()).unwrap_or_default();
+    recent_signed.insert(
+        cache_key,
+        CachedKmsVote {
+            sign_bytes_hash_hex: sign_bytes_hash_hex.clone(),
+            signature_hex: signature_hex.clone(),
+        },
+    );
+    prune_recent_signed_cap(&mut recent_signed, max_cache);
+
+    let new_wm = KmsWatermark {
+        chain_id: expected_chain_id.to_string(),
+        last_height: req.height,
+        last_round: req.round,
+        last_vote_type: req.vote_type,
+        last_sign_bytes_hash_hex: sign_bytes_hash_hex.clone(),
+        last_signature_hex: signature_hex,
+        recent_signed,
+    };
+    Ok(WatermarkDecision::SignNew { new_wm })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,187 +469,54 @@ async fn handle_kms_sign_canonical_vote(
     if !check_bearer_auth(&headers, &st.auth_token) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
-    if req.chain_id != st.chain_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "chain_id mismatch: expected '{}', got '{}'",
-                st.chain_id, req.chain_id
-            ),
-        ));
-    }
     let sign_bytes = hex::decode(req.sign_bytes_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid sign_bytes_hex: {e}")))?;
-    if sign_bytes.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "empty sign_bytes".to_string()));
-    }
-    // Parse and cryptographically bind the actual length-delimited Tendermint CanonicalVote
-    // protobuf so a caller cannot spoof req.height/req.round/req.vote_type/req.chain_id around
-    // the anti-double-sign watermark (KMS-1).
-    let decoded = RawCanonicalVote::decode_length_delimited(sign_bytes.as_slice()).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("sign_bytes is not a valid length-delimited CanonicalVote: {e}"),
-        )
-    })?;
-    if decoded.chain_id != st.chain_id {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "CanonicalVote chain_id mismatch: expected '{}', got '{}'",
-                st.chain_id, decoded.chain_id
-            ),
-        ));
-    }
-    if decoded.height <= 0 || (decoded.height as u64) != req.height {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "CanonicalVote height mismatch: req={}, decoded={}",
-                req.height, decoded.height
-            ),
-        ));
-    }
-    if decoded.round < 0 || (decoded.round as u32) != req.round {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "CanonicalVote round mismatch: req={}, decoded={}",
-                req.round, decoded.round
-            ),
-        ));
-    }
-    if (decoded.r#type != 1 && decoded.r#type != 2) || (decoded.r#type as u8) != req.vote_type {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "CanonicalVote vote_type mismatch: req={}, decoded={}",
-                req.vote_type, decoded.r#type
-            ),
-        ));
-    }
-    let sign_bytes_hash_hex = hex::encode(blake3::hash(&sign_bytes).as_bytes());
 
     let mut guard = st
         .watermark
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "watermark lock poisoned".to_string()))?;
 
-    let cache_key = vote_cache_key(req.height, req.round, req.vote_type);
-
-    if let Some(ref wm) = *guard {
-        if wm.chain_id != st.chain_id {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "watermark chain_id mismatch: watermark='{}', request='{}'",
-                    wm.chain_id, st.chain_id
-                ),
-            ));
-        }
-        // Check bounded recent signed-vote cache first so lagging peers / short BlockSync
-        // can safely retrieve the exact already-signed vote without creating a new signature.
-        if let Some(cached) = wm.recent_signed.get(&cache_key) {
-            if cached.sign_bytes_hash_hex == sign_bytes_hash_hex {
-                return Ok(Json(KmsSignVoteResp {
-                    ed25519_pubkey_hex: st.pubkey_hex.clone(),
-                    signature_hex: cached.signature_hex.clone(),
-                }));
-            }
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "double-sign refused at height={} round={} vote_type={}",
-                    req.height, req.round, req.vote_type
-                ),
-            ));
-        }
-        if req.height < wm.last_height {
-            return Err((
-                StatusCode::CONFLICT,
-                format!(
-                    "height regression refused: {} < watermark {}",
-                    req.height, wm.last_height
-                ),
-            ));
-        }
-        if req.height == wm.last_height {
-            if req.round < wm.last_round {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "round regression refused at height {}: {} < watermark {}",
-                        req.height, req.round, wm.last_round
-                    ),
-                ));
-            }
-            if req.round == wm.last_round {
-                if req.vote_type == wm.last_vote_type {
-                    if sign_bytes_hash_hex == wm.last_sign_bytes_hash_hex {
-                        // Safe idempotent retry.
-                        return Ok(Json(KmsSignVoteResp {
-                            ed25519_pubkey_hex: st.pubkey_hex.clone(),
-                            signature_hex: wm.last_signature_hex.clone(),
-                        }));
-                    }
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!(
-                            "double-sign refused at height={} round={} vote_type={}",
-                            req.height, req.round, req.vote_type
-                        ),
-                    ));
-                }
-                if req.vote_type < wm.last_vote_type {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        format!(
-                            "vote_type regression refused at height={} round={}",
-                            req.height, req.round
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-
-    let sig_bytes: [u8; 64] = st.signing_key.sign(&sign_bytes).to_bytes();
-    let signature_hex = hex::encode(sig_bytes);
-
-    let mut recent_signed = guard
-        .as_ref()
-        .map(|w| w.recent_signed.clone())
-        .unwrap_or_default();
-    recent_signed.insert(
-        cache_key,
-        CachedKmsVote {
-            sign_bytes_hash_hex: sign_bytes_hash_hex.clone(),
-            signature_hex: signature_hex.clone(),
+    let signature_hex = match check_and_prepare_watermark(
+        guard.as_ref(),
+        &st.chain_id,
+        &req,
+        &sign_bytes,
+        MAX_RECENT_SIGNED_VOTES,
+        |sb| {
+            let sig_bytes: [u8; 64] = st.signing_key.sign(sb).to_bytes();
+            hex::encode(sig_bytes)
         },
-    );
-    prune_recent_signed(&mut recent_signed);
-
-    let new_wm = KmsWatermark {
-        chain_id: st.chain_id.clone(),
-        last_height: req.height,
-        last_round: req.round,
-        last_vote_type: req.vote_type,
-        last_sign_bytes_hash_hex: sign_bytes_hash_hex,
-        last_signature_hex: signature_hex.clone(),
-        recent_signed,
+    )? {
+        WatermarkDecision::Cached(sig_hex) => sig_hex,
+        WatermarkDecision::SignNew { new_wm, .. } => {
+            persist_watermark_atomic(&st.watermark_path, &new_wm).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("persist KMS watermark: {e}"),
+                )
+            })?;
+            let sig_hex = new_wm.last_signature_hex.clone();
+            *guard = Some(new_wm);
+            sig_hex
+        }
     };
-    persist_watermark_atomic(&st.watermark_path, &new_wm).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("persist KMS watermark: {e}"),
-        )
-    })?;
-    *guard = Some(new_wm);
 
     Ok(Json(KmsSignVoteResp {
         ed25519_pubkey_hex: st.pubkey_hex.clone(),
         signature_hex,
     }))
+}
+
+async fn kms_auth_middleware(
+    State(st): State<KmsState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !check_bearer_auth(req.headers(), &st.auth_token) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    next.run(req).await
 }
 
 pub fn build_kms_router(
@@ -495,6 +545,11 @@ pub fn build_kms_router(
     let router = Router::new()
         .route("/pubkey", get(handle_kms_pubkey))
         .route("/sign-canonical-vote", post(handle_kms_sign_canonical_vote))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            st.clone(),
+            kms_auth_middleware,
+        ))
         .with_state(st);
     Ok((router, vk_bytes))
 }
@@ -848,5 +903,166 @@ mod tests {
         assert_eq!(h6.status(), reqwest::StatusCode::OK);
 
         task2.abort();
+    }
+
+    #[tokio::test]
+    async fn kms_middleware_fails_closed_before_json_and_caps_body_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wm_path = dir.path().join("hwm-mw.json");
+        let (router, _pk) = build_kms_router(
+            "penumbra2-testnet".to_string(),
+            [0x42u8; 32],
+            wm_path,
+            Some("kms-secret".to_string()),
+        )
+        .expect("router");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        // Unauthenticated request with empty JSON `{}` must return 401 BEFORE JSON extraction (not 422).
+        let unauth = client
+            .post(format!("http://{addr}/sign-canonical-vote"))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .expect("unauth");
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Oversized (> 64 KiB) authenticated body must return 413 Payload Too Large.
+        let big_body = format!("{{\"pad\":\"{}\"}}", "a".repeat(70 * 1024));
+        let too_big = client
+            .post(format!("http://{addr}/sign-canonical-vote"))
+            .bearer_auth("kms-secret")
+            .header("content-type", "application/json")
+            .body(big_body)
+            .send()
+            .await
+            .expect("too_big");
+        assert_eq!(too_big.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        task.abort();
+    }
+
+    #[test]
+    fn fv_bug6_kms_rejects_trailing_bytes_and_bfs_zero_double_sign() {
+        use std::collections::VecDeque;
+
+        let chain_id = "penumbra2-fv";
+        // BUG-6: trailing byte after valid length-delimited CanonicalVote MUST be rejected!
+        let mut with_trailing = encode_test_canonical_vote(chain_id, 1, 0, 1, 0xAA);
+        with_trailing.push(0xFF);
+        let req_bad = KmsSignVoteReq {
+            chain_id: chain_id.to_string(),
+            height: 1,
+            round: 0,
+            vote_type: 1,
+            sign_bytes_hex: hex::encode(&with_trailing),
+        };
+        assert_eq!(
+            validate_canonical_vote_payload(chain_id, &req_bad, &with_trailing)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Exhaustive BFS over (height in 1..=3, round in 0..=1, vote_type in {1,2}, block in {A,B})
+        // with small max_cache=2 to force frequent cache evictions!
+        let payloads: Vec<(u64, u32, u8, Vec<u8>)> = {
+            let mut v = Vec::new();
+            for h in 1u64..=3 {
+                for r in 0u32..=1 {
+                    for vt in [1u8, 2u8] {
+                        for hb in [0xAAu8, 0xBBu8] {
+                            v.push((
+                                h,
+                                r,
+                                vt,
+                                encode_test_canonical_vote(chain_id, h as i64, r as i64, vt as i32, hb),
+                            ));
+                        }
+                    }
+                }
+            }
+            v
+        };
+
+        let mut visited = std::collections::BTreeSet::new();
+        let mut queue = VecDeque::new();
+        let init_wm: Option<KmsWatermark> = None;
+        let key_of = |w: &Option<KmsWatermark>| {
+            w.as_ref().map(|m| {
+                (
+                    m.last_height,
+                    m.last_round,
+                    m.last_vote_type,
+                    m.last_sign_bytes_hash_hex.clone(),
+                    m.recent_signed.len(),
+                )
+            })
+        };
+        visited.insert(key_of(&init_wm));
+        queue.push_back((init_wm, std::collections::BTreeMap::<(u64, u32, u8), String>::new()));
+
+        let mut transitions = 0usize;
+        let mut equiv_blocked = 0usize;
+
+        while let Some((wm, ghost_signed)) = queue.pop_front() {
+            for (h, r, vt, sb) in &payloads {
+                let req = KmsSignVoteReq {
+                    chain_id: chain_id.to_string(),
+                    height: *h,
+                    round: *r,
+                    vote_type: *vt,
+                    sign_bytes_hex: String::new(),
+                };
+                let sb_hash = hex::encode(blake3::hash(sb).as_bytes());
+                match check_and_prepare_watermark(wm.as_ref(), chain_id, &req, sb, 2, |b| {
+                    hex::encode(blake3::hash(b).as_bytes())
+                }) {
+                    Ok(WatermarkDecision::Cached(_)) => {
+                        if let Some(prev) = ghost_signed.get(&(*h, *r, *vt)) {
+                            assert_eq!(prev, &sb_hash, "cached vote differed from signed payload!");
+                        }
+                    }
+                    Ok(WatermarkDecision::SignNew { new_wm, .. }) => {
+                        if let Some(prev) = ghost_signed.get(&(*h, *r, *vt)) {
+                            assert_eq!(
+                                prev, &sb_hash,
+                                "DOUBLE-SIGN at h={h} r={r} vt={vt}!"
+                            );
+                        }
+                        let mut next_ghost = ghost_signed.clone();
+                        next_ghost.insert((*h, *r, *vt), sb_hash);
+                        // Verify crash-restart JSON roundtrip preserves anti-double-sign watermark.
+                        let enc = serde_json::to_vec(&new_wm).expect("enc wm");
+                        let dec: KmsWatermark = serde_json::from_slice(&enc).expect("dec wm");
+                        let next_wm = Some(dec);
+                        transitions += 1;
+                        if visited.len() < 4000 && visited.insert(key_of(&next_wm)) {
+                            queue.push_back((next_wm, next_ghost));
+                        }
+                    }
+                    Err((StatusCode::CONFLICT, _)) => {
+                        equiv_blocked += 1;
+                    }
+                    Err(e) => panic!("unexpected error on valid payload: {e:?}"),
+                }
+            }
+        }
+
+        assert!(visited.len() > 20);
+        eprintln!(
+            "fv_exhaustive_bfs_kms_watermark: states={}, transitions={}, equiv_blocked={}",
+            visited.len(),
+            transitions,
+            equiv_blocked
+        );
     }
 }

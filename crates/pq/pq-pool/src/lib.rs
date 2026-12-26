@@ -1,6 +1,7 @@
 //! `penumbra-pq-pool`: the `penumbra-2` coexisting post-quantum shielded pool & DEX tx engine.
 
 pub mod compute;
+pub mod faucet_pow;
 pub mod hub;
 pub mod keys;
 pub mod memo;
@@ -27,13 +28,15 @@ pub use keys::{
 };
 pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
 pub use memo::{
-    DaMemoTier, MemoError, PqEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD,
+    mlkem768_encapsulation_key_from_ivk, DaMemoTier, MemoError, PqEncryptedMemo, PqKemEncryptedMemo,
+    MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD, MLKEM768_CT_BYTES, MLKEM768_EK_BYTES,
+    MLKEM768_ENVELOPE_MAGIC,
 };
 pub use pool::{
-    tx_contains_privileged_mint, DaPinRecord, DaPinRegistry, DutchAuctionRecord, GovTally,
-    PendingFrostWithdrawal, PendingIbcV1Packet, PendingIbcV2Packet, PqShieldedPool,
-    ShieldedEscrowRecord, ShieldedLoanOfferRecord, ShieldedMarginPositionRecord, TxApplyPolicy,
-    VerifiedZkVmVerdict,
+    tx_contains_privileged_mint, DaPinRecord, DaPinRegistry, DutchAuctionRecord,
+    GovProposalRegistry, GovProposalSnapshot, GovTally, PendingFrostWithdrawal,
+    PendingIbcV1Packet, PendingIbcV2Packet, PqShieldedPool, ShieldedEscrowRecord,
+    ShieldedLoanOfferRecord, ShieldedMarginPositionRecord, TxApplyPolicy, VerifiedZkVmVerdict,
 };
 pub use tree::{
     merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
@@ -45,7 +48,8 @@ pub use tx::{
     verify_tx_independent, verify_tx_independent_with_min_profile, DaPinBucket, ExternalValueFlow,
     GovVoteWitness, PqPoolError, PqSwapBody, PqTransaction, PqTransactionBody, PqTransactionPlan,
     PqTxProver, SecurityProfile, SpendPlan, TxProveMetrics, TxVerifyMetrics,
-    MAX_LIGERITO_PROOF_BYTES, MAX_TX_EXTERNAL_FLOWS, MAX_TX_OUTPUTS, MAX_TX_SPENDS, MAX_TX_SWAPS,
+    COMPANY_VOTE_SCOPE_BASE, LQT_SCOPE_BASE, MAX_LIGERITO_PROOF_BYTES, MAX_TX_EXTERNAL_FLOWS,
+    MAX_TX_OUTPUTS, MAX_TX_SPENDS, MAX_TX_SWAPS,
 };
 pub use wallet::{hex_decode_32, PqWalletFile, TrackedNote};
 
@@ -445,10 +449,13 @@ mod tests {
         pool.apply_tx_with_policy(&del_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.delegated_by_validator.get(&validator).copied(), Some(4_000));
 
-        // 3. GovernanceDelegatorVote: vote YES on proposal #7 WITHOUT spending del_note!
+        // 3. GovernanceDelegatorVote: register snapshot at height 10 and vote YES on proposal #7 WITHOUT spending del_note!
+        pool.set_block_height(10);
+        let prop7_snap = pool.register_gov_proposal(7, 10, 100, None).unwrap();
         let del_pos = 1u64;
         let del_path = pool.state_tree.witness(del_pos).unwrap();
         let vote_nf = alice.derive_gov_vote_nullifier(7, &del_note.commitment());
+        let del_spend_nf = alice.derive_nullifier(0, &del_note.commitment());
         let gv_witness = GovVoteWitness {
             proposal_id: 7,
             vote_choice: 1, // Yes
@@ -468,6 +475,8 @@ mod tests {
                         vote_choice: 1,
                         validator_id: validator,
                         voting_power: 4_000,
+                        snapshot_anchor: prop7_snap.snapshot_anchor,
+                        spend_nullifier: del_spend_nf,
                         vote_nullifier: vote_nf,
                     }],
                 },
@@ -1547,8 +1556,16 @@ mod tests {
             )
             .unwrap()
             .0;
-        pool.apply_tx_with_policy(&qrom_mature, TxApplyPolicy::mainnet())
-            .expect("mature Qrom128 claim succeeds on mainnet policy");
+        // Wave 3 C1: StakeUndelegateClaim MUST be blocked on mainnet until on-chain slashing
+        // penalty binding is wired; matures & succeeds cleanly on devnet policy.
+        assert!(matches!(
+            pool.apply_tx_with_policy(&qrom_mature, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+        let mut dev_policy = TxApplyPolicy::devnet();
+        dev_policy.min_unbonding_epochs = 2;
+        pool.apply_tx_with_policy(&qrom_mature, dev_policy)
+            .expect("mature Qrom128 claim succeeds when experimental DeFi flows are enabled");
         assert_ne!(root1, pool.state_commitment());
     }
 
@@ -1967,8 +1984,16 @@ mod tests {
             )
             .unwrap()
             .0;
-        pool.apply_tx_with_policy(&close_ok, TxApplyPolicy::mainnet())
-            .expect("valid close succeeds on mainnet");
+        // Wave 3 M3: DexPositionClose is gated OFF on mainnet until LP NFT minting & reserve
+        // withdrawal binding land; executes cleanly under devnet policy.
+        assert!(matches!(
+            pool.apply_tx_with_policy(&close_ok, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+        let mut close_policy = TxApplyPolicy::devnet();
+        close_policy.allow_unverified_dex_claims = false;
+        pool.apply_tx_with_policy(&close_ok, close_policy)
+            .expect("valid close succeeds when experimental DeFi flows are enabled");
 
         let wd_nonzero = prover
             .prove_tx(
@@ -2037,8 +2062,15 @@ mod tests {
             )
             .unwrap()
             .0;
-        pool.apply_tx_with_policy(&sched_tx, TxApplyPolicy::mainnet())
-            .expect("first auction schedule succeeds");
+        // Wave 3 M3: DutchAuctionSchedule is gated OFF on mainnet until execution binding lands.
+        assert!(matches!(
+            pool.apply_tx_with_policy(&sched_tx, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+        let mut auc_policy = TxApplyPolicy::devnet();
+        auc_policy.allow_unverified_dex_claims = false;
+        pool.apply_tx_with_policy(&sched_tx, auc_policy)
+            .expect("first auction schedule succeeds when experimental DeFi flows are enabled");
         let auc_pos = pool.state_tree.len() - 2;
         let rem_um_pos = pool.state_tree.len() - 1;
 
@@ -2073,7 +2105,7 @@ mod tests {
             .unwrap()
             .0;
         assert!(matches!(
-            pool.apply_tx_with_policy(&overwrite_tx, TxApplyPolicy::mainnet()),
+            pool.apply_tx_with_policy(&overwrite_tx, auc_policy),
             Err(PqPoolError::NullifierAlreadySpent)
         ));
 
@@ -2198,8 +2230,12 @@ mod tests {
             )
             .unwrap()
             .0;
-        pool.apply_tx_with_policy(&refund_ok, TxApplyPolicy::mainnet())
-            .expect("pure unfilled Dutch auction refund succeeds on mainnet");
+        assert!(matches!(
+            pool.apply_tx_with_policy(&refund_ok, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+        pool.apply_tx_with_policy(&refund_ok, auc_policy)
+            .expect("pure unfilled Dutch auction refund succeeds when experimental DeFi flows are enabled");
         assert!(!pool.active_auctions.contains_key(&auc_id));
         assert!(pool.withdrawn_auctions.contains(&auc_id));
     }
@@ -2526,5 +2562,117 @@ mod tests {
         assert_eq!(def_pool.state_tree.root(), serial_pool.state_tree.root());
         assert_eq!(def_pool.state_commitment(), serial_pool.state_commitment());
         assert!(def_pool.valid_anchors.contains(&def_pool.state_tree.root()));
+    }
+
+    #[test]
+    fn relayer_reward_r1cs_proves_verifies_and_rejects_forgeries() {
+        let um = asset_id_from_denom("upenumbra");
+        let relayer = PqSpendKey::from_seed([0x55u8; 32]);
+        let prover = PqTxProver::new();
+        let mut pool = PqShieldedPool::new();
+        let proof_hash = blake3_hash(b"relayer-reward-test", b"sepolia:11848672");
+        let bounty = 2_000_000u64;
+
+        let make_reward_tx = |tree: &PqStateTree, chain_id: u64, seq: u64, ph: Hash32, amt: u64, rseed: [u8; 32]| {
+            prover
+                .prove_tx(
+                    &PqTransactionPlan {
+                        epoch: 0,
+                        spends: vec![],
+                        outputs: vec![PqNote::new(um, amt, relayer.address(0), rseed)],
+                        swaps: vec![],
+                        external_flows: vec![ExternalValueFlow::RelayerReward {
+                            evm_chain_id: chain_id,
+                            slot_or_seq: seq,
+                            proof_hash: ph,
+                            um_asset_id: um,
+                            amount_um: amt,
+                        }],
+                    },
+                    tree,
+                    &relayer,
+                )
+                .expect("prove RelayerReward")
+                .0
+        };
+
+        // 1. Un-authorized RelayerReward MUST fail closed even on devnet policy.
+        let tx = make_reward_tx(&pool.state_tree, 11_155_111, 11_848_672, proof_hash, bounty, [1u8; 32]);
+        let inflated = make_reward_tx(&pool.state_tree, 11_155_111, 11_848_672, proof_hash, bounty + 1, [2u8; 32]);
+        assert!(pool.apply_tx_with_policy(&tx, TxApplyPolicy::devnet()).is_err());
+
+        // 2. Mainnet policy rejects public RelayerReward even if proof_hash is authorized.
+        pool.authorize_relayer_proof(proof_hash, bounty);
+        assert!(pool.apply_tx_with_policy(&tx, TxApplyPolicy::mainnet()).is_err());
+
+        // 3. Wrong amount fails closed against authorized bounty.
+        assert!(pool.apply_tx_with_policy(&inflated, TxApplyPolicy::devnet()).is_err());
+
+        // 4. Legitimate authorized RelayerReward succeeds and consumes authorization.
+        pool.apply_tx_with_policy(&tx, TxApplyPolicy::devnet())
+            .expect("authorized RelayerReward applies");
+        assert!(pool.authorized_relayer_proofs.is_empty());
+        assert!(pool
+            .ibcv2_received_packets
+            .contains(&(11_155_111u64 | (1u64 << 63), 11_848_672)));
+
+        // 5. Replay rejected even if re-authorized with the same (chain_id, slot_or_seq).
+        pool.authorize_relayer_proof(proof_hash, bounty);
+        assert!(matches!(
+            pool.apply_tx_with_policy(&tx, TxApplyPolicy::devnet()),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+
+        // 6. Post-apply proof tampering rejected by independent R1CS verifier.
+        let mut tampered = tx.clone();
+        tampered.body.output_commitments[0][0] ^= 0x01;
+        assert!(verify_tx_independent_with_min_profile(
+            &tampered,
+            &pool.valid_anchors,
+            pool.min_security_profile,
+            |_| false,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ibcv2_evm_mint_r1cs_proves_verifies_and_rejects_replay() {
+        let eth = asset_id_from_denom("ETH");
+        let recipient = PqSpendKey::from_seed([0x66u8; 32]);
+        let prover = PqTxProver::new();
+        let mut pool = PqShieldedPool::new();
+        let tx = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(eth, 50_000, recipient.address(0), [9u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::IbcV2EvmMint {
+                        evm_chain_id: 11_155_111,
+                        token_contract: [0u8; 20],
+                        asset_id: eth,
+                        amount: 50_000,
+                        packet_seq: 42,
+                        evm_state_proof_hash: [0xAB; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &recipient,
+            )
+            .expect("prove IbcV2EvmMint")
+            .0;
+
+        // Public mainnet submission MUST reject privileged IbcV2EvmMint.
+        assert!(pool.apply_tx_with_policy(&tx, TxApplyPolicy::mainnet()).is_err());
+
+        // Authorized consensus apply succeeds once and blocks replay.
+        pool.apply_tx_with_policy(&tx, TxApplyPolicy::devnet())
+            .expect("IbcV2EvmMint applies");
+        assert!(pool.ibcv2_received_packets.contains(&(11_155_111, 42)));
+        assert!(matches!(
+            pool.apply_tx_with_policy(&tx, TxApplyPolicy::devnet()),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
     }
 }

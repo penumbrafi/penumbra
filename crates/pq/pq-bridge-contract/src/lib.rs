@@ -1,22 +1,38 @@
 //! Shared `#![no_std]` bridge vault state machine and stateless bytes-in/bytes-out ABI
 //! wrapping [`penumbra_pq_bridge_verifier`] for **Arbitrum Stylus (WASM)** and
 //! **Polkadot Asset Hub (PolkaVM / `pallet-revive`)**.
+//!
+//! Security model (zero custody committee):
+//! - Outbound packets (`ibcv2/packets/<chain_id>/<seq>`) are authenticated solely by `> 2/3`
+//!   stake-weighted PQ Simplex finality + QMDB BLAKE3 MMR inclusion proofs.
+//! - Epoch validator-set rotations (`consensus/epochs/<epoch + 1>`) are chained directly from
+//!   the **current** finalized PQ Simplex validator set + QMDB inclusion proof of the next epoch's
+//!   `Vec<ValidatorEntry>`. No external `custody_operators` committee or threshold key exists.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
 
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::vec::Vec;
 
+use ligerito_wots::consensus::{
+    verify_finalize_fast, verify_notarize_batch, EpochRegistration, FinalizeFastVote,
+    NotarizeVote,
+};
 use penumbra_pq_bridge_verifier::{
-    blake3_hash, verify_bonsai_quorum, verify_bridge_packet_bytes, BonsaiOperator, Hash32,
+    blake3_hash, verify_bridge_packet_against_app_root, verify_bridge_packet_bytes,
+    verify_qmdb_inclusion, BridgePacketProof, Hash32, QmdbInclusionProof, SimplexHeader,
     ValidatorEntry, VerifyError,
 };
 use serde::{Deserialize, Serialize};
 
 /// Prefix for canonical Penumbra outbound IBC v2 packet keys.
 const IBCV2_PACKET_PREFIX: &str = "ibcv2/packets/";
+
+/// Prefix for canonical Penumbra PQ Simplex epoch validator-set keys in QMDB.
+const EPOCH_VALIDATOR_SET_PREFIX: &str = "consensus/epochs/";
 
 /// Errors returned by [`BridgeVaultState`] transitions and ABI entrypoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +42,7 @@ pub enum ContractError {
     InvalidPacketKey,
     AlreadyProcessed,
     InvalidEpoch,
+    InvalidEpochKey,
     EmptyValidatorSet,
     Verifier(VerifyError),
     CodecError,
@@ -45,7 +62,8 @@ impl core::fmt::Display for ContractError {
             Self::InvalidPacketKey => f.write_str("malformed ibcv2/packets/<chain>/<seq> key"),
             Self::AlreadyProcessed => f.write_str("outbound packet already settled"),
             Self::InvalidEpoch => f.write_str("epoch rotation must advance by exactly 1"),
-            Self::EmptyValidatorSet => f.write_str("new validator set is empty or zero-stake"),
+            Self::InvalidEpochKey => f.write_str("malformed consensus/epochs/<epoch> key"),
+            Self::EmptyValidatorSet => f.write_str("new validator set is empty or has zero stake"),
             Self::Verifier(e) => core::fmt::Display::fmt(e, f),
             Self::CodecError => f.write_str("postcard encoding/decoding failed"),
         }
@@ -55,36 +73,14 @@ impl core::fmt::Display for ContractError {
 #[cfg(feature = "std")]
 impl std::error::Error for ContractError {}
 
-/// Serialized operator entry (`40`-byte Bonsai-160 public key + weight).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperatorKey {
-    #[serde(
-        serialize_with = "ser_pk40",
-        deserialize_with = "de_pk40"
-    )]
-    pub bonsai_pk: [u8; 40],
-    pub weight: u64,
-}
-
-fn ser_pk40<S: serde::Serializer>(arr: &[u8; 40], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_bytes(arr)
-}
-
-fn de_pk40<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 40], D::Error> {
-    let bytes = Vec::<u8>::deserialize(d)?;
-    bytes
-        .try_into()
-        .map_err(|v: Vec<u8>| serde::de::Error::invalid_length(v.len(), &"40-byte Bonsai pk"))
-}
-
 /// Persistent contract state stored in Stylus / PolkaVM contract storage.
+///
+/// Pure PQ light-client state: zero custody operators, zero threshold keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeVaultState {
     pub chain_id: u64,
     pub epoch: u64,
     pub validators: Vec<ValidatorEntry>,
-    pub custody_operators: Vec<OperatorKey>,
-    pub custody_threshold: u128,
     pub processed_packets: BTreeSet<Hash32>,
     pub paused: bool,
 }
@@ -98,14 +94,6 @@ pub struct SettledPacket {
     pub packet_id: Hash32,
     pub key: Vec<u8>,
     pub value: Vec<u8>,
-}
-
-/// Bonsai-160 quorum-signed epoch validator rotation payload.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EpochRotationProof {
-    pub new_epoch: u64,
-    pub new_validators: Vec<ValidatorEntry>,
-    pub sigs: Vec<(u32, Vec<u8>)>,
 }
 
 /// Parse `ibcv2/packets/<chain_id>/<seq>` strictly in `#![no_std]`.
@@ -124,22 +112,57 @@ pub fn parse_packet_key(key: &[u8]) -> Result<(u64, u64), ContractError> {
     let sequence = seq_str
         .parse::<u64>()
         .map_err(|_| ContractError::InvalidPacketKey)?;
+    if !chain_id.to_string_check(chain_str) || !sequence.to_string_check(seq_str) {
+        return Err(ContractError::InvalidPacketKey);
+    }
     Ok((chain_id, sequence))
 }
 
-/// Compute the canonical domain-separated digest signed by Bonsai-160 operators to rotate epochs.
-pub fn epoch_rotation_digest(
-    chain_id: u64,
-    new_epoch: u64,
-    new_validators: &[ValidatorEntry],
-) -> Result<Hash32, ContractError> {
-    let encoded_vals =
-        postcard::to_allocvec(new_validators).map_err(|_| ContractError::CodecError)?;
-    let mut buf = Vec::with_capacity(16 + encoded_vals.len());
-    buf.extend_from_slice(&chain_id.to_le_bytes());
-    buf.extend_from_slice(&new_epoch.to_le_bytes());
-    buf.extend_from_slice(&encoded_vals);
-    Ok(blake3_hash(b"penumbra2-bridge-epoch-rotate-v1", &buf))
+/// Canonical QMDB key storing the serialized `Vec<ValidatorEntry>` for `epoch`.
+pub fn epoch_validator_set_key(epoch: u64) -> Vec<u8> {
+    format!("{EPOCH_VALIDATOR_SET_PREFIX}{epoch}").into_bytes()
+}
+
+/// Parse `consensus/epochs/<epoch>` strictly in `#![no_std]`.
+pub fn parse_epoch_key(key: &[u8]) -> Result<u64, ContractError> {
+    let s = core::str::from_utf8(key).map_err(|_| ContractError::InvalidEpochKey)?;
+    let epoch_str = s
+        .strip_prefix(EPOCH_VALIDATOR_SET_PREFIX)
+        .ok_or(ContractError::InvalidEpochKey)?;
+    if epoch_str.is_empty() || epoch_str.contains('/') {
+        return Err(ContractError::InvalidEpochKey);
+    }
+    let epoch = epoch_str
+        .parse::<u64>()
+        .map_err(|_| ContractError::InvalidEpochKey)?;
+    // Reject non-canonical leading zeroes such as "02".
+    if epoch.to_string_check(epoch_str) {
+        Ok(epoch)
+    } else {
+        Err(ContractError::InvalidEpochKey)
+    }
+}
+
+trait CanonicalU64 {
+    fn to_string_check(self, raw: &str) -> bool;
+}
+
+impl CanonicalU64 for u64 {
+    #[inline]
+    fn to_string_check(self, raw: &str) -> bool {
+        let mut buf = [0u8; 20];
+        let mut n = self;
+        let mut pos = buf.len();
+        if n == 0 {
+            return raw == "0";
+        }
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        raw.as_bytes() == &buf[pos..]
+    }
 }
 
 /// Compute the strict per-sequence replay-protection ID (`chain_id`, `sequence`).
@@ -151,6 +174,27 @@ pub fn packet_replay_id(chain_id: u64, sequence: u64) -> Hash32 {
     buf[..8].copy_from_slice(&chain_id.to_le_bytes());
     buf[8..16].copy_from_slice(&sequence.to_le_bytes());
     blake3_hash(b"penumbra2-bridge-seq-v1", &buf)
+}
+
+fn validate_next_validators(value: &[u8]) -> Result<Vec<ValidatorEntry>, ContractError> {
+    let new_validators: Vec<ValidatorEntry> =
+        postcard::from_bytes(value).map_err(|_| ContractError::CodecError)?;
+    if new_validators.is_empty() {
+        return Err(ContractError::EmptyValidatorSet);
+    }
+    let mut total_stake: u128 = 0;
+    for v in &new_validators {
+        if v.voting_power == 0 {
+            return Err(ContractError::EmptyValidatorSet);
+        }
+        total_stake = total_stake
+            .checked_add(v.voting_power as u128)
+            .ok_or(ContractError::EmptyValidatorSet)?;
+    }
+    if total_stake == 0 {
+        return Err(ContractError::EmptyValidatorSet);
+    }
+    Ok(new_validators)
 }
 
 impl BridgeVaultState {
@@ -178,10 +222,27 @@ impl BridgeVaultState {
         })
     }
 
-    /// Rotate the validator set to `epoch + 1` once authenticated by a pinned Bonsai-160 quorum.
+    fn apply_verified_epoch_rotation(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        expected_epoch: u64,
+    ) -> Result<u64, ContractError> {
+        let new_epoch = parse_epoch_key(key)?;
+        if new_epoch != expected_epoch {
+            return Err(ContractError::InvalidEpoch);
+        }
+        let new_validators = validate_next_validators(value)?;
+        self.epoch = new_epoch;
+        self.validators = new_validators;
+        Ok(self.epoch)
+    }
+
+    /// Rotate the validator set to `epoch + 1` using a chained PQ Simplex finality + QMDB
+    /// inclusion proof for `consensus/epochs/<epoch + 1>` authenticated by the current validators.
     pub fn rotate_validator_set(
         &mut self,
-        update: &EpochRotationProof,
+        packet: &BridgePacketProof,
     ) -> Result<u64, ContractError> {
         if self.paused {
             return Err(ContractError::Paused);
@@ -190,41 +251,22 @@ impl BridgeVaultState {
             .epoch
             .checked_add(1)
             .ok_or(ContractError::InvalidEpoch)?;
-        if update.new_epoch != expected_epoch {
-            return Err(ContractError::InvalidEpoch);
-        }
-        if update.new_validators.is_empty() {
-            return Err(ContractError::EmptyValidatorSet);
-        }
-        let mut total_stake: u128 = 0;
-        for v in &update.new_validators {
-            total_stake = total_stake
-                .checked_add(v.voting_power as u128)
-                .ok_or(ContractError::EmptyValidatorSet)?;
-        }
-        if total_stake == 0 {
-            return Err(ContractError::EmptyValidatorSet);
-        }
+        let (_header, key, value) =
+            verify_bridge_packet_against_app_root(packet, &self.validators)?;
+        self.apply_verified_epoch_rotation(&key, &value, expected_epoch)
+    }
 
-        let digest = epoch_rotation_digest(self.chain_id, update.new_epoch, &update.new_validators)?;
-        let ops: Vec<BonsaiOperator> = self
-            .custody_operators
-            .iter()
-            .map(|o| BonsaiOperator {
-                bonsai_pk: o.bonsai_pk,
-                weight: o.weight,
-            })
-            .collect();
-        let sig_refs: Vec<(u32, &[u8])> = update
-            .sigs
-            .iter()
-            .map(|(idx, bytes)| (*idx, bytes.as_slice()))
-            .collect();
-        verify_bonsai_quorum(&digest, &ops, self.custody_threshold, &sig_refs)?;
-
-        self.epoch = update.new_epoch;
-        self.validators = update.new_validators.clone();
-        Ok(self.epoch)
+    /// Bytes-oriented entrypoint for chained PQ light-client epoch rotation.
+    pub fn rotate_validator_set_bytes(&mut self, payload: &[u8]) -> Result<u64, ContractError> {
+        if self.paused {
+            return Err(ContractError::Paused);
+        }
+        let expected_epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(ContractError::InvalidEpoch)?;
+        let (_header, key, value) = verify_bridge_packet_bytes(payload, &self.validators)?;
+        self.apply_verified_epoch_rotation(&key, &value, expected_epoch)
     }
 }
 
@@ -241,17 +283,273 @@ pub fn call_settle_packet_bytes(
     Ok((next_state, settled))
 }
 
+/// One chunk of validator votes submitted during multi-tx chunked header finalization
+/// (enables 100+ validator sets to settle across N PolkaVM / Stylus calls within block gas caps).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoteChunk {
+    pub header: SimplexHeader,
+    pub notarizations: Vec<(u32, Vec<u8>)>,
+    pub finalizations: Vec<(u32, Vec<u8>)>,
+}
+
+/// Persistent per-header quorum accumulator for multi-tx chunked finality verification.
+///
+/// Bound strictly to `epoch` so votes from epoch `E` can never be mixed with epoch `E + 1`
+/// validator sets, nor can a finalized header from an old epoch settle packets or rotate epochs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingHeaderAcc {
+    pub epoch: u64,
+    pub header: SimplexHeader,
+    pub seen_not: BTreeSet<u32>,
+    pub not_power: u128,
+    pub seen_fin: BTreeSet<u32>,
+    pub fin_power: u128,
+    pub finalized: bool,
+}
+
+/// QMDB MMR inclusion proof arguments paired with an already-finalized header (`0x06` / `0x07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QmdbPacketArgs {
+    pub qmdb_proof: QmdbInclusionProof,
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// Verify an outbound packet WITHOUT mutating `state.processed_packets` (for O(1) per-slot
+/// replay tracking in PolkaVM / Stylus contract storage), returning the verified `app_state_root`
+/// (`qmdb_root`) in a single decode pass.
+pub fn verify_packet_stateless_with_root(
+    state: &BridgeVaultState,
+    payload: &[u8],
+) -> Result<(SettledPacket, Hash32), ContractError> {
+    if state.paused {
+        return Err(ContractError::Paused);
+    }
+    let (header, key, value) = verify_bridge_packet_bytes(payload, &state.validators)?;
+    let (chain_id, sequence) = parse_packet_key(&key)?;
+    if chain_id != state.chain_id {
+        return Err(ContractError::ChainIdMismatch);
+    }
+    let packet_id = packet_replay_id(chain_id, sequence);
+    let root = header.app_state_root;
+    Ok((
+        SettledPacket {
+            chain_id,
+            sequence,
+            height: header.height,
+            packet_id,
+            key,
+            value,
+        },
+        root,
+    ))
+}
+
+/// Verify an outbound packet WITHOUT mutating `state.processed_packets` (for O(1) per-slot
+/// replay tracking in PolkaVM / Stylus contract storage).
+pub fn verify_packet_stateless(
+    state: &BridgeVaultState,
+    payload: &[u8],
+) -> Result<SettledPacket, ContractError> {
+    verify_packet_stateless_with_root(state, payload).map(|(settled, _)| settled)
+}
+
+/// Verify a single [`VoteChunk`] and merge its stake weight into `acc` (rejecting duplicates
+/// across chunks, epoch mismatches, header mismatches, out-of-range views, and invalid WOTS+C /
+/// finalize proofs).
+pub fn verify_and_accumulate_chunk(
+    acc: Option<PendingHeaderAcc>,
+    chunk: &VoteChunk,
+    epoch: u64,
+    validators: &[ValidatorEntry],
+) -> Result<PendingHeaderAcc, ContractError> {
+    if validators.is_empty() {
+        return Err(ContractError::Verifier(VerifyError::EmptyValidatorSet));
+    }
+    let mut total_power: u128 = 0;
+    for v in validators {
+        total_power = total_power
+            .checked_add(v.voting_power as u128)
+            .ok_or(ContractError::Verifier(VerifyError::InsufficientQuorum))?;
+    }
+    if total_power == 0 {
+        return Err(ContractError::Verifier(VerifyError::EmptyValidatorSet));
+    }
+    let quorum_power: u128 = (total_power * 2) / 3 + 1;
+
+    let mut state = match acc {
+        Some(existing) => {
+            if existing.epoch != epoch {
+                return Err(ContractError::InvalidEpoch);
+            }
+            if existing.header != chunk.header {
+                return Err(ContractError::Verifier(VerifyError::RootMismatch));
+            }
+            existing
+        }
+        None => PendingHeaderAcc {
+            epoch,
+            header: chunk.header.clone(),
+            seen_not: BTreeSet::new(),
+            not_power: 0,
+            seen_fin: BTreeSet::new(),
+            fin_power: 0,
+            finalized: false,
+        },
+    };
+
+    let view = state.header.view;
+    let regs: Vec<EpochRegistration> = validators.iter().map(|v| v.registration()).collect();
+
+    if !chunk.notarizations.is_empty() {
+        if chunk.notarizations.len() > validators.len() {
+            return Err(ContractError::Verifier(VerifyError::ValidatorOutOfBounds));
+        }
+        let mut parsed_not: Vec<(usize, NotarizeVote)> =
+            Vec::with_capacity(chunk.notarizations.len());
+        for (idx_u32, raw) in &chunk.notarizations {
+            let idx = *idx_u32 as usize;
+            if idx >= validators.len() {
+                return Err(ContractError::Verifier(VerifyError::ValidatorOutOfBounds));
+            }
+            if !state.seen_not.insert(*idx_u32) {
+                return Err(ContractError::Verifier(VerifyError::DuplicateSigner));
+            }
+            let reg = &regs[idx];
+            if !reg.contains(view) {
+                return Err(ContractError::Verifier(VerifyError::ViewOutOfEpoch));
+            }
+            let vote = NotarizeVote::from_bytes(raw, reg.path_len())
+                .ok_or(ContractError::Verifier(VerifyError::InvalidVoteBytes))?;
+            parsed_not.push((idx, vote));
+        }
+        let digest = state.header.digest()?;
+        let items: Vec<(&EpochRegistration, &NotarizeVote)> = parsed_not
+            .iter()
+            .map(|(idx, vote)| (&regs[*idx], vote))
+            .collect();
+        if !verify_notarize_batch(view, &digest, &items) {
+            return Err(ContractError::Verifier(
+                VerifyError::InvalidNotarizeSignature,
+            ));
+        }
+        for (idx, _) in &parsed_not {
+            state.not_power = state
+                .not_power
+                .checked_add(validators[*idx].voting_power as u128)
+                .ok_or(ContractError::Verifier(VerifyError::InsufficientQuorum))?;
+        }
+    }
+
+    if !chunk.finalizations.is_empty() {
+        if chunk.finalizations.len() > validators.len() {
+            return Err(ContractError::Verifier(VerifyError::ValidatorOutOfBounds));
+        }
+        for (idx_u32, raw) in &chunk.finalizations {
+            let idx = *idx_u32 as usize;
+            if idx >= validators.len() {
+                return Err(ContractError::Verifier(VerifyError::ValidatorOutOfBounds));
+            }
+            if !state.seen_fin.insert(*idx_u32) {
+                return Err(ContractError::Verifier(VerifyError::DuplicateSigner));
+            }
+            let reg = &regs[idx];
+            if !reg.contains(view) {
+                return Err(ContractError::Verifier(VerifyError::ViewOutOfEpoch));
+            }
+            let fvote = FinalizeFastVote::from_bytes(raw, reg.path_len())
+                .ok_or(ContractError::Verifier(VerifyError::InvalidVoteBytes))?;
+            if !verify_finalize_fast(reg, view, &fvote) {
+                return Err(ContractError::Verifier(
+                    VerifyError::InvalidFinalizeSignature,
+                ));
+            }
+            state.fin_power = state
+                .fin_power
+                .checked_add(validators[idx].voting_power as u128)
+                .ok_or(ContractError::Verifier(VerifyError::InsufficientQuorum))?;
+        }
+    }
+
+    state.finalized = state.not_power >= quorum_power && state.fin_power >= quorum_power;
+    Ok(state)
+}
+
+/// Settle an outbound packet against an already-finalized [`PendingHeaderAcc`] (caller enforces
+/// O(1) per-slot replay protection using `SettledPacket.packet_id`).
+pub fn settle_from_finalized_header(
+    state: &BridgeVaultState,
+    acc: &PendingHeaderAcc,
+    args: &QmdbPacketArgs,
+) -> Result<SettledPacket, ContractError> {
+    if state.paused {
+        return Err(ContractError::Paused);
+    }
+    if acc.epoch != state.epoch {
+        return Err(ContractError::InvalidEpoch);
+    }
+    if !acc.finalized {
+        return Err(ContractError::Verifier(VerifyError::InsufficientQuorum));
+    }
+    verify_qmdb_inclusion(
+        &acc.header.app_state_root,
+        &args.key,
+        &args.value,
+        &args.qmdb_proof,
+    )?;
+    let (chain_id, sequence) = parse_packet_key(&args.key)?;
+    if chain_id != state.chain_id {
+        return Err(ContractError::ChainIdMismatch);
+    }
+    let packet_id = packet_replay_id(chain_id, sequence);
+    Ok(SettledPacket {
+        chain_id,
+        sequence,
+        height: acc.header.height,
+        packet_id,
+        key: args.key.clone(),
+        value: args.value.clone(),
+    })
+}
+
+/// Rotate the validator set to `state.epoch + 1` using an already-finalized [`PendingHeaderAcc`]
+/// and a QMDB inclusion proof for `consensus/epochs/<epoch + 1>`.
+pub fn rotate_from_finalized_header(
+    state: &mut BridgeVaultState,
+    acc: &PendingHeaderAcc,
+    args: &QmdbPacketArgs,
+) -> Result<u64, ContractError> {
+    if state.paused {
+        return Err(ContractError::Paused);
+    }
+    if acc.epoch != state.epoch {
+        return Err(ContractError::InvalidEpoch);
+    }
+    if !acc.finalized {
+        return Err(ContractError::Verifier(VerifyError::InsufficientQuorum));
+    }
+    let expected_epoch = state
+        .epoch
+        .checked_add(1)
+        .ok_or(ContractError::InvalidEpoch)?;
+    verify_qmdb_inclusion(
+        &acc.header.app_state_root,
+        &args.key,
+        &args.value,
+        &args.qmdb_proof,
+    )?;
+    state.apply_verified_epoch_rotation(&args.key, &args.value, expected_epoch)
+}
+
 /// Stateless bytes-in / bytes-out ABI entrypoint for rotating the epoch validator set
-/// (Arbitrum Stylus WASM / Polkadot Asset Hub PolkaVM).
+/// via chained PQ Simplex finality + QMDB proof (Arbitrum Stylus WASM / Polkadot Asset Hub PolkaVM).
 pub fn call_rotate_epoch_bytes(
     state_bytes: &[u8],
     rotation_bytes: &[u8],
 ) -> Result<(Vec<u8>, u64), ContractError> {
     let mut state: BridgeVaultState =
         postcard::from_bytes(state_bytes).map_err(|_| ContractError::CodecError)?;
-    let update: EpochRotationProof =
-        postcard::from_bytes(rotation_bytes).map_err(|_| ContractError::CodecError)?;
-    let new_epoch = state.rotate_validator_set(&update)?;
+    let new_epoch = state.rotate_validator_set_bytes(rotation_bytes)?;
     let next_state = postcard::to_allocvec(&state).map_err(|_| ContractError::CodecError)?;
     Ok((next_state, new_epoch))
 }

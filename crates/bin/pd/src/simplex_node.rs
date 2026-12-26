@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context, Result};
 use crate::simplex_ibc::{SimplexSignedHeaderDto, SimplexTendermintBridge, ValidatorKeySpec};
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    extract::{ConnectInfo, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -74,7 +74,8 @@ use tokio::sync::{mpsc, oneshot};
 use tower_http::cors::CorsLayer;
 
 use crate::pq::{
-    PqSignWithdrawalRequest, PqStatusResponse, PqSubmitTxRequest, PqSubmitTxResponse,
+    PqMintedNoteDto, PqSignWithdrawalRequest, PqStatusResponse, PqSubmitTxRequest,
+    PqSubmitTxResponse,
     PqWithdrawalDto,
 };
 
@@ -391,6 +392,10 @@ struct EvmDepositReceiptDto {
     total_voting_power: u64,
     qmdb_root: String,
     timestamp_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq_position: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq_note_hex: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -399,9 +404,11 @@ struct EvmWithdrawRequest {
     asset: String,
     amount_micro: u64,
     recipient_evm_addr: String,
+    #[serde(default)]
+    pq_burn_tx_hash: Option<String>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct EvmWithdrawReceiptDto {
     sequence: u64,
     chain_id: u64,
@@ -409,6 +416,14 @@ struct EvmWithdrawReceiptDto {
     asset: String,
     amount_micro: u64,
     recipient_evm_addr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wrapped_um_contract: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pq_burn_tx_hash: Option<String>,
+    #[serde(default)]
+    burn_verified: bool,
+    #[serde(default)]
+    penumbra_height: u64,
     qmdb_key: String,
     qmdb_root: String,
     mmr_proof_hex: String,
@@ -735,6 +750,8 @@ struct PqBridgeState {
     deposits: Vec<EscrowDepositReceipt>,
     withdrawals: Vec<EscrowWithdrawReceipt>,
     evm_qmdb: penumbra_consensus_simplex::QmdbStore,
+    evm_withdrawals_path: PathBuf,
+    epoch_rotation_proofs: BTreeMap<u64, Vec<u8>>,
     seen_evm_deposits: std::collections::HashSet<(u64, String)>,
     evm_deposits: Vec<EvmDepositReceiptDto>,
     evm_withdrawals: Vec<EvmWithdrawReceiptDto>,
@@ -771,6 +788,7 @@ struct PqBridgeState {
     height: u64,
     view: u64,
     slot_ms: u64,
+    empty_block_interval_ms: u64,
     nullified_slots: u64,
     last_app_hash: Hash32,
     last_block_time_ms: u64,
@@ -782,6 +800,7 @@ struct PqBridgeState {
     da_blocks: Vec<ZodaEncodedBlock>,
     tm_bridge: SimplexTendermintBridge,
     pq_state_path: PathBuf,
+    encrypted_notes_path: PathBuf,
     da_pins_dir: PathBuf,
     da_stored_bytes: u64,
     consensus_faults: Vec<ConsensusFaultEvidence>,
@@ -799,6 +818,32 @@ struct PqBridgeState {
     active_validator_entries: Vec<crate::pq::ValidatorPublicEntry>,
     archived_blocks: BTreeMap<u64, crate::simplex_join::ArchivedBlockDto>,
     verified_blocks: u64,
+    /// Maps PQ `DexPositionOpen` `nonce` and `position_id_from_nonce(&nonce)` -> SDK `position::Id` bytes.
+    pq_dex_positions_path: PathBuf,
+    pq_dex_positions: HashMap<Hash32, [u8; 32]>,
+    /// Verified realized reserves of closed SDK DEX positions (hex `position_id` -> `(pq_a1, r1, pq_a2, r2)`).
+    /// Binds `DexPositionWithdraw` fail-closed against actual closed reserves (prevents self-minting).
+    closed_dex_reserves_path: PathBuf,
+    closed_dex_reserves: BTreeMap<String, (Hash32, u64, Hash32, u64)>,
+    pow_faucet_challenges: HashMap<String, PowFaucetChallenge>,
+    pow_faucet_verified_total: u64,
+    pow_faucet_dripped_um_micro: u128,
+    gov_proposals_path: PathBuf,
+    gov_proposals: BTreeMap<u64, GovProposalRecord>,
+    eth_lc_path: PathBuf,
+    eth_lc: penumbra_consensus_simplex::eth_light_client::EthLightClientStore,
+    bsc_lc_path: PathBuf,
+    bsc_lc: penumbra_consensus_simplex::bsc_light_client::BscLightClientStore,
+    base_lc_path: PathBuf,
+    base_lc: penumbra_consensus_simplex::l2_light_client::BaseLightClientStore,
+    arb_lc_path: PathBuf,
+    arb_lc: penumbra_consensus_simplex::l2_light_client::ArbLightClientStore,
+    inj_lc_path: PathBuf,
+    inj_lc: penumbra_consensus_simplex::cometbft_light_client::CometBftLightClientStore,
+    dot_lc_path: PathBuf,
+    dot_lc: penumbra_consensus_simplex::polkadot_light_client::PolkadotLightClientStore,
+    fast_bridge_path: PathBuf,
+    fast_bridge: penumbra_consensus_simplex::fast_bridge::FastBridgeStore,
 }
 
 /// Options for running `pd simplex-start` as a permissionless, stake-free observer / full node
@@ -865,6 +910,7 @@ struct PqNotesQuery {
 struct PendingPqTx {
     tx_bytes: Vec<u8>,
     encrypted_memos: Vec<String>,
+    swap_recipient: Option<penumbra_pq_pool::PqAddress>,
     reply: oneshot::Sender<PqSubmitTxResponse>,
 }
 
@@ -903,6 +949,100 @@ struct PendingFaucetMint {
 struct PendingIbcRelay {
     raw_actions: Vec<(String, Vec<u8>)>,
     reply: oneshot::Sender<Result<(u64, String, Vec<tendermint::abci::Event>), String>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DevnetPqFaucetRequest {
+    recipient_pq_addr: String,
+    denom: String,
+    amount: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DevnetPqFaucetResponse {
+    ok: bool,
+    denom: String,
+    amount: u64,
+    position: u64,
+    note_hex: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DexMmCloseRequest {
+    recipient_pq_addr: String,
+    nonces_hex: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DexMmRefundedNote {
+    denom: String,
+    amount: u64,
+    position: u64,
+    note_hex: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct DexMmCloseResponse {
+    ok: bool,
+    closed: usize,
+    refunded: Vec<DexMmRefundedNote>,
+}
+
+struct PendingDexMmClose {
+    recipient_addr: penumbra_pq_pool::PqAddress,
+    nonces: Vec<Hash32>,
+    reply: oneshot::Sender<Result<DexMmCloseResponse, String>>,
+}
+
+struct PowFaucetChallenge {
+    seed: [u8; 32],
+    recipient: String,
+    is_pq_addr: bool,
+    asset: &'static str,
+    denom: &'static str,
+    decimals: u32,
+    reward_per_proof_base: u64,
+    max_proofs: u64,
+    log_size: u32,
+    num_queries: usize,
+    grind_bits: u32,
+    accepted_rounds: std::collections::BTreeSet<u64>,
+    created_at_ms: u64,
+    claimed: bool,
+}
+
+const POW_FAUCET_TTL_MS: u64 = 30 * 60 * 1000;
+const POW_FAUCET_MAX_CHALLENGES: usize = 4096;
+
+fn pow_faucet_asset_spec(asset: &str) -> Option<(&'static str, &'static str, u32, u64, u64)> {
+    match asset.trim().to_ascii_lowercase().as_str() {
+        "" | "um" | "tum" | "upenumbra" => Some(("UM", "upenumbra", 6, 5 * 1_000_000, 20)),
+        _ => None,
+    }
+}
+
+fn format_pow_amount(amount_base: u64, decimals: u32, symbol: &str) -> String {
+    let scale = 10f64.powi(decimals as i32);
+    format!("{:.4} {}", amount_base as f64 / scale, symbol)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PowFaucetChallengeRequest {
+    address: String,
+    #[serde(default)]
+    asset: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PowFaucetSubmitRequest {
+    challenge_id: String,
+    round_index: u64,
+    proof_hex: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PowFaucetClaimRequest {
+    challenge_id: String,
 }
 
 /// Atomically persist PQ pool state with `fsync` before rename so power loss never corrupts the snapshot.
@@ -1020,12 +1160,230 @@ fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedSimplexEpochState {
+    last_view: u64,
+    epoch_rotation_proofs_hex: BTreeMap<u64, String>,
+}
+
+fn load_simplex_epoch_state(path: &std::path::Path) -> Option<(u64, BTreeMap<u64, Vec<u8>>)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: PersistedSimplexEpochState = serde_json::from_str(&raw).ok()?;
+    let mut proofs = BTreeMap::new();
+    for (epoch, h) in parsed.epoch_rotation_proofs_hex {
+        if let Ok(bytes) = hex::decode(h.trim()) {
+            proofs.insert(epoch, bytes);
+        }
+    }
+    Some((parsed.last_view, proofs))
+}
+
+/// Deterministically emit outbound `ibcv2/packets/<chain_id>/<seq>` entries into `evm_qmdb`
+/// for any newly committed `IbcV2EvmBurn` packets in `pool.pending_ibcv2_packets` so outbound
+/// EVM/PolkaVM bridging works consensus-driven with zero HTTP trigger in `mainnet_mode = true`.
+fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usize {
+    let mut emitted = 0usize;
+    let um_id = asset_id_from_denom("upenumbra");
+    let usdc_id = asset_id_from_denom("USDC");
+    let usdt_id = asset_id_from_denom("USDT");
+    let pending = g.pool.pending_ibcv2_packets.clone();
+    for pkt in pending {
+        let burn_hash_hex = hex::encode(pkt.tx_effect_hash);
+        let consumed_key = format!("ibcv2/consumed_burns/{burn_hash_hex}");
+        if g.evm_qmdb.get(consumed_key.as_bytes()).is_some() {
+            continue;
+        }
+        let Ok(spec) = penumbra_consensus_simplex::evm_testnet_by_id(pkt.evm_chain_id) else {
+            continue;
+        };
+        let asset = if pkt.asset_id == um_id {
+            "UM".to_string()
+        } else if pkt.asset_id == usdc_id {
+            "USDC".to_string()
+        } else if pkt.asset_id == usdt_id {
+            "USDT".to_string()
+        } else {
+            spec.native_symbol.clone()
+        };
+        let seq = g.evm_next_seq.max(1);
+        let next_seq = seq.saturating_add(1);
+        g.evm_next_seq = next_seq;
+        let clean_addr = format!("0x{}", hex::encode(pkt.recipient_evm_addr));
+        let qmdb_key_str = format!("ibcv2/packets/{}/{}", spec.chain_id, seq);
+        let pkt_payload = format!("{}:{}:{}:{}", spec.chain_id, asset, pkt.amount, clean_addr);
+        if g.evm_qmdb
+            .put(
+                consumed_key.into_bytes(),
+                format!("{}:{}", spec.chain_id, seq).into_bytes(),
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let _ = g
+            .evm_qmdb
+            .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec());
+        if g.evm_qmdb
+            .put(qmdb_key_str.as_bytes().to_vec(), pkt_payload.as_bytes().to_vec())
+            .is_err()
+        {
+            continue;
+        }
+        let qmdb_root = g.evm_qmdb.commit().unwrap_or_else(|_| g.evm_qmdb.root());
+        let proof_opt = g.evm_qmdb.prove_inclusion(qmdb_key_str.as_bytes());
+        let (mmr_proof_hex, mmr_verified) = match proof_opt {
+            Some(ref p) => {
+                let ok = penumbra_consensus_simplex::verify_qmdb_inclusion(
+                    &qmdb_root,
+                    qmdb_key_str.as_bytes(),
+                    pkt_payload.as_bytes(),
+                    p,
+                );
+                let hex_p = postcard::to_allocvec(p).map(hex::encode).unwrap_or_default();
+                (hex_p, ok)
+            }
+            None => (String::new(), false),
+        };
+        let wrapped_um_contract = if asset == "UM" {
+            spec.wrapped_um_contract.clone()
+        } else {
+            None
+        };
+        g.evm_withdrawals.push(EvmWithdrawReceiptDto {
+            sequence: seq,
+            chain_id: spec.chain_id,
+            chain_name: spec.name.clone(),
+            asset,
+            amount_micro: pkt.amount,
+            recipient_evm_addr: clean_addr,
+            wrapped_um_contract,
+            pq_burn_tx_hash: Some(burn_hash_hex),
+            burn_verified: true,
+            penumbra_height: block_height,
+            qmdb_key: qmdb_key_str,
+            qmdb_root: hex::encode(qmdb_root),
+            mmr_proof_hex,
+            mmr_verified,
+            timestamp_ms: now_unix_ms(),
+        });
+        emitted = emitted.saturating_add(1);
+    }
+    if emitted > 0 {
+        if g.evm_withdrawals.len() > 4096 {
+            let drain = g.evm_withdrawals.len() - 4096;
+            g.evm_withdrawals.drain(0..drain);
+        }
+        if let Ok(json_bytes) = serde_json::to_vec_pretty(&g.evm_withdrawals) {
+            let tmp = g.evm_withdrawals_path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json_bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &g.evm_withdrawals_path);
+            }
+        }
+    }
+    emitted
+}
+
+fn persist_simplex_epoch_state(
+    path: &std::path::Path,
+    last_view: u64,
+    proofs: &BTreeMap<u64, Vec<u8>>,
+) {
+    let state = PersistedSimplexEpochState {
+        last_view,
+        epoch_rotation_proofs_hex: proofs
+            .iter()
+            .map(|(e, b)| (*e, hex::encode(b)))
+            .collect(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&state) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        use std::io::Write as _;
+        if f.write_all(&bytes).is_ok() && f.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
 const PREVERIFY_CACHE_CAP: usize = 4096;
 /// Default blocks per Tachyon epoch rollover (~1 hour @ 2 s slot).
 /// Override via `PENUMBRA_PQ_EPOCH_BLOCKS` (e.g., lower values for pruning drills, higher on mainnet).
+/// Default idle heartbeat block interval when no transactions are queued (60 s).
+/// Set `--empty-block-interval-ms 0` (or `<= slot_ms`) to restore continuous empty blocks.
+pub const DEFAULT_EMPTY_BLOCK_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockWaitMode {
+    /// Produce on the active `slot_ms` cadence (startup, continuous mode, overflow, or 1-block `app_hash` follow-up).
+    Active(Duration),
+    /// Idle: wait for the first incoming tx/faucet/ibc item OR `heartbeat_wait`.
+    /// If woken by incoming activity before `min_slot_wait` has elapsed, sleep `min_slot_wait` to respect `slot_ms`.
+    Idle {
+        min_slot_wait: Duration,
+        heartbeat_wait: Duration,
+    },
+}
+
+struct BlockPacer {
+    slot_dur: Duration,
+    empty_interval: Option<Duration>,
+    last_block_at: Option<Instant>,
+    need_followup_block: bool,
+}
+
+impl BlockPacer {
+    fn new(slot_ms: u64, empty_block_interval_ms: u64) -> Self {
+        let clamped_slot_ms = slot_ms.max(200);
+        let slot_dur = Duration::from_millis(clamped_slot_ms);
+        let empty_interval = (empty_block_interval_ms > clamped_slot_ms)
+            .then(|| Duration::from_millis(empty_block_interval_ms));
+        Self {
+            slot_dur,
+            empty_interval,
+            last_block_at: None,
+            // Emit 1 startup block immediately to attest genesis / verify liveness after restart.
+            need_followup_block: true,
+        }
+    }
+
+    fn is_on_demand(&self) -> bool {
+        self.empty_interval.is_some()
+    }
+
+    fn next_wait_mode(&self, now: Instant, has_overflow: bool) -> BlockWaitMode {
+        if self.empty_interval.is_none() || self.need_followup_block || has_overflow {
+            let wait = self
+                .last_block_at
+                .map(|prev| self.slot_dur.saturating_sub(now.saturating_duration_since(prev)))
+                .unwrap_or(Duration::ZERO);
+            return BlockWaitMode::Active(wait);
+        }
+        let hb = self.empty_interval.expect("checked is_some above");
+        let elapsed = self
+            .last_block_at
+            .map(|prev| now.saturating_duration_since(prev))
+            .unwrap_or(Duration::ZERO);
+        BlockWaitMode::Idle {
+            min_slot_wait: self.slot_dur.saturating_sub(elapsed),
+            heartbeat_wait: hb.saturating_sub(elapsed),
+        }
+    }
+
+    fn record_block(&mut self, started_at: Instant, had_activity: bool) {
+        self.last_block_at = Some(started_at);
+        self.need_followup_block = had_activity;
+    }
+}
+
 pub const DEFAULT_PQ_EPOCH_BLOCKS: u64 = 1800;
 const DEFAULT_FAUCET_RPM: usize = 30;
 const DEFAULT_SUBMIT_TX_RPS: usize = 256;
+const DEFAULT_PUBLIC_MUTATION_RPM: usize = 60;
+const DEFAULT_FLYCLIENT_RPM: usize = 10;
+const MAX_RECIPIENT_HINTS: usize = 16_384;
+const MAX_GOV_PROPOSALS: usize = 1_024;
 
 pub(crate) fn effective_pq_epoch_blocks() -> u64 {
     std::env::var("PENUMBRA_PQ_EPOCH_BLOCKS")
@@ -1346,7 +1704,10 @@ struct PqHttpState {
     preverify_cache: Arc<Mutex<PreverifyCache>>,
     faucet_limiter: Arc<SlidingWindowLimiter>,
     submit_tx_limiter: Arc<SlidingWindowLimiter>,
+    public_mutation_limiter: Arc<SlidingWindowLimiter>,
+    flyclient_limiter: Arc<SlidingWindowLimiter>,
     zcash_vault: Option<Arc<Mutex<crate::zcash_scanner::ZcashVaultRuntime>>>,
+    zcash_intents: Arc<Mutex<crate::zcash_intent_light_client::ZcashIntentEscrow>>,
     custody_rpc_url: Option<String>,
     custody_rpc_token: Option<String>,
     replicated_handle: Option<penumbra_consensus_simplex::ReplicatedConsensusHandle>,
@@ -1355,10 +1716,14 @@ struct PqHttpState {
     v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
     ibc_relay_submit: mpsc::UnboundedSender<PendingIbcRelay>,
+    dex_mm_close_submit: mpsc::UnboundedSender<PendingDexMmClose>,
     is_replicated_p2p: bool,
     mainnet_mode: bool,
     external_custody_only: bool,
+    admin_token: Option<String>,
 }
+
+use crate::rpc_security::{load_admin_token_from_env, require_privileged_caller, validate_admin_bind};
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -1641,7 +2006,106 @@ async fn seed_initial_dex_liquidity(
         positions = count,
         "seeded concentrated DEX liquidity positions (UM/USDC, opZEC/USDC, pBTC/USDC)"
     );
+    let _ = ensure_evm_bridge_dex_liquidity(app, None, chain_id, deterministic).await?;
     Ok(())
+}
+
+/// Idempotently register bridged EVM assets (`INJ`, `PAS`, `ETH`, `BNB`) and seed concentrated
+/// `ASSET/USDC` orderbooks (all 6-decimal micro units) when absent from state.
+async fn ensure_evm_bridge_dex_liquidity(
+    app: &mut App,
+    snap: Option<&cnidarium::Snapshot>,
+    chain_id: &str,
+    deterministic: bool,
+) -> Result<usize> {
+    use penumbra_sdk_shielded_pool::component::AssetRegistryRead as _;
+
+    let Some(usdc) = REGISTRY.parse_denom(NOBLE_USDC_DENOM) else {
+        return Ok(0);
+    };
+    app.register_asset_denom(&usdc).await;
+
+    let mut det_rng = ChaCha20Rng::from_seed(blake3_hash(
+        b"penumbra2-evm-bridge-dex-liquidity-v1",
+        chain_id.as_bytes(),
+    ));
+    let mut next_pos = |pair: DirectedTradingPair,
+                        fee: u32,
+                        p: u128,
+                        q: u128,
+                        r1: u128,
+                        r2: u128| {
+        let reserves = Reserves {
+            r1: Amount::from(r1),
+            r2: Amount::from(r2),
+        };
+        if deterministic {
+            Position::new(&mut det_rng, pair, fee, Amount::from(p), Amount::from(q), reserves)
+        } else {
+            Position::new(OsRng, pair, fee, Amount::from(p), Amount::from(q), reserves)
+        }
+    };
+
+    // (symbol, bid_top_cents, bid_step_cents, ask_base_cents, ask_step_cents, base_reserve_units, quote_reserve_usdc)
+    let specs: [(&str, u128, u128, u128, u128, u128, u128); 4] = [
+        ("INJ", 1225, 25, 1250, 25, 2_000 * 1_000_000, 25_000 * 1_000_000),
+        ("PAS", 450, 10, 460, 10, 5_000 * 1_000_000, 22_000 * 1_000_000),
+        ("ETH", 301_000, 2_000, 303_000, 2_000, 20 * 1_000_000, 60_000 * 1_000_000),
+        ("BNB", 60_000, 500, 60_500, 500, 100 * 1_000_000, 60_000 * 1_000_000),
+    ];
+
+    let mut count = 0usize;
+    let mut eth_newly_registered = false;
+    for (sym, bid_top, bid_step, ask_base, ask_step, r_base, r_quote) in specs {
+        let Some(meta) = REGISTRY.parse_denom(sym) else {
+            continue;
+        };
+        if let Some(s) = snap {
+            if s.denom_metadata_by_asset(&meta.id()).await.is_some() {
+                continue;
+            }
+        }
+        if sym == "ETH" {
+            eth_newly_registered = true;
+        }
+        app.register_asset_denom(&meta).await;
+        let pair = DirectedTradingPair::new(meta.id(), usdc.id());
+        for i in 0..4u128 {
+            let bid = next_pos(pair, 20, bid_top - i * bid_step, 100, 0, r_quote);
+            app.seed_dex_position(bid).await?;
+            let ask = next_pos(pair, 20, ask_base + i * ask_step, 100, r_base, 0);
+            app.seed_dex_position(ask).await?;
+            count += 2;
+        }
+    }
+
+    // Seed wide opZEC/ETH backstop book when ETH is newly registered.
+    // Display price P (ETH per opZEC) -> raw p/q = P * 10^(6-8) = P/100; with q = 100_000_000, p = P * 1_000_000.
+    if eth_newly_registered {
+        if let (Some(opzec), Some(eth)) = (REGISTRY.parse_denom("opZEC"), REGISTRY.parse_denom("ETH")) {
+            app.register_asset_denom(&opzec).await;
+            app.register_asset_denom(&eth).await;
+            let opzec_to_eth = DirectedTradingPair::new(opzec.id(), eth.id());
+            for i in 0..4u128 {
+                let bid_p = 400_000 - i * 4_000; // 0.400, 0.396, 0.392, 0.388 ETH/opZEC
+                let bid = next_pos(opzec_to_eth, 25, bid_p, 100_000_000, 0, 25 * 1_000_000);
+                app.seed_dex_position(bid).await?;
+                let ask_p = 424_000 + i * 4_000; // 0.424, 0.428, 0.432, 0.436 ETH/opZEC
+                let ask = next_pos(opzec_to_eth, 25, ask_p, 100_000_000, 60 * 100_000_000, 0);
+                app.seed_dex_position(ask).await?;
+                count += 2;
+            }
+            tracing::info!("seeded wide opZEC/ETH backstop DEX liquidity (0.388..0.400 / 0.424..0.436)");
+        }
+    }
+
+    if count > 0 {
+        tracing::info!(
+            positions = count,
+            "seeded EVM bridge DEX liquidity positions (INJ/USDC, PAS/USDC, ETH/USDC, BNB/USDC, opZEC/ETH)"
+        );
+    }
+    Ok(count)
 }
 
 /// Map `penumbra-2` BLAKE3 asset IDs onto real Penumbra SDK `asset::Id`s for DEX swap routing.
@@ -1656,6 +2120,37 @@ fn map_pq_asset_to_sdk_id(pq_asset: &Hash32) -> Option<penumbra_sdk_asset::asset
         REGISTRY.parse_denom("opZEC").map(|m| m.id())
     } else if *pq_asset == asset_id_from_denom("pBTC") {
         REGISTRY.parse_denom("pBTC").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("INJ") {
+        REGISTRY.parse_denom("INJ").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("PAS") {
+        REGISTRY.parse_denom("PAS").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("ETH") {
+        REGISTRY.parse_denom("ETH").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("BNB") {
+        REGISTRY.parse_denom("BNB").map(|m| m.id())
+    } else {
+        None
+    }
+}
+
+/// Map Penumbra SDK `asset::Id`s back onto canonical `penumbra-2` PQ denom strings.
+fn map_sdk_id_to_pq_denom(sdk_id: &penumbra_sdk_asset::asset::Id) -> Option<&'static str> {
+    if REGISTRY.parse_denom("upenumbra").map(|m| m.id()) == Some(*sdk_id) {
+        Some("upenumbra")
+    } else if REGISTRY.parse_denom(NOBLE_USDC_DENOM).map(|m| m.id()) == Some(*sdk_id) {
+        Some("USDC")
+    } else if REGISTRY.parse_denom("opZEC").map(|m| m.id()) == Some(*sdk_id) {
+        Some("opZEC")
+    } else if REGISTRY.parse_denom("pBTC").map(|m| m.id()) == Some(*sdk_id) {
+        Some("pBTC")
+    } else if REGISTRY.parse_denom("INJ").map(|m| m.id()) == Some(*sdk_id) {
+        Some("INJ")
+    } else if REGISTRY.parse_denom("PAS").map(|m| m.id()) == Some(*sdk_id) {
+        Some("PAS")
+    } else if REGISTRY.parse_denom("ETH").map(|m| m.id()) == Some(*sdk_id) {
+        Some("ETH")
+    } else if REGISTRY.parse_denom("BNB").map(|m| m.id()) == Some(*sdk_id) {
+        Some("BNB")
     } else {
         None
     }
@@ -1732,6 +2227,7 @@ fn build_validator_public_entries(
 
 fn archived_replicated_to_dto(
     blk: penumbra_consensus_simplex::ArchivedReplicatedBlock,
+    post_app_hash_hex: String,
 ) -> crate::simplex_join::ArchivedBlockDto {
     use base64::Engine as _;
     let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
@@ -1751,7 +2247,7 @@ fn archived_replicated_to_dto(
             .iter()
             .map(|(idx, v)| (*idx, enc(v)))
             .collect(),
-        post_app_hash_hex: String::new(),
+        post_app_hash_hex,
     }
 }
 
@@ -1831,14 +2327,28 @@ async fn handle_consensus_blocks(
 ) -> std::result::Result<Json<crate::simplex_join::ConsensusBlocksResponse>, StatusCode> {
     let limit = q.limit.unwrap_or(32).clamp(1, 64);
     if let Some(ref handle) = st.replicated_handle {
-        let (chain_id, latest_height) = {
+        let (chain_id, latest_height, post_hashes) = {
             let g = st
                 .bridge
                 .lock()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            (g.chain_id.clone(), g.height)
+            let ph: HashMap<u64, String> = g
+                .archived_blocks
+                .iter()
+                .map(|(&h, b)| (h, b.post_app_hash_hex.clone()))
+                .collect();
+            (g.chain_id.clone(), g.height, ph)
         };
         let (earliest, raw_blocks) = handle.archived_blocks_from(q.from, limit);
+        let next_app_roots: HashMap<u64, String> = raw_blocks
+            .iter()
+            .filter_map(|b| {
+                b.header
+                    .height
+                    .checked_sub(1)
+                    .map(|prev_h| (prev_h, hex::encode(b.header.app_state_root)))
+            })
+            .collect();
         let ids = handle.current_identities();
         let pks = handle.bonsai_pks();
         let powers = handle.voting_powers();
@@ -1855,7 +2365,16 @@ async fn handle_consensus_blocks(
             epoch_announces: handle.epoch_announces(),
             blocks: raw_blocks
                 .into_iter()
-                .map(archived_replicated_to_dto)
+                .map(|blk| {
+                    let h = blk.header.height;
+                    let ph = post_hashes
+                        .get(&h)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .or_else(|| next_app_roots.get(&h).cloned())
+                        .unwrap_or_default();
+                    archived_replicated_to_dto(blk, ph)
+                })
                 .collect(),
         }));
     }
@@ -1919,23 +2438,48 @@ async fn handle_consensus_validators(
         .bridge
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let total_vp: u64 = g.proxy_registry.vaults.values().map(|v| v.voting_power).sum();
-    let quorum_vp = total_vp.saturating_mul(2) / 3 + 1;
-    let validators: Vec<serde_json::Value> = g
-        .proxy_registry
-        .vaults
-        .values()
-        .map(|v| {
-            serde_json::json!({
-                "index": v.validator_index,
-                "validator_id": hex::encode(v.vault_id),
-                "voting_power": v.voting_power,
+    let (total_vp, validators): (u64, Vec<serde_json::Value>) = if !g.active_validator_entries.is_empty() {
+        let total = g
+            .active_validator_entries
+            .iter()
+            .map(|v| v.voting_power)
+            .fold(0u64, |a, b| a.saturating_add(b));
+        let vals = g
+            .active_validator_entries
+            .iter()
+            .map(|v| {
+                serde_json::json!({
+                    "index": v.index,
+                    "validator_id": v.validator_id_hex,
+                    "epoch_root": v.epoch_root_hex,
+                    "base_view": v.base_view,
+                    "upper_depth": v.upper_depth,
+                    "voting_power": v.voting_power,
+                    "bonsai_pk_hex": v.bonsai_pk_hex,
+                })
             })
-        })
-        .collect();
+            .collect();
+        (total, vals)
+    } else {
+        let total: u64 = g.proxy_registry.vaults.values().map(|v| v.voting_power).sum();
+        let vals = g
+            .proxy_registry
+            .vaults
+            .values()
+            .map(|v| {
+                serde_json::json!({
+                    "index": v.validator_index,
+                    "validator_id": hex::encode(v.vault_id),
+                    "voting_power": v.voting_power,
+                })
+            })
+            .collect();
+        (total, vals)
+    };
+    let quorum_vp = total_vp.saturating_mul(2) / 3 + 1;
     Ok(Json(serde_json::json!({
         "replicated_p2p": false,
-        "epoch_index": 0,
+        "epoch_index": g.pool.nullifiers.current_epoch,
         "nullified_slots": g.nullified_slots,
         "total_voting_power": total_vp,
         "quorum_voting_power": quorum_vp,
@@ -1987,6 +2531,7 @@ async fn handle_pq_status(
         last_finalize_bytes: g.last_finalize_bytes,
         last_block_ms: g.last_block_ms,
         slot_ms: g.slot_ms,
+        empty_block_interval_ms: g.empty_block_interval_ms,
         max_block_pq_txs: effective_max_block_pq_txs(),
         max_block_pq_bytes: effective_max_block_pq_bytes(),
         pq_epoch_blocks: effective_pq_epoch_blocks(),
@@ -2055,6 +2600,7 @@ async fn handle_pq_submit_tx(
             notarize_bytes: 0,
             finalize_bytes: 0,
             error: Some("submit_tx rate limit exceeded; retry shortly".to_string()),
+            swap_output_notes: Vec::new(),
         });
     }
     if let Some(ref upstream) = st.observer_bootstrap_url {
@@ -2078,6 +2624,7 @@ async fn handle_pq_submit_tx(
                     notarize_bytes: 0,
                     finalize_bytes: 0,
                     error: Some(format!("observer forward decode failed: {e}")),
+                    swap_output_notes: Vec::new(),
                 }),
             },
             Err(e) => Json(PqSubmitTxResponse {
@@ -2092,6 +2639,7 @@ async fn handle_pq_submit_tx(
                 notarize_bytes: 0,
                 finalize_bytes: 0,
                 error: Some(format!("observer forward to {url} failed: {e}")),
+                swap_output_notes: Vec::new(),
             }),
         };
     }
@@ -2110,6 +2658,7 @@ async fn handle_pq_submit_tx(
                 notarize_bytes: 0,
                 finalize_bytes: 0,
                 error: Some(format!("invalid tx_hex: {e}")),
+                swap_output_notes: Vec::new(),
             });
         }
     };
@@ -2126,27 +2675,31 @@ async fn handle_pq_submit_tx(
             notarize_bytes: 0,
             finalize_bytes: 0,
             error: Some("PQ transaction exceeds 512 KB byte cap".to_string()),
+            swap_output_notes: Vec::new(),
         });
     }
     // CheckTx mempool pre-verification: spread Ligerito verification smoothly across the slot
     // and reject invalid/forged proofs at the edge before entering the mempool.
-    let (snap_anchors, snap_min_profile) = match st.bridge.lock() {
-        Ok(g) => (g.pool.valid_anchors.clone(), g.pool.min_security_profile),
-        Err(_) => (
-            std::collections::BTreeSet::new(),
-            penumbra_pq_pool::SecurityProfile::Classical100,
-        ),
-    };
     let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
+    // Check canonical + active nullifiers in CheckTx before caching/gossiping!
+    let (snap_anchors, snap_min_profile, snap_spent_nfs) = match st.bridge.lock() {
+        Ok(g) => (
+            g.pool.valid_anchors.clone(),
+            g.pool.min_security_profile,
+            g.pool.spent_canonical_nullifiers.clone(),
+        ),
+        Err(_) => (std::collections::BTreeSet::new(), penumbra_pq_pool::SecurityProfile::Qrom128, std::collections::BTreeSet::new()),
+    };
     let tx_bytes_check = tx_bytes.clone();
     let verify_res = tokio::task::spawn_blocking(move || {
         let tx = postcard::from_bytes::<PqTransaction>(&tx_bytes_check)
             .map_err(|e| format!("decode PqTransaction: {e:?}"))?;
+        crate::rpc_security::check_public_submit_tx_flows(&tx)?;
         let metrics = penumbra_pq_pool::verify_tx_independent_with_min_profile(
             &tx,
             &snap_anchors,
             snap_min_profile,
-            |_| false,
+            |nf| snap_spent_nfs.contains(nf),
         )
         .map_err(|e| e.to_string())?;
         Ok::<_, String>((tx, metrics))
@@ -2178,6 +2731,7 @@ async fn handle_pq_submit_tx(
                 notarize_bytes: 0,
                 finalize_bytes: 0,
                 error: Some(e),
+                swap_output_notes: Vec::new(),
             });
         }
         Err(e) => {
@@ -2193,8 +2747,39 @@ async fn handle_pq_submit_tx(
                 notarize_bytes: 0,
                 finalize_bytes: 0,
                 error: Some(format!("preverify join error: {e}")),
+                swap_output_notes: Vec::new(),
             });
         }
+    }
+    let swap_recipient = if st.mainnet_mode || st.is_replicated_p2p {
+        // Security fix: sidecar swap_recipient_pq_addr is NOT bound inside the ZK proof or
+        // gossiped to peers; disabling in mainnet/replicated mode prevents consensus forks & theft!
+        None
+    } else {
+        req.swap_recipient_pq_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(penumbra_pq_pool::PqAddress::from_penumbra2_string)
+    };
+    // Security fix: bound encrypted_memos count and per-memo size to prevent OOM/disk stalls.
+    if req.encrypted_memos.len() > 64
+        || req.encrypted_memos.iter().any(|m| m.len() > 4096 || (m.len() % 2 != 0))
+    {
+        return Json(PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some("encrypted_memos exceeds size or count bounds".to_string()),
+            swap_output_notes: Vec::new(),
+        });
     }
     let (reply_tx, reply_rx) = oneshot::channel();
     if st
@@ -2202,6 +2787,7 @@ async fn handle_pq_submit_tx(
         .send(PendingPqTx {
             tx_bytes,
             encrypted_memos: req.encrypted_memos,
+            swap_recipient,
             reply: reply_tx,
         })
         .is_err()
@@ -2218,6 +2804,7 @@ async fn handle_pq_submit_tx(
             notarize_bytes: 0,
             finalize_bytes: 0,
             error: Some("simplex block driver stopped".to_string()),
+            swap_output_notes: Vec::new(),
         });
     }
     match tokio::time::timeout(Duration::from_secs(20), reply_rx).await {
@@ -2234,14 +2821,18 @@ async fn handle_pq_submit_tx(
             notarize_bytes: 0,
             finalize_bytes: 0,
             error: Some("timed out waiting for Simplex block finality".to_string()),
+            swap_output_notes: Vec::new(),
         }),
     }
 }
 
 async fn handle_pq_sign_withdrawal(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<PqSignWithdrawalRequest>,
 ) -> std::result::Result<Json<FrostCustodySignature>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     if st.mainnet_mode || st.external_custody_only {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2560,8 +3151,11 @@ fn sign_proxy_quorum_monotonic(
 
 async fn handle_escrow_deposit(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<EscrowDepositRequest>,
 ) -> std::result::Result<Json<EscrowDepositReceipt>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     if st.mainnet_mode || st.external_custody_only {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2943,8 +3537,11 @@ async fn handle_escrow_room_settle(
 
 async fn handle_escrow_proxy_rotate(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<EscrowRotateProxyRequest>,
 ) -> std::result::Result<Json<EscrowInfoResponse>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -2984,8 +3581,11 @@ async fn handle_escrow_proxy_rotate(
 
 async fn handle_escrow_proxy_slash(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<EscrowSlashProxyRequest>,
 ) -> std::result::Result<Json<EscrowInfoResponse>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -3034,10 +3634,185 @@ async fn handle_evm_info(
     }))
 }
 
+async fn handle_evm_withdrawals(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<Vec<EvmWithdrawReceiptDto>>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(g.evm_withdrawals.clone()))
+}
+
+async fn handle_consensus_bridge_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let validators = crate::bridge_proofs::validator_entries_from_public(&g.active_validator_entries)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let val_json: Vec<serde_json::Value> = validators
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            serde_json::json!({
+                "index": i,
+                "validator_id_hex": hex::encode(v.validator_id),
+                "base_view": v.base_view,
+                "upper_depth": v.upper_depth,
+                "epoch_root_hex": hex::encode(v.epoch_root),
+                "voting_power": v.voting_power,
+            })
+        })
+        .collect();
+    let qmdb_root = g.evm_qmdb.root();
+    let matching_block = g
+        .archived_blocks
+        .values()
+        .rev()
+        .find(|b| b.header.app_state_root == qmdb_root)
+        .map(|b| (b.header.height, b.header.view));
+    let available_rotation_epochs: Vec<u64> = g.epoch_rotation_proofs.keys().copied().collect();
+    let simplex_epoch = st
+        .replicated_handle
+        .as_ref()
+        .map(|h| h.current_epoch())
+        .unwrap_or(g.view / 512);
+    Ok(Json(serde_json::json!({
+        "simplex_epoch": simplex_epoch,
+        "current_view": g.view,
+        "current_height": g.height,
+        "qmdb_app_state_root": hex::encode(qmdb_root),
+        "jmt_app_hash": hex::encode(g.last_app_hash),
+        "latest_committed_height": matching_block.map(|x| x.0),
+        "latest_committed_view": matching_block.map(|x| x.1),
+        "validators": val_json,
+        "available_rotation_epochs": available_rotation_epochs,
+    })))
+}
+
+async fn handle_evm_withdrawal_proof(
+    State(st): State<PqHttpState>,
+    Path(seq): Path<u64>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let wd = g
+        .evm_withdrawals
+        .iter()
+        .find(|w| w.sequence == seq && w.burn_verified)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("burn-verified EVM withdrawal #{seq} not found"),
+            )
+        })?;
+    let wd_root_arr: Option<[u8; 32]> = hex::decode(wd.qmdb_root.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok());
+    let blk = wd_root_arr
+        .and_then(|r| {
+            g.archived_blocks
+                .values()
+                .rev()
+                .find(|b| b.header.app_state_root == r)
+        })
+        .or_else(|| {
+            let cur = g.evm_qmdb.root();
+            g.archived_blocks
+                .values()
+                .rev()
+                .find(|b| b.header.app_state_root == cur)
+        })
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "waiting for next finalized Simplex block to commit current QMDB root".to_string(),
+            )
+        })?;
+    let host_proof = g
+        .evm_qmdb
+        .prove_inclusion(wd.qmdb_key.as_bytes())
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to build QMDB MMR inclusion proof for withdrawal".to_string(),
+            )
+        })?;
+    let pkt_payload = format!(
+        "{}:{}:{}:{}",
+        wd.chain_id,
+        wd.asset,
+        wd.amount_micro,
+        wd.recipient_evm_addr.to_lowercase()
+    );
+    let validators = crate::bridge_proofs::validator_entries_from_public(&g.active_validator_entries)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (packet_proof_bytes, app_root) = crate::bridge_proofs::build_and_verify_bridge_packet_proof(
+        blk,
+        &host_proof,
+        wd.qmdb_key.as_bytes().to_vec(),
+        pkt_payload.into_bytes(),
+        &validators,
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "sequence": wd.sequence,
+        "chain_id": wd.chain_id,
+        "asset": wd.asset,
+        "amount_micro": wd.amount_micro,
+        "recipient_evm_addr": wd.recipient_evm_addr,
+        "height": blk.header.height,
+        "view": blk.header.view,
+        "simplex_epoch": blk.header.view / 512,
+        "app_state_root": hex::encode(app_root),
+        "qmdb_key": wd.qmdb_key,
+        "packet_proof_hex": hex::encode(packet_proof_bytes),
+        "verified_by_no_std_verifier": true,
+    })))
+}
+
+async fn handle_epoch_rotation_proof(
+    State(st): State<PqHttpState>,
+    Path(epoch): Path<u64>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let proof_bytes = g.epoch_rotation_proofs.get(&epoch).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("no archived Simplex epoch rotation proof for epoch {epoch}"),
+        )
+    })?;
+    Ok(Json(serde_json::json!({
+        "epoch": epoch,
+        "rotation_proof_hex": hex::encode(proof_bytes),
+        "verified_by_no_std_verifier": true,
+    })))
+}
+
 async fn handle_evm_deposit(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<EvmDepositRequest>,
 ) -> std::result::Result<Json<EvmDepositReceiptDto>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let verify_live = req.verify_live_rpc.unwrap_or(false);
+    if !verify_live {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "unverified synthetic EVM deposits are disabled; use cryptographic light-client prove-deposit"
+                .to_string(),
+        ));
+    }
     let spec = penumbra_consensus_simplex::evm_testnet_by_id(req.chain_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let asset = req.asset.trim().to_uppercase();
@@ -3060,8 +3835,49 @@ async fn handle_evm_deposit(
             "recipient_pq_addr must be non-empty".to_string(),
         ));
     }
-
-    let verify_live = req.verify_live_rpc.unwrap_or(false);
+    if req.chain_id == penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unverified Sepolia deposits are disabled; use POST /bridge/eth/prove-deposit with a Beacon BLS12-381 + receipt MPT proof"
+                .to_string(),
+        ));
+    }
+    if req.chain_id == penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unverified BSC Testnet deposits are disabled; use POST /bridge/bsc/prove-deposit with a BEP-126 BLS12-381 + receipt MPT proof"
+                .to_string(),
+        ));
+    }
+    if req.chain_id == penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_CHAIN_ID {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unverified Base Sepolia deposits are disabled; use POST /bridge/base/prove-deposit anchored to Sepolia L1 LC"
+                .to_string(),
+        ));
+    }
+    if req.chain_id == penumbra_consensus_simplex::l2_light_client::ARB_SEPOLIA_CHAIN_ID {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unverified Arbitrum Sepolia deposits are disabled; use POST /bridge/arb/prove-deposit anchored to Sepolia L1 LC"
+                .to_string(),
+        ));
+    }
+    if req.chain_id == penumbra_consensus_simplex::cometbft_light_client::INJECTIVE_EVM_CHAIN_ID {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unverified Injective deposits are disabled; use POST /bridge/inj/prove-deposit with a CometBFT Ed25519 + ICS-23 IAVL proof"
+                .to_string(),
+        ));
+    }
+    if req.chain_id == penumbra_consensus_simplex::polkadot_light_client::POLKADOT_PASEO_EVM_CHAIN_ID
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unverified Polkadot Paseo deposits are disabled; use POST /bridge/dot/prove-deposit with a GRANDPA Ed25519 + Blake2-256 trie proof"
+                .to_string(),
+        ));
+    }
     if st.mainnet_mode || (st.external_custody_only && !verify_live) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -3181,6 +3997,38 @@ async fn handle_evm_deposit(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     g.seen_evm_deposits.insert(replay_key);
 
+    // Mint a real spendable PQ shielded note when the recipient is a valid penumbra2 address.
+    let (pq_position, pq_note_hex) = if let Some(pq_addr) =
+        penumbra_pq_pool::PqAddress::from_penumbra2_string(&clean_recipient)
+    {
+        let rseed = blake3_hash(
+            b"penumbra2-evm-deposit-rseed-v1",
+            format!("{}:{}:{}", spec.chain_id, tx_hash, asset).as_bytes(),
+        );
+        let note = penumbra_pq_pool::PqNote::new(
+            asset_id_from_denom(&asset),
+            req.amount_micro,
+            pq_addr,
+            rseed,
+        );
+        let pos = g
+            .pool
+            .insert_bridge_note_commitment(note.commitment())
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("pq pool insert failed: {e}"),
+                )
+            })?;
+        let note_hex = postcard::to_allocvec(&note).ok().map(hex::encode);
+        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+        }
+        (Some(pos), note_hex)
+    } else {
+        (None, None)
+    };
+
     let receipt = EvmDepositReceiptDto {
         chain_id: spec.chain_id,
         chain_name: spec.name.clone(),
@@ -3194,6 +4042,8 @@ async fn handle_evm_deposit(
         total_voting_power: total_power,
         qmdb_root: hex::encode(qmdb_root),
         timestamp_ms: now_unix_ms(),
+        pq_position,
+        pq_note_hex,
     };
     g.evm_deposits.insert(0, receipt.clone());
     g.evm_deposits.truncate(20);
@@ -3250,8 +4100,99 @@ async fn handle_evm_withdraw(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let seq = g.evm_next_seq;
-    g.evm_next_seq = g.evm_next_seq.saturating_add(1);
+
+    // Fail-closed burn binding: require a matching, UNCONSUMED Ligerito-verified shielded burn
+    // committed into the PQ pool before issuing any QMDB outbound packet/proof.
+    let expected_asset_ids: Vec<[u8; 32]> = if asset == "UM" {
+        vec![asset_id_from_denom("upenumbra")]
+    } else {
+        vec![
+            asset_id_from_denom(&asset),
+            asset_id_from_denom(&asset.to_lowercase()),
+        ]
+    };
+    let clean_dest_hash: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(clean_addr.as_bytes());
+        h.finalize().into()
+    };
+    let raw_dest_hash: [u8; 32] = {
+        let mut h = Sha256::new();
+        h.update(req.recipient_evm_addr.trim().as_bytes());
+        h.finalize().into()
+    };
+    let requested_burn_hex = req
+        .pq_burn_tx_hash
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches("0x").to_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let mut matched_burn_hash: Option<String> = None;
+    for w in g.pool.pending_frost_withdrawals.iter().rev() {
+        if w.amount != req.amount_micro {
+            continue;
+        }
+        if !expected_asset_ids.contains(&w.asset_id) {
+            continue;
+        }
+        if w.destination_addr_hash != clean_dest_hash && w.destination_addr_hash != raw_dest_hash {
+            continue;
+        }
+        let h_hex = hex::encode(w.tx_effect_hash);
+        if let Some(ref want) = requested_burn_hex {
+            if &h_hex != want {
+                continue;
+            }
+        }
+        let consumed_key = format!("ibcv2/consumed_burns/{h_hex}");
+        if g.evm_qmdb.get(consumed_key.as_bytes()).is_some() {
+            continue;
+        }
+        matched_burn_hash = Some(h_hex);
+        break;
+    }
+    if matched_burn_hash.is_none() {
+        for pkt in g.pool.pending_ibcv2_packets.iter().rev() {
+            if pkt.evm_chain_id != spec.chain_id
+                || pkt.amount != req.amount_micro
+                || pkt.recipient_evm_addr != addr_bytes
+                || !expected_asset_ids.contains(&pkt.asset_id)
+            {
+                continue;
+            }
+            let h_hex = hex::encode(pkt.tx_effect_hash);
+            if let Some(ref want) = requested_burn_hex {
+                if &h_hex != want {
+                    continue;
+                }
+            }
+            let consumed_key = format!("ibcv2/consumed_burns/{h_hex}");
+            if g.evm_qmdb.get(consumed_key.as_bytes()).is_some() {
+                continue;
+            }
+            matched_burn_hash = Some(h_hex);
+            break;
+        }
+    }
+    let burn_hash_hex = matched_burn_hash.ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "no matching unconsumed shielded burn found in PQ pool; submit a verified withdraw tx first"
+                .to_string(),
+        )
+    })?;
+
+    let seq = g.evm_next_seq.max(1);
+    let next_seq = seq.saturating_add(1);
+    g.evm_next_seq = next_seq;
+
+    let consumed_key = format!("ibcv2/consumed_burns/{burn_hash_hex}");
+    g.evm_qmdb
+        .put(consumed_key.into_bytes(), format!("{}:{}", spec.chain_id, seq).into_bytes())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    g.evm_qmdb
+        .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let qmdb_key_str = format!("ibcv2/packets/{}/{}", spec.chain_id, seq);
     let pkt_payload = format!("{}:{}:{}:{}", spec.chain_id, asset, req.amount_micro, clean_addr);
@@ -3286,6 +4227,11 @@ async fn handle_evm_withdraw(
     let proof_bytes = postcard::to_allocvec(&proof)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?;
 
+    let wrapped_um_contract = if asset == "UM" {
+        spec.wrapped_um_contract.clone()
+    } else {
+        None
+    };
     let receipt = EvmWithdrawReceiptDto {
         sequence: seq,
         chain_id: spec.chain_id,
@@ -3293,6 +4239,10 @@ async fn handle_evm_withdraw(
         asset: asset.clone(),
         amount_micro: req.amount_micro,
         recipient_evm_addr: clean_addr,
+        wrapped_um_contract,
+        pq_burn_tx_hash: Some(burn_hash_hex),
+        burn_verified: true,
+        penumbra_height: g.height,
         qmdb_key: qmdb_key_str,
         qmdb_root: hex::encode(qmdb_root),
         mmr_proof_hex: hex::encode(proof_bytes),
@@ -3300,7 +4250,13 @@ async fn handle_evm_withdraw(
         timestamp_ms: now_unix_ms(),
     };
     g.evm_withdrawals.insert(0, receipt.clone());
-    g.evm_withdrawals.truncate(20);
+    g.evm_withdrawals.truncate(100);
+    if let Ok(json_bytes) = serde_json::to_vec_pretty(&g.evm_withdrawals) {
+        let tmp = g.evm_withdrawals_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json_bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &g.evm_withdrawals_path);
+        }
+    }
 
     push_tape(
         &mut g,
@@ -3322,8 +4278,11 @@ async fn handle_evm_withdraw(
 
 async fn handle_testnet_faucet(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<FaucetRequest>,
 ) -> std::result::Result<Json<FaucetResponse>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     if !st.faucet_limiter.allow() {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
@@ -3390,6 +4349,438 @@ async fn handle_testnet_faucet(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok(Json(resp))
+}
+
+async fn handle_devnet_pq_faucet(
+    State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<DevnetPqFaucetRequest>,
+) -> std::result::Result<Json<DevnetPqFaucetResponse>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let clean_recipient = req.recipient_pq_addr.trim().to_string();
+    let recipient_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(&clean_recipient)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid penumbra2_ recipient address".to_string()))?;
+    let denom = req.denom.trim().to_string();
+    if req.amount == 0 {
+        return Err((StatusCode::BAD_REQUEST, "amount must be > 0".to_string()));
+    }
+    let asset_id = asset_id_from_denom(&denom);
+    if map_pq_asset_to_sdk_id(&asset_id).is_none() {
+        return Err((StatusCode::BAD_REQUEST, format!("unsupported asset denom: {denom}")));
+    }
+    let mut rseed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut OsRng, &mut rseed);
+    let note = penumbra_pq_pool::PqNote::new(asset_id, req.amount, recipient_addr, rseed);
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let position = g
+        .pool
+        .insert_bridge_note_commitment(note.commitment())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("pq pool insert failed: {e}")))?;
+    let note_hex = postcard::to_allocvec(&note)
+        .map(hex::encode)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode note failed: {e:?}")))?;
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    Ok(Json(DevnetPqFaucetResponse {
+        ok: true,
+        denom,
+        amount: req.amount,
+        position,
+        note_hex,
+    }))
+}
+
+async fn handle_dex_mm_close_and_refund(
+    State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<DexMmCloseRequest>,
+) -> std::result::Result<Json<DexMmCloseResponse>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let clean_recipient = req.recipient_pq_addr.trim().to_string();
+    let recipient_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(&clean_recipient)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid penumbra2_ recipient address".to_string()))?;
+    if req.nonces_hex.is_empty() {
+        return Ok(Json(DexMmCloseResponse {
+            ok: true,
+            closed: 0,
+            refunded: Vec::new(),
+        }));
+    }
+    let mut nonces = Vec::with_capacity(req.nonces_hex.len());
+    for h in &req.nonces_hex {
+        let bytes = hex::decode(h.trim())
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid nonce hex: {e}")))?;
+        let arr: Hash32 = bytes
+            .try_into()
+            .map_err(|_| (StatusCode::BAD_REQUEST, "nonce must be 32 bytes".to_string()))?;
+        nonces.push(arr);
+    }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    st.dex_mm_close_submit
+        .send(PendingDexMmClose {
+            recipient_addr,
+            nonces,
+            reply: reply_tx,
+        })
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver stopped".to_string()))?;
+    let resp = tokio::time::timeout(Duration::from_secs(20), reply_rx)
+        .await
+        .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "timed out waiting for close block".to_string()))?
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "driver dropped close reply".to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(resp))
+}
+
+async fn handle_pow_faucet_info(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let log_size = penumbra_pq_pool::faucet_pow::DEFAULT_POW_LOG_SIZE;
+    let grind_bits = penumbra_pq_pool::faucet_pow::DEFAULT_POW_GRIND_BITS;
+    let num_queries = penumbra_pq_pool::faucet_pow::default_pow_num_queries(grind_bits);
+    let assets = serde_json::json!([
+        { "symbol": "UM", "denom": "upenumbra", "decimals": 6, "reward_per_proof": "5", "reward_per_proof_base": 5_000_000u64, "max_proofs": 20u64 }
+    ]);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "chain_id": g.chain_id,
+        "log_size": log_size,
+        "num_queries": num_queries,
+        "grind_bits": grind_bits,
+        "check_points": penumbra_pq_pool::faucet_pow::POW_CHECK_POINTS,
+        "max_proof_bytes": penumbra_pq_pool::faucet_pow::MAX_POW_PROOF_BYTES,
+        "ttl_secs": POW_FAUCET_TTL_MS / 1000,
+        "total_proofs_verified": g.pow_faucet_verified_total,
+        "total_dripped_um": g.pow_faucet_dripped_um_micro as f64 / 1_000_000.0,
+        "assets": assets,
+    })))
+}
+
+async fn handle_pow_faucet_challenge(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PowFaucetChallengeRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let addr = req.address.trim().to_string();
+    let is_pq_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(&addr).is_some();
+    let is_v1_addr = !is_pq_addr && addr.parse::<SdkAddress>().is_ok();
+    if !is_pq_addr && !is_v1_addr {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid address (expected penumbra2_... or penumbra1...)".to_string(),
+        ));
+    }
+    let asset_req = req.asset.as_deref().unwrap_or("UM");
+    let (asset, denom, decimals, reward_per_proof_base, max_proofs) =
+        pow_faucet_asset_spec(asset_req).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unsupported faucet asset '{asset_req}': faucet only drips native testnet UM (bridge real testnet coins via Deposit for ETH, BNB, INJ, PAS, or ZEC)"
+                ),
+            )
+        })?;
+    let log_size = penumbra_pq_pool::faucet_pow::DEFAULT_POW_LOG_SIZE;
+    let grind_bits = penumbra_pq_pool::faucet_pow::DEFAULT_POW_GRIND_BITS;
+    let num_queries = penumbra_pq_pool::faucet_pow::default_pow_num_queries(grind_bits);
+
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+    let mut id_bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut OsRng, &mut id_bytes);
+    let challenge_id = hex::encode(id_bytes);
+    let now = now_unix_ms();
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    g.pow_faucet_challenges
+        .retain(|_, c| now.saturating_sub(c.created_at_ms) < POW_FAUCET_TTL_MS && !c.claimed);
+    if g.pow_faucet_challenges.len() >= POW_FAUCET_MAX_CHALLENGES {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "faucet challenge queue full; try again shortly".to_string(),
+        ));
+    }
+    g.pow_faucet_challenges.insert(
+        challenge_id.clone(),
+        PowFaucetChallenge {
+            seed,
+            recipient: addr.clone(),
+            is_pq_addr,
+            asset,
+            denom,
+            decimals,
+            reward_per_proof_base,
+            max_proofs,
+            log_size,
+            num_queries,
+            grind_bits,
+            accepted_rounds: std::collections::BTreeSet::new(),
+            created_at_ms: now,
+            claimed: false,
+        },
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "challenge_id": challenge_id,
+        "seed_hex": hex::encode(seed),
+        "address": addr,
+        "pool": if is_pq_addr { "penumbra-2" } else { "penumbra-1" },
+        "asset": asset,
+        "denom": denom,
+        "decimals": decimals,
+        "reward_per_proof_base": reward_per_proof_base,
+        "reward_per_proof_display": format_pow_amount(reward_per_proof_base, decimals, asset),
+        "max_proofs": max_proofs,
+        "log_size": log_size,
+        "num_queries": num_queries,
+        "grind_bits": grind_bits,
+        "expires_at_ms": now + POW_FAUCET_TTL_MS,
+    })))
+}
+
+async fn handle_pow_faucet_submit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PowFaucetSubmitRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cid = req.challenge_id.trim().to_string();
+    let proof_hex = req.proof_hex.trim();
+    let max_hex_len = penumbra_pq_pool::faucet_pow::MAX_POW_PROOF_BYTES * 2;
+    if proof_hex.is_empty() || proof_hex.len() > max_hex_len {
+        return Err((StatusCode::BAD_REQUEST, "invalid proof_hex length".to_string()));
+    }
+    let proof_bytes = hex::decode(proof_hex)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid proof_hex: {e}")))?;
+    let now = now_unix_ms();
+
+    let (seed, recipient, log_size, num_queries, grind_bits, max_proofs) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let ch = g
+            .pow_faucet_challenges
+            .get(&cid)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown or expired challenge_id".to_string()))?;
+        if ch.claimed {
+            return Err((StatusCode::BAD_REQUEST, "challenge already claimed".to_string()));
+        }
+        if now.saturating_sub(ch.created_at_ms) >= POW_FAUCET_TTL_MS {
+            return Err((StatusCode::BAD_REQUEST, "challenge expired".to_string()));
+        }
+        if req.round_index >= ch.max_proofs {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("round_index {} >= max_proofs {}", req.round_index, ch.max_proofs),
+            ));
+        }
+        if ch.accepted_rounds.contains(&req.round_index) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("round_index {} already verified", req.round_index),
+            ));
+        }
+        (ch.seed, ch.recipient.clone(), ch.log_size, ch.num_queries, ch.grind_bits, ch.max_proofs)
+    };
+
+    let round_index = req.round_index;
+    let t0 = Instant::now();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        penumbra_pq_pool::faucet_pow::verify_faucet_pow(
+            &seed,
+            &recipient,
+            round_index,
+            log_size,
+            num_queries,
+            grind_bits,
+            &proof_bytes,
+        )
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("verify join error: {e}")))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if !verify_res {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Ligerito PoW proof verification failed".to_string(),
+        ));
+    }
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ch = g
+        .pow_faucet_challenges
+        .get_mut(&cid)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "challenge evicted".to_string()))?;
+    if ch.claimed {
+        return Err((StatusCode::BAD_REQUEST, "challenge already claimed".to_string()));
+    }
+    if !ch.accepted_rounds.insert(round_index) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("round_index {round_index} already verified"),
+        ));
+    }
+    let accepted_proofs = ch.accepted_rounds.len() as u64;
+    let credited_base = accepted_proofs.saturating_mul(ch.reward_per_proof_base);
+    let asset = ch.asset;
+    let decimals = ch.decimals;
+    g.pow_faucet_verified_total = g.pow_faucet_verified_total.saturating_add(1);
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "challenge_id": cid,
+        "round_index": round_index,
+        "verify_ms": verify_ms,
+        "accepted_proofs": accepted_proofs,
+        "max_proofs": max_proofs,
+        "credited_base": credited_base,
+        "credited_display": format_pow_amount(credited_base, decimals, asset),
+        "asset": asset,
+        "claimable": accepted_proofs > 0,
+    })))
+}
+
+async fn handle_pow_faucet_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<PowFaucetClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cid = req.challenge_id.trim().to_string();
+    let now = now_unix_ms();
+
+    let (recipient, is_pq_addr, asset, denom, decimals, proofs_verified, amount_base) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let ch = g
+            .pow_faucet_challenges
+            .get_mut(&cid)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "unknown or expired challenge_id".to_string()))?;
+        if ch.claimed {
+            return Err((StatusCode::BAD_REQUEST, "challenge already claimed".to_string()));
+        }
+        if now.saturating_sub(ch.created_at_ms) >= POW_FAUCET_TTL_MS {
+            return Err((StatusCode::BAD_REQUEST, "challenge expired".to_string()));
+        }
+        let proofs = ch.accepted_rounds.len() as u64;
+        if proofs == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "verify at least 1 Ligerito proof before claiming".to_string(),
+            ));
+        }
+        ch.claimed = true;
+        let amount = proofs.saturating_mul(ch.reward_per_proof_base);
+        (
+            ch.recipient.clone(),
+            ch.is_pq_addr,
+            ch.asset,
+            ch.denom,
+            ch.decimals,
+            proofs,
+            amount,
+        )
+    };
+    let amount_display = format_pow_amount(amount_base, decimals, asset);
+
+    if is_pq_addr {
+        let pq_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(&recipient)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid penumbra2_ address".to_string()))?;
+        let mut rseed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut rseed);
+        let note = penumbra_pq_pool::PqNote::new(asset_id_from_denom(denom), amount_base, pq_addr, rseed);
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let position = g
+            .pool
+            .insert_bridge_note_commitment(note.commitment())
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("pq pool insert failed: {e}")))?;
+        let note_hex = postcard::to_allocvec(&note)
+            .map(hex::encode)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode note failed: {e:?}")))?;
+        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+        }
+        if asset == "UM" {
+            g.pow_faucet_dripped_um_micro = g.pow_faucet_dripped_um_micro.saturating_add(amount_base as u128);
+        }
+        let short_addr: String = recipient.chars().take(20).collect();
+        push_tape(
+            &mut g,
+            "faucet",
+            asset,
+            "penumbra-2",
+            format!("Ligerito PoW ({proofs_verified} proofs): {amount_display} -> {short_addr}..."),
+            None,
+        );
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "pool": "penumbra-2",
+            "address": recipient,
+            "asset": asset,
+            "denom": denom,
+            "amount_base": amount_base,
+            "amount_display": amount_display,
+            "proofs_verified": proofs_verified,
+            "pq_position": position,
+            "pq_note_hex": note_hex,
+        })))
+    } else {
+        let address: SdkAddress = recipient
+            .parse()
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid penumbra1 address: {e}")))?;
+        let sdk_denom = if denom == "USDC" { NOBLE_USDC_DENOM } else { denom };
+        let meta = REGISTRY
+            .parse_denom(sdk_denom)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, format!("unknown denom {sdk_denom}")))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        st.faucet_submit
+            .send(PendingFaucetMint {
+                address,
+                address_str: recipient.clone(),
+                notes: vec![(asset.to_string(), meta, amount_base, amount_display.clone())],
+                reply: reply_tx,
+            })
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver stopped".to_string()))?;
+        let resp = tokio::time::timeout(Duration::from_secs(20), reply_rx)
+            .await
+            .map_err(|_| (StatusCode::GATEWAY_TIMEOUT, "timed out waiting for faucet block".to_string()))?
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "driver dropped faucet reply".to_string()))?
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if asset == "UM" {
+            if let Ok(mut g) = st.bridge.lock() {
+                g.pow_faucet_dripped_um_micro = g.pow_faucet_dripped_um_micro.saturating_add(amount_base as u128);
+            }
+        }
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "pool": "penumbra-1",
+            "address": recipient,
+            "asset": asset,
+            "denom": sdk_denom,
+            "amount_base": amount_base,
+            "amount_display": amount_display,
+            "proofs_verified": proofs_verified,
+            "height": resp.height,
+        })))
+    }
 }
 
 const TURNSTILE_ASSETS: &[(&str, &str, u64)] = &[
@@ -3690,6 +5081,7 @@ async fn handle_migrate_pool(
             .send(PendingPqTx {
                 tx_bytes,
                 encrypted_memos: Vec::new(),
+                swap_recipient: None,
                 reply: reply_tx,
             })
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver stopped".to_string()))?;
@@ -3808,18 +5200,141 @@ async fn handle_chain_tape(
     Ok(Json(g.chain_tape.clone()))
 }
 
-async fn handle_gov_tallies(
-    State(st): State<PqHttpState>,
-) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
-    let g = st
-        .bridge
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct GovProposalRecord {
+    id: u64,
+    title: String,
+    description: String,
+    kind: String,
+    created_height: u64,
+    created_at_sec: u64,
+    proposer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    payload: Option<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct CreateGovProposalRequest {
+    title: String,
+    description: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    proposer: Option<String>,
+    #[serde(default)]
+    payload: Option<serde_json::Value>,
+}
+
+fn default_testnet_gov_proposals() -> BTreeMap<u64, GovProposalRecord> {
+    let mut map = BTreeMap::new();
+    for (id, title, description, kind) in [
+        (
+            1u64,
+            "Governance Parameter Check",
+            "Anonymous voting and on-chain tallying test.",
+            "parameter",
+        ),
+        (
+            2u64,
+            "Permissionless ERC-20 Bridge v2",
+            "Isolated contract-namespaced bridged tokens.",
+            "upgrade",
+        ),
+        (
+            3u64,
+            "Portfolio Borrow & Lend",
+            "Spot-only trade view with loans in Portfolio.",
+            "signaling",
+        ),
+    ] {
+        map.insert(
+            id,
+            GovProposalRecord {
+                id,
+                title: title.to_string(),
+                description: description.to_string(),
+                kind: kind.to_string(),
+                created_height: 0,
+                created_at_sec: 0,
+                proposer: "genesis".to_string(),
+                payload: None,
+            },
+        );
+    }
+    map
+}
+
+fn persist_json_atomic_sync(path: &std::path::Path, bytes: &[u8]) {
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        use std::io::Write as _;
+        if f.write_all(bytes).is_ok() && f.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn persist_pq_dex_positions(g: &PqBridgeState) {
+    let map: HashMap<String, String> = g
+        .pq_dex_positions
+        .iter()
+        .map(|(k, v)| (hex::encode(k), hex::encode(v)))
+        .collect();
+    if let Ok(jb) = serde_json::to_vec(&map) {
+        persist_json_atomic_sync(&g.pq_dex_positions_path, &jb);
+    }
+}
+
+fn persist_closed_dex_reserves(g: &PqBridgeState) {
+    if let Ok(jb) = serde_json::to_vec(&g.closed_dex_reserves) {
+        persist_json_atomic_sync(&g.closed_dex_reserves_path, &jb);
+    }
+}
+
+fn load_gov_proposals(path: &std::path::Path) -> BTreeMap<u64, GovProposalRecord> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return default_testnet_gov_proposals();
+    };
+    let Ok(list) = serde_json::from_slice::<Vec<GovProposalRecord>>(&bytes) else {
+        return default_testnet_gov_proposals();
+    };
+    let mut map = default_testnet_gov_proposals();
+    for p in list {
+        map.insert(p.id, p);
+    }
+    map
+}
+
+fn save_gov_proposals(
+    path: &std::path::Path,
+    proposals: &BTreeMap<u64, GovProposalRecord>,
+) -> std::io::Result<()> {
+    let list: Vec<&GovProposalRecord> = proposals.values().collect();
+    let json = serde_json::to_vec_pretty(&list)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+fn build_gov_payload(g: &PqBridgeState) -> serde_json::Value {
+    let mut merged = g.gov_proposals.clone();
     let tallies: Vec<serde_json::Value> = g
         .pool
         .gov_tallies
         .iter()
         .map(|(&proposal_id, t)| {
+            merged.entry(proposal_id).or_insert_with(|| GovProposalRecord {
+                id: proposal_id,
+                title: format!("Testnet Proposal #{proposal_id}"),
+                description: "Custom on-chain testnet governance tally.".to_string(),
+                kind: "signaling".to_string(),
+                created_height: 0,
+                created_at_sec: 0,
+                proposer: "anonymous".to_string(),
+                payload: None,
+            });
             serde_json::json!({
                 "proposal_id": proposal_id,
                 "yes": t.yes.to_string(),
@@ -3828,9 +5343,3482 @@ async fn handle_gov_tallies(
             })
         })
         .collect();
-    Ok(Json(serde_json::json!({
+    let proposals: Vec<GovProposalRecord> = merged.into_values().collect();
+    serde_json::json!({
+        "community_pool_spend_enabled": g.eth_lc.policy.community_pool_spend_enabled,
+        "community_pool_balance_uum": g.eth_lc.policy.community_pool_balance_uum,
+        "proposals": proposals,
         "tallies": tallies,
         "total_vote_nullifiers": g.pool.used_vote_nullifiers.len(),
+    })
+}
+
+async fn handle_gov_tallies(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(build_gov_payload(&g)))
+}
+
+async fn handle_gov_proposals(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(build_gov_payload(&g)))
+}
+
+async fn handle_gov_create_proposal(
+    State(st): State<PqHttpState>,
+    Json(req): Json<CreateGovProposalRequest>,
+) -> std::result::Result<Json<GovProposalRecord>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for governance proposals".to_string(),
+        ));
+    }
+    let title = req.title.trim().to_string();
+    let description = req.description.trim().to_string();
+    if title.is_empty() || title.chars().count() > 120 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Title must be between 1 and 120 characters".to_string(),
+        ));
+    }
+    if description.is_empty() || description.chars().count() > 4000 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Content must be between 1 and 4000 characters".to_string(),
+        ));
+    }
+    let kind = match req.kind.as_deref().unwrap_or("signaling").trim().to_lowercase().as_str() {
+        "parameter" => "parameter",
+        "upgrade" => "upgrade",
+        "community" => "community",
+        _ => "signaling",
+    }
+    .to_string();
+    let proposer = req
+        .proposer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect::<String>())
+        .unwrap_or_else(|| "anonymous".to_string());
+
+    if let Some(ref payload) = req.payload {
+        match kind.as_str() {
+            "upgrade" => {
+                let emergency = payload
+                    .get("emergency")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !emergency {
+                    if let Some(h) = payload.get("halt_height") {
+                        if h.as_u64().unwrap_or(0) == 0 {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                "Upgrade halt_height must be > 0 (or set emergency=true)".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            "parameter" => {
+                if let Some(changes) = payload.get("changes").and_then(|v| v.as_array()) {
+                    if changes.is_empty() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "Parameter proposal must include at least one change".to_string(),
+                        ));
+                    }
+                }
+            }
+            "community" => {
+                let action = payload
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("spend");
+                if action != "unfreeze" {
+                    if let Some(amt) = payload.get("amount").and_then(|v| v.as_f64()) {
+                        if !amt.is_finite() || amt <= 0.0 {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                "Community spend amount must be > 0".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.gov_proposals.len() >= MAX_GOV_PROPOSALS {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "governance proposal archive cap reached".to_string(),
+        ));
+    }
+    let max_prop = g.gov_proposals.keys().next_back().copied().unwrap_or(0);
+    let max_tally = g.pool.gov_tallies.keys().next_back().copied().unwrap_or(0);
+    let next_id = max_prop.max(max_tally).max(3) + 1;
+    let rec = GovProposalRecord {
+        id: next_id,
+        title: title.clone(),
+        description,
+        kind,
+        created_height: g.height,
+        created_at_sec: now_unix_ms() / 1000,
+        proposer,
+        payload: req.payload,
+    };
+    g.gov_proposals.insert(next_id, rec.clone());
+    // Register consensus snapshot anchor (v1-parity shielded voting window) for the new proposal.
+    let start_height = g.height;
+    let _ = g.pool.register_gov_proposal(
+        next_id,
+        start_height,
+        start_height.saturating_add(100_000),
+        None,
+    );
+    if let Err(e) = save_gov_proposals(&g.gov_proposals_path, &g.gov_proposals) {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to persist proposal: {e}"),
+        ));
+    }
+    push_tape(
+        &mut g,
+        "gov",
+        "UM",
+        "governance",
+        format!("Proposal #{next_id}: {title}"),
+        None,
+    );
+    Ok(Json(rec))
+}
+
+#[derive(serde::Deserialize)]
+struct EthBootstrapRequest {
+    trusted_block_root_hex: String,
+    bootstrap: penumbra_consensus_simplex::eth_light_client::LightClientBootstrap,
+    #[serde(default)]
+    execution_header_rlp_hex: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct EthUpdateRequest {
+    update: penumbra_consensus_simplex::eth_light_client::LightClientUpdate,
+    #[serde(default)]
+    execution_headers_rlp_hex: Vec<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct EthProveDepositRequest {
+    #[serde(default)]
+    beacon_slot: Option<u64>,
+    block_number: u64,
+    #[serde(default)]
+    execution_headers_rlp_hex: Vec<String>,
+    tx_index: u64,
+    receipt_proof_hex: Vec<String>,
+    #[serde(default)]
+    recipient_pq_addr: Option<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct EthRegisterClaimRequest {
+    recipient_pq_addr: String,
+}
+
+fn decode_hex_bytes(s: &str) -> std::result::Result<Vec<u8>, (StatusCode, String)> {
+    let t = s.trim();
+    let stripped = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+    hex::decode(stripped).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid hex: {e}")))
+}
+
+fn eth_decode_hex_32(s: &str) -> std::result::Result<[u8; 32], (StatusCode, String)> {
+    let bytes = decode_hex_bytes(s)?;
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| (StatusCode::BAD_REQUEST, format!("expected 32 bytes, got {}", v.len())))
+}
+
+fn push_encrypted_note_memo(
+    g: &mut PqBridgeState,
+    denom: &str,
+    note: &penumbra_pq_pool::PqNote,
+    position: u64,
+) {
+    let key = blake3_hash(b"penumbra2-p2p-note-memo-v1", &note.address.to_bytes());
+    let Ok(note_raw) = postcard::to_allocvec(note) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+        "denom": denom,
+        "note_hex": hex::encode(note_raw),
+    })) else {
+        return;
+    };
+    let cm = note.commitment();
+    let Ok(memo) = penumbra_pq_pool::PqEncryptedMemo::encrypt(
+        &key,
+        penumbra_pq_pool::DaMemoTier::Standard512,
+        &payload,
+        &cm,
+    ) else {
+        return;
+    };
+    let Ok(memo_bytes) = postcard::to_allocvec(&memo) else {
+        return;
+    };
+    g.encrypted_notes.push(PqEncryptedNoteEntry {
+        position,
+        height: g.height,
+        commitment_hex: hex::encode(cm),
+        memo_hex: hex::encode(memo_bytes),
+    });
+    if let Ok(json) = serde_json::to_vec(&g.encrypted_notes) {
+        let tmp = g.encrypted_notes_path.with_extension("tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &g.encrypted_notes_path);
+        }
+    }
+}
+
+fn mint_shielded_note_if_valid_addr(
+    g: &mut PqBridgeState,
+    recipient: &str,
+    denom: &str,
+    amount_base: u64,
+    rseed_domain: &[u8],
+    rseed_input: &[u8],
+) -> std::result::Result<(Option<u64>, Option<String>), (StatusCode, String)> {
+    let Some(pq_addr) = penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient.trim()) else {
+        return Ok((None, None));
+    };
+    let rseed = blake3_hash(rseed_domain, rseed_input);
+    let note = penumbra_pq_pool::PqNote::new(asset_id_from_denom(denom), amount_base, pq_addr, rseed);
+    let pos = g
+        .pool
+        .insert_bridge_note_commitment(note.commitment())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("pq pool insert failed: {e}")))?;
+    push_encrypted_note_memo(g, denom, &note, pos);
+    let note_hex = postcard::to_allocvec(&note).ok().map(hex::encode);
+    Ok((Some(pos), note_hex))
+}
+
+fn commit_relayer_reward_tx(
+    g: &mut PqBridgeState,
+    relayer_addr: &str,
+    evm_chain_id: u64,
+    slot_or_seq: u64,
+    proof_hash: [u8; 32],
+    amount_um: u64,
+    rseed_domain: &[u8],
+    rseed_input: &[u8],
+) -> std::result::Result<(Option<u64>, Option<String>, u64, u64), (StatusCode, String)> {
+    let Some(pq_addr) = penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr.trim()) else {
+        return Ok((None, None, 0, 0));
+    };
+    let um_asset = asset_id_from_denom("upenumbra");
+    let rseed = blake3_hash(rseed_domain, rseed_input);
+    let note = penumbra_pq_pool::PqNote::new(um_asset, amount_um, pq_addr, rseed);
+    let dummy_sk = PqSpendKey::from_seed([0u8; 32]);
+    let prover = PqTxProver::with_profile(g.pool.min_security_profile);
+    let plan = PqTransactionPlan {
+        epoch: g.pool.nullifiers.current_epoch,
+        spends: vec![],
+        outputs: vec![note.clone()],
+        swaps: vec![],
+        external_flows: vec![penumbra_pq_pool::ExternalValueFlow::RelayerReward {
+            evm_chain_id,
+            slot_or_seq,
+            proof_hash,
+            um_asset_id: um_asset,
+            amount_um,
+        }],
+    };
+    let anchor = g.pool.state_tree.root();
+    let t0 = std::time::Instant::now();
+    let (tx, _prove_metrics) = prover
+        .prove_tx_with_witnesses(&plan, anchor, &[], &dummy_sk)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("relayer reward R1CS prove failed: {e}"),
+            )
+        })?;
+    let prove_ms = t0.elapsed().as_millis() as u64;
+
+    g.pool.authorize_relayer_proof(proof_hash, amount_um);
+    let mut policy = penumbra_pq_pool::TxApplyPolicy::devnet();
+    policy.min_security_profile = g.pool.min_security_profile;
+    let pos_before = g.pool.state_tree.len();
+    let t1 = std::time::Instant::now();
+    let apply_res = g.pool.apply_tx_with_policy(&tx, policy);
+    let verify_ms = t1.elapsed().as_millis() as u64;
+    if let Err(e) = apply_res {
+        g.pool.authorized_relayer_proofs.remove(&proof_hash);
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("relayer reward R1CS apply failed: {e}"),
+        ));
+    }
+    let note_hex = postcard::to_allocvec(&note).ok().map(hex::encode);
+    Ok((Some(pos_before), note_hex, prove_ms, verify_ms))
+}
+
+async fn handle_eth_register_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthRegisterClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for register-claim".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let digest_hex = register_hint_in_map(&req.recipient_pq_addr, &mut g.eth_lc.recipient_hints)?;
+    g.eth_lc
+        .save(&g.eth_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "recipient_sha256_hex": digest_hex,
+    })))
+}
+
+async fn handle_eth_light_client_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let lc = &g.eth_lc;
+    let client_json = lc.client.as_ref().map(|c| {
+        let latest = c.latest_execution_block();
+        serde_json::json!({
+            "chain_id": c.chain_id,
+            "finalized_slot": c.finalized_slot,
+            "finalized_period": penumbra_consensus_simplex::eth_light_client::sync_committee_period(c.finalized_slot),
+            "finalized_beacon_root": format!("0x{}", hex::encode(c.finalized_beacon_root)),
+            "finalized_execution_hash": format!("0x{}", hex::encode(c.finalized_execution_hash)),
+            "finalized_execution_block": latest.map(|h| h.block_number),
+            "has_next_sync_committee": c.next_sync_committee.is_some(),
+            "verified_headers_count": c.verified_execution_headers.len(),
+        })
+    });
+    Ok(Json(serde_json::json!({
+        "bootstrapped": lc.client.is_some(),
+        "chain_id": penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
+        "client": client_json,
+        "policy": lc.policy,
+        "total_verified_headers": lc.total_verified_headers,
+        "total_verified_deposits": lc.total_verified_deposits,
+        "total_paid_uum": lc.total_paid_uum,
+        "last_paid_slot": lc.last_paid_slot,
+        "budget_epoch": lc.budget_epoch,
+        "epoch_spent_uum": lc.epoch_spent_uum,
+    })))
+}
+
+async fn handle_eth_bootstrap(
+    State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<EthBootstrapRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let trusted_root = eth_decode_hex_32(&req.trusted_block_root_hex)?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.eth_lc.client.is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            "Ethereum light client is already bootstrapped".to_string(),
+        ));
+    }
+    let mut state = penumbra_consensus_simplex::eth_light_client::EthLightClientState::bootstrap(
+        trusted_root,
+        &req.bootstrap,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let slot = state.finalized_slot;
+    let exec_hash = format!("0x{}", hex::encode(state.finalized_execution_hash));
+    if let Some(rlp_hex) = req
+        .execution_header_rlp_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let rlp = decode_hex_bytes(rlp_hex)?;
+        state
+            .register_execution_headers(slot, &[rlp])
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("bootstrap execution header: {e}")))?;
+    }
+    let finalized_exec_block = state.latest_execution_block().map(|h| h.block_number);
+    g.eth_lc.client = Some(state);
+    g.eth_lc.total_verified_headers = g.eth_lc.total_verified_headers.saturating_add(1);
+    g.eth_lc
+        .save(&g.eth_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "bridge",
+        "ETH",
+        "sepolia-lc",
+        format!("Sepolia Beacon LC bootstrapped at slot #{slot}"),
+        None,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "finalized_slot": slot,
+        "finalized_period": penumbra_consensus_simplex::eth_light_client::sync_committee_period(slot),
+        "finalized_execution_hash": exec_hash,
+        "finalized_execution_block": finalized_exec_block,
+    })))
+}
+
+async fn handle_eth_update(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthUpdateRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded".to_string(),
+        ));
+    }
+    let rlp_headers: Vec<Vec<u8>> = req
+        .execution_headers_rlp_hex
+        .iter()
+        .map(|h| decode_hex_bytes(h))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let adv = {
+        let client = g.eth_lc.client.as_mut().ok_or_else(|| {
+            (StatusCode::PRECONDITION_REQUIRED, "Ethereum light client not bootstrapped".to_string())
+        })?;
+        let adv = client
+            .apply_update(&req.update)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if !rlp_headers.is_empty() {
+            client
+                .register_execution_headers(adv.finalized_slot, &rlp_headers)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        adv
+    };
+    g.eth_lc.total_verified_headers = g.eth_lc.total_verified_headers.saturating_add(1);
+
+    let current_epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let (bounty_uum, bounty_pq_position, bounty_note_hex, bounty_prove_ms, bounty_verify_ms) =
+        if !st.is_replicated_p2p
+            && !relayer_addr.is_empty()
+            && adv.slot_advanced
+            && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+        {
+            let prev_balance = g.eth_lc.policy.community_pool_balance_uum;
+            let prev_epoch_spent = g.eth_lc.epoch_spent_uum;
+            let prev_total_paid = g.eth_lc.total_paid_uum;
+            let prev_last_paid_slot = g.eth_lc.last_paid_slot;
+            let bounty = g
+                .eth_lc
+                .award_header_bounty(adv.finalized_slot, adv.period_rotated, current_epoch);
+            if bounty > 0 {
+                let mut ph_in = Vec::with_capacity(40);
+                ph_in.extend_from_slice(&adv.finalized_slot.to_le_bytes());
+                ph_in.extend_from_slice(&adv.finalized_execution_hash);
+                let proof_hash = blake3_hash(b"penumbra2-eth-lc-header-proof-v1", &ph_in);
+                match commit_relayer_reward_tx(
+                    &mut g,
+                    relayer_addr,
+                    penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
+                    adv.finalized_slot,
+                    proof_hash,
+                    bounty,
+                    b"penumbra2-eth-lc-bounty-v1",
+                    format!("{}:{relayer_addr}", adv.finalized_slot).as_bytes(),
+                ) {
+                    Ok((pos, note_hex, prove_ms, verify_ms)) => {
+                        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+                            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+                        }
+                        (bounty, pos, note_hex, prove_ms, verify_ms)
+                    }
+                    Err(err) => {
+                        g.eth_lc.policy.community_pool_balance_uum = prev_balance;
+                        g.eth_lc.epoch_spent_uum = prev_epoch_spent;
+                        g.eth_lc.total_paid_uum = prev_total_paid;
+                        g.eth_lc.last_paid_slot = prev_last_paid_slot;
+                        return Err(err);
+                    }
+                }
+            } else {
+                (0, None, None, 0, 0)
+            }
+        } else {
+            (0, None, None, 0, 0)
+        };
+
+    let latest_exec_block = g
+        .eth_lc
+        .client
+        .as_ref()
+        .and_then(|c| c.latest_execution_block())
+        .map(|h| h.block_number);
+
+    g.eth_lc
+        .save(&g.eth_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    push_tape(
+        &mut g,
+        "bridge",
+        "ETH",
+        "sepolia-lc",
+        format!(
+            "Sepolia Beacon LC -> slot #{} ({}/512 BLS, bounty {} UM)",
+            adv.finalized_slot,
+            adv.participants,
+            bounty_uum as f64 / 1_000_000.0
+        ),
+        None,
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "finalized_slot": adv.finalized_slot,
+        "finalized_execution_hash": format!("0x{}", hex::encode(adv.finalized_execution_hash)),
+        "finalized_execution_block": latest_exec_block,
+        "participants": adv.participants,
+        "period_rotated": adv.period_rotated,
+        "bounty_uum": bounty_uum,
+        "bounty_pq_position": bounty_pq_position,
+        "bounty_note_hex": bounty_note_hex,
+        "bounty_prove_ms": bounty_prove_ms,
+        "bounty_verify_ms": bounty_verify_ms,
+        "verified_by": "sepolia-beacon-bls12381+relayer-reward-r1cs",
+    })))
+}
+
+async fn handle_eth_prove_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthProveDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP light-client minting is disabled in replicated P2P consensus mode; claims must enter via consensus".to_string(),
+        ));
+    }
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(
+        penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let vault_bytes = penumbra_consensus_simplex::parse_evm_address(&spec.vault_contract)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let rlp_headers: Vec<Vec<u8>> = req
+        .execution_headers_rlp_hex
+        .iter()
+        .map(|h| decode_hex_bytes(h))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let proof_nodes: Vec<Vec<u8>> = req
+        .receipt_proof_hex
+        .iter()
+        .map(|h| decode_hex_bytes(h))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let verified_header = {
+        let client = g.eth_lc.client.as_mut().ok_or_else(|| {
+            (StatusCode::PRECONDITION_REQUIRED, "Ethereum light client not bootstrapped".to_string())
+        })?;
+        if !rlp_headers.is_empty() {
+            let slot = req.beacon_slot.unwrap_or(client.finalized_slot);
+            client
+                .register_execution_headers(slot, &rlp_headers)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        client
+            .verified_execution_headers
+            .get(&req.block_number)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "execution block #{} is not yet verified under Beacon finality",
+                        req.block_number
+                    ),
+                )
+            })?
+    };
+
+    let log = penumbra_consensus_simplex::eth_mpt::verify_receipt_deposit_proof(
+        verified_header.receipts_root,
+        req.tx_index,
+        &proof_nodes,
+        vault_bytes,
+        penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("MPT receipt proof failed: {e}")))?;
+
+    let recip_hex = hex::encode(log.recipient_sha256);
+    let recipient = match req
+        .recipient_pq_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_string(),
+        None => g
+            .eth_lc
+            .recipient_hints
+            .get(&recip_hex)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "recipient_pq_addr required (or pre-register via POST /bridge/eth/register-claim)"
+                        .to_string(),
+                )
+            })?,
+    };
+
+    let mut hasher = sha2::Sha256::new();
+    sha2::Digest::update(&mut hasher, recipient.as_bytes());
+    let want_recip: [u8; 32] = hasher.finalize().into();
+    if log.recipient_sha256 != want_recip {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "deposit recipientPqAddr hash does not match recipient_pq_addr".to_string(),
+        ));
+    }
+
+    let qmdb_key = format!("ibcv2/eth-proof-deposits/11155111/{}", log.nonce).into_bytes();
+    if g.eth_lc.claimed_deposit_nonces.contains(&log.nonce) || g.evm_qmdb.get(&qmdb_key).is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("deposit nonce {} already claimed", log.nonce),
+        ));
+    }
+
+    let denom = penumbra_consensus_simplex::evm_bridge::canonical_evm_asset_denom(
+        penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
+        log.token,
+    );
+    let amount_micro = penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(
+        log.amount_raw,
+        log.token_decimals,
+    )
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "deposit amount is 0 or overflows u64 micro units".to_string(),
+        )
+    })?;
+    let denom = denom.as_str();
+
+    g.eth_lc.claimed_deposit_nonces.insert(log.nonce);
+    g.eth_lc.total_verified_deposits = g.eth_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(
+        qmdb_key,
+        format!("{denom}:{amount_micro}:{recipient}").into_bytes(),
+    );
+    let qmdb_root = g
+        .evm_qmdb
+        .commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let cur_height = g.height;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
+        log.nonce,
+        denom,
+        amount_micro,
+        log.recipient_sha256,
+        cur_height,
+    );
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_position, pq_note_hex) = mint_shielded_note_if_valid_addr(
+        &mut g,
+        mint_to,
+        denom,
+        amount_micro,
+        b"penumbra2-eth-mpt-deposit-v1",
+        format!("11155111:{}:{denom}", log.nonce).as_bytes(),
+    )?;
+    if fast_filler.is_some() {
+        let _ = g.fast_bridge.save(&g.fast_bridge_path);
+    }
+
+    let current_epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let (bounty_uum, bounty_pq_position, bounty_note_hex, bounty_prove_ms, bounty_verify_ms) =
+        if !st.is_replicated_p2p
+            && !relayer_addr.is_empty()
+            && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+        {
+            let prev_balance = g.eth_lc.policy.community_pool_balance_uum;
+            let prev_epoch_spent = g.eth_lc.epoch_spent_uum;
+            let prev_total_paid = g.eth_lc.total_paid_uum;
+            let bounty = g.eth_lc.award_packet_bounty(current_epoch);
+            if bounty > 0 {
+                let mut ph_in = Vec::with_capacity(48);
+                ph_in.extend_from_slice(&req.block_number.to_le_bytes());
+                ph_in.extend_from_slice(&log.nonce.to_le_bytes());
+                ph_in.extend_from_slice(&verified_header.receipts_root);
+                let proof_hash = blake3_hash(b"penumbra2-eth-mpt-deposit-proof-v1", &ph_in);
+                match commit_relayer_reward_tx(
+                    &mut g,
+                    relayer_addr,
+                    penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
+                    log.nonce | (1u64 << 62),
+                    proof_hash,
+                    bounty,
+                    b"penumbra2-eth-pkt-bounty-v1",
+                    format!("{}:{relayer_addr}", log.nonce).as_bytes(),
+                ) {
+                    Ok((pos, note_hex, prove_ms, verify_ms)) => {
+                        (bounty, pos, note_hex, prove_ms, verify_ms)
+                    }
+                    Err(err) => {
+                        g.eth_lc.policy.community_pool_balance_uum = prev_balance;
+                        g.eth_lc.epoch_spent_uum = prev_epoch_spent;
+                        g.eth_lc.total_paid_uum = prev_total_paid;
+                        return Err(err);
+                    }
+                }
+            } else {
+                (0, None, None, 0, 0)
+            }
+        } else {
+            (0, None, None, 0, 0)
+        };
+
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    g.eth_lc
+        .save(&g.eth_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    push_tape(
+        &mut g,
+        "bridge",
+        denom,
+        "sepolia-mpt",
+        format!(
+            "Proven Sepolia deposit #{}: {} {denom} (block #{})",
+            log.nonce,
+            amount_micro as f64 / 1_000_000.0,
+            req.block_number
+        ),
+        None,
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nonce": log.nonce,
+        "block_number": req.block_number,
+        "asset": denom,
+        "amount_micro": amount_micro,
+        "recipient_pq_addr": recipient,
+        "pq_position": pq_position,
+        "pq_note_hex": pq_note_hex,
+        "qmdb_root_hex": hex::encode(qmdb_root),
+        "bounty_uum": bounty_uum,
+        "bounty_pq_position": bounty_pq_position,
+        "bounty_note_hex": bounty_note_hex,
+        "bounty_prove_ms": bounty_prove_ms,
+        "bounty_verify_ms": bounty_verify_ms,
+        "fast_fill_settled_to": fast_filler,
+        "verified_by": "sepolia-beacon-bls12381+keccak-mpt+relayer-reward-r1cs",
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct BscBootstrapRequest {
+    trusted_block_hash_hex: String,
+    epoch_header_rlp_hex: String,
+    #[serde(default)]
+    epoch_length: Option<u64>,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct BscUpdateRequest {
+    attestation_header_rlp_hex: String,
+    finalized_source_header_rlp_hex: String,
+    #[serde(default)]
+    ancestor_headers_rlp_hex: Vec<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct BscProveDepositRequest {
+    #[serde(default)]
+    anchor_block_number: Option<u64>,
+    block_number: u64,
+    #[serde(default)]
+    ancestor_headers_rlp_hex: Vec<String>,
+    tx_index: u64,
+    receipt_proof_hex: Vec<String>,
+    #[serde(default)]
+    recipient_pq_addr: Option<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+async fn handle_bsc_light_client_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let lc = &g.bsc_lc;
+    Ok(Json(serde_json::json!({
+        "bootstrapped": lc.client.is_some(),
+        "chain_id": penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
+        "client": lc.client.as_ref().map(|c| c.summary_json()),
+        "policy": lc.policy,
+        "total_verified_headers": lc.total_verified_headers,
+        "total_verified_deposits": lc.total_verified_deposits,
+        "total_paid_uum": lc.total_paid_uum,
+        "last_paid_block": lc.last_paid_block,
+        "budget_epoch": lc.budget_epoch,
+        "epoch_spent_uum": lc.epoch_spent_uum,
+    })))
+}
+
+async fn handle_bsc_bootstrap(
+    State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<BscBootstrapRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let trusted_hash = eth_decode_hex_32(&req.trusted_block_hash_hex)?;
+    let epoch_header_rlp = decode_hex_bytes(&req.epoch_header_rlp_hex)?;
+    let epoch_length = req
+        .epoch_length
+        .unwrap_or(penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_EPOCH_LENGTH);
+    let state = penumbra_consensus_simplex::bsc_light_client::BscLightClientState::bootstrap(
+        &epoch_header_rlp,
+        trusted_hash,
+        epoch_length,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if let Some(existing) = g.bsc_lc.client.as_ref() {
+        let can_catch_up = req.force
+            && epoch_length == penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_EPOCH_LENGTH
+            && state.current_epoch > existing.current_epoch;
+        if !can_catch_up {
+            return Err((
+                StatusCode::CONFLICT,
+                "BSC light client already bootstrapped".to_string(),
+            ));
+        }
+    }
+    let summary = state.summary_json();
+    g.bsc_lc.client = Some(state);
+    g.bsc_lc.total_verified_headers = g.bsc_lc.total_verified_headers.saturating_add(1);
+    g.bsc_lc
+        .save(&g.bsc_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "client": summary,
+    })))
+}
+
+async fn handle_bsc_register_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthRegisterClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for register-claim".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let digest_hex = register_hint_in_map(&req.recipient_pq_addr, &mut g.bsc_lc.recipient_hints)?;
+    g.bsc_lc
+        .save(&g.bsc_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "recipient_sha256_hex": digest_hex,
+    })))
+}
+
+async fn handle_bsc_update(
+    State(st): State<PqHttpState>,
+    Json(req): Json<BscUpdateRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded".to_string(),
+        ));
+    }
+    let att_rlp = decode_hex_bytes(&req.attestation_header_rlp_hex)?;
+    let src_rlp = decode_hex_bytes(&req.finalized_source_header_rlp_hex)?;
+    let ancestors: Vec<Vec<u8>> = req
+        .ancestor_headers_rlp_hex
+        .iter()
+        .map(|h| decode_hex_bytes(h))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let adv = {
+        let client = g.bsc_lc.client.as_mut().ok_or_else(|| {
+            (
+                StatusCode::PRECONDITION_REQUIRED,
+                "BSC light client not bootstrapped".to_string(),
+            )
+        })?;
+        client
+            .apply_finality_update(&att_rlp, &src_rlp, &ancestors)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
+    g.bsc_lc.total_verified_headers = g.bsc_lc.total_verified_headers.saturating_add(1);
+
+    let current_epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let (bounty_uum, bounty_pq_position, bounty_note_hex, bounty_prove_ms, bounty_verify_ms) =
+        if !st.is_replicated_p2p
+            && !relayer_addr.is_empty()
+            && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+        {
+            let prev_balance = g.bsc_lc.policy.community_pool_balance_uum;
+            let prev_epoch_spent = g.bsc_lc.epoch_spent_uum;
+            let prev_total_paid = g.bsc_lc.total_paid_uum;
+            let prev_last_paid_block = g.bsc_lc.last_paid_block;
+            let bounty = g
+                .bsc_lc
+                .award_header_bounty(adv.finalized_number, adv.epoch_rotated, current_epoch);
+            if bounty > 0 {
+                let mut ph_in = Vec::with_capacity(40);
+                ph_in.extend_from_slice(&adv.finalized_number.to_le_bytes());
+                ph_in.extend_from_slice(&adv.finalized_hash);
+                let proof_hash = blake3_hash(b"penumbra2-bsc-lc-header-proof-v1", &ph_in);
+                match commit_relayer_reward_tx(
+                    &mut g,
+                    relayer_addr,
+                    penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
+                    adv.finalized_number,
+                    proof_hash,
+                    bounty,
+                    b"penumbra2-bsc-lc-bounty-v1",
+                    format!("{}:{relayer_addr}", adv.finalized_number).as_bytes(),
+                ) {
+                    Ok((pos, note_hex, prove_ms, verify_ms)) => {
+                        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+                            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+                        }
+                        (bounty, pos, note_hex, prove_ms, verify_ms)
+                    }
+                    Err(err) => {
+                        g.bsc_lc.policy.community_pool_balance_uum = prev_balance;
+                        g.bsc_lc.epoch_spent_uum = prev_epoch_spent;
+                        g.bsc_lc.total_paid_uum = prev_total_paid;
+                        g.bsc_lc.last_paid_block = prev_last_paid_block;
+                        return Err(err);
+                    }
+                }
+            } else {
+                (0, None, None, 0, 0)
+            }
+        } else {
+            (0, None, None, 0, 0)
+        };
+
+    g.bsc_lc
+        .save(&g.bsc_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    push_tape(
+        &mut g,
+        "bridge",
+        "BNB",
+        "bsc-lc",
+        format!(
+            "BSC Parlia LC -> block #{} ({}/{} BLS, bounty {} UM)",
+            adv.finalized_number,
+            adv.participants,
+            adv.total_validators,
+            bounty_uum as f64 / 1_000_000.0
+        ),
+        None,
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "finalized_number": adv.finalized_number,
+        "finalized_hash": format!("0x{}", hex::encode(adv.finalized_hash)),
+        "finalized_receipts_root": format!("0x{}", hex::encode(adv.finalized_receipts_root)),
+        "participants": adv.participants,
+        "total_validators": adv.total_validators,
+        "epoch_rotated": adv.epoch_rotated,
+        "bounty_uum": bounty_uum,
+        "bounty_pq_position": bounty_pq_position,
+        "bounty_note_hex": bounty_note_hex,
+        "bounty_prove_ms": bounty_prove_ms,
+        "bounty_verify_ms": bounty_verify_ms,
+        "verified_by": "bsc-parlia-bep126-bls12381+relayer-reward-r1cs",
+    })))
+}
+
+async fn handle_bsc_prove_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<BscProveDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP light-client minting is disabled in replicated P2P consensus mode; claims must enter via consensus".to_string(),
+        ));
+    }
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(
+        penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let vault_bytes = penumbra_consensus_simplex::parse_evm_address(&spec.vault_contract)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let ancestors: Vec<Vec<u8>> = req
+        .ancestor_headers_rlp_hex
+        .iter()
+        .map(|h| decode_hex_bytes(h))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let proof_nodes: Vec<Vec<u8>> = req
+        .receipt_proof_hex
+        .iter()
+        .map(|h| decode_hex_bytes(h))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let verified_header = {
+        let client = g.bsc_lc.client.as_mut().ok_or_else(|| {
+            (
+                StatusCode::PRECONDITION_REQUIRED,
+                "BSC light client not bootstrapped".to_string(),
+            )
+        })?;
+        if !ancestors.is_empty() {
+            let anchor = req.anchor_block_number.unwrap_or(client.finalized_number);
+            client
+                .register_ancestor_headers(anchor, &ancestors)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        client
+            .verified_headers
+            .get(&req.block_number)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "BSC block #{} is not yet verified under BEP-126 finality",
+                        req.block_number
+                    ),
+                )
+            })?
+    };
+
+    let log = penumbra_consensus_simplex::eth_mpt::verify_receipt_deposit_proof(
+        verified_header.receipts_root,
+        req.tx_index,
+        &proof_nodes,
+        vault_bytes,
+        penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("BSC MPT receipt proof failed: {e}")))?;
+
+    let recip_hex = hex::encode(log.recipient_sha256);
+    let recipient = match req
+        .recipient_pq_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_string(),
+        None => g
+            .bsc_lc
+            .recipient_hints
+            .get(&recip_hex)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "recipient_pq_addr required (or pre-register via POST /bridge/bsc/register-claim)"
+                        .to_string(),
+                )
+            })?,
+    };
+
+    let mut hasher = sha2::Sha256::new();
+    sha2::Digest::update(&mut hasher, recipient.as_bytes());
+    let want_recip: [u8; 32] = hasher.finalize().into();
+    if log.recipient_sha256 != want_recip {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "deposit recipientPqAddr hash does not match recipient_pq_addr".to_string(),
+        ));
+    }
+
+    let qmdb_key = format!("ibcv2/bsc-proof-deposits/97/{}", log.nonce).into_bytes();
+    if g.bsc_lc.claimed_deposit_nonces.contains(&log.nonce) || g.evm_qmdb.get(&qmdb_key).is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("BSC deposit nonce {} already claimed", log.nonce),
+        ));
+    }
+
+    let denom = penumbra_consensus_simplex::evm_bridge::canonical_evm_asset_denom(
+        penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
+        log.token,
+    );
+    let amount_micro = penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(
+        log.amount_raw,
+        log.token_decimals,
+    )
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "deposit amount is 0 or overflows u64 micro units".to_string(),
+        )
+    })?;
+    let denom = denom.as_str();
+
+    g.bsc_lc.claimed_deposit_nonces.insert(log.nonce);
+    g.bsc_lc.total_verified_deposits = g.bsc_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(
+        qmdb_key,
+        format!("{denom}:{amount_micro}:{recipient}").into_bytes(),
+    );
+    let qmdb_root = g
+        .evm_qmdb
+        .commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let cur_height = g.height;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
+        log.nonce,
+        denom,
+        amount_micro,
+        log.recipient_sha256,
+        cur_height,
+    );
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_position, pq_note_hex) = mint_shielded_note_if_valid_addr(
+        &mut g,
+        mint_to,
+        denom,
+        amount_micro,
+        b"penumbra2-bsc-mpt-deposit-v1",
+        format!("97:{}:{denom}", log.nonce).as_bytes(),
+    )?;
+    if fast_filler.is_some() {
+        let _ = g.fast_bridge.save(&g.fast_bridge_path);
+    }
+
+    let current_epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let (bounty_uum, bounty_pq_position, bounty_note_hex, bounty_prove_ms, bounty_verify_ms) =
+        if !st.is_replicated_p2p
+            && !relayer_addr.is_empty()
+            && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+        {
+            let prev_balance = g.bsc_lc.policy.community_pool_balance_uum;
+            let prev_epoch_spent = g.bsc_lc.epoch_spent_uum;
+            let prev_total_paid = g.bsc_lc.total_paid_uum;
+            let bounty = g.bsc_lc.award_packet_bounty(current_epoch);
+            if bounty > 0 {
+                let mut ph_in = Vec::with_capacity(48);
+                ph_in.extend_from_slice(&req.block_number.to_le_bytes());
+                ph_in.extend_from_slice(&log.nonce.to_le_bytes());
+                ph_in.extend_from_slice(&verified_header.receipts_root);
+                let proof_hash = blake3_hash(b"penumbra2-bsc-mpt-deposit-proof-v1", &ph_in);
+                match commit_relayer_reward_tx(
+                    &mut g,
+                    relayer_addr,
+                    penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
+                    log.nonce | (1u64 << 62),
+                    proof_hash,
+                    bounty,
+                    b"penumbra2-bsc-pkt-bounty-v1",
+                    format!("{}:{relayer_addr}", log.nonce).as_bytes(),
+                ) {
+                    Ok((pos, note_hex, prove_ms, verify_ms)) => {
+                        (bounty, pos, note_hex, prove_ms, verify_ms)
+                    }
+                    Err(err) => {
+                        g.bsc_lc.policy.community_pool_balance_uum = prev_balance;
+                        g.bsc_lc.epoch_spent_uum = prev_epoch_spent;
+                        g.bsc_lc.total_paid_uum = prev_total_paid;
+                        return Err(err);
+                    }
+                }
+            } else {
+                (0, None, None, 0, 0)
+            }
+        } else {
+            (0, None, None, 0, 0)
+        };
+
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    g.bsc_lc
+        .save(&g.bsc_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    push_tape(
+        &mut g,
+        "bridge",
+        denom,
+        "bsc-mpt",
+        format!(
+            "Proven BSC deposit #{}: {} {denom} (block #{})",
+            log.nonce,
+            amount_micro as f64 / 1_000_000.0,
+            req.block_number
+        ),
+        None,
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nonce": log.nonce,
+        "block_number": req.block_number,
+        "asset": denom,
+        "amount_micro": amount_micro,
+        "recipient_pq_addr": recipient,
+        "pq_position": pq_position,
+        "pq_note_hex": pq_note_hex,
+        "qmdb_root_hex": hex::encode(qmdb_root),
+        "bounty_uum": bounty_uum,
+        "bounty_pq_position": bounty_pq_position,
+        "bounty_note_hex": bounty_note_hex,
+        "bounty_prove_ms": bounty_prove_ms,
+        "bounty_verify_ms": bounty_verify_ms,
+        "fast_fill_settled_to": fast_filler,
+        "verified_by": "bsc-parlia-bep126-bls12381+keccak-mpt+relayer-reward-r1cs",
+    })))
+}
+
+// =============================================================================
+// Shared Helper for Light-Client Claim Hints & Deposit Finalization
+// =============================================================================
+
+fn resolve_claim_recipient(
+    explicit: Option<&str>,
+    recipient_sha256: [u8; 32],
+    hints: &BTreeMap<String, String>,
+    register_endpoint: &str,
+) -> std::result::Result<String, (StatusCode, String)> {
+    let recip_hex = hex::encode(recipient_sha256);
+    let recipient = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => hints.get(&recip_hex).cloned().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("recipient_pq_addr required (or pre-register via POST {register_endpoint})"),
+            )
+        })?,
+    };
+    let mut hasher = sha2::Sha256::new();
+    sha2::Digest::update(&mut hasher, recipient.as_bytes());
+    let want: [u8; 32] = hasher.finalize().into();
+    if recipient_sha256 != want {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "deposit recipientPqAddr hash does not match recipient_pq_addr".to_string(),
+        ));
+    }
+    Ok(recipient)
+}
+
+fn register_hint_in_map(
+    recipient_pq_addr: &str,
+    hints: &mut BTreeMap<String, String>,
+) -> std::result::Result<String, (StatusCode, String)> {
+    let addr = recipient_pq_addr.trim();
+    if penumbra_pq_pool::PqAddress::from_penumbra2_string(addr).is_none() {
+        return Err((StatusCode::BAD_REQUEST, "invalid penumbra2_ address".to_string()));
+    }
+    let mut hasher = sha2::Sha256::new();
+    sha2::Digest::update(&mut hasher, addr.as_bytes());
+    let hash_hex = hex::encode(hasher.finalize());
+    if hints.len() >= MAX_RECIPIENT_HINTS && !hints.contains_key(&hash_hex) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "recipient claim hint registry cap reached".to_string(),
+        ));
+    }
+    hints.insert(hash_hex.clone(), addr.to_string());
+    Ok(hash_hex)
+}
+
+fn decode_hex_vec(items: &[String]) -> std::result::Result<Vec<Vec<u8>>, (StatusCode, String)> {
+    items.iter().map(|h| decode_hex_bytes(h)).collect()
+}
+
+fn decode_hex_32_http(s: &str) -> std::result::Result<[u8; 32], (StatusCode, String)> {
+    let b = decode_hex_bytes(s)?;
+    b.try_into()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "expected 32-byte hex value".to_string()))
+}
+
+// =============================================================================
+// Base Sepolia (84532) OP Stack Fault-Proof Light Client (anchored to Sepolia L1)
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct BaseUpdateRequest {
+    update: penumbra_consensus_simplex::l2_light_client::BaseL2Update,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct BaseProveDepositRequest {
+    l2_block_number: u64,
+    #[serde(default)]
+    tx_index: Option<u64>,
+    #[serde(default)]
+    receipt_proof_hex: Vec<String>,
+    #[serde(default)]
+    deposit: Option<penumbra_consensus_simplex::eth_mpt::VerifiedShieldedDepositLog>,
+    #[serde(default)]
+    account_proof_hex: Vec<String>,
+    #[serde(default)]
+    storage_proof_hex: Vec<String>,
+    #[serde(default)]
+    recipient_pq_addr: Option<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+async fn handle_base_light_client_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let lc = &g.base_lc;
+    let tip = lc
+        .verified_headers
+        .get(&lc.finalized_block_number)
+        .map(|h| {
+            serde_json::json!({
+                "l2_block_number": h.l2_block_number,
+                "l2_block_hash": format!("0x{}", hex::encode(h.l2_block_hash)),
+                "l2_state_root": format!("0x{}", hex::encode(h.l2_state_root)),
+                "output_root": format!("0x{}", hex::encode(h.output_root)),
+                "l1_block_number": h.l1_block_number,
+            })
+        });
+    Ok(Json(serde_json::json!({
+        "bootstrapped": g.eth_lc.client.is_some(),
+        "chain_id": penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_CHAIN_ID,
+        "finalized_l2_block": lc.finalized_block_number,
+        "tip": tip,
+        "verified_headers_count": lc.verified_headers.len(),
+        "total_verified_headers": lc.total_verified_headers,
+        "total_verified_deposits": lc.total_verified_deposits,
+        "policy": lc.policy,
+        "last_paid_block": lc.last_paid_block,
+        "epoch_spent_uum": lc.epoch_spent_uum,
+        "total_paid_uum": lc.total_paid_uum,
+    })))
+}
+
+async fn handle_base_register_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthRegisterClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for register-claim".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let hash_hex = register_hint_in_map(&req.recipient_pq_addr, &mut g.base_lc.recipient_hints)?;
+    g.base_lc
+        .save(&g.base_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "recipient_sha256": format!("0x{hash_hex}"),
+    })))
+}
+
+async fn handle_base_update(
+    State(st): State<PqHttpState>,
+    Json(req): Json<BaseUpdateRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let l1_hdr = g
+        .eth_lc
+        .client
+        .as_ref()
+        .ok_or_else(|| {
+            (
+                StatusCode::PRECONDITION_REQUIRED,
+                "Sepolia L1 light client not bootstrapped".to_string(),
+            )
+        })?
+        .verified_execution_headers
+        .get(&req.update.l1_block_number)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Sepolia L1 block #{} not yet verified", req.update.l1_block_number),
+            )
+        })?;
+    let verified = penumbra_consensus_simplex::l2_light_client::verify_base_l2_update(
+        l1_hdr.state_root,
+        &req.update,
+        penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_ANCHOR_STATE_REGISTRY,
+        penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_DISPUTE_GAME_FACTORY,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Base L2 proof rejected: {e}")))?;
+    let l2_num = verified.l2_block_number;
+    let out_root = verified.output_root;
+    g.base_lc.record_header(verified);
+
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let (bounty_uum, bounty_pos, bounty_note, prove_ms, verify_ms) = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.base_lc.policy.community_pool_balance_uum,
+            g.base_lc.epoch_spent_uum,
+            g.base_lc.total_paid_uum,
+            g.base_lc.last_paid_block,
+        );
+        let bounty = g.base_lc.maybe_pay_header_bounty(epoch, l2_num);
+        if bounty > 0 {
+            let ph = blake3_hash(b"penumbra2-base-l2-hdr-v1", &out_root);
+            match commit_relayer_reward_tx(
+                &mut g,
+                relayer_addr,
+                penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_CHAIN_ID,
+                l2_num,
+                ph,
+                bounty,
+                b"penumbra2-base-hdr-bounty-v1",
+                format!("{l2_num}:{relayer_addr}").as_bytes(),
+            ) {
+                Ok((p, n, pm, vm)) => (bounty, p, n, pm, vm),
+                Err(err) => {
+                    g.base_lc.policy.community_pool_balance_uum = prev.0;
+                    g.base_lc.epoch_spent_uum = prev.1;
+                    g.base_lc.total_paid_uum = prev.2;
+                    g.base_lc.last_paid_block = prev.3;
+                    return Err(err);
+                }
+            }
+        } else {
+            (0, None, None, 0, 0)
+        }
+    } else {
+        (0, None, None, 0, 0)
+    };
+    if bounty_uum > 0 {
+        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+        }
+    }
+    g.base_lc
+        .save(&g.base_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "l2_block_number": l2_num,
+        "output_root": format!("0x{}", hex::encode(out_root)),
+        "bounty_uum": bounty_uum,
+        "bounty_pq_position": bounty_pos,
+        "bounty_note_hex": bounty_note,
+        "bounty_prove_ms": prove_ms,
+        "bounty_verify_ms": verify_ms,
+        "verified_by": "sepolia-l1-beacon+opstack-eip1186+relayer-reward-r1cs",
+    })))
+}
+
+async fn handle_base_prove_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<BaseProveDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP light-client minting is disabled in replicated P2P consensus mode; claims must enter via consensus".to_string(),
+        ));
+    }
+    let cid = penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_CHAIN_ID;
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(cid)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let vault = penumbra_consensus_simplex::parse_evm_address(&spec.vault_contract)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let hdr = g
+        .base_lc
+        .verified_headers
+        .get(&req.l2_block_number)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Base L2 block #{} not yet verified", req.l2_block_number),
+            )
+        })?;
+    let log = if let Some(dep) = req.deposit {
+        let acct_p = decode_hex_vec(&req.account_proof_hex)?;
+        let stor_p = decode_hex_vec(&req.storage_proof_hex)?;
+        if dep.chain_id != cid {
+            return Err((StatusCode::BAD_REQUEST, "chain_id mismatch".to_string()));
+        }
+        penumbra_consensus_simplex::eth_mpt::verify_deposit_storage_proof(
+            hdr.l2_state_root,
+            vault,
+            penumbra_consensus_simplex::eth_mpt::VAULT_V2_DEPOSIT_COMMITMENTS_SLOT,
+            &dep,
+            &acct_p,
+            &stor_p,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Base EIP-1186 proof failed: {e}")))?;
+        dep
+    } else {
+        let tx_idx = req.tx_index.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "provide either deposit+account_proof_hex+storage_proof_hex or tx_index+receipt_proof_hex".to_string(),
+            )
+        })?;
+        let r_p = decode_hex_vec(&req.receipt_proof_hex)?;
+        penumbra_consensus_simplex::eth_mpt::verify_receipt_deposit_proof(
+            hdr.l2_receipts_root,
+            tx_idx,
+            &r_p,
+            vault,
+            cid,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Base MPT receipt proof failed: {e}")))?
+    };
+
+    let recipient = resolve_claim_recipient(
+        req.recipient_pq_addr.as_deref(),
+        log.recipient_sha256,
+        &g.base_lc.recipient_hints,
+        "/bridge/base/register-claim",
+    )?;
+    let qmdb_key = format!("ibcv2/base-proof-deposits/{cid}/{}", log.nonce).into_bytes();
+    if g.base_lc.claimed_deposit_nonces.contains(&log.nonce) || g.evm_qmdb.get(&qmdb_key).is_some() {
+        return Err((StatusCode::CONFLICT, format!("Base deposit nonce {} already claimed", log.nonce)));
+    }
+    let denom = penumbra_consensus_simplex::evm_bridge::canonical_evm_asset_denom(cid, log.token);
+    let amount_micro =
+        penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(log.amount_raw, log.token_decimals)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
+    g.base_lc.claimed_deposit_nonces.insert(log.nonce);
+    g.base_lc.total_verified_deposits = g.base_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cur_height = g.height;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        cid,
+        log.nonce,
+        &denom,
+        amount_micro,
+        log.recipient_sha256,
+        cur_height,
+    );
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
+        &mut g,
+        mint_to,
+        &denom,
+        amount_micro,
+        b"penumbra2-base-l2-deposit-v1",
+        format!("{cid}:{}:{denom}", log.nonce).as_bytes(),
+    )?;
+    if fast_filler.is_some() {
+        let _ = g.fast_bridge.save(&g.fast_bridge_path);
+    }
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let bounty_uum = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.base_lc.policy.community_pool_balance_uum,
+            g.base_lc.epoch_spent_uum,
+            g.base_lc.total_paid_uum,
+        );
+        let b = g.base_lc.maybe_pay_packet_bounty(epoch);
+        if b > 0 {
+            let ph = blake3_hash(b"penumbra2-base-pkt-v1", &format!("{}:{}:{}", req.l2_block_number, log.nonce, hex::encode(hdr.output_root)).into_bytes());
+            if let Err(err) = commit_relayer_reward_tx(&mut g, relayer_addr, cid, log.nonce | (1u64 << 62), ph, b, b"penumbra2-base-pkt-bounty-v1", format!("{}:{relayer_addr}", log.nonce).as_bytes()) {
+                g.base_lc.policy.community_pool_balance_uum = prev.0;
+                g.base_lc.epoch_spent_uum = prev.1;
+                g.base_lc.total_paid_uum = prev.2;
+                return Err(err);
+            }
+        }
+        b
+    } else {
+        0
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    g.base_lc.save(&g.base_lc_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nonce": log.nonce,
+        "asset": denom,
+        "amount_micro": amount_micro,
+        "pq_position": pq_pos,
+        "pq_note_hex": pq_note,
+        "qmdb_root_hex": hex::encode(qmdb_root),
+        "bounty_uum": bounty_uum,
+        "fast_fill_settled_to": fast_filler,
+    })))
+}
+
+// =============================================================================
+// Arbitrum Sepolia (421614) BoLD Light Client (anchored to Sepolia L1)
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct ArbUpdateRequest {
+    l1_block_number: u64,
+    #[serde(default)]
+    l1_anchor_block_number: Option<u64>,
+    #[serde(default)]
+    l1_ancestor_headers_rlp_hex: Vec<String>,
+    l1_tx_index: u64,
+    l1_receipt_proof_hex: Vec<String>,
+    l2_header_rlp_hex: String,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ArbProveDepositRequest {
+    l2_block_number: u64,
+    // Outbox Merkle proof mode (preferred — zero archive RPC needed!)
+    #[serde(default)]
+    outbox_leaf_index: Option<u64>,
+    #[serde(default)]
+    outbox_proof_hex: Vec<String>,
+    #[serde(default)]
+    outbox_l1_block: Option<u64>,
+    #[serde(default)]
+    outbox_l2_timestamp: Option<u64>,
+    #[serde(default)]
+    outbox_payload_hex: Option<String>,
+    // Fallback receipt/storage proof mode
+    #[serde(default)]
+    tx_index: Option<u64>,
+    #[serde(default)]
+    receipt_proof_hex: Vec<String>,
+    #[serde(default)]
+    recipient_pq_addr: Option<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+async fn handle_arb_light_client_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let lc = &g.arb_lc;
+    let tip = lc.verified_headers.get(&lc.finalized_block_number).map(|h| {
+        serde_json::json!({
+            "l2_block_number": h.l2_block_number,
+            "l2_block_hash": format!("0x{}", hex::encode(h.l2_block_hash)),
+            "send_root": format!("0x{}", hex::encode(h.send_root)),
+            "assertion_hash": format!("0x{}", hex::encode(h.assertion_hash)),
+            "l1_block_number": h.l1_block_number,
+        })
+    });
+    Ok(Json(serde_json::json!({
+        "bootstrapped": g.eth_lc.client.is_some(),
+        "chain_id": penumbra_consensus_simplex::l2_light_client::ARB_SEPOLIA_CHAIN_ID,
+        "finalized_l2_block": lc.finalized_block_number,
+        "tip": tip,
+        "verified_headers_count": lc.verified_headers.len(),
+        "total_verified_headers": lc.total_verified_headers,
+        "total_verified_deposits": lc.total_verified_deposits,
+        "policy": lc.policy,
+        "last_paid_block": lc.last_paid_block,
+        "epoch_spent_uum": lc.epoch_spent_uum,
+        "total_paid_uum": lc.total_paid_uum,
+    })))
+}
+
+async fn handle_arb_register_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthRegisterClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for register-claim".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let hash_hex = register_hint_in_map(&req.recipient_pq_addr, &mut g.arb_lc.recipient_hints)?;
+    g.arb_lc
+        .save(&g.arb_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "recipient_sha256": format!("0x{hash_hex}"),
+    })))
+}
+
+async fn handle_arb_update(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ArbUpdateRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded".to_string(),
+        ));
+    }
+    let l1_ancestors = decode_hex_vec(&req.l1_ancestor_headers_rlp_hex)?;
+    let l1_proof = decode_hex_vec(&req.l1_receipt_proof_hex)?;
+    let l2_hdr_rlp = decode_hex_bytes(&req.l2_header_rlp_hex)?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let l1_hdr = {
+        let client = g.eth_lc.client.as_mut().ok_or_else(|| {
+            (
+                StatusCode::PRECONDITION_REQUIRED,
+                "Sepolia L1 light client not bootstrapped".to_string(),
+            )
+        })?;
+        if !l1_ancestors.is_empty() {
+            let anchor_block = req.l1_anchor_block_number.unwrap_or_else(|| {
+                client
+                    .latest_execution_block()
+                    .map(|h| h.block_number)
+                    .unwrap_or(0)
+            });
+            client
+                .register_execution_ancestors_from_block(anchor_block, &l1_ancestors)
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid Sepolia L1 ancestor chain: {e}"),
+                    )
+                })?;
+        }
+        client
+            .verified_execution_headers
+            .get(&req.l1_block_number)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Sepolia L1 block #{} not yet verified", req.l1_block_number),
+                )
+            })?
+    };
+    let (assertion_hash, l2_block_hash, send_root) =
+        penumbra_consensus_simplex::l2_light_client::verify_arb_assertion_confirmed_receipt(
+            l1_hdr.receipts_root,
+            req.l1_tx_index,
+            &l1_proof,
+            penumbra_consensus_simplex::l2_light_client::ARB_SEPOLIA_ROLLUP_CORE,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Arb AssertionConfirmed proof failed: {e}")))?;
+    let l2_hdr = penumbra_consensus_simplex::eth_mpt::verify_and_decode_execution_header(
+        &l2_hdr_rlp,
+        l2_block_hash,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Arb L2 header RLP mismatch: {e}")))?;
+    let l2_num = l2_hdr.block_number;
+    g.arb_lc.record_header(
+        penumbra_consensus_simplex::l2_light_client::VerifiedArbHeader {
+            l2_block_number: l2_num,
+            l2_block_hash,
+            l2_state_root: l2_hdr.state_root,
+            l2_receipts_root: l2_hdr.receipts_root,
+            send_root,
+            assertion_hash,
+            l1_block_number: req.l1_block_number,
+        },
+    );
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let bounty_uum = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.arb_lc.policy.community_pool_balance_uum,
+            g.arb_lc.epoch_spent_uum,
+            g.arb_lc.total_paid_uum,
+            g.arb_lc.last_paid_block,
+        );
+        let b = g.arb_lc.maybe_pay_header_bounty(epoch, l2_num);
+        if b > 0 {
+            let ph = blake3_hash(b"penumbra2-arb-l2-hdr-v1", &assertion_hash);
+            if let Err(err) = commit_relayer_reward_tx(
+                &mut g,
+                relayer_addr,
+                penumbra_consensus_simplex::l2_light_client::ARB_SEPOLIA_CHAIN_ID,
+                l2_num,
+                ph,
+                b,
+                b"penumbra2-arb-hdr-bounty-v1",
+                format!("{l2_num}:{relayer_addr}").as_bytes(),
+            ) {
+                g.arb_lc.policy.community_pool_balance_uum = prev.0;
+                g.arb_lc.epoch_spent_uum = prev.1;
+                g.arb_lc.total_paid_uum = prev.2;
+                g.arb_lc.last_paid_block = prev.3;
+                return Err(err);
+            }
+        }
+        b
+    } else {
+        0
+    };
+    if bounty_uum > 0 {
+        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+        }
+    }
+    g.arb_lc
+        .save(&g.arb_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "l2_block_number": l2_num,
+        "assertion_hash": format!("0x{}", hex::encode(assertion_hash)),
+        "send_root": format!("0x{}", hex::encode(send_root)),
+        "bounty_uum": bounty_uum,
+        "verified_by": "sepolia-l1-beacon+arb-bold+relayer-reward-r1cs",
+    })))
+}
+
+async fn handle_arb_prove_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ArbProveDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP light-client minting is disabled in replicated P2P consensus mode; claims must enter via consensus".to_string(),
+        ));
+    }
+    let cid = penumbra_consensus_simplex::l2_light_client::ARB_SEPOLIA_CHAIN_ID;
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(cid)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let vault = penumbra_consensus_simplex::parse_evm_address(&spec.vault_contract)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let hdr = g
+        .arb_lc
+        .verified_headers
+        .get(&req.l2_block_number)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Arb L2 block #{} not yet verified", req.l2_block_number),
+            )
+        })?;
+    let log = if let (Some(leaf_idx), Some(payload_hex)) = (req.outbox_leaf_index, req.outbox_payload_hex.as_deref()) {
+        let payload = decode_hex_bytes(payload_hex)?;
+        let siblings: Vec<[u8; 32]> = req
+            .outbox_proof_hex
+            .iter()
+            .map(|h| decode_hex_32_http(h))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let l1_blk = req.outbox_l1_block.unwrap_or(0);
+        let l2_ts = req.outbox_l2_timestamp.unwrap_or(0);
+        let leaf = penumbra_consensus_simplex::l2_light_client::arb_outbox_leaf_hash(
+            vault,
+            vault,
+            req.l2_block_number,
+            l1_blk,
+            l2_ts,
+            0,
+            &payload,
+        );
+        penumbra_consensus_simplex::l2_light_client::verify_arb_outbox_merkle_proof(
+            hdr.send_root,
+            leaf_idx,
+            leaf,
+            &siblings,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Arb Outbox Merkle proof failed: {e}")))?;
+        penumbra_consensus_simplex::l2_light_client::decode_vault_v2_deposit_payload(&payload, cid)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Arb Outbox payload invalid: {e}")))?
+    } else {
+        let tx_idx = req.tx_index.ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "provide outbox_leaf_index+outbox_payload_hex+outbox_proof_hex or tx_index+receipt_proof_hex".to_string(),
+            )
+        })?;
+        let r_p = decode_hex_vec(&req.receipt_proof_hex)?;
+        penumbra_consensus_simplex::eth_mpt::verify_receipt_deposit_proof(
+            hdr.l2_receipts_root,
+            tx_idx,
+            &r_p,
+            vault,
+            cid,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Arb receipt MPT proof failed: {e}")))?
+    };
+
+    let recipient = resolve_claim_recipient(
+        req.recipient_pq_addr.as_deref(),
+        log.recipient_sha256,
+        &g.arb_lc.recipient_hints,
+        "/bridge/arb/register-claim",
+    )?;
+    let qmdb_key = format!("ibcv2/arb-proof-deposits/{cid}/{}", log.nonce).into_bytes();
+    if g.arb_lc.claimed_deposit_nonces.contains(&log.nonce) || g.evm_qmdb.get(&qmdb_key).is_some() {
+        return Err((StatusCode::CONFLICT, format!("Arb deposit nonce {} already claimed", log.nonce)));
+    }
+    let denom = penumbra_consensus_simplex::evm_bridge::canonical_evm_asset_denom(cid, log.token);
+    let amount_micro =
+        penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(log.amount_raw, log.token_decimals)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
+    g.arb_lc.claimed_deposit_nonces.insert(log.nonce);
+    g.arb_lc.total_verified_deposits = g.arb_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cur_height = g.height;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        cid,
+        log.nonce,
+        &denom,
+        amount_micro,
+        log.recipient_sha256,
+        cur_height,
+    );
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
+        &mut g,
+        mint_to,
+        &denom,
+        amount_micro,
+        b"penumbra2-arb-l2-deposit-v1",
+        format!("{cid}:{}:{denom}", log.nonce).as_bytes(),
+    )?;
+    if fast_filler.is_some() {
+        let _ = g.fast_bridge.save(&g.fast_bridge_path);
+    }
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let bounty_uum = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.arb_lc.policy.community_pool_balance_uum,
+            g.arb_lc.epoch_spent_uum,
+            g.arb_lc.total_paid_uum,
+        );
+        let b = g.arb_lc.maybe_pay_packet_bounty(epoch);
+        if b > 0 {
+            let ph = blake3_hash(b"penumbra2-arb-pkt-v1", &format!("{}:{}:{}", req.l2_block_number, log.nonce, hex::encode(hdr.send_root)).into_bytes());
+            if let Err(err) = commit_relayer_reward_tx(&mut g, relayer_addr, cid, log.nonce | (1u64 << 62), ph, b, b"penumbra2-arb-pkt-bounty-v1", format!("{}:{relayer_addr}", log.nonce).as_bytes()) {
+                g.arb_lc.policy.community_pool_balance_uum = prev.0;
+                g.arb_lc.epoch_spent_uum = prev.1;
+                g.arb_lc.total_paid_uum = prev.2;
+                return Err(err);
+            }
+        }
+        b
+    } else {
+        0
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    g.arb_lc.save(&g.arb_lc_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nonce": log.nonce,
+        "asset": denom,
+        "amount_micro": amount_micro,
+        "pq_position": pq_pos,
+        "pq_note_hex": pq_note,
+        "qmdb_root_hex": hex::encode(qmdb_root),
+        "bounty_uum": bounty_uum,
+        "fast_fill_settled_to": fast_filler,
+    })))
+}
+
+// =============================================================================
+// Injective EVM Testnet (1439 / injective-888) CometBFT Ed25519 + ICS-23 IAVL
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct InjHeaderSubmitRequest {
+    signed_header: serde_json::Value,
+    validators: serde_json::Value,
+    #[serde(default)]
+    next_validators: Option<serde_json::Value>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct InjProveDepositRequest {
+    proof_height: u64,
+    deposit: penumbra_consensus_simplex::eth_mpt::VerifiedShieldedDepositLog,
+    proof_ops: Vec<penumbra_consensus_simplex::cometbft_light_client::ProofOpJson>,
+    #[serde(default)]
+    recipient_pq_addr: Option<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+async fn handle_inj_light_client_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let lc = &g.inj_lc;
+    Ok(Json(serde_json::json!({
+        "bootstrapped": lc.bootstrapped,
+        "chain_id": lc.evm_chain_id,
+        "cosmos_chain_id": lc.chain_id_str,
+        "trusted_height": lc.trusted_height,
+        "cached_app_hashes": lc.app_hashes.len(),
+        "total_verified_headers": lc.total_verified_headers,
+        "total_verified_deposits": lc.total_verified_deposits,
+        "policy": lc.policy,
+        "last_paid_height": lc.last_paid_height,
+        "epoch_spent_uum": lc.epoch_spent_uum,
+        "total_paid_uum": lc.total_paid_uum,
+    })))
+}
+
+async fn handle_inj_register_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthRegisterClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for register-claim".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let hash_hex = register_hint_in_map(&req.recipient_pq_addr, &mut g.inj_lc.recipient_hints)?;
+    g.inj_lc
+        .save(&g.inj_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "recipient_sha256": format!("0x{hash_hex}"),
+    })))
+}
+
+async fn handle_inj_bootstrap(
+    State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<InjHeaderSubmitRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.inj_lc.bootstrapped {
+        return Err((StatusCode::CONFLICT, "Injective light client already bootstrapped".to_string()));
+    }
+    let sh_json = req.signed_header.to_string();
+    let vals_json = req.validators.to_string();
+    let next_vals_json = req.next_validators.as_ref().map(|v| v.to_string());
+    let h = g
+        .inj_lc
+        .bootstrap_from_json(&sh_json, &vals_json, next_vals_json.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Injective bootstrap rejected: {e}")))?;
+    g.inj_lc
+        .save(&g.inj_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "trusted_height": h,
+        "chain_id": penumbra_consensus_simplex::cometbft_light_client::INJECTIVE_EVM_CHAIN_ID,
+    })))
+}
+
+async fn handle_inj_update(
+    State(st): State<PqHttpState>,
+    Json(req): Json<InjHeaderSubmitRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let next_vals_json = req.next_validators.as_ref().map(|v| v.to_string());
+    let h = g
+        .inj_lc
+        .apply_update_from_json(
+            &req.signed_header.to_string(),
+            &req.validators.to_string(),
+            next_vals_json.as_deref(),
+            now_secs,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Injective update rejected: {e}")))?;
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let bounty_uum = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.inj_lc.policy.community_pool_balance_uum,
+            g.inj_lc.epoch_spent_uum,
+            g.inj_lc.total_paid_uum,
+            g.inj_lc.last_paid_height,
+        );
+        let b = g.inj_lc.maybe_pay_header_bounty(epoch, h);
+        if b > 0 {
+            let ah = g.inj_lc.get_app_hash(h).unwrap_or([0u8; 32]);
+            let ph = blake3_hash(b"penumbra2-inj-hdr-v1", &ah);
+            if let Err(err) = commit_relayer_reward_tx(
+                &mut g,
+                relayer_addr,
+                penumbra_consensus_simplex::cometbft_light_client::INJECTIVE_EVM_CHAIN_ID,
+                h,
+                ph,
+                b,
+                b"penumbra2-inj-hdr-bounty-v1",
+                format!("{h}:{relayer_addr}").as_bytes(),
+            ) {
+                g.inj_lc.policy.community_pool_balance_uum = prev.0;
+                g.inj_lc.epoch_spent_uum = prev.1;
+                g.inj_lc.total_paid_uum = prev.2;
+                g.inj_lc.last_paid_height = prev.3;
+                return Err(err);
+            }
+        }
+        b
+    } else {
+        0
+    };
+    if bounty_uum > 0 {
+        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+        }
+    }
+    g.inj_lc
+        .save(&g.inj_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "trusted_height": h,
+        "bounty_uum": bounty_uum,
+        "verified_by": "injective-cometbft-ed25519+relayer-reward-r1cs",
+    })))
+}
+
+async fn handle_inj_prove_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<InjProveDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP light-client minting is disabled in replicated P2P consensus mode; claims must enter via consensus".to_string(),
+        ));
+    }
+    let cid = penumbra_consensus_simplex::cometbft_light_client::INJECTIVE_EVM_CHAIN_ID;
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(cid)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let vault = penumbra_consensus_simplex::parse_evm_address(&spec.vault_contract)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let app_hash_next = g
+        .inj_lc
+        .get_app_hash(req.proof_height.saturating_add(1))
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("missing verified Injective app_hash at height {} (proof_height + 1)", req.proof_height + 1),
+            )
+        })?;
+    let commit = penumbra_consensus_simplex::cometbft_light_client::verify_injective_deposit_ics23(
+        app_hash_next,
+        vault,
+        &req.deposit,
+        &req.proof_ops,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Injective ICS-23 proof failed: {e}")))?;
+    let recipient = resolve_claim_recipient(
+        req.recipient_pq_addr.as_deref(),
+        req.deposit.recipient_sha256,
+        &g.inj_lc.recipient_hints,
+        "/bridge/inj/register-claim",
+    )?;
+    let qmdb_key = format!("ibcv2/inj-proof-deposits/{cid}/{}", req.deposit.nonce).into_bytes();
+    if g.inj_lc.claimed_deposit_nonces.contains(&req.deposit.nonce) || g.evm_qmdb.get(&qmdb_key).is_some() {
+        return Err((StatusCode::CONFLICT, format!("Injective deposit nonce {} already claimed", req.deposit.nonce)));
+    }
+    let denom = penumbra_consensus_simplex::evm_bridge::canonical_evm_asset_denom(cid, req.deposit.token);
+    let amount_micro = penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(
+        req.deposit.amount_raw,
+        req.deposit.token_decimals,
+    )
+    .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
+    g.inj_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
+    g.inj_lc.total_verified_deposits = g.inj_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cur_height = g.height;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        cid,
+        req.deposit.nonce,
+        &denom,
+        amount_micro,
+        req.deposit.recipient_sha256,
+        cur_height,
+    );
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
+        &mut g,
+        mint_to,
+        &denom,
+        amount_micro,
+        b"penumbra2-inj-ics23-deposit-v1",
+        format!("{cid}:{}:{denom}", req.deposit.nonce).as_bytes(),
+    )?;
+    if fast_filler.is_some() {
+        let _ = g.fast_bridge.save(&g.fast_bridge_path);
+    }
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let bounty_uum = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.inj_lc.policy.community_pool_balance_uum,
+            g.inj_lc.epoch_spent_uum,
+            g.inj_lc.total_paid_uum,
+        );
+        let b = g.inj_lc.maybe_pay_packet_bounty(epoch);
+        if b > 0 {
+            let ph = blake3_hash(b"penumbra2-inj-pkt-v1", &commit);
+            if let Err(err) = commit_relayer_reward_tx(&mut g, relayer_addr, cid, req.deposit.nonce | (1u64 << 62), ph, b, b"penumbra2-inj-pkt-bounty-v1", format!("{}:{relayer_addr}", req.deposit.nonce).as_bytes()) {
+                g.inj_lc.policy.community_pool_balance_uum = prev.0;
+                g.inj_lc.epoch_spent_uum = prev.1;
+                g.inj_lc.total_paid_uum = prev.2;
+                return Err(err);
+            }
+        }
+        b
+    } else {
+        0
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    g.inj_lc.save(&g.inj_lc_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nonce": req.deposit.nonce,
+        "asset": denom,
+        "amount_micro": amount_micro,
+        "pq_position": pq_pos,
+        "pq_note_hex": pq_note,
+        "qmdb_root_hex": hex::encode(qmdb_root),
+        "bounty_uum": bounty_uum,
+        "fast_fill_settled_to": fast_filler,
+    })))
+}
+
+// =============================================================================
+// Polkadot Hub Paseo (420420417) GRANDPA Ed25519 + Blake2-256 Trie Light Client
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct DotBootstrapRequest {
+    set_id: u64,
+    authorities_scale_hex: String,
+    relay_header_scale_hex: String,
+    justification_scale_hex: String,
+    paras_heads_proof_hex: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct DotUpdateRequest {
+    relay_header_scale_hex: String,
+    justification_scale_hex: String,
+    paras_heads_proof_hex: Vec<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct DotProveDepositRequest {
+    ah_block_number: u64,
+    deposit: penumbra_consensus_simplex::eth_mpt::VerifiedShieldedDepositLog,
+    account_info_proof_hex: Vec<String>,
+    child_root_proof_hex: Vec<String>,
+    child_slot_proof_hex: Vec<String>,
+    #[serde(default)]
+    recipient_pq_addr: Option<String>,
+    #[serde(default)]
+    relayer_pq_addr: Option<String>,
+}
+
+async fn handle_dot_light_client_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let lc = &g.dot_lc;
+    let tip = lc.verified_ah_headers.get(&lc.finalized_ah_block).map(|h| {
+        serde_json::json!({
+            "ah_block_number": h.ah_block_number,
+            "ah_block_hash": format!("0x{}", hex::encode(h.ah_block_hash)),
+            "ah_state_root": format!("0x{}", hex::encode(h.ah_state_root)),
+            "relay_block_number": h.relay_block_number,
+        })
+    });
+    Ok(Json(serde_json::json!({
+        "bootstrapped": lc.bootstrapped,
+        "chain_id": lc.evm_chain_id,
+        "set_id": lc.set_id,
+        "authority_count": lc.authorities.len(),
+        "finalized_relay_block": lc.finalized_relay_block,
+        "finalized_ah_block": lc.finalized_ah_block,
+        "tip": tip,
+        "total_verified_headers": lc.total_verified_headers,
+        "total_verified_deposits": lc.total_verified_deposits,
+        "policy": lc.policy,
+        "last_paid_block": lc.last_paid_block,
+        "epoch_spent_uum": lc.epoch_spent_uum,
+        "total_paid_uum": lc.total_paid_uum,
+    })))
+}
+
+async fn handle_dot_register_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<EthRegisterClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for register-claim".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let hash_hex = register_hint_in_map(&req.recipient_pq_addr, &mut g.dot_lc.recipient_hints)?;
+    g.dot_lc
+        .save(&g.dot_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "recipient_sha256": format!("0x{hash_hex}"),
+    })))
+}
+
+async fn handle_dot_bootstrap(
+    State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<DotBootstrapRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let auths_bytes = decode_hex_bytes(&req.authorities_scale_hex)?;
+    let hdr_bytes = decode_hex_bytes(&req.relay_header_scale_hex)?;
+    let just_bytes = decode_hex_bytes(&req.justification_scale_hex)?;
+    let proof_nodes = decode_hex_vec(&req.paras_heads_proof_hex)?;
+    let auths = penumbra_consensus_simplex::polkadot_light_client::decode_authority_list(&auths_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("authorities decode: {e}")))?;
+    let relay_hdr = penumbra_consensus_simplex::polkadot_light_client::decode_substrate_header(&hdr_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("relay header decode: {e}")))?;
+    let justification =
+        penumbra_consensus_simplex::polkadot_light_client::decode_grandpa_justification(&just_bytes)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("justification decode: {e}")))?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.dot_lc.bootstrapped {
+        return Err((StatusCode::CONFLICT, "Polkadot light client already bootstrapped".to_string()));
+    }
+    g.dot_lc.set_authorities(req.set_id, &auths);
+    let verified = g
+        .dot_lc
+        .apply_verified_header(&relay_hdr, &justification, &proof_nodes, true)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("GRANDPA bootstrap rejected: {e}")))?;
+    g.dot_lc
+        .save(&g.dot_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "relay_block_number": verified.relay_block_number,
+        "ah_block_number": verified.ah_block_number,
+        "ah_state_root": format!("0x{}", hex::encode(verified.ah_state_root)),
+    })))
+}
+
+async fn handle_dot_update(
+    State(st): State<PqHttpState>,
+    Json(req): Json<DotUpdateRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded".to_string(),
+        ));
+    }
+    let hdr_bytes = decode_hex_bytes(&req.relay_header_scale_hex)?;
+    let just_bytes = decode_hex_bytes(&req.justification_scale_hex)?;
+    let proof_nodes = decode_hex_vec(&req.paras_heads_proof_hex)?;
+    let relay_hdr = penumbra_consensus_simplex::polkadot_light_client::decode_substrate_header(&hdr_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("relay header decode: {e}")))?;
+    let justification =
+        penumbra_consensus_simplex::polkadot_light_client::decode_grandpa_justification(&just_bytes)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("justification decode: {e}")))?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if !g.dot_lc.bootstrapped {
+        return Err((StatusCode::PRECONDITION_REQUIRED, "Polkadot light client not bootstrapped".to_string()));
+    }
+    let verified = g
+        .dot_lc
+        .apply_verified_header(&relay_hdr, &justification, &proof_nodes, false)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("GRANDPA update rejected: {e}")))?;
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let bounty_uum = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.dot_lc.policy.community_pool_balance_uum,
+            g.dot_lc.epoch_spent_uum,
+            g.dot_lc.total_paid_uum,
+            g.dot_lc.last_paid_block,
+        );
+        let b = g.dot_lc.maybe_pay_header_bounty(epoch, verified.relay_block_number);
+        if b > 0 {
+            let ph = blake3_hash(b"penumbra2-dot-hdr-v1", &verified.ah_state_root);
+            if let Err(err) = commit_relayer_reward_tx(
+                &mut g,
+                relayer_addr,
+                penumbra_consensus_simplex::polkadot_light_client::POLKADOT_PASEO_EVM_CHAIN_ID,
+                verified.relay_block_number,
+                ph,
+                b,
+                b"penumbra2-dot-hdr-bounty-v1",
+                format!("{}:{relayer_addr}", verified.relay_block_number).as_bytes(),
+            ) {
+                g.dot_lc.policy.community_pool_balance_uum = prev.0;
+                g.dot_lc.epoch_spent_uum = prev.1;
+                g.dot_lc.total_paid_uum = prev.2;
+                g.dot_lc.last_paid_block = prev.3;
+                return Err(err);
+            }
+        }
+        b
+    } else {
+        0
+    };
+    if bounty_uum > 0 {
+        if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+            persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+        }
+    }
+    g.dot_lc
+        .save(&g.dot_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "relay_block_number": verified.relay_block_number,
+        "ah_block_number": verified.ah_block_number,
+        "ah_state_root": format!("0x{}", hex::encode(verified.ah_state_root)),
+        "bounty_uum": bounty_uum,
+        "verified_by": "paseo-grandpa-ed25519+blake2-trie+relayer-reward-r1cs",
+    })))
+}
+
+async fn handle_dot_prove_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<DotProveDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP light-client minting is disabled in replicated P2P consensus mode; claims must enter via consensus".to_string(),
+        ));
+    }
+    let cid = penumbra_consensus_simplex::polkadot_light_client::POLKADOT_PASEO_EVM_CHAIN_ID;
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(cid)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let vault = penumbra_consensus_simplex::parse_evm_address(&spec.vault_contract)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let acct_p = decode_hex_vec(&req.account_info_proof_hex)?;
+    let root_p = decode_hex_vec(&req.child_root_proof_hex)?;
+    let slot_p = decode_hex_vec(&req.child_slot_proof_hex)?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let ah_hdr = g
+        .dot_lc
+        .verified_ah_headers
+        .get(&req.ah_block_number)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Asset Hub Paseo block #{} not yet verified", req.ah_block_number),
+            )
+        })?;
+    let commit = penumbra_consensus_simplex::polkadot_light_client::verify_paseo_deposit_trie_proof(
+        ah_hdr.ah_state_root,
+        vault,
+        &req.deposit,
+        &acct_p,
+        &root_p,
+        &slot_p,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Paseo 4-hop trie proof failed: {e}")))?;
+    let recipient = resolve_claim_recipient(
+        req.recipient_pq_addr.as_deref(),
+        req.deposit.recipient_sha256,
+        &g.dot_lc.recipient_hints,
+        "/bridge/dot/register-claim",
+    )?;
+    let qmdb_key = format!("ibcv2/dot-proof-deposits/{cid}/{}", req.deposit.nonce).into_bytes();
+    if g.dot_lc.claimed_deposit_nonces.contains(&req.deposit.nonce) || g.evm_qmdb.get(&qmdb_key).is_some() {
+        return Err((StatusCode::CONFLICT, format!("Paseo deposit nonce {} already claimed", req.deposit.nonce)));
+    }
+    let denom = penumbra_consensus_simplex::evm_bridge::canonical_evm_asset_denom(cid, req.deposit.token);
+    let amount_micro = penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(
+        req.deposit.amount_raw,
+        req.deposit.token_decimals,
+    )
+    .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
+    g.dot_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
+    g.dot_lc.total_verified_deposits = g.dot_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cur_height = g.height;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        cid,
+        req.deposit.nonce,
+        &denom,
+        amount_micro,
+        req.deposit.recipient_sha256,
+        cur_height,
+    );
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
+        &mut g,
+        mint_to,
+        &denom,
+        amount_micro,
+        b"penumbra2-dot-trie-deposit-v1",
+        format!("{cid}:{}:{denom}", req.deposit.nonce).as_bytes(),
+    )?;
+    if fast_filler.is_some() {
+        let _ = g.fast_bridge.save(&g.fast_bridge_path);
+    }
+    let epoch = g.pool.nullifiers.current_epoch;
+    let relayer_addr = req.relayer_pq_addr.as_deref().map(str::trim).unwrap_or("");
+    let bounty_uum = if !st.is_replicated_p2p
+        && !relayer_addr.is_empty()
+        && penumbra_pq_pool::PqAddress::from_penumbra2_string(relayer_addr).is_some()
+    {
+        let prev = (
+            g.dot_lc.policy.community_pool_balance_uum,
+            g.dot_lc.epoch_spent_uum,
+            g.dot_lc.total_paid_uum,
+        );
+        let b = g.dot_lc.maybe_pay_packet_bounty(epoch);
+        if b > 0 {
+            let ph = blake3_hash(b"penumbra2-dot-pkt-v1", &commit);
+            if let Err(err) = commit_relayer_reward_tx(&mut g, relayer_addr, cid, req.deposit.nonce | (1u64 << 62), ph, b, b"penumbra2-dot-pkt-bounty-v1", format!("{}:{relayer_addr}", req.deposit.nonce).as_bytes()) {
+                g.dot_lc.policy.community_pool_balance_uum = prev.0;
+                g.dot_lc.epoch_spent_uum = prev.1;
+                g.dot_lc.total_paid_uum = prev.2;
+                return Err(err);
+            }
+        }
+        b
+    } else {
+        0
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    g.dot_lc.save(&g.dot_lc_path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "nonce": req.deposit.nonce,
+        "asset": denom,
+        "amount_micro": amount_micro,
+        "pq_position": pq_pos,
+        "pq_note_hex": pq_note,
+        "qmdb_root_hex": hex::encode(qmdb_root),
+        "bounty_uum": bounty_uum,
+        "fast_fill_settled_to": fast_filler,
+    })))
+}
+
+// =============================================================================
+// Trustless Permissionless Intent-Filler Fast Bridge (ZERO unbacked minting)
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct FastIntentsQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    chain_id: Option<u64>,
+    #[serde(default)]
+    tx_hash: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct FastRegisterIntentRequest {
+    chain_id: u64,
+    nonce: u64,
+    tx_hash: String,
+    #[serde(default)]
+    token_hex: String,
+    denom: String,
+    gross_amount_micro: u64,
+    recipient_pq_addr: String,
+    #[serde(default)]
+    max_fee_bps: Option<u16>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct FastFillRequest {
+    chain_id: u64,
+    nonce: u64,
+    denom: String,
+    gross_amount_micro: u64,
+    net_amount_micro: u64,
+    recipient_pq_addr: String,
+    filler_pq_addr: String,
+    tx_hex: String,
+    #[serde(default)]
+    encrypted_memos: Vec<String>,
+    recipient_output_index: usize,
+    recipient_note_hex: String,
+}
+
+fn is_deposit_canonically_claimed(g: &PqBridgeState, chain_id: u64, nonce: u64) -> bool {
+    match chain_id {
+        11155111 => g.eth_lc.claimed_deposit_nonces.contains(&nonce),
+        97 => g.bsc_lc.claimed_deposit_nonces.contains(&nonce),
+        84532 => g.base_lc.claimed_deposit_nonces.contains(&nonce),
+        421614 => g.arb_lc.claimed_deposit_nonces.contains(&nonce),
+        1439 => g.inj_lc.claimed_deposit_nonces.contains(&nonce),
+        420420417 => g.dot_lc.claimed_deposit_nonces.contains(&nonce),
+        _ => false,
+    }
+}
+
+fn record_hint_for_chain(g: &mut PqBridgeState, chain_id: u64, recipient_pq_addr: &str) {
+    let map = match chain_id {
+        11155111 => &mut g.eth_lc.recipient_hints,
+        97 => &mut g.bsc_lc.recipient_hints,
+        84532 => &mut g.base_lc.recipient_hints,
+        421614 => &mut g.arb_lc.recipient_hints,
+        1439 => &mut g.inj_lc.recipient_hints,
+        420420417 => &mut g.dot_lc.recipient_hints,
+        _ => return,
+    };
+    let _ = register_hint_in_map(recipient_pq_addr, map);
+    match chain_id {
+        11155111 => { let _ = g.eth_lc.save(&g.eth_lc_path); }
+        97 => { let _ = g.bsc_lc.save(&g.bsc_lc_path); }
+        84532 => { let _ = g.base_lc.save(&g.base_lc_path); }
+        421614 => { let _ = g.arb_lc.save(&g.arb_lc_path); }
+        1439 => { let _ = g.inj_lc.save(&g.inj_lc_path); }
+        420420417 => { let _ = g.dot_lc.save(&g.dot_lc_path); }
+        _ => {}
+    }
+}
+
+async fn handle_fast_bridge_info(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let now_unix = now_unix_ms() / 1000;
+    let (open, filled, settled, expired) = g.fast_bridge.counts(now_unix);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "protocol_max_fee_bps": penumbra_consensus_simplex::fast_bridge::PROTOCOL_MAX_FAST_FEE_BPS,
+        "default_fee_bps": penumbra_consensus_simplex::fast_bridge::DEFAULT_FAST_FEE_BPS,
+        "default_ttl_secs": penumbra_consensus_simplex::fast_bridge::DEFAULT_INTENT_TTL_SECS,
+        "open_intents": open,
+        "filled_intents": filled,
+        "settled_intents": settled,
+        "expired_intents": expired,
+        "total_fast_fills": g.fast_bridge.total_fast_fills,
+        "total_settled_fills": g.fast_bridge.total_settled_fills,
+        "total_fast_volume_micro": g.fast_bridge.total_fast_volume_micro.to_string(),
+        "trust_model": "permissionless-intent-filler-backed-by-offline-lc",
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct ZcashBootstrapRequest {
+    height: u32,
+    header_hex: String,
+    orchard_anchor_hex: String,
+    min_confirmations: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+struct ZcashHeaderSubmitRequest {
+    height: u32,
+    header: crate::zcash_intent_light_client::ZcashBlockHeader,
+    nu5_proof: crate::zcash_intent_light_client::Nu5OrchardAnchorProof,
+}
+
+#[derive(serde::Deserialize)]
+struct ZcashFlyClientSubmitRequest {
+    proof: crate::zcash_intent_light_client::FlyClientProof,
+}
+
+#[derive(serde::Deserialize)]
+struct ZcashIntentRegisterRequest {
+    #[serde(default)]
+    pool: crate::zcash_intent_light_client::ZcashShieldedPool,
+    direction: crate::zcash_intent_light_client::ZcashIntentDirection,
+    maker_pq_addr: String,
+    dest_orchard_ua: String,
+    required_taz_zat: u64,
+    escrow_asset: String,
+    escrow_amount_micro: u64,
+    expiry_zcash_height: u32,
+}
+
+#[derive(serde::Deserialize)]
+struct ZcashIntentSettleRequest {
+    intent_id: String,
+    claimer_pq_addr: String,
+    proof: crate::zcash_intent_light_client::OrchardPaymentProof,
+}
+
+#[derive(serde::Deserialize)]
+struct ZcashIntentRefundRequest {
+    intent_id: String,
+}
+
+async fn handle_zcash_intent_info(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let (open, settled, refunded) = g.counts();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "custody_mode": "zero_frost_intent_escrow",
+        "network": g.network,
+        "checkpoint_height": g.header_chain.checkpoint_height,
+        "tip_height": g.header_chain.tip_height,
+        "tip_block_hash_hex": hex::encode(g.header_chain.tip_block_hash),
+        "tip_total_work_hex": hex::encode(g.header_chain.tip_total_work),
+        "min_confirmations": g.header_chain.min_confirmations,
+        "flyclient_enabled": true,
+        "flyclient_samples": g.header_chain.flyclient_samples,
+        "last_flyclient_root_hex": g.header_chain.last_flyclient_root.map(hex::encode),
+        "verify_pow": g.header_chain.verify_pow,
+        "open_intents": open,
+        "settled_intents": settled,
+        "refunded_intents": refunded,
+        "consumed_cmxs": g.consumed_cmxs.len(),
+    })))
+}
+
+async fn handle_zcash_intents_list(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let intents: Vec<_> = g.intents.values().cloned().collect();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "custody_mode": "zero_frost_intent_escrow",
+        "intents": intents,
+    })))
+}
+
+async fn handle_zcash_bootstrap(
+    State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ZcashBootstrapRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let raw_hdr = hex::decode(req.header_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid header_hex: {e}")))?;
+    let hdr = crate::zcash_intent_light_client::ZcashBlockHeader::from_raw_bytes(&raw_hdr)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let anchor_vec = hex::decode(req.orchard_anchor_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid orchard_anchor_hex: {e}")))?;
+    let anchor: [u8; 32] = anchor_vec
+        .try_into()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "orchard_anchor_hex must be 32 bytes".to_string()))?;
+    let mut g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let block_hash = g
+        .header_chain
+        .bootstrap_checkpoint(
+            req.height,
+            &hdr,
+            anchor,
+            req.min_confirmations,
+            !st.mainnet_mode,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.save_atomic()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut display_hash = block_hash;
+    display_hash.reverse();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "checkpoint_height": g.header_chain.checkpoint_height,
+        "block_hash_hex": hex::encode(display_hash),
+        "orchard_anchor_hex": hex::encode(anchor),
+        "tip_total_work_hex": hex::encode(g.header_chain.tip_total_work),
+        "min_confirmations": g.header_chain.min_confirmations,
+    })))
+}
+
+async fn handle_zcash_header_submit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ZcashHeaderSubmitRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.mainnet_mode {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "raw /bridge/zcash/headers is disabled on mainnet (use /bridge/zcash/flyclient)"
+                .to_string(),
+        ));
+    }
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for zcash headers".to_string(),
+        ));
+    }
+    let mut g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let block_hash = g
+        .header_chain
+        .submit_header(req.height, &req.header, &req.nu5_proof)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.save_atomic()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "height": req.height,
+        "block_hash_hex": hex::encode(block_hash),
+        "orchard_anchor_hex": hex::encode(req.nu5_proof.orchard_anchor),
+        "tip_height": g.header_chain.tip_height,
+    })))
+}
+
+async fn handle_zcash_flyclient_submit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ZcashFlyClientSubmitRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.flyclient_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for flyclient proof submission".to_string(),
+        ));
+    }
+    let mut g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let (tip_height, tip_block_hash, finalized_orchard_anchor) = g
+        .header_chain
+        .submit_flyclient_proof(&req.proof)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.save_atomic()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "tip_height": tip_height,
+        "tip_block_hash_hex": hex::encode(tip_block_hash),
+        "finalized_orchard_anchor_hex": hex::encode(finalized_orchard_anchor),
+        "tip_total_work_hex": hex::encode(g.header_chain.tip_total_work),
+    })))
+}
+
+async fn handle_zcash_intent_register(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ZcashIntentRegisterRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for zcash intent registration".to_string(),
+        ));
+    }
+    let mut g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let intent = g
+        .register_intent(
+            crate::zcash_intent_light_client::RegisterZcashIntentInput {
+                pool: req.pool,
+                direction: req.direction,
+                maker_pq_addr: req.maker_pq_addr,
+                dest_orchard_ua: req.dest_orchard_ua,
+                required_taz_zat: req.required_taz_zat,
+                escrow_asset: req.escrow_asset,
+                escrow_amount_micro: req.escrow_amount_micro,
+                expiry_zcash_height: req.expiry_zcash_height,
+                created_at_ms: now_unix_ms(),
+            },
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    g.save_atomic()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": intent,
+    })))
+}
+
+async fn handle_zcash_intent_settle(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ZcashIntentSettleRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for zcash intent settlement".to_string(),
+        ));
+    }
+    let mut g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let intent = g
+        .settle_intent(&req.intent_id, &req.claimer_pq_addr, &req.proof)
+        .map_err(|e| match e {
+            crate::zcash_intent_light_client::ZcashLightClientError::IntentNotFound(_) => {
+                (StatusCode::NOT_FOUND, e.to_string())
+            }
+            crate::zcash_intent_light_client::ZcashLightClientError::IntentNotOpen(_)
+            | crate::zcash_intent_light_client::ZcashLightClientError::CmxAlreadyConsumed => {
+                (StatusCode::CONFLICT, e.to_string())
+            }
+            _ => (StatusCode::BAD_REQUEST, e.to_string()),
+        })?;
+    g.save_atomic()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": intent,
+    })))
+}
+
+async fn handle_zcash_intent_refund(
+    State(st): State<PqHttpState>,
+    Json(req): Json<ZcashIntentRefundRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for zcash intent refund".to_string(),
+        ));
+    }
+    let mut g = st
+        .zcash_intents
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let intent = g
+        .refund_expired_intent(&req.intent_id)
+        .map_err(|e| match e {
+            crate::zcash_intent_light_client::ZcashLightClientError::IntentNotFound(_) => {
+                (StatusCode::NOT_FOUND, e.to_string())
+            }
+            crate::zcash_intent_light_client::ZcashLightClientError::IntentNotOpen(_)
+            | crate::zcash_intent_light_client::ZcashLightClientError::RefundTooEarly { .. } => {
+                (StatusCode::CONFLICT, e.to_string())
+            }
+            _ => (StatusCode::BAD_REQUEST, e.to_string()),
+        })?;
+    g.save_atomic()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": intent,
+    })))
+}
+
+async fn handle_fast_bridge_intents(
+    State(st): State<PqHttpState>,
+    axum::extract::Query(q): axum::extract::Query<FastIntentsQuery>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let status_filter = match q.status.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("all") => None,
+        Some("open") => Some(penumbra_consensus_simplex::fast_bridge::IntentStatus::Open),
+        Some("filled") => Some(penumbra_consensus_simplex::fast_bridge::IntentStatus::Filled),
+        Some("settled") => Some(penumbra_consensus_simplex::fast_bridge::IntentStatus::Settled),
+        Some("expired") => Some(penumbra_consensus_simplex::fast_bridge::IntentStatus::Expired),
+        Some(other) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unknown status filter: {other}"),
+            ))
+        }
+    };
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let now_unix = now_unix_ms() / 1000;
+    let intents = g.fast_bridge.list_intents(
+        status_filter,
+        q.chain_id,
+        q.tx_hash.as_deref(),
+        now_unix,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intents": intents,
+    })))
+}
+
+async fn handle_fast_bridge_register_intent(
+    State(st): State<PqHttpState>,
+    Json(req): Json<FastRegisterIntentRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for fast-bridge intent registration".to_string(),
+        ));
+    }
+    if penumbra_pq_pool::PqAddress::from_penumbra2_string(req.recipient_pq_addr.trim()).is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid recipient_pq_addr".to_string(),
+        ));
+    }
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if is_deposit_canonically_claimed(&g, req.chain_id, req.nonce) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "deposit {}:{} is already canonically proven and claimed",
+                req.chain_id, req.nonce
+            ),
+        ));
+    }
+    let now_unix = now_unix_ms() / 1000;
+    let intent = g
+        .fast_bridge
+        .register_intent(penumbra_consensus_simplex::fast_bridge::RegisterIntentInput {
+            chain_id: req.chain_id,
+            nonce: req.nonce,
+            tx_hash: req.tx_hash,
+            token_hex: req.token_hex,
+            denom: req.denom,
+            gross_amount_micro: req.gross_amount_micro,
+            recipient_pq_addr: req.recipient_pq_addr.clone(),
+            max_fee_bps: req
+                .max_fee_bps
+                .unwrap_or(penumbra_consensus_simplex::fast_bridge::DEFAULT_FAST_FEE_BPS),
+            ttl_secs: req.ttl_secs,
+            now_unix,
+        })
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    record_hint_for_chain(&mut g, req.chain_id, &req.recipient_pq_addr);
+    g.fast_bridge
+        .save(&g.fast_bridge_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": intent,
+    })))
+}
+
+async fn handle_fast_bridge_fill(
+    State(st): State<PqHttpState>,
+    Json(req): Json<FastFillRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP fast-bridge fill is disabled in replicated P2P consensus mode; fills must enter via consensus".to_string(),
+        ));
+    }
+    if !st.submit_tx_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for fast-bridge fill".to_string(),
+        ));
+    }
+    let Some(recipient_addr) =
+        penumbra_pq_pool::PqAddress::from_penumbra2_string(req.recipient_pq_addr.trim())
+    else {
+        return Err((StatusCode::BAD_REQUEST, "invalid recipient_pq_addr".to_string()));
+    };
+    if penumbra_pq_pool::PqAddress::from_penumbra2_string(req.filler_pq_addr.trim()).is_none() {
+        return Err((StatusCode::BAD_REQUEST, "invalid filler_pq_addr".to_string()));
+    }
+    let tx_bytes = hex::decode(req.tx_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid tx_hex: {e}")))?;
+    if tx_bytes.len() > 512 * 1024 {
+        return Err((StatusCode::BAD_REQUEST, "PQ transaction exceeds 512 KB cap".to_string()));
+    }
+    let pq_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode PqTransaction: {e:?}")))?;
+    let note_bytes = hex::decode(req.recipient_note_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid recipient_note_hex: {e}")))?;
+    let recipient_note: penumbra_pq_pool::PqNote = postcard::from_bytes(&note_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode recipient note: {e:?}")))?;
+
+    // Verify recipient note cryptographically matches the claimed output in the tx BEFORE reserving.
+    if recipient_note.address != recipient_addr {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "recipient_note.address does not match recipient_pq_addr".to_string(),
+        ));
+    }
+    let expected_asset = asset_id_from_denom(req.denom.trim());
+    if recipient_note.asset_id != expected_asset {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "recipient_note.asset_id does not match denom".to_string(),
+        ));
+    }
+    if recipient_note.amount != req.net_amount_micro {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "recipient_note.amount does not match net_amount_micro".to_string(),
+        ));
+    }
+    let note_cm = recipient_note.commitment();
+    if pq_tx.body.output_commitments.get(req.recipient_output_index) != Some(&note_cm) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "output_commitments[recipient_output_index] does not match recipient_note commitment"
+                .to_string(),
+        ));
+    }
+    let effect_hash_hex = hex::encode(pq_tx.body.effect_hash());
+
+    // Atomically validate intent and acquire in-flight reservation.
+    let (_snap_anchors, _snap_min_profile) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        if is_deposit_canonically_claimed(&g, req.chain_id, req.nonce) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "deposit {}:{} is already canonically proven and claimed",
+                    req.chain_id, req.nonce
+                ),
+            ));
+        }
+        let now_unix = now_unix_ms() / 1000;
+        g.fast_bridge
+            .validate_and_reserve_fill(&penumbra_consensus_simplex::fast_bridge::ReserveFillInput {
+                chain_id: req.chain_id,
+                nonce: req.nonce,
+                denom: req.denom.clone(),
+                gross_amount_micro: req.gross_amount_micro,
+                net_amount_micro: req.net_amount_micro,
+                recipient_pq_addr: req.recipient_pq_addr.clone(),
+                now_unix,
+            })
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+        (g.pool.valid_anchors.clone(), g.pool.min_security_profile)
+    };
+
+    let release_on_err = |st: &PqHttpState, chain_id: u64, nonce: u64| {
+        if let Ok(mut g) = st.bridge.lock() {
+            g.fast_bridge.release_reservation(chain_id, nonce);
+        }
+    };
+
+    // Pre-verify Ligerito HVZK proof off the lock.
+    let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
+    // Check canonical + active nullifiers in CheckTx before caching/gossiping!
+    let (snap_anchors, snap_min_profile, snap_spent_nfs) = match st.bridge.lock() {
+        Ok(g) => (
+            g.pool.valid_anchors.clone(),
+            g.pool.min_security_profile,
+            g.pool.spent_canonical_nullifiers.clone(),
+        ),
+        Err(_) => (std::collections::BTreeSet::new(), penumbra_pq_pool::SecurityProfile::Qrom128, std::collections::BTreeSet::new()),
+    };
+    let tx_bytes_check = tx_bytes.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        let tx = postcard::from_bytes::<PqTransaction>(&tx_bytes_check)
+            .map_err(|e| format!("decode PqTransaction: {e:?}"))?;
+        crate::rpc_security::check_public_submit_tx_flows(&tx)?;
+        let metrics = penumbra_pq_pool::verify_tx_independent_with_min_profile(
+            &tx,
+            &snap_anchors,
+            snap_min_profile,
+            |nf| snap_spent_nfs.contains(nf),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok::<_, String>((tx, metrics))
+    })
+    .await;
+    match verify_res {
+        Ok(Ok((tx, metrics))) => {
+            if let Ok(mut cache) = st.preverify_cache.lock() {
+                cache.insert(
+                    preverify_key,
+                    PreverifiedEntry {
+                        tx,
+                        metrics,
+                        verified_min_profile: snap_min_profile,
+                    },
+                );
+            }
+        }
+        Ok(Err(e)) => {
+            release_on_err(&st, req.chain_id, req.nonce);
+            return Err((StatusCode::BAD_REQUEST, format!("fill proof rejected: {e}")));
+        }
+        Err(e) => {
+            release_on_err(&st, req.chain_id, req.nonce);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("preverify join error: {e}")));
+        }
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if st
+        .pq_submit
+        .send(PendingPqTx {
+            tx_bytes,
+            encrypted_memos: req.encrypted_memos,
+            swap_recipient: None,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        release_on_err(&st, req.chain_id, req.nonce);
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "simplex block driver stopped".to_string(),
+        ));
+    }
+
+    let resp = match tokio::time::timeout(Duration::from_secs(20), reply_rx).await {
+        Ok(Ok(r)) => r,
+        _ => {
+            release_on_err(&st, req.chain_id, req.nonce);
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "timed out waiting for Simplex block finality".to_string(),
+            ));
+        }
+    };
+    if !resp.ok {
+        release_on_err(&st, req.chain_id, req.nonce);
+        return Err((
+            StatusCode::BAD_REQUEST,
+            resp.error.unwrap_or_else(|| "fill tx rejected".to_string()),
+        ));
+    }
+
+    let fill_output_position = resp
+        .first_output_pos
+        .saturating_add(req.recipient_output_index as u64);
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let assignment = g
+        .fast_bridge
+        .commit_fill(penumbra_consensus_simplex::fast_bridge::CommitFillInput {
+            chain_id: req.chain_id,
+            nonce: req.nonce,
+            denom: req.denom.clone(),
+            gross_amount_micro: req.gross_amount_micro,
+            net_amount_micro: req.net_amount_micro,
+            recipient_pq_addr: req.recipient_pq_addr,
+            filler_pq_addr: req.filler_pq_addr,
+            fill_height: resp.height,
+            fill_output_position,
+            fill_tx_effect_hash_hex: effect_hash_hex,
+            now_unix: now_unix_ms() / 1000,
+        })
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    g.fast_bridge
+        .save(&g.fast_bridge_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "bridge",
+        &req.denom,
+        "fast-fill",
+        format!(
+            "Fast-filled {}:{} ({:.6} {} at block #{})",
+            req.chain_id,
+            req.nonce,
+            req.net_amount_micro as f64 / 1_000_000.0,
+            req.denom,
+            resp.height
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "fill": assignment,
+        "block_height": resp.height,
+        "block_ms": resp.block_ms,
     })))
 }
 
@@ -4425,6 +9413,12 @@ async fn handle_launch_vote(
     State(st): State<PqHttpState>,
     Json(req): Json<LaunchVoteRequest>,
 ) -> std::result::Result<Json<TokenProposal>, (StatusCode, String)> {
+    if st.mainnet_mode {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "unauthenticated HTTP launchpad votes are disabled in mainnet mode; submit a ZK CompanyProposalVote transaction".to_string(),
+        ));
+    }
     let mut g = st
         .bridge
         .lock()
@@ -5984,7 +10978,10 @@ async fn handle_ibc_v1_status(
 
 async fn handle_ibc_v1_reset_breaker(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let (snapshot, path) = {
         let mut g = st
             .bridge
@@ -6056,8 +11053,11 @@ async fn handle_ibc_v1_packets(
 
 async fn handle_ibc_v1_freeze_legacy(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<FreezeLegacyRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let (snapshot, path) = {
         let mut g = st
             .bridge
@@ -6113,6 +11113,7 @@ async fn handle_ibc_v1_relay(
             .send(PendingPqTx {
                 tx_bytes,
                 encrypted_memos: Vec::new(),
+                swap_recipient: None,
                 reply: tx_reply,
             })
             .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "simplex driver offline".to_string()))?;
@@ -6203,7 +11204,13 @@ async fn handle_tm_broadcast(
     method: &str,
     tx_param: &str,
 ) -> anyhow::Result<serde_json::Value> {
+    if !st.submit_tx_limiter.allow() {
+        return Err(anyhow!("rate limit exceeded for transaction broadcast"));
+    }
     let tx_bytes = decode_tm_tx_param(tx_param)?;
+    if tx_bytes.is_empty() || tx_bytes.len() > 512 * 1024 {
+        return Err(anyhow!("transaction size must be between 1 and 524288 bytes"));
+    }
     let hash_hex = hex::encode_upper(Sha256::digest(&tx_bytes));
     if method == "broadcast_tx_async" {
         st.v1_submit
@@ -6287,8 +11294,7 @@ async fn handle_tm_jsonrpc_get(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Json<serde_json::Value> {
     let result = if method == "broadcast_tx_sync" || method == "broadcast_tx_async" {
-        let tx_str = params.get("tx").map(String::as_str).unwrap_or("");
-        handle_tm_broadcast(&st, &method, tx_str).await
+        Err(anyhow!("transaction broadcast requires HTTP POST"))
     } else {
         let params_val = serde_json::to_value(params).unwrap_or_else(|_| serde_json::json!({}));
         match st.bridge.lock() {
@@ -6584,12 +11590,15 @@ pub async fn run_simplex_node(
     chain_id: String,
     grpc_bind: SocketAddr,
     pq_rpc_bind: SocketAddr,
+    admin_rpc_bind: SocketAddr,
     slot_ms: u64,
+    empty_block_interval_ms: u64,
     validators: usize,
     seed_dex: bool,
     p2p_opts: Option<SimplexP2pOptions>,
     observer_opts: Option<SimplexObserverOptions>,
     unsafe_devnet: bool,
+    retention: cnidarium::RetentionPolicy,
 ) -> Result<()> {
     let data_dir = match home {
         Some(h) => h,
@@ -6600,6 +11609,23 @@ pub async fn run_simplex_node(
         .with_context(|| format!("failed to create {}", rocksdb_dir.display()))?;
 
     let mainnet_mode = is_mainnet_mode(&chain_id, unsafe_devnet);
+    let simplex_epoch_state_path = data_dir.join("simplex_epoch_state.json");
+    let persisted_simplex_epoch = if p2p_opts.is_none() && observer_opts.is_none() {
+        load_simplex_epoch_state(&simplex_epoch_state_path)
+    } else {
+        None
+    };
+    let initial_view: u64 = persisted_simplex_epoch
+        .as_ref()
+        .map(|(v, _)| v.saturating_add(1))
+        .unwrap_or(0);
+    let restored_last_view: u64 = persisted_simplex_epoch
+        .as_ref()
+        .map(|(v, _)| *v)
+        .unwrap_or(0);
+    let restored_epoch_rotation_proofs: BTreeMap<u64, Vec<u8>> = persisted_simplex_epoch
+        .map(|(_, p)| p)
+        .unwrap_or_default();
 
     // Resolve validator set & keys BEFORE genesis so multi-process P2P validators derive a
     // bit-for-bit identical v1+v2 genesis JMT root without sharing any private keys.
@@ -6690,18 +11716,44 @@ pub async fn run_simplex_node(
         };
         (n, Vec::new(), ids, zoda, None, entries, 0, 2000, 4)
     } else {
-        let nodes: Vec<SimplexValidatorNode> = (0..validators)
-            .map(|i| SimplexValidatorNode::new(i, [0x10u8 + i as u8; 32], 0, 4))
+        let initial_epoch = initial_view / 512;
+        let initial_base_view = initial_epoch.saturating_mul(512);
+        let seeds: Vec<[u8; 32]> = (0..validators)
+            .map(|i| {
+                if initial_epoch == 0 {
+                    [0x10u8 + i as u8; 32]
+                } else {
+                    blake3_hash(
+                        b"penumbra2-simplex-epoch-seed",
+                        format!("{i}:{initial_epoch}").as_bytes(),
+                    )
+                }
+            })
+            .collect();
+        let nodes: Vec<SimplexValidatorNode> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, seed)| SimplexValidatorNode::new(i, *seed, initial_base_view, 4))
             .collect();
         let ids: Vec<ValidatorIdentity> = nodes.iter().map(|n| n.public_identity()).collect();
-        let bpks: Vec<[u8; 40]> = (0..validators)
-            .map(|i| validator_bonsai_pk_from_seed(&[0x10u8 + i as u8; 32]))
+        let bpks: Vec<[u8; 40]> = seeds
+            .iter()
+            .map(validator_bonsai_pk_from_seed)
             .collect();
         let entries = build_validator_public_entries(&ids, &bpks, &[]);
         let zoda = ZodaConfig {
             k: 3.min(validators),
             n: validators,
         };
+        if initial_view > 0 {
+            tracing::info!(
+                initial_view,
+                initial_epoch,
+                initial_base_view,
+                restored_rotations = restored_epoch_rotation_proofs.len(),
+                "restored persisted Simplex view and epoch rotation state"
+            );
+        }
         (validators, nodes, ids, zoda, None, entries, 0, 2000, 4)
     };
     let node_role = if observer_opts.is_some() {
@@ -6712,9 +11764,10 @@ pub async fn run_simplex_node(
         "devnet".to_string()
     };
 
-    let storage = Storage::load(rocksdb_dir, SUBSTORE_PREFIXES.to_vec())
+    let storage = Storage::load_with_retention(rocksdb_dir, SUBSTORE_PREFIXES.to_vec(), retention)
         .await
         .context("failed to initialize cnidarium storage")?;
+    tracing::info!(?retention, "initialized cnidarium storage");
 
     let mut app = App::new(storage.latest_snapshot());
     let existing_height = storage.latest_snapshot().get_block_height().await.ok();
@@ -6725,6 +11778,7 @@ pub async fn run_simplex_node(
         .await
         .map(|r| r.0)
         .unwrap_or([0u8; 32]);
+    let mut last_committed_pq_root: Option<[u8; 32]> = None;
     if existing_height.is_some() && !App::is_ready(storage.latest_snapshot()).await {
         anyhow::bail!(
             "chain is HALTED for governance upgrade at height={} app_hash={} — run `pd migrate simplex-upgrade --home {}` before restarting",
@@ -6795,6 +11849,15 @@ pub async fn run_simplex_node(
         validator_bonsai_pks,
     )) = p2p_loaded
     {
+        let initial_replicated_app_hash = if current_height > 0 {
+            penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
+                .ok()
+                .filter(|s| s.active_keys() > 0)
+                .map(|s| s.root())
+                .unwrap_or(last_app_hash)
+        } else {
+            last_app_hash
+        };
         let (handle, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
             validator_index: opts.validator_index,
             p2p_bind: opts.p2p_bind,
@@ -6810,7 +11873,7 @@ pub async fn run_simplex_node(
             data_dir: Some(data_dir.clone()),
             mainnet_mode,
             initial_height: current_height,
-            initial_app_hash: last_app_hash,
+            initial_app_hash: initial_replicated_app_hash,
         })
         .await
         .map_err(|e| anyhow!("start replicated Simplex P2P driver: {e}"))?;
@@ -6886,9 +11949,75 @@ pub async fn run_simplex_node(
             custody_rpc_url = custody_rpc_url.as_deref().unwrap_or("unconfigured"),
             "single-process Zcash Orchard sk custody DISABLED (external threshold custody mode)"
         );
+        let zcash_network_env =
+            std::env::var("ZCASH_NETWORK").unwrap_or_else(|_| "test".to_string());
+        let default_zidecar_url = if zcash_network_env.eq_ignore_ascii_case("main")
+            || zcash_network_env.eq_ignore_ascii_case("mainnet")
+        {
+            "http://10.7.0.201:50051".to_string()
+        } else {
+            "http://10.7.0.202:50051".to_string()
+        };
+        let zcash_zidecar_url =
+            std::env::var("ZCASH_ZIDECAR_URL").unwrap_or(default_zidecar_url);
+        let mut watch_ufvk = std::env::var("ZCASH_WATCH_UFVK")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if watch_ufvk.is_none() {
+            if let Some(ref coord_url) = custody_rpc_url {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(4))
+                    .build()
+                    .ok();
+                if let Some(c) = client {
+                    let mut req = c.get(format!("{}/info", coord_url.trim_end_matches('/')));
+                    if let Ok(tok) = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN") {
+                        if !tok.trim().is_empty() {
+                            req = req.bearer_auth(tok.trim());
+                        }
+                    }
+                    if let Ok(resp) = req.send().await {
+                        if let Ok(info) = resp
+                            .json::<crate::custody_daemon::CoordinatorInfoDto>()
+                            .await
+                        {
+                            watch_ufvk = info
+                                .orchard_ufvk
+                                .filter(|u| !u.trim().is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        let watch_vault = match watch_ufvk {
+            Some(ref ufvk_str) => {
+                match crate::zcash_scanner::ZcashVaultRuntime::load_or_create_watch_only(
+                    &data_dir,
+                    &zcash_network_env,
+                    zcash_zidecar_url.clone(),
+                    ufvk_str,
+                ) {
+                    Ok(rt) => {
+                        tracing::info!(
+                            zcash_network = %rt.network_label,
+                            zcash_ua = %rt.default_ua,
+                            zidecar_url = %rt.zidecar_url,
+                            "loaded watch-only Zcash Orchard UFVK scanner (ZERO spending keys in pd)"
+                        );
+                        Some(Arc::new(Mutex::new(rt)))
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to init watch-only Zcash UFVK scanner");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
         let zf = ZcashFrostCommittee::run_quantum_recoverable_dkg(0, stake_allocation.clone())
             .map_err(|e| anyhow!("zcash QR frost public committee init: {e}"))?;
-        (None, zf)
+        (watch_vault, zf)
     } else {
         let zcash_network_env =
             std::env::var("ZCASH_NETWORK").unwrap_or_else(|_| "test".to_string());
@@ -6914,10 +12043,13 @@ pub async fn run_simplex_node(
             routes = zcash_vault_rt.routes.len(),
             "loaded persisted Zcash Orchard devnet custody vault"
         );
+        let sk_for_devnet = zcash_vault_rt
+            .sk
+            .ok_or_else(|| anyhow!("devnet Zcash vault missing spending key"))?;
         let zf = ZcashFrostCommittee::from_orchard_sk(
             0,
             stake_allocation.clone(),
-            zcash_vault_rt.sk,
+            sk_for_devnet,
         )
         .map_err(|e| anyhow!("zcash QR frost DKG: {e}"))?;
         (Some(Arc::new(Mutex::new(zcash_vault_rt))), zf)
@@ -6955,31 +12087,84 @@ pub async fn run_simplex_node(
         Some(b) => Some(b),
         None => jmt_snap.get_raw("pq_pool/da_pins_snapshot").await.ok().flatten(),
     };
+    let jmt_gov_registry_bytes = jmt_snap
+        .nonverifiable_get_raw(b"pq_pool/gov_registry_snapshot")
+        .await
+        .ok()
+        .flatten();
+    let loaded_compute: Option<penumbra_pq_pool::ComputeMarket> = if let Some(bytes) = jmt_compute_bytes {
+        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
+            Ok(m) => Some(m),
+            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/compute_snapshot: {e}"),
+        }
+    } else if let Ok(bytes) = std::fs::read(&compute_state_path) {
+        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
+            Ok(m) => Some(m),
+            // never start an empty market over a file we could not read: credits would lose backing
+            Err(e) => anyhow::bail!("cannot decode {}: {e}", compute_state_path.display()),
+        }
+    } else {
+        None
+    };
     let mut pq_pool = if let Some(bytes) = jmt_pool_bytes {
-        let restored = PqShieldedPool::from_postcard_compat(&bytes)
+        let mut restored = PqShieldedPool::from_postcard_compat(&bytes)
             .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot"))?;
+        if let Some(ref m) = loaded_compute {
+            restored.compute = m.clone();
+        }
         if let Some(expected_root) = jmt_root_bytes.as_deref() {
             let actual_root = restored.state_commitment();
             if expected_root != actual_root.as_slice() {
-                anyhow::bail!(
-                    "Cnidarium pq_pool/snapshot state_commitment mismatch: expected {}, got {}",
-                    hex::encode(expected_root),
-                    hex::encode(actual_root),
+                let recovered_disk = std::fs::read(&pq_state_path)
+                    .ok()
+                    .and_then(|db| PqShieldedPool::from_postcard_compat(&db))
+                    .map(|mut disk| {
+                        if let Some(ref m) = loaded_compute {
+                            disk.compute = m.clone();
+                        }
+                        disk
+                    })
+                    .filter(|disk| disk.state_commitment().as_slice() == expected_root);
+                if let Some(disk) = recovered_disk {
+                    tracing::warn!(
+                        expected = %hex::encode(expected_root),
+                        stale_jmt = %hex::encode(actual_root),
+                        notes = disk.state_tree.len(),
+                        "recovered pq_pool from disk postcard matching Cnidarium pq_pool/state_root"
+                    );
+                    disk
+                } else {
+                    anyhow::bail!(
+                        "Cnidarium pq_pool/snapshot state_commitment mismatch: expected {}, got {}",
+                        hex::encode(expected_root),
+                        hex::encode(actual_root),
+                    );
+                }
+            } else {
+                tracing::info!(
+                    notes = restored.state_tree.len(),
+                    epoch = restored.nullifiers.current_epoch,
+                    "restored atomic penumbra-2 PqShieldedPool state from Cnidarium JMT"
                 );
+                restored
             }
+        } else {
+            tracing::info!(
+                notes = restored.state_tree.len(),
+                epoch = restored.nullifiers.current_epoch,
+                "restored atomic penumbra-2 PqShieldedPool state from Cnidarium JMT"
+            );
+            restored
         }
-        tracing::info!(
-            notes = restored.state_tree.len(),
-            epoch = restored.nullifiers.current_epoch,
-            "restored atomic penumbra-2 PqShieldedPool state from Cnidarium JMT"
-        );
-        restored
     } else {
         match std::fs::read(&pq_state_path)
             .ok()
             .and_then(|bytes| PqShieldedPool::from_postcard_compat(&bytes))
         {
-            Some(restored) => {
+            Some(mut restored) => {
+                if let Some(ref m) = loaded_compute {
+                    restored.compute = m.clone();
+                }
                 tracing::info!(
                     path = %pq_state_path.display(),
                     notes = restored.state_tree.len(),
@@ -6988,25 +12173,25 @@ pub async fn run_simplex_node(
                 );
                 restored
             }
-            None => PqShieldedPool::new(),
+            None => {
+                let mut fresh = PqShieldedPool::new();
+                if let Some(ref m) = loaded_compute {
+                    fresh.compute = m.clone();
+                }
+                fresh
+            }
         }
     };
-    if let Some(bytes) = jmt_compute_bytes {
-        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
-            Ok(m) => pq_pool.compute = m,
-            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/compute_snapshot: {e}"),
-        }
-    } else if let Ok(bytes) = std::fs::read(&compute_state_path) {
-        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
-            Ok(m) => pq_pool.compute = m,
-            // never start an empty market over a file we could not read: credits would lose backing
-            Err(e) => anyhow::bail!("cannot decode {}: {e}", compute_state_path.display()),
-        }
-    }
     if let Some(bytes) = jmt_da_pins_bytes {
         match postcard::from_bytes::<penumbra_pq_pool::DaPinRegistry>(&bytes) {
             Ok(pins) => pq_pool.da_pins = pins,
             Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/da_pins_snapshot: {e}"),
+        }
+    }
+    if let Some(bytes) = jmt_gov_registry_bytes {
+        match postcard::from_bytes::<penumbra_pq_pool::GovProposalRegistry>(&bytes) {
+            Ok(reg) => pq_pool.gov_registry = reg,
+            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/gov_registry_snapshot: {e}"),
         }
     }
     let da_pins_dir = data_dir.join("da_pins");
@@ -7039,6 +12224,7 @@ pub async fn run_simplex_node(
     let (pq_tx_sender, mut pq_tx_rx) = mpsc::unbounded_channel::<PendingPqTx>();
     let (faucet_sender, mut faucet_rx) = mpsc::unbounded_channel::<PendingFaucetMint>();
     let (ibc_relay_sender, mut ibc_relay_rx) = mpsc::unbounded_channel::<PendingIbcRelay>();
+    let (dex_mm_close_sender, mut dex_mm_close_rx) = mpsc::unbounded_channel::<PendingDexMmClose>();
 
     let proxy_state = Arc::new(RwLock::new(SharedProxyState {
         chain_id: chain_id.clone(),
@@ -7518,9 +12704,27 @@ pub async fn run_simplex_node(
     }
     }
 
-    let evm_qmdb_dir = std::env::temp_dir().join(format!("penumbra2-evm-qmdb-{}", now_unix_ms()));
+    let evm_qmdb_dir = data_dir.join("evm_qmdb");
     let evm_qmdb = penumbra_consensus_simplex::QmdbStore::open(&evm_qmdb_dir)
         .map_err(|e| anyhow!("open evm qmdb: {e}"))?;
+    let evm_withdrawals_path = data_dir.join("evm_withdrawals.json");
+    let restored_evm_withdrawals: Vec<EvmWithdrawReceiptDto> =
+        std::fs::read_to_string(&evm_withdrawals_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+    let restored_evm_next_seq: u64 = evm_qmdb
+        .get(b"ibcv2/meta/next_seq")
+        .and_then(|v| v.try_into().ok())
+        .map(u64::from_be_bytes)
+        .unwrap_or(1)
+        .max(
+            restored_evm_withdrawals
+                .iter()
+                .map(|w| w.sequence.saturating_add(1))
+                .max()
+                .unwrap_or(1),
+        );
 
     // Restore or seed stake-weighted 67-of-100 ZODA-VSS Encrypted Marketplace!
     let market_state_path = data_dir.join("marketplace_state.postcard");
@@ -7963,10 +13167,12 @@ pub async fn run_simplex_node(
         deposits: Vec::new(),
         withdrawals: Vec::new(),
         evm_qmdb,
+        evm_withdrawals_path,
+        epoch_rotation_proofs: restored_epoch_rotation_proofs,
         seen_evm_deposits: std::collections::HashSet::new(),
         evm_deposits: Vec::new(),
-        evm_withdrawals: Vec::new(),
-        evm_next_seq: 0,
+        evm_withdrawals: restored_evm_withdrawals,
+        evm_next_seq: restored_evm_next_seq,
         migration_receipts: Vec::new(),
         migration_seq: 0,
         migration_mints: restored_migration_mints,
@@ -7990,8 +13196,9 @@ pub async fn run_simplex_node(
         custody_info,
         zoda_cfg,
         height: current_height,
-        view: 0,
+        view: restored_last_view,
         slot_ms,
+        empty_block_interval_ms: if replicated_driver.is_some() { 0 } else { empty_block_interval_ms },
         nullified_slots: 0,
         last_app_hash,
         last_block_time_ms: now_unix_ms(),
@@ -8003,6 +13210,7 @@ pub async fn run_simplex_node(
         da_blocks: Vec::new(),
         tm_bridge,
         pq_state_path: pq_state_path.clone(),
+        encrypted_notes_path: encrypted_notes_path.clone(),
         da_pins_dir: da_pins_dir.clone(),
         da_stored_bytes: initial_da_stored_bytes,
         consensus_faults: Vec::new(),
@@ -8020,6 +13228,96 @@ pub async fn run_simplex_node(
         active_validator_entries: initial_validator_entries,
         archived_blocks: BTreeMap::new(),
         verified_blocks: 0,
+        pq_dex_positions_path: data_dir.join("pq_dex_positions.json"),
+        pq_dex_positions: std::fs::read_to_string(data_dir.join("pq_dex_positions.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, String>>(&s).ok())
+            .map(|m| {
+                m.into_iter()
+                    .filter_map(|(k, v)| {
+                        let kb: [u8; 32] = hex::decode(k).ok()?.try_into().ok()?;
+                        let vb: [u8; 32] = hex::decode(v).ok()?.try_into().ok()?;
+                        Some((kb, vb))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        closed_dex_reserves_path: data_dir.join("closed_dex_reserves.json"),
+        closed_dex_reserves: std::fs::read_to_string(data_dir.join("closed_dex_reserves.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        pow_faucet_challenges: HashMap::new(),
+        pow_faucet_verified_total: 0,
+        pow_faucet_dripped_um_micro: 0,
+        gov_proposals_path: data_dir.join("gov_proposals.json"),
+        gov_proposals: load_gov_proposals(&data_dir.join("gov_proposals.json")),
+        eth_lc_path: data_dir.join("eth_light_client.json"),
+        eth_lc: {
+            let mut s = penumbra_consensus_simplex::eth_light_client::EthLightClientStore::load_or_init(
+                &data_dir.join("eth_light_client.json"),
+                mainnet_mode,
+            );
+            if mainnet_mode {
+                s.policy.community_pool_spend_enabled = false;
+            }
+            s
+        },
+        bsc_lc_path: data_dir.join("bsc_light_client.json"),
+        bsc_lc: {
+            let mut s = penumbra_consensus_simplex::bsc_light_client::BscLightClientStore::load_or_init(
+                &data_dir.join("bsc_light_client.json"),
+                mainnet_mode,
+            );
+            if mainnet_mode {
+                s.policy.community_pool_spend_enabled = false;
+            }
+            s
+        },
+        base_lc_path: data_dir.join("base_light_client.json"),
+        base_lc: {
+            let mut s = penumbra_consensus_simplex::l2_light_client::BaseLightClientStore::load_or_default(
+                &data_dir.join("base_light_client.json"),
+            );
+            if mainnet_mode {
+                s.policy.community_pool_spend_enabled = false;
+            }
+            s
+        },
+        arb_lc_path: data_dir.join("arb_light_client.json"),
+        arb_lc: {
+            let mut s = penumbra_consensus_simplex::l2_light_client::ArbLightClientStore::load_or_default(
+                &data_dir.join("arb_light_client.json"),
+            );
+            if mainnet_mode {
+                s.policy.community_pool_spend_enabled = false;
+            }
+            s
+        },
+        inj_lc_path: data_dir.join("inj_light_client.json"),
+        inj_lc: {
+            let mut s = penumbra_consensus_simplex::cometbft_light_client::CometBftLightClientStore::load_or_default(
+                &data_dir.join("inj_light_client.json"),
+            );
+            if mainnet_mode {
+                s.policy.community_pool_spend_enabled = false;
+            }
+            s
+        },
+        dot_lc_path: data_dir.join("dot_light_client.json"),
+        dot_lc: {
+            let mut s = penumbra_consensus_simplex::polkadot_light_client::PolkadotLightClientStore::load_or_default(
+                &data_dir.join("dot_light_client.json"),
+            );
+            if mainnet_mode {
+                s.policy.community_pool_spend_enabled = false;
+            }
+            s
+        },
+        fast_bridge_path: data_dir.join("fast_bridge.json"),
+        fast_bridge: penumbra_consensus_simplex::fast_bridge::FastBridgeStore::load_or_init(
+            &data_dir.join("fast_bridge.json"),
+        ),
     }));
 
     // Load persisted multi-timeframe DEX candle rollup archive and catch up from Cnidarium in background.
@@ -8421,7 +13719,12 @@ pub async fn run_simplex_node(
                     }
 
                     let da_payload = if blk.da_mode == "replicated" {
-                        postcard::to_allocvec(&(&v1_txs, &pq_txs)).unwrap_or_default()
+                        penumbra_consensus_simplex::encode_replicated_da_payload(
+                            blk.slot_time_ms,
+                            &v1_txs,
+                            &pq_txs,
+                        )
+                        .unwrap_or_default()
                     } else {
                         let mut combined: Vec<Vec<u8>> = Vec::with_capacity(v1_txs.len() + pq_txs.len());
                         combined.extend(v1_txs.iter().cloned());
@@ -8578,21 +13881,37 @@ pub async fn run_simplex_node(
             }
         }
         let kms_http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_millis(600))
+            .timeout(Duration::from_secs(2))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let mut view: u64 = 0;
+        let mut view: u64 = initial_view;
         let mut last_header_digest = [0u8; 32];
         let mut last_slot_time_ms: u64 = 0;
-        let mut tick = tokio::time::interval(Duration::from_millis(slot_ms.max(200)));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let eff_empty_block_interval_ms = if replicated_driver.is_some() {
+            0
+        } else {
+            empty_block_interval_ms
+        };
+        let mut pacer = BlockPacer::new(slot_ms, eff_empty_block_interval_ms);
+        let mut evm_dex_seeded = false;
         let mut pq_overflow: VecDeque<PendingPqTx> = VecDeque::new();
         let mut p2p_v1_waiters: HashMap<Hash32, Vec<oneshot::Sender<Result<(), String>>>> =
             HashMap::new();
         let mut p2p_pq_waiters: HashMap<
             Hash32,
-            Vec<(Vec<String>, oneshot::Sender<PqSubmitTxResponse>)>,
+            Vec<(
+                Vec<String>,
+                Option<penumbra_pq_pool::PqAddress>,
+                oneshot::Sender<PqSubmitTxResponse>,
+            )>,
         > = HashMap::new();
+        let mut pending_replicated_rot_proof: Option<(
+            u64,
+            Vec<u8>,
+            Vec<u8>,
+            penumbra_consensus_simplex::QmdbInclusionProof,
+        )> = None;
 
         loop {
             let (
@@ -8604,6 +13923,7 @@ pub async fn run_simplex_node(
                 pq_batch,
                 faucet_batch,
                 ibc_relay_batch,
+                dex_mm_close_batch,
                 p2p_finalized,
             ): (
                 u64,
@@ -8611,9 +13931,15 @@ pub async fn run_simplex_node(
                 u64,
                 Hash32,
                 Vec<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
-                Vec<(Vec<u8>, Vec<String>, Option<oneshot::Sender<PqSubmitTxResponse>>)>,
+                Vec<(
+                    Vec<u8>,
+                    Vec<String>,
+                    Option<penumbra_pq_pool::PqAddress>,
+                    Option<oneshot::Sender<PqSubmitTxResponse>>,
+                )>,
                 Vec<PendingFaucetMint>,
                 Vec<PendingIbcRelay>,
+                Vec<PendingDexMmClose>,
                 Option<(
                     Hash32,
                     Hash32,
@@ -8621,6 +13947,11 @@ pub async fn run_simplex_node(
                     usize,
                     u64,
                     Vec<ConsensusFaultEvidence>,
+                    SimplexBlockHeader,
+                    Vec<(usize, Vec<u8>)>,
+                    Vec<(usize, Vec<u8>)>,
+                    Vec<ValidatorIdentity>,
+                    Option<(u64, Vec<ValidatorIdentity>)>,
                     oneshot::Sender<Hash32>,
                 )>,
             ) = if let Some((ref p2p_handle, ref mut p2p_block_rx)) = replicated_driver {
@@ -8629,16 +13960,49 @@ pub async fn run_simplex_node(
                         Some((tx_bytes, reply)) = v1_tx_rx.recv() => {
                             let k = blake3_hash(b"penumbra2-p2p-v1-waiter", &tx_bytes);
                             if let Some(r) = reply {
-                                p2p_v1_waiters.entry(k).or_default().push(r);
+                                if p2p_v1_waiters.len() >= 4096 {
+                                    p2p_v1_waiters.retain(|_, v| {
+                                        v.retain(|s| !s.is_closed());
+                                        !v.is_empty()
+                                    });
+                                }
+                                if p2p_v1_waiters.len() < 8192 {
+                                    p2p_v1_waiters.entry(k).or_default().push(r);
+                                } else {
+                                    let _ = r.send(Err("server busy: too many pending waiters".to_string()));
+                                }
                             }
                             p2p_handle.gossip_v1_tx(tx_bytes);
                         }
                         Some(item) = pq_tx_rx.recv() => {
                             let k = blake3_hash(b"penumbra2-p2p-pq-waiter", &item.tx_bytes);
-                            p2p_pq_waiters
-                                .entry(k)
-                                .or_default()
-                                .push((item.encrypted_memos, item.reply));
+                            if p2p_pq_waiters.len() >= 4096 {
+                                p2p_pq_waiters.retain(|_, v| {
+                                    v.retain(|(_, _, s)| !s.is_closed());
+                                    !v.is_empty()
+                                });
+                            }
+                            if p2p_pq_waiters.len() < 8192 {
+                                p2p_pq_waiters
+                                    .entry(k)
+                                    .or_default()
+                                    .push((item.encrypted_memos, item.swap_recipient, item.reply));
+                            } else {
+                                let _ = item.reply.send(PqSubmitTxResponse {
+                                    ok: false,
+                                    height: 0,
+                                    view: 0,
+                                    epoch: 0,
+                                    first_output_pos: 0,
+                                    output_count: 0,
+                                    block_ms: 0.0,
+                                    zoda_root: String::new(),
+                                    notarize_bytes: 0,
+                                    finalize_bytes: 0,
+                                    error: Some("server busy: too many pending waiters".to_string()),
+                                    swap_output_notes: Vec::new(),
+                                });
+                            }
                             p2p_handle.gossip_pq_tx(item.tx_bytes);
                         }
                         Some(item) = faucet_rx.recv() => {
@@ -8651,6 +14015,11 @@ pub async fn run_simplex_node(
                                 "local-only ibc relay disabled in replicated multi-process P2P consensus mode".to_string()
                             ));
                         }
+                        Some(item) = dex_mm_close_rx.recv() => {
+                            let _ = item.reply.send(Err(
+                                "local-only dex mm close disabled in replicated multi-process P2P consensus mode".to_string()
+                            ));
+                        }
                         maybe_blk = p2p_block_rx.recv() => {
                             match maybe_blk {
                                 Some(b) => break b,
@@ -8659,6 +14028,14 @@ pub async fn run_simplex_node(
                         }
                     }
                 };
+                p2p_v1_waiters.retain(|_, v| {
+                    v.retain(|s| !s.is_closed());
+                    !v.is_empty()
+                });
+                p2p_pq_waiters.retain(|_, v| {
+                    v.retain(|(_, _, s)| !s.is_closed());
+                    !v.is_empty()
+                });
                 let mut v1_items = Vec::with_capacity(blk.v1_txs.len());
                 for tx_bytes in blk.v1_txs {
                     let k = blake3_hash(b"penumbra2-p2p-v1-waiter", &tx_bytes);
@@ -8673,17 +14050,17 @@ pub async fn run_simplex_node(
                 let mut pq_items = Vec::with_capacity(blk.pq_txs.len());
                 for tx_bytes in blk.pq_txs {
                     let k = blake3_hash(b"penumbra2-p2p-pq-waiter", &tx_bytes);
-                    let (memos, reply) = match p2p_pq_waiters
+                    let (memos, swap_recip, reply) = match p2p_pq_waiters
                         .get_mut(&k)
                         .and_then(|v| if v.is_empty() { None } else { Some(v.remove(0)) })
                     {
-                        Some((m, r)) => (m, Some(r)),
-                        None => (Vec::new(), None),
+                        Some((m, sr, r)) => (m, sr, Some(r)),
+                        None => (Vec::new(), None, None),
                     };
                     if p2p_pq_waiters.get(&k).map(|v| v.is_empty()).unwrap_or(false) {
                         p2p_pq_waiters.remove(&k);
                     }
-                    pq_items.push((tx_bytes, memos, reply));
+                    pq_items.push((tx_bytes, memos, swap_recip, reply));
                 }
                 last_slot_time_ms = blk.slot_time_ms;
                 (
@@ -8695,6 +14072,7 @@ pub async fn run_simplex_node(
                     pq_items,
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                     Some((
                         blk.header_digest,
                         blk.zoda_root,
@@ -8702,11 +14080,62 @@ pub async fn run_simplex_node(
                         blk.finalize_bytes,
                         blk.nullified_slots,
                         blk.faults,
+                        blk.header,
+                        blk.notarize_votes,
+                        blk.finalize_votes,
+                        blk.active_identities,
+                        blk.next_epoch_identities,
                         blk.commit_ack,
                     )),
                 )
             } else {
-                tick.tick().await;
+                let mut first_v1 = None;
+                let mut first_faucet = None;
+                let mut first_ibc = None;
+                let mut first_dex_mm_close = None;
+                match pacer.next_wait_mode(Instant::now(), !pq_overflow.is_empty()) {
+                    BlockWaitMode::Active(wait) => {
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
+                    }
+                    BlockWaitMode::Idle {
+                        min_slot_wait,
+                        heartbeat_wait,
+                    } => {
+                        let wake_at = Instant::now();
+                        let mut woke_by_tx = false;
+                        tokio::select! {
+                            res = v1_tx_rx.recv() => match res {
+                                Some(item) => { first_v1 = Some(item); woke_by_tx = true; }
+                                None => return,
+                            },
+                            res = pq_tx_rx.recv() => match res {
+                                Some(item) => { pq_overflow.push_back(item); woke_by_tx = true; }
+                                None => return,
+                            },
+                            res = faucet_rx.recv() => match res {
+                                Some(item) => { first_faucet = Some(item); woke_by_tx = true; }
+                                None => return,
+                            },
+                            res = ibc_relay_rx.recv() => match res {
+                                Some(item) => { first_ibc = Some(item); woke_by_tx = true; }
+                                None => return,
+                            },
+                            res = dex_mm_close_rx.recv() => match res {
+                                Some(item) => { first_dex_mm_close = Some(item); woke_by_tx = true; }
+                                None => return,
+                            },
+                            () = tokio::time::sleep(heartbeat_wait) => {}
+                        }
+                        if woke_by_tx {
+                            let rem = min_slot_wait.saturating_sub(wake_at.elapsed());
+                            if !rem.is_zero() {
+                                tokio::time::sleep(rem).await;
+                            }
+                        }
+                    }
+                }
                 let next_height = current_height + 1;
                 // Enforce strictly monotonic block timestamps for 07-tendermint light client safety
                 let slot_time_ms = now_unix_ms().max(last_slot_time_ms.saturating_add(1));
@@ -8715,8 +14144,11 @@ pub async fn run_simplex_node(
                 // so Header(H+1).app_hash == JMT(H), matching Penumbra IBC proof_height = H + 1!
                 let header_app_hash = last_app_hash;
 
-                // Drain all queued v1 gRPC txs & penumbra-2 PQ txs into this 3s JAM slot batch!
+                // Drain all queued v1 gRPC txs & penumbra-2 PQ txs into this slot batch!
                 let mut v1_batch = Vec::new();
+                if let Some(item) = first_v1 {
+                    v1_batch.push(item);
+                }
                 while let Ok(item) = v1_tx_rx.try_recv() {
                     v1_batch.push(item);
                 }
@@ -8739,16 +14171,40 @@ pub async fn run_simplex_node(
                         break;
                     }
                     pq_batch_bytes = pq_batch_bytes.saturating_add(next_item.tx_bytes.len());
-                    pq_batch.push((next_item.tx_bytes, next_item.encrypted_memos, Some(next_item.reply)));
+                    pq_batch.push((
+                        next_item.tx_bytes,
+                        next_item.encrypted_memos,
+                        next_item.swap_recipient,
+                        Some(next_item.reply),
+                    ));
                 }
                 let mut faucet_batch = Vec::new();
+                if let Some(item) = first_faucet {
+                    faucet_batch.push(item);
+                }
                 while let Ok(item) = faucet_rx.try_recv() {
                     faucet_batch.push(item);
                 }
                 let mut ibc_relay_batch = Vec::new();
+                if let Some(item) = first_ibc {
+                    ibc_relay_batch.push(item);
+                }
                 while let Ok(item) = ibc_relay_rx.try_recv() {
                     ibc_relay_batch.push(item);
                 }
+                let mut dex_mm_close_batch = Vec::new();
+                if let Some(item) = first_dex_mm_close {
+                    dex_mm_close_batch.push(item);
+                }
+                while let Ok(item) = dex_mm_close_rx.try_recv() {
+                    dex_mm_close_batch.push(item);
+                }
+                let had_activity = !v1_batch.is_empty()
+                    || !pq_batch.is_empty()
+                    || !faucet_batch.is_empty()
+                    || !ibc_relay_batch.is_empty()
+                    || !dex_mm_close_batch.is_empty();
+                pacer.record_block(Instant::now(), had_activity);
                 (
                     next_height,
                     view,
@@ -8758,6 +14214,7 @@ pub async fn run_simplex_node(
                     pq_batch,
                     faucet_batch,
                     ibc_relay_batch,
+                    dex_mm_close_batch,
                     None,
                 )
             };
@@ -8774,6 +14231,15 @@ pub async fn run_simplex_node(
             let mut block_ibc_events: Vec<tendermint::abci::Event> = Vec::new();
             let begin_events = app.begin_block(&begin_req).await;
             block_ibc_events.extend(begin_events);
+
+            // Seed INJ/PAS/ETH/BNB orderbooks idempotently on first block when --seed-dex is set.
+            if seed_dex && !evm_dex_seeded && replicated_driver.is_none() {
+                evm_dex_seeded = true;
+                let snap = driver_storage.latest_snapshot();
+                if let Err(e) = ensure_evm_bridge_dex_liquidity(&mut app, Some(&snap), &driver_chain_id, false).await {
+                    tracing::warn!(?e, "failed to seed EVM bridge DEX liquidity");
+                }
+            }
 
             // 0. Mint real old-pool (penumbra-1) testnet faucet shielded notes into this block!
             let mut faucet_results: Vec<(
@@ -8835,6 +14301,119 @@ pub async fn run_simplex_node(
                 }
             }
 
+            // 0b. Process devnet MM DEX position close-and-refund requests inside this block.
+            let mut dex_mm_close_results: Vec<(
+                oneshot::Sender<Result<DexMmCloseResponse, String>>,
+                Result<DexMmCloseResponse, String>,
+            )> = Vec::with_capacity(dex_mm_close_batch.len());
+            for item in dex_mm_close_batch {
+                let mut sdk_ids = Vec::with_capacity(item.nonces.len());
+                if let Ok(mut g) = driver_bridge.lock() {
+                    for nonce in &item.nonces {
+                        let pq_pid = penumbra_pq_pool::position_id_from_nonce(nonce);
+                        let found = g.pq_dex_positions.remove(nonce);
+                        let found2 = g.pq_dex_positions.remove(&pq_pid);
+                        if let Some(sdk_id) = found.or(found2) {
+                            sdk_ids.push(sdk_id);
+                        }
+                    }
+                    if !sdk_ids.is_empty() {
+                        persist_pq_dex_positions(&g);
+                    }
+                }
+                let mut closed = 0usize;
+                let mut totals: BTreeMap<[u8; 32], (penumbra_sdk_asset::asset::Id, u128)> = BTreeMap::new();
+                let mut close_err: Option<String> = None;
+                for sdk_id in sdk_ids {
+                    match app
+                        .close_dex_position(&penumbra_sdk_dex::lp::position::Id(sdk_id))
+                        .await
+                    {
+                        Ok(Some((a1, r1, a2, r2))) => {
+                            closed += 1;
+                            if r1 > 0 {
+                                let e = totals.entry(a1.0.to_bytes()).or_insert((a1, 0));
+                                e.1 += r1;
+                            }
+                            if r2 > 0 {
+                                let e = totals.entry(a2.0.to_bytes()).or_insert((a2, 0));
+                                e.1 += r2;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            close_err = Some(format!("close_dex_position failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = close_err {
+                    dex_mm_close_results.push((item.reply, Err(e)));
+                    continue;
+                }
+                let mut refunded = Vec::new();
+                let mut mint_err: Option<String> = None;
+                if !totals.is_empty() {
+                    match driver_bridge.lock() {
+                        Ok(mut g) => {
+                            for (_sdk_bytes, (sdk_id, amt_u128)) in totals {
+                                if amt_u128 == 0 {
+                                    continue;
+                                }
+                                let Some(denom) = map_sdk_id_to_pq_denom(&sdk_id) else {
+                                    tracing::warn!("skipping unmapped refunded SDK asset id");
+                                    continue;
+                                };
+                                let amt = amt_u128.min(u64::MAX as u128) as u64;
+                                let mut rseed = [0u8; 32];
+                                rand::RngCore::fill_bytes(&mut OsRng, &mut rseed);
+                                let note = penumbra_pq_pool::PqNote::new(
+                                    asset_id_from_denom(denom),
+                                    amt,
+                                    item.recipient_addr,
+                                    rseed,
+                                );
+                                match g.pool.insert_bridge_note_commitment(note.commitment()) {
+                                    Ok(position) => {
+                                        if let Ok(note_bytes) = postcard::to_allocvec(&note) {
+                                            refunded.push(DexMmRefundedNote {
+                                                denom: denom.to_string(),
+                                                amount: amt,
+                                                position,
+                                                note_hex: hex::encode(note_bytes),
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        mint_err = Some(format!("refund note insert failed: {e}"));
+                                        break;
+                                    }
+                                }
+                            }
+                            if !refunded.is_empty() {
+                                if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+                                    persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            mint_err = Some("pq bridge lock poisoned".to_string());
+                        }
+                    }
+                }
+                match mint_err {
+                    None => dex_mm_close_results.push((
+                        item.reply,
+                        Ok(DexMmCloseResponse {
+                            ok: true,
+                            closed,
+                            refunded,
+                        }),
+                    )),
+                    Some(e) => dex_mm_close_results.push((item.reply, Err(e))),
+                }
+            }
+
             let mut included_tx_blobs: Vec<Vec<u8>> = Vec::new();
             let mut included_v1_txs: Vec<Vec<u8>> = Vec::new();
             let mut included_pq_txs: Vec<Vec<u8>> = Vec::new();
@@ -8891,7 +14470,7 @@ pub async fn run_simplex_node(
                     let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
                     {
                         let mut cache_guard = driver_preverify_cache.lock().ok();
-                        for (idx, (bytes, _, _)) in pq_batch.iter().enumerate() {
+                        for (idx, (bytes, _, _, _)) in pq_batch.iter().enumerate() {
                             let key = blake3_hash(b"penumbra2-pq-preverify", bytes);
                             let hit = cache_guard
                                 .as_mut()
@@ -8976,7 +14555,10 @@ pub async fn run_simplex_node(
             let mut dex_ms = 0.0f64;
             let batch_tree_start = driver_bridge
                 .lock()
-                .map(|g| g.pool.state_tree.len())
+                .map(|mut g| {
+                    g.pool.set_block_height(next_height);
+                    g.pool.state_tree.len()
+                })
                 .unwrap_or(0);
             let mut batch_any_committed = false;
             let mut encrypted_notes_dirty = false;
@@ -8984,11 +14566,19 @@ pub async fn run_simplex_node(
                 Option<oneshot::Sender<PqSubmitTxResponse>>,
                 Result<(u64, usize), String>,
             )> = Vec::with_capacity(n_pq_batch);
-            for ((pq_tx_bytes, pq_encrypted_memos, pq_reply), pre_res) in
+            let mut pending_pq_swap_settlements: Vec<(
+                usize,
+                TradingPair,
+                Amount,
+                Amount,
+                penumbra_pq_pool::PqAddress,
+            )> = Vec::new();
+            for ((pq_tx_bytes, pq_encrypted_memos, pq_swap_recipient, pq_reply), pre_res) in
                 pq_batch.into_iter().zip(preverified.into_iter())
             {
                 let mut dex_swaps_to_route = Vec::new();
                 let mut dex_positions_to_open = Vec::new();
+                let mut dex_positions_to_close: Vec<Hash32> = Vec::new();
                 let mut ibc_packets_to_commit: Vec<(String, u64, [u8; 32], String, u64, u64, u64, String, u64)> =
                     Vec::new();
                 let t_commit = Instant::now();
@@ -9005,12 +14595,68 @@ pub async fn run_simplex_node(
                                 } else {
                                     penumbra_pq_pool::TxApplyPolicy::devnet()
                                 };
+                                // Unconditionally forbid self-claimed privileged mints and unverified
+                                // swap/auction mints on public /submit_tx batches.
+                                apply_policy.allow_privileged_mints = false;
                                 if public_bridge_mints_frozen {
                                     apply_policy.allow_privileged_mints = false;
                                 }
+                                let flow_check = crate::rpc_security::check_public_submit_tx_flows(&pq_tx);
+                                let mut reserve_err: Option<String> = flow_check.err();
+                                let mut consumed_closed_pids: Vec<String> = Vec::new();
+                                if reserve_err.is_none() {
+                                    for flow in &pq_tx.body.external_flows {
+                                        if let ExternalValueFlow::DexPositionWithdraw {
+                                            position_id,
+                                            asset_1,
+                                            asset_2,
+                                            r1,
+                                            r2,
+                                            ..
+                                        } = flow
+                                        {
+                                            let pid_hex = hex::encode(position_id);
+                                            match g.closed_dex_reserves.get(&pid_hex) {
+                                                Some(&(rec_a1, rec_r1, rec_a2, rec_r2)) => {
+                                                    let ok_fwd = *asset_1 == rec_a1
+                                                        && *asset_2 == rec_a2
+                                                        && *r1 <= rec_r1
+                                                        && *r2 <= rec_r2;
+                                                    let ok_rev = *asset_1 == rec_a2
+                                                        && *asset_2 == rec_a1
+                                                        && *r1 <= rec_r2
+                                                        && *r2 <= rec_r1;
+                                                    if !ok_fwd && !ok_rev {
+                                                        reserve_err = Some(format!(
+                                                            "DexPositionWithdraw exceeds verified closed reserves for {pid_hex}"
+                                                        ));
+                                                        break;
+                                                    }
+                                                    consumed_closed_pids.push(pid_hex);
+                                                }
+                                                None => {
+                                                    reserve_err = Some(format!(
+                                                        "DexPositionWithdraw rejected: no verified closed DEX position reserves recorded for {pid_hex}"
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 g.pool.compute.height = next_height;
-                                match g.pool.apply_tx_preverified_deferred(&pq_tx, apply_policy, verify_metrics) {
+                                let commit_res = match reserve_err {
+                                    Some(e) => Err(penumbra_pq_pool::PqPoolError::ConstraintUnsatisfied(e)),
+                                    None => g.pool.apply_tx_preverified_deferred(&pq_tx, apply_policy, verify_metrics),
+                                };
+                                match commit_res {
                                     Ok(_) => {
+                                            if !consumed_closed_pids.is_empty() {
+                                                for pid_hex in consumed_closed_pids {
+                                                    g.closed_dex_reserves.remove(&pid_hex);
+                                                }
+                                                persist_closed_dex_reserves(&g);
+                                            }
                                             batch_any_committed = true;
                                             if !pq_encrypted_memos.is_empty() {
                                                 for (idx, cm) in pq_tx
@@ -9089,9 +14735,9 @@ pub async fn run_simplex_node(
                                                         ) {
                                                             if a1 != a2 {
                                                                 dex_positions_to_open.push((
-                                                                    a1, a2, *r1, *r2, *p, *q, *fee_bps,
+                                                                    a1, a2, *r1, *r2, *p, *q, *fee_bps, *nonce,
                                                                 ));
-                                                                let gauge_sym = g
+                                                                let _gauge_sym = g
                                                                     .tournament
                                                                     .gauges
                                                                     .keys()
@@ -9101,18 +14747,17 @@ pub async fn run_simplex_node(
                                                                     })
                                                                     .cloned()
                                                                     .unwrap_or_else(|| "USDC".to_string());
-                                                                let lp_tag = format!("lp_{}", hex::encode(&nonce[..4]));
-                                                                let depth = r1.saturating_add(*r2);
-                                                                g.tournament.record_lp_execution(
-                                                                    &lp_tag,
-                                                                    &gauge_sym,
-                                                                    false,
-                                                                    depth,
-                                                                    depth.saturating_mul(*fee_bps as u64) / 10_000,
-                                                                    depth,
-                                                                );
+                                                                // Do NOT credit LQT LP executions on DexPositionOpen before real fills occur
+                                                                // (prevents 50%-fee unfillable off-market LP reward farming!).
+                                                                let _ = (nonce, fee_bps, asset_1, asset_2);
                                                             }
                                                         }
+                                                    }
+                                                    ExternalValueFlow::DexPositionClose {
+                                                        position_id,
+                                                        ..
+                                                    } => {
+                                                        dex_positions_to_close.push(*position_id);
                                                     }
                                                     ExternalValueFlow::LqtVote {
                                                         incentivized_asset,
@@ -9333,10 +14978,10 @@ pub async fn run_simplex_node(
                 commit_ms += t_commit.elapsed().as_secs_f64() * 1000.0;
                 let t_dex = Instant::now();
                 // Open any single-proof PQ market-making LP positions directly on penumbra_sdk_dex!
-                for (a1, a2, r1, r2, p, q, fee_bps) in dex_positions_to_open {
+                for (a1, a2, r1, r2, p, q, fee_bps, nonce) in dex_positions_to_open {
                     let pair = DirectedTradingPair::new(a1, a2);
-                    let pos = Position::new(
-                        OsRng,
+                    let pos = Position::new_with_nonce(
+                        nonce,
                         pair,
                         fee_bps,
                         Amount::from(p as u128),
@@ -9346,11 +14991,63 @@ pub async fn run_simplex_node(
                             r2: Amount::from(r2 as u128),
                         },
                     );
-                    if let Err(e) = app.seed_dex_position(pos).await {
-                        tracing::warn!(?e, "PQ LP position open warning");
+                    let sdk_id = pos.id().0;
+                    match app.seed_dex_position(pos).await {
+                        Ok(()) => {
+                            if let Ok(mut bg) = driver_bridge.lock() {
+                                let pq_pid = penumbra_pq_pool::position_id_from_nonce(&nonce);
+                                bg.pq_dex_positions.insert(nonce, sdk_id);
+                                bg.pq_dex_positions.insert(pq_pid, sdk_id);
+                                persist_pq_dex_positions(&bg);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(?e, "PQ LP position open warning");
+                        }
+                    }
+                }
+                for pq_pid in dex_positions_to_close {
+                    let maybe_sdk_id = driver_bridge
+                        .lock()
+                        .ok()
+                        .and_then(|mut bg| {
+                            let removed = bg.pq_dex_positions.remove(&pq_pid);
+                            if removed.is_some() {
+                                persist_pq_dex_positions(&bg);
+                            }
+                            removed
+                        });
+                    if let Some(sdk_id) = maybe_sdk_id {
+                        match app
+                            .close_dex_position(&penumbra_sdk_dex::lp::position::Id(sdk_id))
+                            .await
+                        {
+                            Ok(Some((a1, r1, a2, r2))) => {
+                                if let (Some(d1), Some(d2)) =
+                                    (map_sdk_id_to_pq_denom(&a1), map_sdk_id_to_pq_denom(&a2))
+                                {
+                                    let pq_a1 = asset_id_from_denom(d1);
+                                    let pq_a2 = asset_id_from_denom(d2);
+                                    let r1_u64 = u64::try_from(r1).unwrap_or(u64::MAX);
+                                    let r2_u64 = u64::try_from(r2).unwrap_or(u64::MAX);
+                                    if let Ok(mut bg) = driver_bridge.lock() {
+                                        bg.closed_dex_reserves.insert(
+                                            hex::encode(pq_pid),
+                                            (pq_a1, r1_u64, pq_a2, r2_u64),
+                                        );
+                                        persist_closed_dex_reserves(&bg);
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(?e, "PQ LP position close warning");
+                            }
+                        }
                     }
                 }
                 // Route any verified PQ swaps directly through Penumbra's real DEX batch auction!
+                let cur_tx_idx = pq_results.len();
                 for (a1, a2, d1, d2) in dex_swaps_to_route {
                     let tp = TradingPair::new(a1, a2);
                     let (f1, f2) = if tp.asset_1() == a1 {
@@ -9358,8 +15055,21 @@ pub async fn run_simplex_node(
                     } else {
                         (Amount::from(d2 as u128), Amount::from(d1 as u128))
                     };
-                    if let Err(e) = app.execute_pq_dex_swap(tp, f1, f2).await {
-                        tracing::warn!(?e, "PQ swap DEX routing warning");
+                    match app.execute_pq_dex_swap(tp, f1, f2).await {
+                        Ok(()) => {
+                            if let Some(recipient_addr) = pq_swap_recipient {
+                                pending_pq_swap_settlements.push((
+                                    cur_tx_idx,
+                                    tp,
+                                    f1,
+                                    f2,
+                                    recipient_addr,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(?e, "PQ swap DEX routing warning");
+                        }
                     }
                 }
                 dex_ms += t_dex.elapsed().as_secs_f64() * 1000.0;
@@ -9536,6 +15246,92 @@ pub async fn run_simplex_node(
                 .await;
             let end_block_ms = t_end_block.elapsed().as_secs_f64() * 1000.0;
             block_ibc_events.extend(end_events);
+            // Settle batch-cleared DEX swap outputs directly into shielded PQ notes for callers
+            // that supplied `swap_recipient_pq_addr`!
+            let mut pq_swap_outputs: Vec<Vec<PqMintedNoteDto>> =
+                vec![Vec::new(); pq_results.len()];
+            let mut settled_swap_notes = 0usize;
+            if !pending_pq_swap_settlements.is_empty() {
+                for (tx_idx, tp, f1, f2, recipient_addr) in pending_pq_swap_settlements {
+                    match app.get_batch_swap_output_data(next_height, tp).await {
+                        Ok(Some(bsod)) => {
+                            let (out_1, out_2) = bsod.pro_rata_outputs((f1, f2));
+                            if let Ok(mut bg) = driver_bridge.lock() {
+                                for (sdk_id, amt_u128) in [
+                                    (tp.asset_1(), out_1.value()),
+                                    (tp.asset_2(), out_2.value()),
+                                ] {
+                                    if amt_u128 == 0 {
+                                        continue;
+                                    }
+                                    let Some(denom) = map_sdk_id_to_pq_denom(&sdk_id) else {
+                                        tracing::warn!(
+                                            height = next_height,
+                                            "skipping unmapped PQ swap output asset"
+                                        );
+                                        continue;
+                                    };
+                                    let amt = amt_u128.min(u64::MAX as u128) as u64;
+                                    // Deterministic rseed derived from consensus inputs (never OsRng!).
+                                    let rseed = blake3_hash(
+                                        b"penumbra2-swap-out-rseed",
+                                        format!("{next_height}:{tx_idx}:{denom}:{amt}").as_bytes(),
+                                    );
+                                    let note = penumbra_pq_pool::PqNote::new(
+                                        asset_id_from_denom(denom),
+                                        amt,
+                                        recipient_addr,
+                                        rseed,
+                                    );
+                                    match bg.pool.insert_bridge_note_commitment(note.commitment()) {
+                                        Ok(position) => {
+                                            if let Ok(note_bytes) = postcard::to_allocvec(&note) {
+                                                if let Some(slot) = pq_swap_outputs.get_mut(tx_idx) {
+                                                    slot.push(PqMintedNoteDto {
+                                                        denom: denom.to_string(),
+                                                        amount: amt,
+                                                        position,
+                                                        note_hex: hex::encode(note_bytes),
+                                                    });
+                                                }
+                                                settled_swap_notes += 1;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(
+                                                ?e,
+                                                denom,
+                                                amt,
+                                                "PQ swap output note insert failed"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            tracing::warn!(
+                                height = next_height,
+                                "no BatchSwapOutputData found for PQ swap settlement"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                ?e,
+                                height = next_height,
+                                "failed to read BatchSwapOutputData for PQ swap settlement"
+                            );
+                        }
+                    }
+                }
+                if settled_swap_notes > 0 {
+                    if let Ok(bg) = driver_bridge.lock() {
+                        if let Ok(bytes) = postcard::to_allocvec(&bg.pool) {
+                            persist_pq_pool_fsync(&bg.pq_state_path, &bytes);
+                        }
+                    }
+                }
+            }
             // Capture dynamic on-chain Penumbra staking validator updates BEFORE app.commit()
             // resets the inter-block StateDelta!
             let staking_val_updates = app.cometbft_validator_updates();
@@ -9543,19 +15339,30 @@ pub async fn run_simplex_node(
             let mut pq_state_snapshot: Option<Vec<u8>> = None;
             let mut compute_snapshot: Option<Vec<u8>> = None;
             let mut da_pins_snapshot: Option<Vec<u8>> = None;
+            let mut gov_registry_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
-                let mut pq_mutated = !pq_results.is_empty() || drained_ibc_mints > 0;
+                bg.pool.set_block_height(next_height);
+                let mut epoch_rolled = false;
                 let pq_epoch_blocks = effective_pq_epoch_blocks();
                 if next_height % pq_epoch_blocks == 0 {
                     bg.pool.advance_epoch();
-                    pq_mutated = true;
+                    epoch_rolled = true;
                 }
+                let pq_root = bg.pool.state_commitment();
+                let pq_mutated = !pq_results.is_empty()
+                    || drained_ibc_mints > 0
+                    || settled_swap_notes > 0
+                    || epoch_rolled
+                    || last_committed_pq_root != Some(pq_root);
                 if pq_mutated || next_height == 1 {
                     pq_state_snapshot = postcard::to_allocvec(&bg.pool).ok();
                     compute_snapshot = postcard::to_allocvec(&bg.pool.compute).ok();
                     da_pins_snapshot = postcard::to_allocvec(&bg.pool.da_pins).ok();
+                    if bg.pool.gov_registry.commitment().is_some() {
+                        gov_registry_snapshot = postcard::to_allocvec(&bg.pool.gov_registry).ok();
+                    }
+                    last_committed_pq_root = Some(pq_root);
                 }
-                let pq_root = bg.pool.state_commitment();
                 let pq_notes = bg.pool.state_tree.len();
                 let pq_ep = bg.pool.nullifiers.current_epoch;
                 if let Err(e) = app.commit_pq_pool_state_root(
@@ -9565,6 +15372,7 @@ pub async fn run_simplex_node(
                     pq_state_snapshot.clone(),
                     compute_snapshot.clone(),
                     da_pins_snapshot,
+                    gov_registry_snapshot,
                 ) {
                     tracing::warn!(?e, "failed to commit pq_pool state into Cnidarium JMT");
                 }
@@ -9692,6 +15500,7 @@ pub async fn run_simplex_node(
                 local_encoded_da,
                 local_archived_block,
                 local_active_entries,
+                local_rotation_proof,
             ) = if let Some((
                 p2p_header_digest,
                 p2p_zoda_root,
@@ -9699,11 +15508,101 @@ pub async fn run_simplex_node(
                 p2p_finalize_bytes,
                 p2p_nullified,
                 p2p_faults,
+                p2p_header,
+                p2p_notarize_votes,
+                p2p_finalize_votes,
+                p2p_active_identities,
+                p2p_next_epoch_identities,
                 commit_ack,
             )) = p2p_finalized
             {
+                use base64::Engine as _;
+                let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+                let archived_dto = crate::simplex_join::ArchivedBlockDto {
+                    header: p2p_header.clone(),
+                    slot_time_ms,
+                    da_mode: "replicated_p2p".to_string(),
+                    v1_txs_b64: included_v1_txs.iter().map(|t| enc(t)).collect(),
+                    pq_txs_b64: included_pq_txs.iter().map(|t| enc(t)).collect(),
+                    notarize_votes_b64: p2p_notarize_votes
+                        .iter()
+                        .map(|(i, v)| (*i, enc(v)))
+                        .collect(),
+                    finalize_votes_b64: p2p_finalize_votes
+                        .iter()
+                        .map(|(i, v)| (*i, enc(v)))
+                        .collect(),
+                    post_app_hash_hex: hex::encode(last_app_hash),
+                };
+                let (qmdb_app_root, pending_rot_kv) = if let Ok(mut bg) = driver_bridge.lock() {
+                    let _ = emit_consensus_ibcv2_packets(&mut bg, current_height);
+                    let _ = bg
+                        .evm_qmdb
+                        .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
+                    let rot_kv = p2p_next_epoch_identities.as_ref().and_then(|(next_ep, next_ids)| {
+                        let next_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> = next_ids
+                            .iter()
+                            .map(|id| penumbra_pq_bridge_verifier::ValidatorEntry {
+                                validator_id: id.validator_id,
+                                base_view: id.registration.base_view,
+                                upper_depth: id.registration.upper_depth,
+                                epoch_root: id.epoch_root,
+                                voting_power: id.voting_power,
+                            })
+                            .collect();
+                        postcard::to_allocvec(&next_vals).ok().map(|v| {
+                            let k = format!("consensus/epochs/{next_ep}").into_bytes();
+                            let _ = bg.evm_qmdb.put(k.clone(), v.clone());
+                            (*next_ep, k, v)
+                        })
+                    });
+                    let root = bg.evm_qmdb.commit().unwrap_or_else(|_| bg.evm_qmdb.root());
+                    (root, rot_kv)
+                } else {
+                    (last_app_hash, None)
+                };
+                // If block H-1 committed an epoch-rotation KV into evm_qmdb, its root is NOW
+                // anchored in this block H's `p2p_header.app_state_root`. Build & verify the proof!
+                let rot_proof_out = if let Some((next_ep, k, v, hp)) =
+                    pending_replicated_rot_proof.take()
+                {
+                    let pre_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> =
+                        p2p_active_identities
+                            .iter()
+                            .map(|id| penumbra_pq_bridge_verifier::ValidatorEntry {
+                                validator_id: id.validator_id,
+                                base_view: id.registration.base_view,
+                                upper_depth: id.registration.upper_depth,
+                                epoch_root: id.epoch_root,
+                                voting_power: id.voting_power,
+                            })
+                            .collect();
+                    crate::bridge_proofs::build_and_verify_bridge_packet_proof(
+                        &archived_dto,
+                        &hp,
+                        k,
+                        v,
+                        &pre_vals,
+                    )
+                    .ok()
+                    .map(|(b, _)| (next_ep, b))
+                } else {
+                    None
+                };
+                // If this block H introduces an epoch rotation, stash its inclusion proof so
+                // block H+1 (whose `app_state_root` commits block H's QMDB root) builds the proof.
+                if let Some((next_ep, k, v)) = pending_rot_kv {
+                    if let Some(hp) = driver_bridge
+                        .lock()
+                        .ok()
+                        .and_then(|bg| bg.evm_qmdb.prove_inclusion(&k))
+                    {
+                        pending_replicated_rot_proof = Some((next_ep, k, v, hp));
+                    }
+                }
+                let active_entries = build_validator_public_entries(&p2p_active_identities, &[], &[]);
                 last_header_digest = p2p_header_digest;
-                let _ = commit_ack.send(last_app_hash);
+                let _ = commit_ack.send(qmdb_app_root);
                 (
                     p2p_zoda_root,
                     p2p_notarize_bytes,
@@ -9711,8 +15610,9 @@ pub async fn run_simplex_node(
                     p2p_nullified,
                     p2p_faults,
                     None,
-                    None,
-                    None,
+                    Some(archived_dto),
+                    Some(active_entries),
+                    rot_proof_out,
                 )
             } else {
                     let da_payload = postcard::to_allocvec(&included_tx_blobs).unwrap_or_default();
@@ -9723,15 +15623,49 @@ pub async fn run_simplex_node(
                             continue;
                         }
                     };
+                    // Commit evm_qmdb (outbound bridge packets + JMT anchor + next epoch validator
+                    // set on 512-view boundaries) directly into SimplexBlockHeader.app_state_root so
+                    // PolkaVM / Stylus contracts verify > 2/3 PQ finality with zero hot EOA.
+                    let pending_epoch_rot: Option<(u64, Vec<u8>, Vec<u8>)> =
+                        if (view + 1) % 512 == 0 {
+                            let next_epoch = (view + 1) / 512;
+                            let next_vals = crate::bridge_proofs::next_devnet_epoch_validators(
+                                next_epoch,
+                                simplex_nodes.len(),
+                                view + 1,
+                                4,
+                            );
+                            postcard::to_allocvec(&next_vals).ok().map(|val_bytes| {
+                                let key_bytes = format!("consensus/epochs/{next_epoch}").into_bytes();
+                                (next_epoch, key_bytes, val_bytes)
+                            })
+                        } else {
+                            None
+                        };
+                    let qmdb_app_root = if let Ok(mut bg) = driver_bridge.lock() {
+                        let _ = emit_consensus_ibcv2_packets(&mut bg, current_height);
+                        let _ = bg
+                            .evm_qmdb
+                            .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
+                        if let Some((_, ref k, ref v)) = pending_epoch_rot {
+                            let _ = bg.evm_qmdb.put(k.clone(), v.clone());
+                        }
+                        bg.evm_qmdb.commit().unwrap_or_else(|_| bg.evm_qmdb.root())
+                    } else {
+                        last_app_hash
+                    };
                     let header = SimplexBlockHeader {
                         height: current_height,
                         view,
                         parent_hash: last_header_digest,
-                        app_state_root: last_app_hash,
+                        app_state_root: qmdb_app_root,
                         zoda_root: encoded_da.zoda_root,
                         da_payload_bytes: da_payload.len() as u64,
                         tx_count: included_tx_blobs.len() as u32,
                     };
+
+                    // Capture pre-rotation signing identities for epoch-rotation proof verification.
+                    let signing_identities_pre = identities.clone();
 
                     // Rotate EpochTree cleanly every 512 views (16 subtrees * 32 views) so devnet runs indefinitely!
                     let mut rotated_bpks: Option<Vec<[u8; 40]>> = None;
@@ -9794,6 +15728,37 @@ pub async fn run_simplex_node(
                             .collect(),
                         post_app_hash_hex: hex::encode(last_app_hash),
                     };
+                    let rot_proof_out: Option<(u64, Vec<u8>)> =
+                        if let Some((next_epoch, k, v)) = pending_epoch_rot {
+                            let host_p = driver_bridge
+                                .lock()
+                                .ok()
+                                .and_then(|bg| bg.evm_qmdb.prove_inclusion(&k));
+                            let pre_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> =
+                                signing_identities_pre
+                                    .iter()
+                                    .map(|id| penumbra_pq_bridge_verifier::ValidatorEntry {
+                                        validator_id: id.validator_id,
+                                        base_view: id.registration.base_view,
+                                        upper_depth: id.registration.upper_depth,
+                                        epoch_root: id.epoch_root,
+                                        voting_power: id.voting_power,
+                                    })
+                                    .collect();
+                            host_p.and_then(|hp| {
+                                crate::bridge_proofs::build_and_verify_bridge_packet_proof(
+                                    &archived_dto,
+                                    &hp,
+                                    k,
+                                    v,
+                                    &pre_vals,
+                                )
+                                .ok()
+                                .map(|(b, _)| (next_epoch, b))
+                            })
+                        } else {
+                            None
+                        };
                     let entries_update = rotated_bpks
                         .as_deref()
                         .map(|bpks| build_validator_public_entries(&identities, bpks, &[]));
@@ -9806,6 +15771,7 @@ pub async fn run_simplex_node(
                         Some(encoded_da),
                         Some(archived_dto),
                         entries_update,
+                        rot_proof_out,
                     )
                 };
             let zoda_bft_ms = t_zoda_bft.elapsed().as_secs_f64() * 1000.0;
@@ -9849,6 +15815,7 @@ pub async fn run_simplex_node(
                 if pg.blocks.len() > 4096 {
                     let cutoff = current_height.saturating_sub(4096);
                     pg.blocks.retain(|&h, _| h > cutoff);
+                    pg.tx_index.retain(|_, (h, _)| *h > cutoff);
                 }
             }
 
@@ -9873,6 +15840,16 @@ pub async fn run_simplex_node(
                 }
                 if let Some(dto) = local_archived_block {
                     record_archived_block_dto(&mut bg.archived_blocks, dto);
+                }
+                if let Some((next_epoch, proof_bytes)) = local_rotation_proof {
+                    bg.epoch_rotation_proofs.insert(next_epoch, proof_bytes);
+                }
+                if replicated_driver.is_none() && observer_opts.is_none() {
+                    persist_simplex_epoch_state(
+                        &simplex_epoch_state_path,
+                        view,
+                        &bg.epoch_rotation_proofs,
+                    );
                 }
                 for fault in block_faults {
                     let (fview, fvidx, fkind) = fault.dedup_key();
@@ -9941,11 +15918,14 @@ pub async fn run_simplex_node(
             for (reply, res) in faucet_results {
                 let _ = reply.send(res);
             }
+            for (reply, res) in dex_mm_close_results {
+                let _ = reply.send(res);
+            }
             for (reply, res) in ibc_relay_results {
                 let _ = reply.send(res);
             }
 
-            for (reply, res) in pq_results {
+            for (tx_idx, (reply, res)) in pq_results.into_iter().enumerate() {
                 let Some(reply) = reply else { continue };
                 let resp = match res {
                     Ok((first_output_pos, output_count)) => PqSubmitTxResponse {
@@ -9960,6 +15940,10 @@ pub async fn run_simplex_node(
                         notarize_bytes,
                         finalize_bytes,
                         error: None,
+                        swap_output_notes: pq_swap_outputs
+                            .get_mut(tx_idx)
+                            .map(std::mem::take)
+                            .unwrap_or_default(),
                     },
                     Err(e) => PqSubmitTxResponse {
                         ok: false,
@@ -9973,6 +15957,7 @@ pub async fn run_simplex_node(
                         notarize_bytes: 0,
                         finalize_bytes: 0,
                         error: Some(e),
+                        swap_output_notes: Vec::new(),
                     },
                 };
                 let _ = reply.send(resp);
@@ -9981,7 +15966,11 @@ pub async fn run_simplex_node(
                 let _ = sidecar_tx.send((compute_snapshot, pq_state_snapshot));
             }
 
-            if !included_tx_blobs.is_empty() || current_height <= 3 || current_height % 10 == 0 {
+            if !included_tx_blobs.is_empty()
+                || pacer.is_on_demand()
+                || current_height <= 3
+                || current_height % 10 == 0
+            {
                 tracing::info!(
                     height = current_height,
                     view,
@@ -10012,8 +16001,11 @@ pub async fn run_simplex_node(
         .into_axum_router()
         .layer(CorsLayer::permissive());
 
-    if !external_custody_only {
-        if let Some(scanner_vault) = zcash_vault.clone() {
+    // Run the Orchard deposit scanner ONLY in non-replicated devnet/testnet mode!
+    // In mainnet/replicated consensus mode, background HTTP tasks MUST NEVER mutate `g.pool`
+    // or `g.evm_qmdb` outside Simplex consensus (causes instant AppHash divergence!).
+    if !mainnet_mode && replicated_handle_for_http.is_none() {
+    if let Some(scanner_vault) = zcash_vault.clone() {
         let scanner_bridge = pq_bridge.clone();
         let scanner_pq_path = data_dir.join("pq_pool_state.postcard");
         tokio::spawn(async move {
@@ -10288,6 +16280,22 @@ pub async fn run_simplex_node(
         env_usize_or("PENUMBRA_SUBMIT_RPS", DEFAULT_SUBMIT_TX_RPS),
         Duration::from_secs(1),
     ));
+    let public_mutation_limiter = Arc::new(SlidingWindowLimiter::new(
+        env_usize_or("PENUMBRA_PUBLIC_MUTATION_RPM", DEFAULT_PUBLIC_MUTATION_RPM),
+        Duration::from_secs(60),
+    ));
+    let flyclient_limiter = Arc::new(SlidingWindowLimiter::new(
+        env_usize_or("PENUMBRA_FLYCLIENT_RPM", DEFAULT_FLYCLIENT_RPM),
+        Duration::from_secs(60),
+    ));
+    let zcash_intents_path = data_dir.join("zcash_intent_escrow.json");
+    let zcash_intents_net = std::env::var("ZCASH_NETWORK").unwrap_or_else(|_| "test".to_string());
+    let zcash_intents_escrow = crate::zcash_intent_light_client::ZcashIntentEscrow::load_or_create(
+        &zcash_intents_path,
+        &zcash_intents_net,
+    )
+    .map_err(|e| anyhow!("init zero-FROST Zcash intent escrow: {e}"))?;
+    let zcash_intents = Arc::new(Mutex::new(zcash_intents_escrow));
     let is_replicated_p2p = replicated_handle_for_http.is_some();
     let pq_http_state = PqHttpState {
         bridge: pq_bridge,
@@ -10295,7 +16303,10 @@ pub async fn run_simplex_node(
         preverify_cache: preverify_cache_for_http,
         faucet_limiter,
         submit_tx_limiter,
+        public_mutation_limiter,
+        flyclient_limiter,
         zcash_vault,
+        zcash_intents,
         custody_rpc_url,
         custody_rpc_token,
         replicated_handle: replicated_handle_for_http,
@@ -10304,40 +16315,33 @@ pub async fn run_simplex_node(
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
         ibc_relay_submit: ibc_relay_sender,
+        dex_mm_close_submit: dex_mm_close_sender,
         is_replicated_p2p,
         mainnet_mode,
         external_custody_only,
+        admin_token: load_admin_token_from_env(),
     };
+    validate_admin_bind(admin_rpc_bind, pq_http_state.admin_token.as_deref())?;
     let tm_http_state = pq_http_state.clone();
-    let mut pq_router = Router::new()
+    let mut public_router = Router::new()
         .route("/status", get(handle_pq_status))
         .route("/upgrade/status", get(handle_upgrade_status))
         .route("/network/bootstrap", get(handle_network_bootstrap))
         .route("/consensus/blocks", get(handle_consensus_blocks))
         .route("/consensus/validators", get(handle_consensus_validators))
+        .route("/consensus/bridge-status", get(handle_consensus_bridge_status))
+        .route("/consensus/epoch-rotation/:epoch/proof", get(handle_epoch_rotation_proof))
         .route("/consensus/faults", get(handle_consensus_faults))
-        .route("/compute/market", get(handle_compute_market))
-        .route("/compute/models", get(handle_compute_models))
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))
         .route("/zoda_verify_latest", get(handle_pq_zoda_verify_latest))
         .route("/da/pins", get(handle_da_pins))
         .route("/da/blob", post(handle_da_blob_upload))
         .route("/da/blob/:hash", get(handle_da_blob_get))
-        .route("/escrow/info", get(handle_escrow_info))
-        .route("/escrow/zcash-address", get(handle_escrow_zcash_address))
         .route("/evm/info", get(handle_evm_info))
+        .route("/evm/withdrawals", get(handle_evm_withdrawals))
+        .route("/evm/withdrawals/:seq/proof", get(handle_evm_withdrawal_proof))
         .route("/migrate/info", get(handle_migrate_info))
-        .route("/launch/tokens", get(handle_launch_tokens))
-        .route("/margin/markets", get(handle_margin_markets))
-        .route("/tournament/status", get(handle_tournament_status))
-        .route("/chat/messages", get(handle_chat_messages))
-        .route("/chat/verify", post(handle_chat_verify))
-        .route("/market/listings", get(handle_market_listings))
-        .route("/market/vendors", get(handle_market_vendors))
-        .route("/market/court", get(handle_market_court))
-        .route("/market/guilds", get(handle_market_guilds))
-        .route("/pq/escrows", get(handle_pq_escrows))
         .route("/pq/solvency", get(handle_pq_solvency))
         .route("/pq/notes", get(handle_pq_notes))
         .route("/chain/tape", get(handle_chain_tape))
@@ -10346,32 +16350,100 @@ pub async fn run_simplex_node(
         .route("/dex/pairs", get(handle_dex_pairs))
         .route("/dex/archive.bin", get(handle_dex_archive))
         .route("/gov/tallies", get(handle_gov_tallies))
+        .route("/gov/proposals", get(handle_gov_proposals))
         .route("/stake/delegations", get(handle_stake_delegations))
         .route("/auctions", get(handle_active_auctions))
         .route("/ibc/v1/status", get(handle_ibc_v1_status))
         .route("/ibc/v1/signed_header", get(handle_ibc_v1_signed_header))
         .route("/ibc/v1/packets", get(handle_ibc_v1_packets))
+        .route("/bridge/eth/light-client", get(handle_eth_light_client_status))
+        .route("/bridge/eth/update", post(handle_eth_update))
+        .route("/bridge/eth/prove-deposit", post(handle_eth_prove_deposit))
+        .route("/bridge/eth/register-claim", post(handle_eth_register_claim))
+        .route("/bridge/bsc/light-client", get(handle_bsc_light_client_status))
+        .route("/bridge/bsc/update", post(handle_bsc_update))
+        .route("/bridge/bsc/register-claim", post(handle_bsc_register_claim))
+        .route("/bridge/bsc/prove-deposit", post(handle_bsc_prove_deposit))
+        .route("/bridge/base/light-client", get(handle_base_light_client_status))
+        .route("/bridge/base/update", post(handle_base_update))
+        .route("/bridge/base/register-claim", post(handle_base_register_claim))
+        .route("/bridge/base/prove-deposit", post(handle_base_prove_deposit))
+        .route("/bridge/arb/light-client", get(handle_arb_light_client_status))
+        .route("/bridge/arb/update", post(handle_arb_update))
+        .route("/bridge/arb/register-claim", post(handle_arb_register_claim))
+        .route("/bridge/arb/prove-deposit", post(handle_arb_prove_deposit))
+        .route("/bridge/inj/light-client", get(handle_inj_light_client_status))
+        .route("/bridge/inj/update", post(handle_inj_update))
+        .route("/bridge/inj/register-claim", post(handle_inj_register_claim))
+        .route("/bridge/inj/prove-deposit", post(handle_inj_prove_deposit))
+        .route("/bridge/dot/light-client", get(handle_dot_light_client_status))
+        .route("/bridge/dot/update", post(handle_dot_update))
+        .route("/bridge/dot/register-claim", post(handle_dot_register_claim))
+        .route("/bridge/dot/prove-deposit", post(handle_dot_prove_deposit))
+        .route("/bridge/fast/info", get(handle_fast_bridge_info))
+        .route("/bridge/fast/intents", get(handle_fast_bridge_intents))
+        .route(
+            "/bridge/fast/register-intent",
+            post(handle_fast_bridge_register_intent),
+        )
+        .route("/bridge/fast/fill", post(handle_fast_bridge_fill))
+        .route("/bridge/zcash/info", get(handle_zcash_intent_info))
+        .route("/bridge/zcash/intents", get(handle_zcash_intents_list))
+        .route("/bridge/zcash/headers", post(handle_zcash_header_submit))
+        .route(
+            "/bridge/zcash/intents/register",
+            post(handle_zcash_intent_register),
+        )
+        .route(
+            "/bridge/zcash/intents/settle",
+            post(handle_zcash_intent_settle),
+        )
+        .route(
+            "/bridge/zcash/intents/refund",
+            post(handle_zcash_intent_refund),
+        )
         .route("/registry.json", get(handle_registry_json))
         .route("/icon/:hash", get(handle_icon_blob));
 
     if !is_replicated_p2p && !mainnet_mode {
-        pq_router = pq_router.route("/ibc/v1/relay", post(handle_ibc_v1_relay));
+        public_router = public_router
+            .route("/ibc/v1/relay", post(handle_ibc_v1_relay))
+            .route("/faucet/pow/info", get(handle_pow_faucet_info))
+            .route("/faucet/pow/challenge", post(handle_pow_faucet_challenge))
+            .route("/faucet/pow/submit", post(handle_pow_faucet_submit))
+            .route("/faucet/pow/claim", post(handle_pow_faucet_claim));
     }
 
-    // Gate 3 Production Lockdown: devnet/admin mutation routes are ONLY mounted off mainnet!
+    // Public testnet routes (proof/burn-verified or non-minting). Privileged/operator/devnet
+    // mutation routes are mounted EXCLUSIVELY on the loopback admin listener (`admin_router`).
     if !mainnet_mode {
-        pq_router = pq_router
-            .route("/faucet", post(handle_testnet_faucet))
-            .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
-            .route("/escrow/deposit", post(handle_escrow_deposit))
+        public_router = public_router
             .route("/escrow/withdraw", post(handle_escrow_withdraw))
-            .route("/escrow/room/open", post(handle_escrow_room_open))
-            .route("/escrow/room/settle", post(handle_escrow_room_settle))
-            .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
-            .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
-            .route("/evm/deposit", post(handle_evm_deposit))
             .route("/evm/withdraw", post(handle_evm_withdraw))
             .route("/migrate/pool", post(handle_migrate_pool))
+            .route("/gov/proposals", post(handle_gov_create_proposal))
+            .route("/compute/market", get(handle_compute_market))
+            .route("/compute/models", get(handle_compute_models))
+            .route("/escrow/info", get(handle_escrow_info))
+            .route("/escrow/zcash-address", get(handle_escrow_zcash_address))
+            .route("/launch/tokens", get(handle_launch_tokens))
+            .route("/margin/markets", get(handle_margin_markets))
+            .route("/tournament/status", get(handle_tournament_status))
+            .route("/chat/messages", get(handle_chat_messages))
+            .route("/chat/verify", post(handle_chat_verify))
+            .route("/market/listings", get(handle_market_listings))
+            .route("/market/vendors", get(handle_market_vendors))
+            .route("/market/court", get(handle_market_court))
+            .route("/market/guilds", get(handle_market_guilds))
+            .route("/pq/escrows", get(handle_pq_escrows));
+    }
+
+    // Experimental devnet modules are compiled OUT when `devnet-experimental` feature is disabled.
+    #[cfg(feature = "devnet-experimental")]
+    if !mainnet_mode {
+        public_router = public_router
+            .route("/escrow/room/open", post(handle_escrow_room_open))
+            .route("/escrow/room/settle", post(handle_escrow_room_settle))
             .route("/launch/create", post(handle_launch_create))
             .route("/launch/trade", post(handle_launch_trade))
             .route("/launch/propose", post(handle_launch_propose))
@@ -10415,10 +16487,62 @@ pub async fn run_simplex_node(
             .route("/market/court/tally", post(handle_market_court_tally))
             .route("/market/appeal/fund", post(handle_market_appeal_fund))
             .route("/market/court/finalize", post(handle_market_court_finalize))
-            .route("/market/review", post(handle_market_review))
+            .route("/market/review", post(handle_market_review));
+    }
+
+    // Dedicated loopback-only admin/operator router (physically unmounted on public :26657!).
+    // Auth middleware runs BEFORE Axum body/JSON extractors so unauthenticated requests with
+    // empty/malformed bodies fail closed with HTTP 403 rather than leaking 422 validation errors.
+    async fn require_privileged_middleware(
+        State(st): State<PqHttpState>,
+        req: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0)
+            .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+        if let Err((status, msg)) =
+            require_privileged_caller(peer, req.headers(), st.admin_token.as_deref())
+        {
+            return (status, msg).into_response();
+        }
+        next.run(req).await
+    }
+
+    let mut privileged_router = Router::new()
+        .route("/bridge/eth/bootstrap", post(handle_eth_bootstrap))
+        .route("/bridge/bsc/bootstrap", post(handle_bsc_bootstrap))
+        .route("/bridge/inj/bootstrap", post(handle_inj_bootstrap))
+        .route("/bridge/dot/bootstrap", post(handle_dot_bootstrap))
+        .route("/bridge/zcash/bootstrap", post(handle_zcash_bootstrap));
+    if mainnet_mode {
+        privileged_router =
+            privileged_router.route("/gov/proposals", post(handle_gov_create_proposal));
+    }
+
+    if !is_replicated_p2p && !mainnet_mode {
+        privileged_router = privileged_router
+            .route("/pq/devnet_faucet", post(handle_devnet_pq_faucet))
+            .route("/dex/mm/close_and_refund", post(handle_dex_mm_close_and_refund));
+    }
+    if !mainnet_mode {
+        privileged_router = privileged_router
+            .route("/faucet", post(handle_testnet_faucet))
+            .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
+            .route("/escrow/deposit", post(handle_escrow_deposit))
+            .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
+            .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
+            .route("/evm/deposit", post(handle_evm_deposit))
             .route("/ibc/v1/freeze_legacy", post(handle_ibc_v1_freeze_legacy))
             .route("/ibc/v1/reset_breaker", post(handle_ibc_v1_reset_breaker));
     }
+    let privileged_router = privileged_router.layer(axum::middleware::from_fn_with_state(
+        pq_http_state.clone(),
+        require_privileged_middleware,
+    ));
+    let admin_router = public_router.clone().merge(privileged_router);
 
     let cors_layer = if !mainnet_mode
         || std::env::var("PENUMBRA_CORS_PERMISSIVE")
@@ -10445,9 +16569,21 @@ pub async fn run_simplex_node(
         CorsLayer::new()
     };
 
-    let pq_router = pq_router
+    let log_empty_block_interval_ms = pq_http_state
+        .bridge
+        .lock()
+        .map(|g| g.empty_block_interval_ms)
+        .unwrap_or(0);
+    let flyclient_router = Router::new()
+        .route("/bridge/zcash/flyclient", post(handle_zcash_flyclient_submit))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024));
+    let pq_router = public_router
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
+        .merge(flyclient_router)
         .layer(cors_layer.clone())
+        .with_state(pq_http_state.clone());
+    let admin_router = admin_router
+        .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(pq_http_state);
 
     let tm_rpc_bind = SocketAddr::new(pq_rpc_bind.ip(), pq_rpc_bind.port().saturating_add(1));
@@ -10461,6 +16597,9 @@ pub async fn run_simplex_node(
     let pq_listener = tokio::net::TcpListener::bind(pq_rpc_bind)
         .await
         .with_context(|| format!("failed to bind PQ RPC on {pq_rpc_bind}"))?;
+    let admin_listener = tokio::net::TcpListener::bind(admin_rpc_bind)
+        .await
+        .with_context(|| format!("failed to bind privileged admin RPC on {admin_rpc_bind}"))?;
     let tm_listener = tokio::net::TcpListener::bind(tm_rpc_bind)
         .await
         .with_context(|| format!("failed to bind CometBFT JSON-RPC shim on {tm_rpc_bind}"))?;
@@ -10468,24 +16607,295 @@ pub async fn run_simplex_node(
     tracing::info!(
         %grpc_bind,
         %pq_rpc_bind,
+        %admin_rpc_bind,
         %tm_rpc_bind,
         %chain_id,
         slot_ms,
+        empty_block_interval_ms = log_empty_block_interval_ms,
         validators,
         seed_dex,
-        "pd simplex-start READY (Penumbra gRPC + PQ Simplex RPC + CometBFT 07-tendermint JSON-RPC shim!)"
+        "pd simplex-start READY (Penumbra gRPC + public PQ RPC + loopback admin RPC + CometBFT shim!)"
     );
 
     let grpc_task = tokio::spawn(
         axum_server::bind(grpc_bind).serve(grpc_routes.into_make_service()),
     );
-    let pq_task = tokio::spawn(async move { axum::serve(pq_listener, pq_router).await });
+    let pq_task = tokio::spawn(async move {
+        axum::serve(
+            pq_listener,
+            pq_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
+    let admin_task = tokio::spawn(async move {
+        axum::serve(
+            admin_listener,
+            admin_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+    });
     let tm_task = tokio::spawn(async move { axum::serve(tm_listener, tm_router).await });
 
     tokio::select! {
         r = grpc_task => { r??; }
         r = pq_task => { r??; }
+        r = admin_task => { r??; }
         r = tm_task => { r??; }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pacer_tests {
+    use super::*;
+
+    #[test]
+    fn startup_emits_immediately_then_idles() {
+        let mut pacer = BlockPacer::new(2_000, 60_000);
+        assert!(pacer.is_on_demand());
+        let t0 = Instant::now();
+        assert_eq!(pacer.next_wait_mode(t0, false), BlockWaitMode::Active(Duration::ZERO));
+
+        pacer.record_block(t0, false);
+        assert_eq!(
+            pacer.next_wait_mode(t0, false),
+            BlockWaitMode::Idle {
+                min_slot_wait: Duration::from_millis(2_000),
+                heartbeat_wait: Duration::from_millis(60_000),
+            }
+        );
+    }
+
+    #[test]
+    fn activity_triggers_single_followup_block_then_idles() {
+        let mut pacer = BlockPacer::new(2_000, 60_000);
+        let t0 = Instant::now();
+        pacer.record_block(t0, true);
+
+        // Immediately after a non-empty block, schedule 1 active follow-up for Header(H+1).app_hash = JMT(H).
+        assert_eq!(
+            pacer.next_wait_mode(t0 + Duration::from_millis(500), false),
+            BlockWaitMode::Active(Duration::from_millis(1_500))
+        );
+
+        // Follow-up block itself is empty -> return to idle heartbeat mode.
+        let t1 = t0 + Duration::from_millis(2_000);
+        pacer.record_block(t1, false);
+        assert_eq!(
+            pacer.next_wait_mode(t1 + Duration::from_millis(300), false),
+            BlockWaitMode::Idle {
+                min_slot_wait: Duration::from_millis(1_700),
+                heartbeat_wait: Duration::from_millis(59_700),
+            }
+        );
+    }
+
+    #[test]
+    fn overflow_stays_active_even_without_followup() {
+        let mut pacer = BlockPacer::new(2_000, 60_000);
+        let t0 = Instant::now();
+        pacer.record_block(t0, false);
+        assert_eq!(
+            pacer.next_wait_mode(t0 + Duration::from_millis(400), true),
+            BlockWaitMode::Active(Duration::from_millis(1_600))
+        );
+    }
+
+    #[test]
+    fn zero_or_small_interval_keeps_continuous_mode() {
+        for interval in [0u64, 500, 2_000] {
+            let mut pacer = BlockPacer::new(2_000, interval);
+            assert!(!pacer.is_on_demand(), "interval={interval}");
+            let t0 = Instant::now();
+            pacer.record_block(t0, false);
+            assert_eq!(
+                pacer.next_wait_mode(t0 + Duration::from_millis(750), false),
+                BlockWaitMode::Active(Duration::from_millis(1_250)),
+                "interval={interval}"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_min_slot_wait_clamps_to_zero() {
+        let mut pacer = BlockPacer::new(2_000, 60_000);
+        let t0 = Instant::now();
+        pacer.record_block(t0, false);
+        assert_eq!(
+            pacer.next_wait_mode(t0 + Duration::from_millis(10_000), false),
+            BlockWaitMode::Idle {
+                min_slot_wait: Duration::ZERO,
+                heartbeat_wait: Duration::from_millis(50_000),
+            }
+        );
+        assert_eq!(
+            pacer.next_wait_mode(t0 + Duration::from_millis(70_000), false),
+            BlockWaitMode::Idle {
+                min_slot_wait: Duration::ZERO,
+                heartbeat_wait: Duration::ZERO,
+            }
+        );
+    }
+
+    #[test]
+    fn simplex_epoch_state_roundtrip_and_epoch3_roots_match() {
+        let tmp = std::env::temp_dir().join(format!(
+            "penumbra2-simplex-epoch-state-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut proofs = BTreeMap::new();
+        proofs.insert(1, vec![0xaa, 0xbb, 0xcc]);
+        proofs.insert(2, vec![0x11, 0x22]);
+        proofs.insert(3, vec![0xde, 0xad, 0xbe, 0xef]);
+
+        persist_simplex_epoch_state(&tmp, 1721, &proofs);
+        let (loaded_view, loaded_proofs) =
+            load_simplex_epoch_state(&tmp).expect("load persisted simplex epoch state");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(loaded_view, 1721);
+        assert_eq!(loaded_proofs, proofs);
+
+        let initial_view = loaded_view.saturating_add(1);
+        let initial_epoch = initial_view / 512;
+        let initial_base_view = initial_epoch.saturating_mul(512);
+        assert_eq!(initial_epoch, 3);
+        assert_eq!(initial_base_view, 1536);
+
+        let expected = crate::bridge_proofs::next_devnet_epoch_validators(3, 7, 1536, 4);
+        assert_eq!(expected.len(), 7);
+        for (i, want) in expected.iter().enumerate() {
+            let seed = blake3_hash(
+                b"penumbra2-simplex-epoch-seed",
+                format!("{i}:{initial_epoch}").as_bytes(),
+            );
+            let node = SimplexValidatorNode::new(i, seed, initial_base_view, 4);
+            let id = node.public_identity();
+            assert_eq!(id.validator_id, want.validator_id);
+            assert_eq!(id.epoch_root, want.epoch_root);
+            assert_eq!(id.registration.base_view, want.base_view);
+        }
+    }
+
+    #[test]
+    fn consensus_ibcv2_burn_emits_qmdb_packet_idempotently() {
+        use base64::Engine as _;
+        use penumbra_consensus_simplex::QmdbStore;
+        use crate::pq::ValidatorPublicEntry;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "penumbra2-consensus-ibcv2-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut qmdb = QmdbStore::open(&tmp).expect("open qmdb");
+        let mut pool = penumbra_pq_pool::PqShieldedPool::new();
+        let recipient = [0x42u8; 20];
+        let eff_hash = [0x99u8; 32];
+        pool.pending_ibcv2_packets.push(penumbra_pq_pool::PendingIbcV2Packet {
+            sequence: 7,
+            evm_chain_id: 420_420_417,
+            token_contract: [0u8; 20],
+            asset_id: asset_id_from_denom("upenumbra"),
+            amount: 1_000_000,
+            recipient_evm_addr: recipient,
+            tx_effect_hash: eff_hash,
+        });
+
+        let um_id = asset_id_from_denom("upenumbra");
+        let mut next_seq = 1u64;
+        let mut receipts = Vec::new();
+        for pass in 0..2 {
+            let mut emitted = 0usize;
+            for pkt in pool.pending_ibcv2_packets.clone() {
+                let bh = hex::encode(pkt.tx_effect_hash);
+                let ck = format!("ibcv2/consumed_burns/{bh}");
+                if qmdb.get(ck.as_bytes()).is_some() {
+                    continue;
+                }
+                assert_eq!(pkt.asset_id, um_id);
+                let seq = next_seq;
+                next_seq += 1;
+                let pk = format!("ibcv2/packets/{}/{}", pkt.evm_chain_id, seq);
+                let pv = format!(
+                    "{}:UM:{}:0x{}",
+                    pkt.evm_chain_id,
+                    pkt.amount,
+                    hex::encode(pkt.recipient_evm_addr)
+                );
+                qmdb.put(ck.into_bytes(), format!("{}:{}", pkt.evm_chain_id, seq).into_bytes())
+                    .expect("put consumed");
+                qmdb.put(pk.as_bytes().to_vec(), pv.as_bytes().to_vec())
+                    .expect("put pkt");
+                let root = qmdb.commit().expect("commit");
+                let proof = qmdb.prove_inclusion(pk.as_bytes()).expect("prove");
+                assert!(penumbra_consensus_simplex::verify_qmdb_inclusion(
+                    &root,
+                    pk.as_bytes(),
+                    pv.as_bytes(),
+                    &proof
+                ));
+                receipts.push((seq, root, pk, pv, proof));
+                emitted += 1;
+            }
+            if pass == 0 {
+                assert_eq!(emitted, 1);
+            } else {
+                assert_eq!(emitted, 0, "idempotent replay must not double-emit");
+            }
+        }
+        assert_eq!(receipts.len(), 1);
+        let (seq, qmdb_root, pk, pv, host_proof) = &receipts[0];
+        assert_eq!(*seq, 1);
+
+        let mut nodes: Vec<SimplexValidatorNode> = (0..7)
+            .map(|i| SimplexValidatorNode::new(i, [0x20u8 + i as u8; 32], 0, 4))
+            .collect();
+        let header = SimplexBlockHeader {
+            height: 12,
+            view: 3,
+            parent_hash: [0u8; 32],
+            app_state_root: *qmdb_root,
+            zoda_root: [0xaa; 32],
+            da_payload_bytes: 0,
+            tx_count: 1,
+        };
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut nots = Vec::new();
+        let mut fins = Vec::new();
+        let mut pub_entries = Vec::new();
+        for (i, n) in nodes.iter_mut().enumerate() {
+            nots.push((i, b64.encode(n.sign_notarize_digest(header.view, &header.digest()).to_bytes())));
+            fins.push((i, b64.encode(n.sign_finalize_fast(&header).0.to_bytes())));
+            pub_entries.push(ValidatorPublicEntry::from_identity(&n.public_identity()));
+        }
+        let dto = crate::simplex_join::ArchivedBlockDto {
+            header,
+            slot_time_ms: 1_700_000_000_000,
+            da_mode: "replicated_p2p".to_string(),
+            v1_txs_b64: vec![],
+            pq_txs_b64: vec![],
+            notarize_votes_b64: nots,
+            finalize_votes_b64: fins,
+            post_app_hash_hex: hex::encode(*qmdb_root),
+        };
+        let validators = crate::bridge_proofs::validator_entries_from_public(&pub_entries).expect("vals");
+        let (proof_bytes, root_out) = crate::bridge_proofs::build_and_verify_bridge_packet_proof(
+            &dto,
+            host_proof,
+            pk.as_bytes().to_vec(),
+            pv.as_bytes().to_vec(),
+            &validators,
+        )
+        .expect("self-verify consensus packet proof");
+        assert_eq!(root_out, *qmdb_root);
+        assert!(!proof_bytes.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

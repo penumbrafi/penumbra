@@ -412,13 +412,14 @@ impl QmdbStore {
         let mut next_loc = 0u64;
         let mut total_log_bytes = 0u64;
 
+        let mut valid_offset = 0u64;
         if log_path.exists() {
             let raw = fs::read(&log_path)?;
-            total_log_bytes = raw.len() as u64;
             let mut offset = 0usize;
             while offset < raw.len() {
                 if offset + 36 > raw.len() {
-                    return Err(QmdbError::CorruptedRecord(offset));
+                    // Truncated tail record from an interrupted write; truncate cleanly.
+                    break;
                 }
                 let len = u32::from_le_bytes([
                     raw[offset],
@@ -431,10 +432,14 @@ impl QmdbStore {
                 let start = offset + 36;
                 let end = start.saturating_add(len);
                 if end > raw.len() {
-                    return Err(QmdbError::CorruptedRecord(offset));
+                    break;
                 }
                 let payload = &raw[start..end];
                 if blake3_hash(b"penumbra2-qmdb-rec-v1", payload) != expected_hash {
+                    // Only treat a bad tail record as torn; middle corruption is still fatal.
+                    if end == raw.len() {
+                        break;
+                    }
                     return Err(QmdbError::CorruptedRecord(offset));
                 }
                 let op: QmdbOp = postcard::from_bytes(payload)
@@ -442,7 +447,15 @@ impl QmdbStore {
                 Self::apply_in_mem(&mut index, &mut mmr, &mut bitmap, &mut next_loc, op)?;
                 offset = end;
             }
+            valid_offset = offset as u64;
+            if valid_offset < raw.len() as u64 {
+                let f = OpenOptions::new().write(true).open(&log_path)?;
+                f.set_len(valid_offset)?;
+                f.sync_data()?;
+            }
+            total_log_bytes = valid_offset;
         }
+        let _ = valid_offset;
 
         let log_file = OpenOptions::new()
             .create(true)
@@ -493,13 +506,14 @@ impl QmdbStore {
         let payload =
             postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
         let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
-        let len = u32::try_from(payload.len())
-            .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?
-            .to_le_bytes();
-        self.log_file.write_all(&len)?;
-        self.log_file.write_all(&checksum)?;
-        self.log_file.write_all(&payload)?;
-        self.total_log_bytes += 36 + payload.len() as u64;
+        let len_u32 = u32::try_from(payload.len())
+            .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?;
+        let mut frame = Vec::with_capacity(36 + payload.len());
+        frame.extend_from_slice(&len_u32.to_le_bytes());
+        frame.extend_from_slice(&checksum);
+        frame.extend_from_slice(&payload);
+        self.log_file.write_all(&frame)?;
+        self.total_log_bytes += frame.len() as u64;
         Self::apply_in_mem(
             &mut self.index,
             &mut self.mmr,
@@ -550,6 +564,7 @@ impl QmdbStore {
     /// Flush appended operations to disk and return the authenticated QMDB root (`mmr || bitmap`).
     pub fn commit(&mut self) -> Result<Hash32, QmdbError> {
         self.log_file.flush()?;
+        self.log_file.sync_data()?;
         Ok(self.root())
     }
 
@@ -597,11 +612,15 @@ impl QmdbStore {
             let payload =
                 postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
             let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
-            let len = (payload.len() as u32).to_le_bytes();
-            tmp_file.write_all(&len)?;
-            tmp_file.write_all(&checksum)?;
-            tmp_file.write_all(&payload)?;
-            new_bytes += 36 + payload.len() as u64;
+            let len = u32::try_from(payload.len())
+                .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?
+                .to_le_bytes();
+            let mut frame = Vec::with_capacity(36 + payload.len());
+            frame.extend_from_slice(&len);
+            frame.extend_from_slice(&checksum);
+            frame.extend_from_slice(&payload);
+            tmp_file.write_all(&frame)?;
+            new_bytes += frame.len() as u64;
             Self::apply_in_mem(
                 &mut new_index,
                 &mut new_mmr,
@@ -614,6 +633,9 @@ impl QmdbStore {
         drop(tmp_file);
 
         fs::rename(&tmp_path, &self.log_path)?;
+        if let Ok(dir_f) = File::open(&self.dir) {
+            let _ = dir_f.sync_all();
+        }
         self.log_file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -638,7 +660,15 @@ impl QmdbStore {
         let bytes =
             postcard::to_allocvec(shard).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
         let path = self.shards_dir.join(format!("{height:012}.shard"));
-        fs::write(path, bytes)?;
+        let tmp_path = self
+            .shards_dir
+            .join(format!("{height:012}.shard.tmp.{}", std::process::id()));
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, &path)?;
         if max_retained_shards > 0 && height > max_retained_shards as u64 {
             let cutoff = height - max_retained_shards as u64;
             if let Ok(entries) = fs::read_dir(&self.shards_dir) {

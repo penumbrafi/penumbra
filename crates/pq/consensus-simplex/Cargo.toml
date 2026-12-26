@@ -10,26 +10,36 @@ description = "In-process Commonware-style Simplex BFT + ligerito-wots PQ consen
 
 [dependencies]
 aws-lc-rs = "1.12"
+bech32 = { workspace = true }
 blake2b_simd = { workspace = true }
+blst = "0.3"
 chacha20poly1305 = { workspace = true }
+f4jumble = { workspace = true }
 frost-core = { workspace = true }
 frost-secp256k1-tr = { workspace = true }
 frostito = { workspace = true }
 hex = { workspace = true }
+ics23 = { workspace = true }
 ligerito = { workspace = true }
 ligerito-binary-fields = { workspace = true }
 ligerito-wots = { workspace = true }
 penumbra-pq-pool = { workspace = true, features = ["parallel"] }
 postcard = { workspace = true }
+prost = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+sha3 = "0.10"
 subtle = "2.6"
+tendermint = { workspace = true }
+tendermint-light-client-verifier = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 zeroize = "1.8"
+zpq-blake2-160 = { workspace = true }
 
 [dev-dependencies]
 penumbra-pq-bridge-verifier = { workspace = true, features = ["std"] }

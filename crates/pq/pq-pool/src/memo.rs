@@ -8,6 +8,10 @@
 //!
 //! Uses pure BLAKE3-CTR + Encrypt-then-MAC (256-bit post-quantum symmetric security, 100% WASM safe).
 
+use ml_kem::{
+    kem::{Decapsulate as _, KeyExport as _},
+    B32, Ciphertext, DecapsulationKey768, EncapsulationKey768, MlKem768, Seed as MlKemSeed,
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,6 +20,12 @@ use crate::keys::{blake3_hash, Hash32};
 
 pub const MEMO_BUCKET_STANDARD: usize = 512;
 pub const MEMO_BUCKET_EXTENDED: usize = 2048;
+/// FIPS 203 ML-KEM-768 encapsulation key size (bytes).
+pub const MLKEM768_EK_BYTES: usize = 1184;
+/// FIPS 203 ML-KEM-768 ciphertext size (bytes).
+pub const MLKEM768_CT_BYTES: usize = 1088;
+/// Envelope prefix distinguishing ML-KEM-768 encrypted memos from legacy symmetric memos.
+pub const MLKEM768_ENVELOPE_MAGIC: [u8; 4] = *b"P2KM";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MemoError {
@@ -29,6 +39,12 @@ pub enum MemoError {
     AuthFailed,
     #[error("corrupted padded memo length header")]
     CorruptedPadding,
+    #[error("invalid FIPS 203 ML-KEM-768 encapsulation key")]
+    InvalidEncapsulationKey,
+    #[error("invalid ML-KEM-768 ciphertext length ({got}, expected {MLKEM768_CT_BYTES})")]
+    InvalidKemCiphertext { got: usize },
+    #[error("memo envelope serialization failed")]
+    CodecError,
 }
 
 /// Fixed-size DA memo fee tiers.
@@ -152,7 +168,7 @@ impl PqEncryptedMemo {
         Self::encrypt_with_nonce(key, nonce, tier, plaintext, aad)
     }
 
-    pub fn encrypt_with_nonce(
+    pub(crate) fn encrypt_with_nonce(
         key: &[u8; 32],
         nonce: [u8; 24],
         tier: DaMemoTier,
@@ -207,9 +223,203 @@ impl PqEncryptedMemo {
     }
 }
 
+/// Derive a deterministic FIPS 203 ML-KEM-768 decapsulation seed (`d || z`) from a wallet `ivk`
+/// so a `PqFullViewingKey` can decapsulate third-party memos without holding `ask`.
+fn derive_mlkem768_seed(ivk: &[u8; 32]) -> MlKemSeed {
+    let mut d = blake3_hash(b"penumbra2-mlkem768-d-v1", ivk);
+    let mut z = blake3_hash(b"penumbra2-mlkem768-z-v1", ivk);
+    let mut raw = [0u8; 64];
+    raw[..32].copy_from_slice(&d);
+    raw[32..].copy_from_slice(&z);
+    for b in d.iter_mut().chain(z.iter_mut()) {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    let seed = MlKemSeed::from(raw);
+    for b in raw.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    seed
+}
+
+/// Derive the recipient's public 1184-byte FIPS 203 ML-KEM-768 memo encapsulation key from `ivk`.
+pub fn mlkem768_encapsulation_key_from_ivk(ivk: &[u8; 32]) -> [u8; MLKEM768_EK_BYTES] {
+    let seed = derive_mlkem768_seed(ivk);
+    let dk = DecapsulationKey768::from_seed(seed);
+    let ek_bytes = dk.encapsulation_key().to_bytes();
+    let mut out = [0u8; MLKEM768_EK_BYTES];
+    out.copy_from_slice(ek_bytes.as_slice());
+    out
+}
+
+fn derive_kem_memo_key(shared_secret: &[u8], kem_ct: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(shared_secret.len() + kem_ct.len());
+    buf.extend_from_slice(shared_secret);
+    buf.extend_from_slice(kem_ct);
+    let key = blake3_hash(b"penumbra2-mlkem768-memo-key-v1", &buf);
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    key
+}
+
+fn bind_aad_with_kem_ct(aad: &[u8], kem_ct: &[u8]) -> Vec<u8> {
+    let mut bound = Vec::with_capacity(aad.len() + kem_ct.len());
+    bound.extend_from_slice(aad);
+    bound.extend_from_slice(kem_ct);
+    bound
+}
+
+/// Third-party post-quantum encrypted DA memo using FIPS 203 **ML-KEM-768** key encapsulation
+/// combined with BLAKE3-CTR + Encrypt-then-MAC fixed-bucket memo encryption.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqKemEncryptedMemo {
+    pub kem_ciphertext: Vec<u8>,
+    pub memo: PqEncryptedMemo,
+}
+
+impl PqKemEncryptedMemo {
+    /// Encapsulate a fresh symmetric key to `recipient_ek` (1184-byte FIPS 203 ML-KEM-768 key)
+    /// and encrypt `plaintext` into a fixed-size `tier` bucket bound to `aad || kem_ciphertext`.
+    pub fn encrypt_to_ek(
+        recipient_ek: &[u8; MLKEM768_EK_BYTES],
+        tier: DaMemoTier,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Self, MemoError> {
+        let ek_arr = ml_kem::Key::<EncapsulationKey768>::try_from(recipient_ek.as_slice())
+            .map_err(|_| MemoError::InvalidEncapsulationKey)?;
+        let ek = EncapsulationKey768::new(&ek_arr).map_err(|_| MemoError::InvalidEncapsulationKey)?;
+        let mut m_raw = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut m_raw);
+        let m = B32::from(m_raw);
+        let (ct, ss) = ek.encapsulate_deterministic(&m);
+        for b in m_raw.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+
+        let ct_slice = ct.as_slice();
+        let mut sym_key = derive_kem_memo_key(ss.as_slice(), ct_slice);
+        let bound_aad = bind_aad_with_kem_ct(aad, ct_slice);
+        let memo_res = PqEncryptedMemo::encrypt(&sym_key, tier, plaintext, &bound_aad);
+        for b in sym_key.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let memo = memo_res?;
+        Ok(Self {
+            kem_ciphertext: ct_slice.to_vec(),
+            memo,
+        })
+    }
+
+    /// Decapsulate using the recipient wallet's viewing key (`ivk`) and decrypt + authenticate.
+    pub fn decrypt_with_ivk(&self, ivk: &[u8; 32], aad: &[u8]) -> Result<Vec<u8>, MemoError> {
+        if self.kem_ciphertext.len() != MLKEM768_CT_BYTES {
+            return Err(MemoError::InvalidKemCiphertext {
+                got: self.kem_ciphertext.len(),
+            });
+        }
+        let ct = Ciphertext::<MlKem768>::try_from(self.kem_ciphertext.as_slice())
+            .map_err(|_| MemoError::InvalidKemCiphertext {
+                got: self.kem_ciphertext.len(),
+            })?;
+        let seed = derive_mlkem768_seed(ivk);
+        let dk = DecapsulationKey768::from_seed(seed);
+        let ss = dk.decapsulate(&ct);
+        let mut sym_key = derive_kem_memo_key(ss.as_slice(), &self.kem_ciphertext);
+        let bound_aad = bind_aad_with_kem_ct(aad, &self.kem_ciphertext);
+        let plain = self.memo.decrypt(&sym_key, &bound_aad);
+        for b in sym_key.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        plain
+    }
+
+    /// Encode with magic prefix `P2KM` for unambiguous wire detection alongside legacy memos.
+    pub fn to_envelope_bytes(&self) -> Result<Vec<u8>, MemoError> {
+        let body = postcard::to_allocvec(self).map_err(|_| MemoError::CodecError)?;
+        let mut out = Vec::with_capacity(MLKEM768_ENVELOPE_MAGIC.len() + body.len());
+        out.extend_from_slice(&MLKEM768_ENVELOPE_MAGIC);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Decode if and only if `raw` begins with `MLKEM768_ENVELOPE_MAGIC` (`P2KM`).
+    pub fn from_envelope_bytes(raw: &[u8]) -> Option<Result<Self, MemoError>> {
+        let rest = raw.strip_prefix(&MLKEM768_ENVELOPE_MAGIC)?;
+        Some(postcard::from_bytes(rest).map_err(|_| MemoError::CodecError))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mlkem768_third_party_memo_roundtrip_and_attacks() {
+        let alice_ivk = [0x11u8; 32];
+        let bob_ivk = [0x22u8; 32];
+        let bob_ek = mlkem768_encapsulation_key_from_ivk(&bob_ivk);
+        assert_eq!(bob_ek.len(), MLKEM768_EK_BYTES);
+        // Deterministic derivation from ivk
+        assert_eq!(bob_ek, mlkem768_encapsulation_key_from_ivk(&bob_ivk));
+        assert_ne!(bob_ek, mlkem768_encapsulation_key_from_ivk(&alice_ivk));
+
+        let aad = b"note-commitment-32b";
+        let msg = b"private third-party shielded payment via FIPS 203 ML-KEM-768";
+        let env = PqKemEncryptedMemo::encrypt_to_ek(&bob_ek, DaMemoTier::Standard512, msg, aad)
+            .expect("encrypt_to_ek");
+        assert_eq!(env.kem_ciphertext.len(), MLKEM768_CT_BYTES);
+        assert_eq!(env.memo.ciphertext.len(), MEMO_BUCKET_STANDARD);
+
+        let wire = env.to_envelope_bytes().expect("encode");
+        assert!(wire.starts_with(&MLKEM768_ENVELOPE_MAGIC));
+        let decoded = PqKemEncryptedMemo::from_envelope_bytes(&wire)
+            .expect("magic present")
+            .expect("decode");
+        assert_eq!(decoded.decrypt_with_ivk(&bob_ivk, aad).expect("dec"), msg);
+
+        // Extended 2048 B bucket round-trip
+        let big = vec![b'z'; 1500];
+        let env_ext =
+            PqKemEncryptedMemo::encrypt_to_ek(&bob_ek, DaMemoTier::Extended2048, &big, aad)
+                .expect("ext");
+        assert_eq!(env_ext.memo.ciphertext.len(), MEMO_BUCKET_EXTENDED);
+        assert_eq!(env_ext.decrypt_with_ivk(&bob_ivk, aad).expect("dec ext"), big);
+
+        // Wrong ivk (Alice tries to read Bob's memo) -> AuthFailed (implicit rejection!)
+        assert_eq!(
+            decoded.decrypt_with_ivk(&alice_ivk, aad),
+            Err(MemoError::AuthFailed)
+        );
+        // Tampered KEM ciphertext -> AuthFailed
+        let mut bad_ct = decoded.clone();
+        bad_ct.kem_ciphertext[7] ^= 0x01;
+        assert_eq!(
+            bad_ct.decrypt_with_ivk(&bob_ivk, aad),
+            Err(MemoError::AuthFailed)
+        );
+        // Wrong AAD -> AuthFailed
+        assert_eq!(
+            decoded.decrypt_with_ivk(&bob_ivk, b"different-cm"),
+            Err(MemoError::AuthFailed)
+        );
+        // Non-canonical encapsulation key (all 0xff >= q=3329) -> InvalidEncapsulationKey
+        assert_eq!(
+            PqKemEncryptedMemo::encrypt_to_ek(&[0xffu8; MLKEM768_EK_BYTES], DaMemoTier::Standard512, msg, aad),
+            Err(MemoError::InvalidEncapsulationKey)
+        );
+        // PqSpendKey and PqFullViewingKey expose identical ML-KEM-768 encapsulation key
+        let sk = crate::keys::PqSpendKey::from_seed([0x33u8; 32]);
+        assert_eq!(
+            sk.memo_encapsulation_key(),
+            sk.full_viewing_key().memo_encapsulation_key()
+        );
+    }
 
     #[test]
     fn test_fee_tiered_pq_memo_padding_and_auth() {

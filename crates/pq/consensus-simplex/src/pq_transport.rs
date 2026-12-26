@@ -442,6 +442,12 @@ impl PqAuthReader {
         if orig_len > max_frame_bytes || orig_len > padded.len() - 4 {
             return Err("invalid PQ4 unpadded frame length".to_string());
         }
+        let expected_padded = (4usize + orig_len)
+            .div_ceil(PQ_FRAME_PAD_BUCKET)
+            .saturating_mul(PQ_FRAME_PAD_BUCKET);
+        if padded.len() != expected_padded {
+            return Err("non-minimal PQ4 padded frame size".to_string());
+        }
         if padded[4 + orig_len..].iter().any(|&b| b != 0) {
             return Err("non-zero padding bytes in PQ4 frame".to_string());
         }

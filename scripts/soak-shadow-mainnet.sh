@@ -74,11 +74,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Allocate 20 distinct ephemeral loopback ports via python3.
+# Allocate 24 distinct ephemeral loopback ports via python3.
 mapfile -t PORTS < <(python3 -c '
 import socket
 socks = []
-for _ in range(20):
+for _ in range(24):
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
     socks.append(s)
@@ -93,6 +93,7 @@ COORD_PORT="${PORTS[7]}"
 P2P_PORTS=("${PORTS[8]}" "${PORTS[9]}" "${PORTS[10]}" "${PORTS[11]}")
 GRPC_PORTS=("${PORTS[12]}" "${PORTS[13]}" "${PORTS[14]}" "${PORTS[15]}")
 RPC_PORTS=("${PORTS[16]}" "${PORTS[17]}" "${PORTS[18]}" "${PORTS[19]}")
+ADMIN_PORTS=("${PORTS[20]}" "${PORTS[21]}" "${PORTS[22]}" "${PORTS[23]}")
 
 CHAIN_ID="penumbra2-soak"
 CUSTODY_TOKEN="soak-custody-token-012345"
@@ -189,6 +190,7 @@ start_validator() {
     --chain-id "$CHAIN_ID" \
     --grpc-bind "127.0.0.1:${GRPC_PORTS[$i]}" \
     --pq-rpc-bind "127.0.0.1:${RPC_PORTS[$i]}" \
+    --admin-rpc-bind "127.0.0.1:${ADMIN_PORTS[$i]}" \
     --slot-ms 500 \
     --nullify-timeout-ms 450 \
     --validator-index "$i" \

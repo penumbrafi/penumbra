@@ -1,15 +1,22 @@
 //! `penumbra-consensus-simplex`: In-process Commonware-style Simplex BFT + `ligerito-wots` PQ
 //! consensus + binary-field ZODA DA engine replacing Go CometBFT / `tower-abci`.
 
+pub mod bsc_light_client;
 pub mod chat;
+pub mod cometbft_light_client;
 pub mod custody;
 pub mod escrow;
+pub mod eth_light_client;
+pub mod eth_mpt;
 pub mod evm_bridge;
+pub mod fast_bridge;
+pub mod l2_light_client;
 pub mod launchpad;
 pub mod margin;
 pub mod market;
 pub mod p2p;
 pub mod perps;
+pub mod polkadot_light_client;
 pub mod pq_transport;
 pub mod proxy;
 pub mod qmdb;
@@ -19,6 +26,7 @@ pub mod replicated;
 pub mod simplex;
 pub mod tournament;
 pub mod watcher;
+pub mod zcash_pq_custody;
 pub mod zoda;
 pub mod zoda_mpc;
 
@@ -27,7 +35,10 @@ pub use chat::{
     CHAT_TIERS_BPS,
 };
 pub use custody::{
+    frost_pallas_aggregate, frost_pallas_round1_commit, frost_pallas_round2_sign,
+    frost_pallas_verify_partial, redpallas_verify_sig, split_orchard_sk_for_operators,
     BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature,
+    FrostRound1Commitment, FrostRound1Secret, OperatorCryptoShare, OrchardThresholdSplit,
     StakeWeightedAllocation, ZcashFrostCommittee,
 };
 pub use escrow::{
@@ -37,9 +48,11 @@ pub use escrow::{
 };
 pub use evm_bridge::{
     evm_asset_topic, evm_deposit_topic0, evm_recipient_topic, evm_testnet_by_id, parse_evm_address,
-    parse_evm_tx_hash, supported_evm_testnets, verify_evm_deposit_rpc, EvmBridgeError,
+    parse_evm_tx_hash, supported_evm_testnets, verify_evm_deposit_rpc,
+    wrapped_um_address_for_chain, wrapped_um_contract_hex_for_chain, EvmBridgeError,
     EvmTestnetSpec, VerifiedEvmReceipt, CHAIN_ID_ARB_SEPOLIA, CHAIN_ID_BASE_SEPOLIA,
-    CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA,
+    CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA, CHAIN_ID_INJECTIVE_TESTNET,
+    CHAIN_ID_POLKADOT_PASEO,
 };
 pub use launchpad::{
     treasury_asset_spec, BatchFillReceipt, BatchOrder, ChainTapeEvent, CharterMode, CurveTranche,
@@ -70,11 +83,11 @@ pub use p2p::{
     P2pNodeSnapshot, spawn_p2p_simplex_node,
 };
 pub use replicated::{
-    epoch_announce_digest, epoch_seed_for, spawn_replicated_simplex_driver,
-    validate_epoch_validator_set_schedule, validator_bonsai_keypair_from_seed,
+    encode_replicated_da_payload, epoch_announce_digest, epoch_seed_for,
+    spawn_replicated_simplex_driver, validate_epoch_validator_set_schedule, validator_bonsai_keypair_from_seed,
     validator_bonsai_pk_from_seed, verify_consensus_fault, verify_epoch_announce,
     verify_observer_block_qc, ArchivedReplicatedBlock, ConsensusFaultEvidence,
-    EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec,
+    EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec, PersistedReplicatedHwm,
     ReplicatedConsensusHandle, ReplicatedFinalizedBlock, ReplicatedP2pConfig, ReplicatedWireMsg,
     effective_max_block_pq_bytes, effective_max_block_pq_txs, DEFAULT_ACTIVE_VALIDATOR_LIMIT,
     MAX_BLOCK_PQ_BYTES, MAX_BLOCK_PQ_TXS,
@@ -109,6 +122,18 @@ pub use simplex::{
     detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
     ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
     SimplexValidatorNode, ValidatorIdentity,
+};
+pub use zcash_pq_custody::{
+    decode_pq_address, encode_minimal_push, encode_pq_address, encode_script_num,
+    verify_epoch_sweep, verify_zpq_sig_arg, zcash_pq_script_commitment, AssembledPqSpend,
+    BonsaiValidatorSigner, EpochRotationPlan, PqValidatorKey, ShardedWeightedBonsaiCustody,
+    VerifiedPqSpend, WeightedBonsaiMember, WeightedBonsaiVault, ZcashPqCustodyError,
+    ZcashPqNetwork, ZpqKeyMode, DEFAULT_QUORUM_THRESHOLD_BPS, MAX_CONSENSUS_PQ_OPS,
+    MAX_PQ_ARGUMENT_BYTES, MAX_PQ_BODY_BYTES, MAX_PQ_INPUT_SCRIPT_BYTES, MAX_STANDARD_PQ_CHECKS,
+    MAX_STANDARD_PQ_SIGOPS, OP_0, OP_ADD, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
+    OP_ENDIF, OP_FROMALTSTACK, OP_GREATERTHANOREQUAL, OP_IF, OP_NUMEQUAL, OP_TOALTSTACK,
+    SIGHASH_ALL_BYTE, TOTAL_WEIGHT_BPS, ZCASH_PQ_COMMITMENT_PERSONALIZATION, ZCASH_PQ_FORMAT_0,
+    ZCASH_PQ_SCHEME_BONSAI, ZCASH_PQ_SIGNING_CONTEXT, ZPQ_BONSAI_PK_BYTES, ZPQ_BONSAI_SIG_BYTES,
 };
 pub use zoda::{
     encode_block_da, encode_vss, encode_vss_with_seed, reconstruct_and_verify, reconstruct_vss,

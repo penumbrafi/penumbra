@@ -273,11 +273,12 @@ pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
     if shard.k == 0 || shard.k > shard.n || shard.n > u32::MAX as usize || shard.index >= shard.n {
         return false;
     }
-    let max_bytes = shard
-        .k
-        .saturating_mul(shard.words.len())
-        .saturating_mul(4);
-    if shard.original_len > max_bytes || shard.words.is_empty() {
+    let expected_words = shard
+        .original_len
+        .div_ceil(4)
+        .max(shard.k)
+        .div_ceil(shard.k);
+    if shard.words.is_empty() || shard.words.len() != expected_words {
         return false;
     }
     let expected_depth = shard.n.next_power_of_two().trailing_zeros() as usize;
@@ -347,7 +348,12 @@ pub fn reconstruct_and_verify(zoda_root: &Hash32, shards: &[ZodaShard]) -> Resul
     }
 
     let pts: Vec<BinaryElem32> = valid.iter().map(|s| eval_point(s.index)).collect();
-    let mut out_bytes = Vec::with_capacity(cfg.k * shard_words * 4);
+    let cap = cfg
+        .k
+        .checked_mul(shard_words)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(ZodaError::IntegrityCheckFailed)?;
+    let mut out_bytes = Vec::with_capacity(cap);
     for row in 0..cfg.k {
         let w = lagrange_weights(&pts, eval_point(row));
         for col in 0..shard_words {

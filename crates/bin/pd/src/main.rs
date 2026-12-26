@@ -63,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::error!("failed to initialize rustls support: {:?}", e);
     }
 
-    tracing::info!(?cmd, version = env!("CARGO_PKG_VERSION"), "running command");
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting pd command");
     match cmd {
         RootCommand::Start {
             home,
@@ -849,7 +849,9 @@ async fn main() -> anyhow::Result<()> {
             chain_id,
             grpc_bind,
             pq_rpc_bind,
+            admin_rpc_bind,
             slot_ms,
+            empty_block_interval_ms,
             validators,
             seed_dex,
             bootstrap_url,
@@ -864,6 +866,9 @@ async fn main() -> anyhow::Result<()> {
             nullify_timeout_ms,
             epoch_upper_depth,
             unsafe_devnet,
+            archive,
+            jmt_keep_versions,
+            jmt_in_place,
         } => {
             let file_cfg = match home.as_deref() {
                 Some(dir) => pd::simplex_join::SimplexNodeConfig::load_from_home(dir)?,
@@ -889,9 +894,14 @@ async fn main() -> anyhow::Result<()> {
             let eff_pq_rpc_bind = pq_rpc_bind
                 .or_else(|| file_cfg.as_ref().map(|c| c.pq_rpc_bind))
                 .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 26657)));
+            let eff_admin_rpc_bind = admin_rpc_bind
+                .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 26659)));
             let eff_slot_ms = slot_ms
                 .or_else(|| file_cfg.as_ref().map(|c| c.slot_ms))
                 .unwrap_or(3000);
+            let eff_empty_block_interval_ms = empty_block_interval_ms
+                .or_else(|| file_cfg.as_ref().and_then(|c| c.empty_block_interval_ms))
+                .unwrap_or(pd::simplex_node::DEFAULT_EMPTY_BLOCK_INTERVAL_MS);
             let eff_validators = validators
                 .or_else(|| file_cfg.as_ref().map(|c| c.validators))
                 .unwrap_or(7);
@@ -979,17 +989,46 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 (None, None)
             };
+            const DEFAULT_JMT_KEEP_VERSIONS: u64 = 10_000;
+            let cfg_archive = file_cfg.as_ref().map(|c| c.archive).unwrap_or(false);
+            let cfg_in_place = file_cfg.as_ref().map(|c| c.jmt_in_place).unwrap_or(false);
+            if archive && (jmt_in_place || cfg_in_place) {
+                anyhow::bail!("--archive and --jmt-in-place are mutually exclusive");
+            }
+            let eff_retention = if archive {
+                cnidarium::RetentionPolicy::Archive
+            } else if jmt_in_place {
+                cnidarium::RetentionPolicy::LatestOnly
+            } else if let Some(keep) = jmt_keep_versions {
+                cnidarium::RetentionPolicy::KeepVersions(keep)
+            } else if cfg_archive && cfg_in_place {
+                anyhow::bail!("node.toml cannot enable both `archive` and `jmt_in_place`");
+            } else if cfg_archive {
+                cnidarium::RetentionPolicy::Archive
+            } else if cfg_in_place {
+                cnidarium::RetentionPolicy::LatestOnly
+            } else {
+                cnidarium::RetentionPolicy::KeepVersions(
+                    file_cfg
+                        .as_ref()
+                        .and_then(|c| c.jmt_keep_versions)
+                        .unwrap_or(DEFAULT_JMT_KEEP_VERSIONS),
+                )
+            };
             pd::simplex_node::run_simplex_node(
                 home,
                 eff_chain_id,
                 eff_grpc_bind,
                 eff_pq_rpc_bind,
+                eff_admin_rpc_bind,
                 eff_slot_ms,
+                eff_empty_block_interval_ms,
                 eff_validators,
                 seed_dex,
                 p2p_opts,
                 observer_opts,
                 eff_unsafe_devnet,
+                eff_retention,
             )
             .await?;
         }
@@ -1011,6 +1050,194 @@ async fn main() -> anyhow::Result<()> {
                 epoch,
                 ledger_file,
             )
+            .await?;
+        }
+        RootCommand::RelayEvm {
+            beacon_rpc,
+            eth_rpc,
+            pd_rpc,
+            relayer_address,
+            vault_address,
+            scan_blocks,
+            verify_receipts_block,
+            poll_secs,
+            once,
+        } => {
+            pd::relay_evm::run_relay_evm(pd::relay_evm::RelayEvmOptions {
+                beacon_rpc,
+                eth_rpc,
+                pd_rpc,
+                relayer_address,
+                vault_address,
+                scan_blocks,
+                verify_receipts_block,
+                poll_secs,
+                once,
+            })
+            .await?;
+        }
+        RootCommand::RelayBnb {
+            bsc_rpc,
+            pd_rpc,
+            relayer_address,
+            vault_address,
+            scan_blocks,
+            verify_block,
+            poll_secs,
+            once,
+        } => {
+            pd::relay_bnb::run_relay_bnb(pd::relay_bnb::RelayBnbOptions {
+                bsc_rpc,
+                pd_rpc,
+                relayer_address,
+                vault_address,
+                scan_blocks,
+                verify_block,
+                poll_secs,
+                once,
+            })
+            .await?;
+        }
+        RootCommand::RelayL2 {
+            eth_rpc,
+            base_rpc,
+            arb_rpc,
+            pd_rpc,
+            relayer_address,
+            vault_address,
+            verify_arb,
+            verify_base,
+            poll_secs,
+            once,
+        } => {
+            pd::relay_l2::run_relay_l2(pd::relay_l2::RelayL2Options {
+                eth_rpc,
+                base_rpc,
+                arb_rpc,
+                pd_rpc,
+                relayer_address,
+                vault_address,
+                verify_arb,
+                verify_base,
+                poll_secs,
+                once,
+            })
+            .await?;
+        }
+        RootCommand::RelayInj {
+            tm_rpc,
+            evm_rpc,
+            pd_rpc,
+            relayer_address,
+            vault_address,
+            verify_live,
+            poll_secs,
+            once,
+        } => {
+            pd::relay_inj::run_relay_inj(pd::relay_inj::RelayInjOptions {
+                tm_rpc,
+                evm_rpc,
+                pd_rpc,
+                relayer_address,
+                vault_address,
+                verify_live,
+                poll_secs,
+                once,
+            })
+            .await?;
+        }
+        RootCommand::RelayDot {
+            relay_rpc,
+            ah_rpc,
+            evm_rpc,
+            pd_rpc,
+            relayer_address,
+            vault_address,
+            verify_live,
+            poll_secs,
+            once,
+        } => {
+            pd::relay_dot::run_relay_dot(pd::relay_dot::RelayDotOptions {
+                relay_rpc,
+                ah_rpc,
+                evm_rpc,
+                pd_rpc,
+                relayer_address,
+                vault_address,
+                verify_live,
+                poll_secs,
+                once,
+            })
+            .await?;
+        }
+        RootCommand::RelayWum {
+            pd_rpc,
+            minter_key_file,
+            max_mint_micro,
+            poll_secs,
+            once,
+        } => {
+            pd::relay_wum::run_relay_wum(pd::relay_wum::RelayWumOptions {
+                pd_rpc,
+                minter_key_file,
+                max_mint_micro,
+                poll_secs,
+                once,
+            })
+            .await?;
+        }
+        RootCommand::RelayZcash {
+            zcash_rpc,
+            pd_rpc,
+            verify_live,
+            poll_secs,
+            once,
+            window_blocks,
+            min_confirmations,
+            state_file,
+            epoch_start,
+        } => {
+            pd::relay_zcash::run_relay_zcash(pd::relay_zcash::RelayZcashOptions {
+                zcash_rpc,
+                pd_rpc,
+                verify_live,
+                poll_secs,
+                once,
+                window_blocks,
+                min_confirmations,
+                state_file,
+                epoch_start,
+            })
+            .await?;
+        }
+        RootCommand::FillBridge {
+            pd_rpc,
+            eth_rpc,
+            arb_rpc,
+            base_rpc,
+            vault_address,
+            seed_file,
+            fee_bps,
+            min_confirmations,
+            max_fill_micro,
+            poll_secs,
+            qrom,
+            once,
+        } => {
+            pd::fill_bridge::run_fill_bridge(pd::fill_bridge::FillBridgeOptions {
+                pd_rpc,
+                eth_rpc,
+                arb_rpc,
+                base_rpc,
+                vault_address,
+                seed_file,
+                fee_bps,
+                min_confirmations,
+                max_fill_micro,
+                poll_secs,
+                qrom,
+                once,
+            })
             .await?;
         }
         RootCommand::CustodyKeygen {
@@ -1050,6 +1277,26 @@ async fn main() -> anyhow::Result<()> {
                 manifest,
             )
             .await?;
+        }
+        RootCommand::CustodyInitCommittee {
+            out_dir,
+            urls,
+            frost_threshold,
+            zoda_t,
+            network,
+            epoch,
+            existing_vault,
+        } => {
+            let manifest = pd::custody_daemon::init_orchard_zoda_committee(
+                &out_dir,
+                &urls,
+                frost_threshold,
+                zoda_t,
+                &network,
+                epoch,
+                existing_vault.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
         RootCommand::KmsSigner {
             bind,

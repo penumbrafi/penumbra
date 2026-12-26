@@ -197,10 +197,10 @@ fn poly_div_exact(num: &[BinaryElem32], den: &[BinaryElem32]) -> Option<Vec<Bina
     poly_trim(&mut rem);
     poly_trim(&mut d);
     let d_deg = d.len() - 1;
-    let lead_inv = d[d_deg].inv();
     if d[d_deg] == BinaryElem32::zero() {
         return None;
     }
+    let lead_inv = d[d_deg].inv();
     if rem.len() < d.len() {
         return if rem.iter().all(|c| *c == BinaryElem32::zero()) {
             Some(vec![BinaryElem32::zero()])
@@ -996,7 +996,16 @@ pub fn verify_beaver_triples_sacrifice_128(
                     got: chk.a.len(),
                 });
             }
-            width = Some(p.a.len());
+            if let Some(expected_w) = width {
+                if p.a.len() != expected_w {
+                    return Err(ZodaMpcError::DimensionMismatch {
+                        expected: expected_w,
+                        got: p.a.len(),
+                    });
+                }
+            } else {
+                width = Some(p.a.len());
+            }
             common.push((idx, *p, *chk));
         }
         if common.len() < quorum {
@@ -1407,6 +1416,7 @@ fn mpc_spn7_gf32_hash_batch_pooled(
     let total_words = num_states * SPN7_STATE_WORDS;
     let mds = spn7_mds_matrix();
     let mut state = batch_shares.to_vec();
+    state.sort_by_key(|s| s.party_index);
     for r in 0..SPN7_ROUNDS {
         // 4 batched Beaver muls per round (`s^2`, `s^3`, `s^4`, `s^7`) — zero reshares!
         let s2 = pool.take_mul(&state, &state, total_words, cfg)?;

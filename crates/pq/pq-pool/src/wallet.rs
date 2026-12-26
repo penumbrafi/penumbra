@@ -32,7 +32,7 @@ impl PqWalletFile {
         }
         Self {
             seed_hex: hex_str,
-            next_diversifier: 0,
+            next_diversifier: 1,
             notes: Vec::new(),
         }
     }
@@ -47,7 +47,13 @@ impl PqWalletFile {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir wallet dir: {e}"))?;
         }
         let txt = serde_json::to_string_pretty(self).map_err(|e| format!("encode wallet: {e}"))?;
-        let tmp_path = path.with_extension("tmp");
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("wallet.json");
+        let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
         {
             use std::io::Write as _;
             let mut opts = std::fs::OpenOptions::new();
@@ -88,7 +94,12 @@ impl PqWalletFile {
     }
 
     pub fn record_note(&mut self, denom: &str, note: PqNote, position: u64) {
-        if self.notes.iter().any(|n| n.position == position) {
+        let cm = note.commitment();
+        if self
+            .notes
+            .iter()
+            .any(|n| n.position == position && n.note.commitment() == cm)
+        {
             return;
         }
         self.notes.push(TrackedNote {
@@ -111,31 +122,58 @@ impl PqWalletFile {
     }
 
     /// Select unspent notes for `denom` totaling at least `needed`, returning `(SpendPlans, selected_indices, total)`.
+    /// Sorts largest-first, skips zero-amount dust, enforces `MAX_TX_SPENDS`, and avoids overflow
+    /// when a single note already satisfies `needed`.
     pub fn select_notes(
         &self,
         denom: &str,
         needed: u64,
     ) -> Result<(Vec<SpendPlan>, Vec<usize>, u64), String> {
+        let empty = std::collections::BTreeSet::new();
+        self.select_notes_excluding(denom, needed, &empty)
+    }
+
+    pub fn select_notes_excluding(
+        &self,
+        denom: &str,
+        needed: u64,
+        excluded: &std::collections::BTreeSet<usize>,
+    ) -> Result<(Vec<SpendPlan>, Vec<usize>, u64), String> {
         if needed == 0 {
             return Ok((Vec::new(), Vec::new(), 0));
         }
         let target_asset: AssetId = asset_id_from_denom(denom);
+        let mut candidates: Vec<(usize, &TrackedNote)> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(i, tn)| {
+                !tn.spent
+                    && !excluded.contains(i)
+                    && tn.note.asset_id == target_asset
+                    && tn.note.amount > 0
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.1.note.amount.cmp(&a.1.note.amount));
+
         let mut plans = Vec::new();
         let mut indices = Vec::new();
         let mut total = 0u64;
-        for (i, tn) in self.notes.iter().enumerate() {
-            if !tn.spent && tn.note.asset_id == target_asset {
-                total = total
-                    .checked_add(tn.note.amount)
-                    .ok_or_else(|| "selected note sum overflows u64".to_string())?;
-                plans.push(SpendPlan {
-                    note: tn.note.clone(),
-                    position: tn.position,
-                });
-                indices.push(i);
-                if total >= needed {
-                    break;
-                }
+        for (i, tn) in candidates {
+            if plans.len() >= crate::tx::MAX_TX_SPENDS {
+                break;
+            }
+            let next = total
+                .checked_add(tn.note.amount)
+                .ok_or_else(|| "selected note sum overflows u64".to_string())?;
+            total = next;
+            plans.push(SpendPlan {
+                note: tn.note.clone(),
+                position: tn.position,
+            });
+            indices.push(i);
+            if total >= needed {
+                break;
             }
         }
         if total < needed {
@@ -188,8 +226,11 @@ mod tests {
         let (plans, idx, total) = w.select_notes("upenumbra", 0).unwrap();
         assert!(plans.is_empty() && idx.is_empty() && total == 0);
 
-        // 3. select_notes rejects u64 overflow instead of silently saturating
+        // 3. Largest-first select_notes satisfies u64::MAX without overflowing on smaller note 500
         w.record_note("upenumbra", PqNote::new(asset, u64::MAX, addr, [2u8; 32]), 1);
-        assert!(w.select_notes("upenumbra", u64::MAX).is_err());
+        let (big_plans, big_idx, big_total) = w.select_notes("upenumbra", u64::MAX).unwrap();
+        assert_eq!(big_plans.len(), 1);
+        assert_eq!(big_idx, vec![1]);
+        assert_eq!(big_total, u64::MAX);
     }
 }

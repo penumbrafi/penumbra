@@ -133,7 +133,10 @@ pub struct ZcashMintedNoteRecord {
 pub struct PersistedZcashVault {
     pub version: u32,
     pub network: String,
-    pub sk_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sk_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ufvk: Option<String>,
     pub last_scanned_height: u32,
     /// `recipient_raw_43_hex -> recipient_pq_addr`
     pub routes: BTreeMap<String, String>,
@@ -152,7 +155,8 @@ pub struct ZcashVaultRuntime {
     pub network: NetworkType,
     pub network_label: String, // "test" | "main"
     pub zidecar_url: String,
-    pub sk: [u8; 32],
+    /// Present only in single-process devnet mode; `None` in watch-only / external threshold custody mode.
+    pub sk: Option<[u8; 32]>,
     pub fvk: FullViewingKey,
     pub ivk_ext: PreparedIncomingViewingKey,
     pub default_ua: String,
@@ -171,7 +175,9 @@ pub struct ZcashVaultRuntime {
 
 impl Drop for ZcashVaultRuntime {
     fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.sk);
+        if let Some(ref mut sk) = self.sk {
+            zeroize::Zeroize::zeroize(sk);
+        }
     }
 }
 
@@ -210,6 +216,29 @@ pub fn encode_orchard_ufvk(fvk: &FullViewingKey, network: NetworkType) -> Result
     let ufvk = Ufvk::try_from_items(vec![Fvk::Orchard(fvk.to_bytes())])
         .map_err(|e| format!("UFVK build failed: {e}"))?;
     Ok(ufvk.encode(&network))
+}
+
+/// Decode a Bech32m Zcash Unified Full Viewing Key (`uview1…` / `uviewtest1…`) into an Orchard
+/// `FullViewingKey` (watch-only — ZERO spending key material required).
+pub fn decode_orchard_ufvk(
+    ufvk_str: &str,
+    expected_network: NetworkType,
+) -> Result<FullViewingKey, String> {
+    use zcash_address::unified::Container as _;
+    let (decoded_net, ufvk) = Ufvk::decode(ufvk_str.trim())
+        .map_err(|e| format!("UFVK decode failed: {e}"))?;
+    if decoded_net != expected_network {
+        return Err(format!(
+            "UFVK network mismatch: expected {expected_network:?}, got {decoded_net:?}"
+        ));
+    }
+    for item in ufvk.items() {
+        if let Fvk::Orchard(bytes) = item {
+            return FullViewingKey::from_bytes(&bytes)
+                .ok_or_else(|| "invalid Orchard FullViewingKey bytes in UFVK".to_string());
+        }
+    }
+    Err("UFVK does not contain an Orchard receiver".to_string())
 }
 
 /// Sample a valid 32-byte Orchard spending key accepted by BOTH `orchard::keys::SpendingKey`
@@ -256,7 +285,11 @@ impl ZcashVaultRuntime {
                     .map_err(|e| format!("read {}: {e}", path.display()))?;
                 let persisted: PersistedZcashVault = serde_json::from_str(&raw)
                     .map_err(|e| format!("parse {}: {e}", path.display()))?;
-                let sk_vec = hex::decode(persisted.sk_hex.trim())
+                let sk_hex = persisted
+                    .sk_hex
+                    .as_deref()
+                    .ok_or_else(|| "persisted vault is watch-only (missing sk_hex)".to_string())?;
+                let sk_vec = hex::decode(sk_hex.trim())
                     .map_err(|e| format!("decode vault sk_hex: {e}"))?;
                 let sk: [u8; 32] = sk_vec
                     .as_slice()
@@ -296,7 +329,78 @@ impl ZcashVaultRuntime {
             network,
             network_label,
             zidecar_url,
-            sk,
+            sk: Some(sk),
+            fvk,
+            ivk_ext,
+            default_ua,
+            ufvk,
+            last_scanned_height,
+            tip_height: 0,
+            scanner_connected: false,
+            last_error: None,
+            routes,
+            seen_nullifiers,
+            minted_notes,
+        };
+        rt.save()?;
+        Ok(rt)
+    }
+
+    /// Initialize a **watch-only** Zcash Orchard deposit scanner from a public Bech32m UFVK
+    /// (`uview1…` / `uviewtest1…`). Holds ZERO spending key material (`sk: None`)!
+    pub fn load_or_create_watch_only(
+        data_dir: &Path,
+        network_env: &str,
+        zidecar_url: String,
+        ufvk_str: &str,
+    ) -> Result<Self, String> {
+        let (network, network_label) = parse_zcash_network(network_env);
+        let fvk = decode_orchard_ufvk(ufvk_str, network)?;
+        let ufvk = encode_orchard_ufvk(&fvk, network)?;
+        let path = data_dir.join(format!("zcash_watch_vault_{network_label}.json"));
+
+        let (last_scanned_height, routes_hex, seen_nullifiers, minted_notes) = if path.exists() {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
+            let persisted: PersistedZcashVault = serde_json::from_str(&raw)
+                .map_err(|e| format!("parse {}: {e}", path.display()))?;
+            if let Some(ref saved_ufvk) = persisted.ufvk {
+                if saved_ufvk.trim() != ufvk {
+                    return Err(
+                        "watch-only vault UFVK mismatch; refusing to overwrite existing scanner state"
+                            .to_string(),
+                    );
+                }
+            }
+            (
+                persisted.last_scanned_height,
+                persisted.routes,
+                persisted.seen_nullifiers,
+                persisted.minted_notes,
+            )
+        } else {
+            (0u32, BTreeMap::new(), BTreeSet::new(), Vec::new())
+        };
+
+        let ivk_ext = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External));
+        let default_addr = fvk.address_at(0u32, Scope::External);
+        let default_ua = encode_orchard_ua(default_addr.to_raw_address_bytes(), network)?;
+
+        let mut routes = BTreeMap::new();
+        for (raw_hex, pq_addr) in routes_hex {
+            if let Ok(bytes) = hex::decode(raw_hex.trim()) {
+                if let Ok(arr) = <[u8; 43]>::try_from(bytes.as_slice()) {
+                    routes.insert(arr, pq_addr);
+                }
+            }
+        }
+
+        let rt = Self {
+            path,
+            network,
+            network_label,
+            zidecar_url,
+            sk: None,
             fvk,
             ivk_ext,
             default_ua,
@@ -319,9 +423,10 @@ impl ZcashVaultRuntime {
             routes_hex.insert(hex::encode(raw), pq_addr.clone());
         }
         let persisted = PersistedZcashVault {
-            version: 1,
+            version: 2,
             network: self.network_label.clone(),
-            sk_hex: hex::encode(self.sk),
+            sk_hex: self.sk.map(hex::encode),
+            ufvk: Some(self.ufvk.clone()),
             last_scanned_height: self.last_scanned_height,
             routes: routes_hex,
             seen_nullifiers: self.seen_nullifiers.clone(),
@@ -536,12 +641,27 @@ pub async fn zidecar_get_compact_blocks(
         .map_err(|e| format!("zidecar GetCompactBlocks({start_height}..={end_height}): {e}"))?
         .into_inner();
 
-    let mut out = Vec::with_capacity((end_height - start_height + 1) as usize);
+    if end_height < start_height || end_height.saturating_sub(start_height) > 255 {
+        return Err(format!(
+            "zidecar block range invalid or too large: {start_height}..={end_height}"
+        ));
+    }
+    let count = end_height.saturating_sub(start_height).saturating_add(1) as usize;
+    let mut out = Vec::with_capacity(count);
     while let Some(block) = stream
         .message()
         .await
         .map_err(|e| format!("zidecar stream read error: {e}"))?
     {
+        if block.height < start_height || block.height > end_height {
+            return Err(format!(
+                "zidecar returned out-of-range block height {} (expected {start_height}..={end_height})",
+                block.height
+            ));
+        }
+        if out.len() >= count {
+            return Err("zidecar stream exceeded requested block count".to_string());
+        }
         out.push(block);
     }
     Ok(out)
@@ -605,6 +725,22 @@ mod tests {
         .expect("reload vault");
         assert_eq!(rt_reloaded.default_ua, rt.default_ua);
         assert_eq!(rt_reloaded.sk, rt.sk);
+
+        // Watch-only UFVK vault holds ZERO spending key yet derives the exact same deposit UA.
+        let watch_dir = tempfile::tempdir().expect("watch dir");
+        let mut watch_rt = ZcashVaultRuntime::load_or_create_watch_only(
+            watch_dir.path(),
+            "test",
+            "http://127.0.0.1:50051".to_string(),
+            &rt.ufvk,
+        )
+        .expect("watch-only vault");
+        assert!(watch_rt.sk.is_none());
+        assert_eq!(watch_rt.default_ua, rt.default_ua);
+        let watch_info = watch_rt
+            .get_or_register_user_address(&alice_pq)
+            .expect("watch alice ua");
+        assert_eq!(watch_info.unified_address, info.unified_address);
 
         // 3. Encrypt a real Orchard V2 note to Alice's diversified address (0.25 TAZ = 25_000_000 zat)
         let recipient_addr = rt

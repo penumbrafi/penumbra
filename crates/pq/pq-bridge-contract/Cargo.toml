@@ -9,6 +9,7 @@ license.workspace = true
 description = "Shared no_std bridge vault state machine and bytes-in/bytes-out ABI wrapper over penumbra-pq-bridge-verifier for Arbitrum Stylus (WASM) and Polkadot Asset Hub (PolkaVM)"
 
 [dependencies]
+ligerito-wots = { version = "0.10.0", default-features = false }
 penumbra-pq-bridge-verifier = { workspace = true, default-features = false }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }

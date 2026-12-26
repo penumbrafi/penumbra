@@ -235,7 +235,12 @@ impl SimplexValidatorNode {
         header: &SimplexBlockHeader,
         my_shard: &ZodaShard,
     ) -> Result<NotarizeVote, ConsensusError> {
-        if my_shard.index != self.index || !verify_shard(&header.zoda_root, my_shard) {
+        if my_shard.index != self.index
+            || my_shard.k == 0
+            || my_shard.k > my_shard.n
+            || my_shard.original_len as u64 != header.da_payload_bytes
+            || !verify_shard(&header.zoda_root, my_shard)
+        {
             return Err(ConsensusError::InvalidZodaShard(self.index));
         }
         let digest = header.digest();

@@ -1,0 +1,27 @@
+[package]
+name = "zpq-blake2-160"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+repository = "https://github.com/valargroup/bonsai"
+readme = "README.md"
+keywords = ["zcash", "post-quantum", "signature", "hash-based"]
+categories = ["cryptography", "no-std"]
+description = "Bonsai (ZPQ-B2SB-160), a hash-based signature scheme for Zcash transparent outputs"
+
+[features]
+default = ["std"]
+std = ["sign"]
+# Key generation and signing. Verification alone needs no allocator.
+sign = ["dep:zeroize", "zeroize/alloc"]
+# Phase timing and hash-call counts for profiling on devices. See `src/trace.rs`.
+trace = []
+
+[dependencies]
+blake2 = { version = "0.10.6", default-features = false }
+zeroize = { version = "1.8", default-features = false, optional = true }
+
+[dev-dependencies]
+# Checksums of vector files only.
+sha2 = "0.10"

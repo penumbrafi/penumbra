@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use axum::{
     body::{Body, Bytes},
     extract::{Path as UrlPath, State},
+    handler::Handler as _,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
@@ -59,11 +60,17 @@ impl Hub {
     async fn index(&self, m: &ModelManifest) {
         let mut w = self.wanted.write().await;
         for f in &m.files {
-            w.insert(f.blake3.clone(), f.size);
+            // Do not overwrite an existing size entry (blocks conflicting-size poisoning).
+            w.entry(f.blake3.to_ascii_lowercase()).or_insert(f.size);
         }
     }
     async fn published_on_chain(&self, id: &str) -> Result<bool, Err> {
-        let Some(rpc) = &self.pq_rpc else { return Ok(true) };
+        let Some(rpc) = &self.pq_rpc else {
+            return Err(bad(
+                StatusCode::FORBIDDEN,
+                "hub uploads require --pq-rpc verification",
+            ));
+        };
         let v: serde_json::Value = self
             .http
             .get(format!("{rpc}/compute/models"))
@@ -91,7 +98,13 @@ async fn put_manifest(State(h): State<Hub>, UrlPath(id): UrlPath<String>, body: 
         return Err(bad(StatusCode::FORBIDDEN, "model is not published on penumbra-2"));
     }
     let p = h.manifest_path(&id);
-    tokio::fs::write(&p, &body).await.map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tmp = p.with_file_name(format!("{id}.tmp.{}", std::process::id()));
+    tokio::fs::write(&tmp, &body)
+        .await
+        .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    tokio::fs::rename(&tmp, &p)
+        .await
+        .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     h.index(&m).await;
     Ok(StatusCode::CREATED)
 }
@@ -185,7 +198,7 @@ async fn load_index(root: &Path) -> Result<HashMap<String, u64>> {
     while let Some(e) = rd.next_entry().await? {
         if let Ok(m) = ModelManifest::from_canonical_bytes(&tokio::fs::read(e.path()).await?) {
             for f in m.files {
-                wanted.insert(f.blake3, f.size);
+                wanted.entry(f.blake3.to_ascii_lowercase()).or_insert(f.size);
             }
         }
     }
@@ -200,10 +213,16 @@ pub async fn serve(store: PathBuf, bind: SocketAddr, pq_rpc: Option<String>) -> 
     let hub = Hub { root: store, pq_rpc, wanted: Arc::new(RwLock::new(wanted)), http: reqwest::Client::new() };
     let app = Router::new()
         .route("/models", get(list_models))
-        .route("/manifests/:id", get(get_manifest).put(put_manifest))
-        .route("/blobs/:hash", get(get_blob).put(put_blob))
-        .layer(axum::extract::DefaultBodyLimit::disable())
-        .layer(tower_http::cors::CorsLayer::permissive())
+        .route(
+            "/manifests/:id",
+            get(get_manifest).put(
+                put_manifest.layer(axum::extract::DefaultBodyLimit::max(4 << 20)),
+            ),
+        )
+        .route(
+            "/blobs/:hash",
+            get(get_blob).put(put_blob.layer(axum::extract::DefaultBodyLimit::disable())),
+        )
         .with_state(hub);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, app).await?;

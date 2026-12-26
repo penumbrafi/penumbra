@@ -5,7 +5,7 @@ resolver = "2"
 # brinance: pmonitor is excluded because its dependency `process-compose-openapi-client`
 # (1.40.1, pinned in Cargo.lock) is not resolvable from crates.io, so the workspace does not
 # build at 47334d934 without it. pmonitor is a monitoring tool, not part of pd/pcli.
-exclude = ["tools/proto-compiler", "crates/bin/pmonitor", "crates/pq/p2-arena", "crates/pq/pq-bridge-polkavm"]
+exclude = ["tools/proto-compiler", "crates/bin/pmonitor", "crates/pq/pq-bridge-polkavm", "fuzz"]
 
 # Also remember to add to deployments/scripts/rust-docs
 members = [
@@ -46,11 +46,13 @@ members = [
   "crates/custody-ledger-usb",
   "crates/misc/measure",
   "crates/pq/consensus-simplex",
+  "crates/pq/p2-arena",
   "crates/pq/pq-bench",
   "crates/pq/pq-bridge-contract",
   "crates/pq/pq-bridge-verifier",
   "crates/pq/pq-pool",
   "crates/pq/pq-wasm",
+  "crates/pq/zpq-blake2-160",
   "crates/proto",
   "crates/test/mock-client",
   "crates/test/mock-consensus",
@@ -127,6 +129,8 @@ axum-extra                       = { version = "0.9.6" }
 axum-server                      = { version = "0.7.1" }
 base64                           = { version = "0.21.2" }
 bech32                           = { version = "0.8.1" }
+f4jumble                         = { version = "0.1.1" }
+zpq-blake2-160                   = { version = "0.4.0", path = "crates/pq/zpq-blake2-160" }
 bincode                          = { version = "1.3.3" }
 bitvec                           = { version = "1" }
 blake2b_simd                     = { version = "1" }
@@ -173,6 +177,7 @@ ledger-proto = { git = "https://github.com/ledger-community/rust-ledger", rev = 
 ligerito                         = { version = "0.10.0", default-features = false, features = ["std", "prover", "hardware-accel", "postcard-serde"] }
 ligerito-binary-fields           = { version = "0.10.0" }
 ligerito-wots                    = { version = "0.10.0" }
+ml-kem                           = { version = "0.3.2", default-features = false, features = ["alloc", "zeroize"] }
 metrics                          = { version = "0.24.1" }
 metrics-exporter-prometheus      = { version = "0.16", features = ["http-listener"] }
 metrics-tracing-context          = { version = "0.17.0" }
@@ -268,8 +273,9 @@ url                              = { version = "2.2" }
 getrandom                        = { version = "0.2", default-features = false }
 
 [patch.crates-io]
-# Combined cnidarium 0.83.2 fork: JMT pruning (release/v0.83.x) + IBC v2 byte-keyed verifiable state (feat/byte-keys-0.83).
-cnidarium = { git = "https://github.com/penumbrafi/cnidarium", rev = "3864bf97eb38ad487f818ae9d088bb817538405b" }
+# Combined cnidarium 0.83.2 fork + penumbrafi/jmt fork.
+cnidarium = { git = "https://github.com/penumbrafi/cnidarium", rev = "41d7e7836569104d11a1d615aaf5a6dc53f4a274" }
+jmt = { git = "https://github.com/penumbrafi/jmt", rev = "d66f86a95c66fb8187b13dc6220c128b4c9e9e4b" }
 # Without this, the git dependency for ledger-lib will depend on the crates.io v0.1 version,
 # and will fail to build.
 ledger-proto = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }

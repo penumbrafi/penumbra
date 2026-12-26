@@ -136,7 +136,7 @@ impl Migration {
         let latest_version = storage.latest_version();
         let block_height = storage.latest_snapshot().get_block_height().await?;
         ensure!(
-            latest_version == block_height || force,
+            latest_version == block_height,
             "local chain state version is corrupted: {} != {}",
             latest_version,
             block_height
@@ -286,6 +286,13 @@ pub fn archive_directory(
     tarball
         .append_dir_all(subdir_within_archive, src_directory.as_path())
         .context("failed to package archive contents")?;
+    let encoder = tarball
+        .into_inner()
+        .context("failed to finalize tar archive")?;
+    let file = encoder
+        .finish()
+        .context("failed to finish gzip stream")?;
+    file.sync_all().context("failed to sync archive file")?;
     Ok(())
 }
 
@@ -359,10 +366,14 @@ fn adjust_priv_validator_state(comet_home: &Path, initial_height: u64) -> anyhow
             "step": 0,
         });
         tracing::info!(?new_state, "updated priv_validator_state.json");
-        std::fs::write(
-            &priv_validator_state,
-            &serde_json::to_string_pretty(&new_state)?,
-        )?;
+        let tmp_pvs = priv_validator_state.with_extension("json.tmp");
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp_pvs)?;
+            f.write_all(serde_json::to_string_pretty(&new_state)?.as_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp_pvs, &priv_validator_state)?;
     } else {
         // restart-fork: a validator that already signed at `initial_height` on the halted chain
         // MUST keep its last-signed height/round/step, otherwise it could double-sign that height

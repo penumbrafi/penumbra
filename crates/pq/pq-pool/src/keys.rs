@@ -64,6 +64,15 @@ impl PqFullViewingKey {
     pub fn derive_nullifier(&self, note_cm: &NoteCommitment) -> Nullifier {
         derive_canonical_nullifier(&self.nk, note_cm)
     }
+
+    /// Public 1184-byte FIPS 203 ML-KEM-768 encapsulation key for third-party shielded memos.
+    pub fn memo_encapsulation_key(&self) -> [u8; crate::memo::MLKEM768_EK_BYTES] {
+        crate::memo::mlkem768_encapsulation_key_from_ivk(&self.ivk)
+    }
+
+    pub fn memo_encapsulation_key_hex(&self) -> String {
+        hex::encode(self.memo_encapsulation_key())
+    }
 }
 
 impl Drop for PqSpendKey {
@@ -304,6 +313,15 @@ impl PqSpendKey {
 
     pub fn ivk(&self) -> &[u8; 32] {
         &self.ivk
+    }
+
+    /// Public 1184-byte FIPS 203 ML-KEM-768 encapsulation key for third-party shielded memos.
+    pub fn memo_encapsulation_key(&self) -> [u8; crate::memo::MLKEM768_EK_BYTES] {
+        crate::memo::mlkem768_encapsulation_key_from_ivk(&self.ivk)
+    }
+
+    pub fn memo_encapsulation_key_hex(&self) -> String {
+        hex::encode(self.memo_encapsulation_key())
     }
 
     /// The v2 circuit secrets (`ask`, `nk`).

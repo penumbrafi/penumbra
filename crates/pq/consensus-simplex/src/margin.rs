@@ -84,6 +84,8 @@ pub struct LendingOffer {
     pub term_days: u32,
     pub created_height: u64,
     pub active: bool,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// Isolated Spot Margin or Per-Validator Loop-Stake Market.
@@ -212,9 +214,9 @@ impl LendingMarginEngine {
             total_prove_ms: 0.0,
             total_verify_ms: 0.0,
         };
-        // Core isolated spot-margin pairs (depth-capped leverage, zero ADL!)
-        engine.register_spot_market("UM-USDC", "UM", "USDC", 500_000, 4.0, None);
-        engine.register_spot_market("pBTC-USDC", "pBTC", "USDC", 80_000_000_000, 5.0, None);
+        // Core isolated spot-margin pairs (max 3x leverage, zero ADL!)
+        engine.register_spot_market("UM-USDC", "UM", "USDC", 500_000, 3.0, None);
+        engine.register_spot_market("pBTC-USDC", "pBTC", "USDC", 80_000_000_000, 3.0, None);
         engine.register_spot_market("opZEC-USDC", "opZEC", "USDC", 40_000_000, 3.0, None);
         engine
     }
@@ -235,7 +237,7 @@ impl LendingMarginEngine {
                 base_symbol: base_symbol.to_string(),
                 quote_symbol: quote_symbol.to_string(),
                 mark_price_micro: mark_price_micro.max(1),
-                max_leverage_x: max_leverage_x.clamp(1.0, 5.0),
+                max_leverage_x: max_leverage_x.clamp(1.0, 3.0),
                 maintenance_ratio_bps: 10_800, // 108% collateral/debt
                 reserve_buffer_micro: 0,
                 total_volume_micro: 0,
@@ -279,7 +281,7 @@ impl LendingMarginEngine {
                 base_symbol: base_sym,
                 quote_symbol: "UM".to_string(),
                 mark_price_micro: exchange_rate_micro.max(1_000_000),
-                max_leverage_x: 6.5, // <= 84.6% LTV: immune to 10% max slash
+                max_leverage_x: 3.0, // capped at 3x max leverage across all markets
                 maintenance_ratio_bps: 10_500,
                 reserve_buffer_micro: 0,
                 total_volume_micro: 0,
@@ -357,6 +359,7 @@ impl LendingMarginEngine {
             term_days,
             created_height: height,
             active: true,
+            cancelled: false,
         };
         self.next_offer_id += 1;
         self.offers.push(offer.clone());
@@ -374,6 +377,7 @@ impl LendingMarginEngine {
             return Err(MarginError::OfferInUse(offer_id));
         }
         offer.available_micro = 0;
+        offer.cancelled = true;
         if offer.lent_micro == 0 {
             offer.active = false;
         }
@@ -423,19 +427,23 @@ impl LendingMarginEngine {
             });
         }
         let lev = leverage_x;
-        if lev > mkt.max_leverage_x + 0.01 {
+        if !lev.is_finite() || lev < 1.0 || lev > mkt.max_leverage_x {
             return Err(MarginError::LeverageTooHigh {
                 requested: lev,
                 max: mkt.max_leverage_x,
             });
         }
 
-        // Notional in quote units = margin * leverage (reject overflow/non-finite instead of truncating)
-        let notional_f = (margin_micro as f64) * lev;
-        if !notional_f.is_finite() || notional_f < (margin_micro as f64) || notional_f > (u64::MAX as f64) {
+        // Notional in quote units = floor(margin * lev_bps / 10_000) using exact u128 integer math.
+        let lev_bps = (lev * 10_000.0).floor() as u128;
+        let notional_u128 = (margin_micro as u128)
+            .checked_mul(lev_bps)
+            .map(|v| v / 10_000)
+            .ok_or_else(|| MarginError::ProofError("notional overflow".into()))?;
+        if notional_u128 < margin_micro as u128 || notional_u128 > u64::MAX as u128 {
             return Err(MarginError::ProofError("notional overflow".into()));
         }
-        let notional_micro = notional_f.round() as u64;
+        let notional_micro = notional_u128 as u64;
         let borrow_quote_micro = notional_micro.saturating_sub(margin_micro);
 
         // Long / Loop-Stake borrows QUOTE (e.g. USDC or UM) to buy BASE (UM/pBTC/delUM_v).
@@ -445,13 +453,16 @@ impl LendingMarginEngine {
                 .checked_mul(MICRO)
                 .ok_or_else(|| MarginError::ProofError("collateral overflow".into()))?
                 / (mkt.mark_price_micro.max(1) as u128);
+            if base_bought_u128 == 0 {
+                return Err(MarginError::ProofError("order notional below 1 base unit".into()));
+            }
             let base_bought = u64::try_from(base_bought_u128)
                 .map_err(|_| MarginError::ProofError("collateral overflow".into()))?;
             (
                 mkt.quote_symbol.clone(),
                 borrow_quote_micro,
                 mkt.base_symbol.clone(),
-                base_bought.max(1),
+                base_bought,
             )
         } else {
             // Short: user posts `margin_micro` quote; borrows `notional` worth of base and sells for quote
@@ -459,6 +470,9 @@ impl LendingMarginEngine {
                 .checked_mul(MICRO)
                 .ok_or_else(|| MarginError::ProofError("debt overflow".into()))?
                 / (mkt.mark_price_micro.max(1) as u128);
+            if base_borrowed_u128 == 0 {
+                return Err(MarginError::ProofError("short notional below 1 base unit".into()));
+            }
             let base_borrowed = u64::try_from(base_borrowed_u128)
                 .map_err(|_| MarginError::ProofError("debt overflow".into()))?;
             let total_quote_locked = margin_micro
@@ -466,7 +480,7 @@ impl LendingMarginEngine {
                 .ok_or_else(|| MarginError::ProofError("collateral overflow".into()))?;
             (
                 mkt.base_symbol.clone(),
-                base_borrowed.max(1),
+                base_borrowed,
                 mkt.quote_symbol.clone(),
                 total_quote_locked,
             )
@@ -479,6 +493,7 @@ impl LendingMarginEngine {
             .enumerate()
             .filter(|(_, o)| {
                 o.active
+                    && !o.cancelled
                     && o.market_id == mkt.market_id
                     && o.lend_asset == debt_asset
                     && o.available_micro > 0
@@ -822,10 +837,16 @@ impl LendingMarginEngine {
 
         if let Some(m) = self.markets.get_mut(&market_id) {
             m.open_positions = m.open_positions.saturating_sub(1);
+            // Convert Short reserve cut from base units to quote units before crediting quote buffer!
+            let reserve_cut_quote_u128 = if is_long {
+                reserve_cut_total_u128
+            } else {
+                reserve_cut_total_u128.saturating_mul(mark) / MICRO
+            };
             m.reserve_buffer_micro = m
                 .reserve_buffer_micro
                 .saturating_sub(reserve_draw_u128.min(u64::MAX as u128) as u64)
-                .saturating_add(reserve_cut_total_u128.min(u64::MAX as u128) as u64);
+                .saturating_add(reserve_cut_quote_u128.min(u64::MAX as u128) as u64);
         }
 
         Ok(closed)
@@ -964,13 +985,19 @@ mod tests {
         // Zero phantom positions on startup!
         assert!(eng.positions.is_empty());
 
-        // Post two competing USDC offers on UM-USDC: cheap conservative (4%, max 2x) & higher-lev (8%, max 4x)
+        // Post two competing USDC offers on UM-USDC: cheap conservative (4%, max 2x) & higher-lev (8%, max 3x)
         eng.post_offer("UM-USDC", "alice_lender".into(), "USDC".into(), 100_000_000, 400, 2.0, 0, 1)
             .unwrap();
-        eng.post_offer("UM-USDC", "bob_desk".into(), "USDC".into(), 500_000_000, 800, 4.0, 7, 1)
+        eng.post_offer("UM-USDC", "bob_desk".into(), "USDC".into(), 500_000_000, 800, 3.0, 7, 1)
             .unwrap();
 
-        // 3x Long UM ($100 margin -> borrows $200) MUST skip alice (max 2x) and match bob (8%, max 4x)
+        // > 3x MUST be rejected by global 3x cap
+        assert!(matches!(
+            eng.open_margin("UM-USDC", true, 100_000_000, 3.5, 1000, "over".into(), 9),
+            Err(MarginError::LeverageTooHigh { .. })
+        ));
+
+        // 3x Long UM ($100 margin -> borrows $200) MUST skip alice (max 2x) and match bob (8%, max 3x)
         let (pos, _) = eng
             .open_margin("UM-USDC", true, 100_000_000, 3.0, 1000, "trader1".into(), 10)
             .unwrap();
@@ -980,9 +1007,9 @@ mod tests {
         assert_eq!(pos.matched_loans.len(), 1);
         assert_eq!(pos.matched_loans[0].lender_label, "bob_desk");
 
-        // Trying to borrow more than bob's remaining $300 MUST fail cleanly (110% solvent!)
+        // Trying to borrow more than bob's remaining $300 ($200 * (3-1) = $400 > $300) MUST fail cleanly (110% solvent!)
         assert!(eng
-            .open_margin("UM-USDC", true, 200_000_000, 4.0, 1500, "whale".into(), 11)
+            .open_margin("UM-USDC", true, 200_000_000, 3.0, 1500, "whale".into(), 11)
             .is_err());
 
         // Close position after price +20% ($0.50 -> $0.60): lender gets principal + interest, trader keeps spot profit!
@@ -991,15 +1018,15 @@ mod tests {
         assert_eq!(closed.status, "closed");
         assert!(closed.realized_pnl_micro > 55_000_000);
 
-        // Per-validator Loop-Stake market: delUM_rotko / UM at 5x (80% LTV)
+        // Per-validator Loop-Stake market: delUM_rotko / UM capped at 3x
         eng.register_validator_loop_market("rotko", "Rotko Networks", 1_050_000, 1_100, 500, 1_000, 9_990, 50_000_000_000);
-        eng.post_offer("delUM_rotko-UM", "rotko_treasury".into(), "UM".into(), 1_000_000_000, 450, 6.0, 0, 20)
+        eng.post_offer("delUM_rotko-UM", "rotko_treasury".into(), "UM".into(), 1_000_000_000, 450, 3.0, 0, 20)
             .unwrap();
         let (loop_pos, _) = eng
-            .open_margin("delUM_rotko-UM", true, 100_000_000, 5.0, 600, "staker1".into(), 21)
+            .open_margin("delUM_rotko-UM", true, 100_000_000, 3.0, 600, "staker1".into(), 21)
             .unwrap();
         assert!(loop_pos.is_loop_stake);
-        // Even under Penumbra's 10% max double-sign slash (1.05 -> 0.945), liq_price (~0.882) is STILL below 0.945!
+        // Even under Penumbra's 10% max double-sign slash (1.05 -> 0.945), liq_price is well below 0.945!
         assert!(loop_pos.liq_price_micro < 945_000);
     }
 
@@ -1017,7 +1044,7 @@ mod tests {
             .is_err());
         assert!(eng.offers.is_empty());
 
-        eng.post_offer("UM-USDC", "ok".into(), "USDC".into(), 500_000_000, 500, 4.0, 0, 1)
+        eng.post_offer("UM-USDC", "ok".into(), "USDC".into(), 500_000_000, 500, 3.0, 0, 1)
             .unwrap();
         for bad_lev in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5, -2.0] {
             assert!(eng
@@ -1032,7 +1059,7 @@ mod tests {
     #[test]
     fn test_margin_close_underwater_no_unbacked_mint_and_pnl_clamp() {
         let mut eng = LendingMarginEngine::new();
-        eng.post_offer("UM-USDC", "lender".into(), "USDC".into(), 500_000_000, 1_000, 4.0, 0, 1)
+        eng.post_offer("UM-USDC", "lender".into(), "USDC".into(), 500_000_000, 1_000, 3.0, 0, 1)
             .unwrap();
         // Open 3x Long UM ($100 margin, $200 debt, $300 notional at $0.50 -> 600 UM collateral)
         let (pos, _) = eng

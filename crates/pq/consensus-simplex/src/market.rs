@@ -1780,8 +1780,18 @@ impl EncryptedMarketplace {
                 .clone()
                 .ok_or_else(|| MarketError::NoSplitProposal(order_id.to_string()))?;
             let who = acceptor.trim();
-            if !who.is_empty() && who.eq_ignore_ascii_case(&prop.proposer) {
+            if who.is_empty() || who.eq_ignore_ascii_case(&prop.proposer) {
                 return Err(MarketError::SelfAcceptSplit);
+            }
+            let matches_buyer = who.eq_ignore_ascii_case(&order.buyer_label);
+            let matches_seller = who.eq_ignore_ascii_case(&order.seller_label);
+            let prop_buyer = prop.proposer.eq_ignore_ascii_case(&order.buyer_label);
+            let prop_seller = prop.proposer.eq_ignore_ascii_case(&order.seller_label);
+            if !((prop_buyer && matches_seller) || (prop_seller && matches_buyer)) {
+                return Err(MarketError::InvalidOrderState(
+                    order_id.to_string(),
+                    "acceptor must be the counterparty".to_string(),
+                ));
             }
             order.buyer_payout_bps = Some(prop.buyer_bps);
             order.status = match prop.buyer_bps {
@@ -2115,6 +2125,12 @@ impl EncryptedMarketplace {
             .ok_or_else(|| {
                 MarketError::JurorNotDrawn(juror_id.to_string(), round_num, order_id.to_string())
             })?;
+        if seat.commit_hash.is_some() || seat.revealed_ruling.is_some() {
+            return Err(MarketError::InvalidOrderState(
+                order_id.to_string(),
+                "juror already committed or revealed".to_string(),
+            ));
+        }
         seat.commit_hash = Some(clean_hash);
         Ok(order.clone())
     }
@@ -2171,16 +2187,19 @@ impl EncryptedMarketplace {
                         order_id.to_string(),
                     )
                 })?;
+            if seat.revealed_ruling.is_some() {
+                return Err(MarketError::InvalidOrderState(
+                    order_id.to_string(),
+                    "juror already revealed vote".to_string(),
+                ));
+            }
             let expected =
                 compute_juror_vote_commit(order_id, round_num, &seat.juror_id, ruling_code, &salt);
-            if let Some(ref committed) = seat.commit_hash {
-                if *committed != expected {
-                    return Err(MarketError::RevealMismatch);
-                }
-            } else {
-                // Allow single-step test/demo commit+reveal only if no prior commit mismatched;
-                // store the verified hash explicitly.
-                seat.commit_hash = Some(expected);
+            let Some(ref committed) = seat.commit_hash else {
+                return Err(MarketError::RevealMismatch);
+            };
+            if *committed != expected {
+                return Err(MarketError::RevealMismatch);
             }
             seat.revealed_ruling = Some(ruling);
             seat.justification = Some(justification.trim().chars().take(240).collect());
@@ -2237,6 +2256,13 @@ impl EncryptedMarketplace {
                 )
             })?;
 
+            let all_revealed = round_state.seats.iter().all(|s| s.revealed_ruling.is_some());
+            if !all_revealed && now_ms < round_state.deadline_ms {
+                return Err(MarketError::InvalidOrderState(
+                    order_id.to_string(),
+                    "court round deadline not reached and not all jurors revealed".to_string(),
+                ));
+            }
             let mut tallies: BTreeMap<CourtRuling, usize> = BTreeMap::new();
             for s in &round_state.seats {
                 if let Some(r) = s.revealed_ruling {
@@ -2543,6 +2569,12 @@ impl EncryptedMarketplace {
                 .ok_or(MarketError::NoVotesRevealed(last_round.round))?;
             let mut flipped = false;
             if let Some(ref appeal) = last_round.appeal {
+                if now_ms < appeal.deadline_ms {
+                    return Err(MarketError::InvalidOrderState(
+                        order_id.to_string(),
+                        "appeal window still open".to_string(),
+                    ));
+                }
                 if appeal.loser_funded_um_micro >= appeal.loser_required_um_micro
                     && appeal.winner_funded_um_micro < appeal.winner_required_um_micro
                 {
@@ -2948,8 +2980,12 @@ mod tests {
                 .expect("reveal r2");
         }
 
-        // Finalize unappealed R2 verdict -> Seller loses, pays total 30 UM court fee + 100 UM slash!
-        let final_ord = mkt.finalize_verdict(&oid, t0 + 8_000).expect("finalize");
+        // Early finalize before appeal deadline MUST fail closed!
+        assert!(mkt.finalize_verdict(&oid, t0 + 8_000).is_err());
+        // Finalize unappealed R2 verdict after appeal deadline -> Seller loses, pays total 30 UM court fee + 100 UM slash!
+        let final_ord = mkt
+            .finalize_verdict(&oid, t0 + 7_000 + APPEAL_WINDOW_MS + 1)
+            .expect("finalize");
         assert_eq!(final_ord.status, MarketOrderStatus::Refunded);
         assert_eq!(final_ord.court_fee_um_micro, 30_000_000); // 5 UM (R1) + 25 UM (R2)
         assert_eq!(final_ord.fee_burned_um_micro, 9_000_000); // 30% of 30 UM burned!

@@ -81,10 +81,12 @@ pub struct PreparedFinalizedBlock {
     round: Round,
     chain_id_str: String,
     sign_bytes: Vec<u8>,
-    signers: Vec<(account::Id, ValidatorSignerBackend)>,
+    total_voting_power: u64,
+    signers: Vec<(account::Id, u64, ValidatorSignerBackend)>,
 }
 
 /// A single Simplex validator's Ed25519 consensus signer used for `07-tendermint` commit co-signing.
+#[derive(Clone)]
 struct SimplexConsensusValidator {
     slot_index: usize,
     signer: ValidatorSignerBackend,
@@ -102,6 +104,12 @@ pub struct SimplexTendermintBridge {
     validators: Vec<SimplexConsensusValidator>,
     validator_set: ValidatorSet,
     validators_hash: Hash,
+    /// Pending validator set update staged for `H+2` (CometBFT delayed activation).
+    next_validators: Option<Vec<SimplexConsensusValidator>>,
+    next_validator_set: Option<ValidatorSet>,
+    next_validators_hash: Hash,
+    /// Historical active validator sets indexed by block height (capped to `MAX_RETAINED_HEADERS`).
+    validator_sets_by_height: BTreeMap<u64, ValidatorSet>,
     proposer_address: account::Id,
     proposer_info: ValidatorInfo,
     last_block_id: Option<BlockId>,
@@ -223,6 +231,10 @@ impl SimplexTendermintBridge {
             validators,
             validator_set,
             validators_hash,
+            next_validators: None,
+            next_validator_set: None,
+            next_validators_hash: validators_hash,
+            validator_sets_by_height: BTreeMap::new(),
             proposer_address,
             proposer_info,
             last_block_id: None,
@@ -251,8 +263,9 @@ impl SimplexTendermintBridge {
         Self::from_validator_specs(chain_id_str, specs)
     }
 
-    /// Apply on-chain Penumbra staking validator power updates (`app.cometbft_validator_updates()`)
-    /// to the `07-tendermint` bridge validator set and recompute `validators_hash`.
+    /// Stage on-chain Penumbra staking validator power updates (`app.cometbft_validator_updates()`)
+    /// for delayed CometBFT `07-tendermint` activation: sets `next_validators_hash` for block `H+1`
+    /// and promotes the updated set to active at block `H+2`.
     /// Returns `(updated_count, Vec<(validator_index, new_power)>)`.
     pub fn apply_validator_updates(
         &mut self,
@@ -261,13 +274,17 @@ impl SimplexTendermintBridge {
         if updates.is_empty() {
             return (0, Vec::new());
         }
+        let mut staged = self
+            .next_validators
+            .clone()
+            .unwrap_or_else(|| self.validators.clone());
         let mut applied = 0usize;
         let mut power_deltas = Vec::new();
         let mut to_remove: Vec<PublicKey> = Vec::new();
-        let total_validators = self.validators.len();
+        let total_validators = staged.len();
         for upd in updates {
             let new_power: u64 = upd.power.value();
-            for v in self.validators.iter_mut() {
+            for v in staged.iter_mut() {
                 if v.info.pub_key == upd.pub_key {
                     if new_power == 0 {
                         if total_validators.saturating_sub(to_remove.len()) > 1
@@ -289,21 +306,47 @@ impl SimplexTendermintBridge {
             }
         }
         if !to_remove.is_empty() {
-            self.validators.retain(|v| !to_remove.contains(&v.info.pub_key));
+            staged.retain(|v| !to_remove.contains(&v.info.pub_key));
         }
         if applied > 0 {
-            let infos: Vec<ValidatorInfo> = self.validators.iter().map(|v| v.info.clone()).collect();
-            self.proposer_info = infos[0].clone();
-            self.proposer_address = self.proposer_info.address;
-            self.validator_set = ValidatorSet::new(infos, Some(self.proposer_info.clone()));
-            self.validators_hash = self.validator_set.hash();
+            let infos: Vec<ValidatorInfo> = staged.iter().map(|v| v.info.clone()).collect();
+            let proposer_info = infos[0].clone();
+            let next_set = ValidatorSet::new(infos, Some(proposer_info));
+            let next_hash = next_set.hash();
+            self.next_validators = Some(staged);
+            self.next_validator_set = Some(next_set);
+            self.next_validators_hash = next_hash;
             tracing::info!(
                 applied,
-                validators_hash = %self.validators_hash,
-                "applied Penumbra staking validator updates to 07-tendermint IBC bridge"
+                next_validators_hash = %self.next_validators_hash,
+                "staged Penumbra staking validator updates for next block in 07-tendermint IBC bridge"
             );
         }
         (applied, power_deltas)
+    }
+
+    /// Record the active validator set used to sign `height`, then promote any staged
+    /// `next_validators` into active state for the subsequent block (CometBFT H+1 -> H+2).
+    fn record_height_and_rotate_validator_set(&mut self, height: u64) {
+        self.validator_sets_by_height
+            .insert(height, self.validator_set.clone());
+        while self.validator_sets_by_height.len() > MAX_RETAINED_HEADERS {
+            if let Some(oldest) = self.validator_sets_by_height.keys().next().copied() {
+                self.validator_sets_by_height.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if let (Some(next_vals), Some(next_set)) =
+            (self.next_validators.take(), self.next_validator_set.take())
+        {
+            self.proposer_info = next_set.validators()[0].clone();
+            self.proposer_address = self.proposer_info.address;
+            self.validators = next_vals;
+            self.validators_hash = next_set.hash();
+            self.validator_set = next_set;
+            self.next_validators_hash = self.validators_hash;
+        }
     }
 
     /// Persist IBC light-client continuity checkpoint (`last_block_id`, `last_commit_hash`,
@@ -401,6 +444,10 @@ impl SimplexTendermintBridge {
             validators,
             validator_set,
             validators_hash,
+            next_validators: None,
+            next_validator_set: None,
+            next_validators_hash: validators_hash,
+            validator_sets_by_height: BTreeMap::new(),
             proposer_address,
             proposer_info,
             last_block_id: None,
@@ -484,7 +531,7 @@ impl SimplexTendermintBridge {
             last_commit_hash: self.last_commit_hash,
             data_hash: Some(Hash::Sha256([0u8; 32])),
             validators_hash: self.validators_hash,
-            next_validators_hash: self.validators_hash,
+            next_validators_hash: self.next_validators_hash,
             consensus_hash: Hash::Sha256([2u8; 32]),
             app_hash: header_app_hash
                 .to_vec()
@@ -519,6 +566,7 @@ impl SimplexTendermintBridge {
 
         // Signatures must be ordered identically to `validator_set.validators()` (sorted by power desc, addr asc).
         let mut signers = Vec::with_capacity(self.validator_set.validators().len());
+        let mut total_voting_power: u64 = 0;
         for val_info in self.validator_set.validators() {
             let signer = self
                 .validators
@@ -526,7 +574,9 @@ impl SimplexTendermintBridge {
                 .find(|v| v.info.address == val_info.address)
                 .map(|v| v.signer.clone())
                 .ok_or_else(|| anyhow!("missing signing backend for validator"))?;
-            signers.push((val_info.address, signer));
+            let vp = val_info.power();
+            total_voting_power = total_voting_power.saturating_add(vp);
+            signers.push((val_info.address, vp, signer));
         }
 
         Ok(PreparedFinalizedBlock {
@@ -538,6 +588,7 @@ impl SimplexTendermintBridge {
             round,
             chain_id_str: self.chain_id.as_str().to_string(),
             sign_bytes,
+            total_voting_power,
             signers,
         })
     }
@@ -549,8 +600,9 @@ impl SimplexTendermintBridge {
         http: &reqwest::Client,
     ) -> Result<Vec<CommitSig>> {
         let sign_bytes_hex = hex::encode(&prepared.sign_bytes);
-        let futs = prepared.signers.iter().map(|(addr, signer)| {
+        let futs = prepared.signers.iter().map(|(addr, voting_power, signer)| {
             let addr = *addr;
+            let voting_power = *voting_power;
             let signer = signer.clone();
             let http = http.clone();
             let chain_id = prepared.chain_id_str.clone();
@@ -560,13 +612,13 @@ impl SimplexTendermintBridge {
             let sign_bytes_hex = sign_bytes_hex.clone();
             let time = prepared.time;
             async move {
-                let sig_bytes: [u8; 64] = match signer {
-                    ValidatorSignerBackend::Local(sk) => sk.sign(&sign_bytes).to_bytes(),
+                let sig_res: Result<[u8; 64]> = match signer {
+                    ValidatorSignerBackend::Local(sk) => Ok(sk.sign(&sign_bytes).to_bytes()),
                     ValidatorSignerBackend::RemoteKms {
                         endpoint,
                         auth_token,
                         expected_pk,
-                    } => {
+                    } => async {
                         let url = format!("{endpoint}/sign-canonical-vote");
                         let mut req = http.post(&url).json(&crate::kms_signer::KmsSignVoteReq {
                             chain_id,
@@ -611,23 +663,49 @@ impl SimplexTendermintBridge {
                         let sig = ed25519_consensus::Signature::from(arr);
                         vk.verify(&sig, &sign_bytes)
                             .map_err(|e| anyhow!("remote KMS Ed25519 signature verification failed: {e}"))?;
-                        arr
+                        Ok(arr)
                     }
+                    .await,
                 };
-                let signature = Signature::try_from(sig_bytes.as_slice())
-                    .map_err(|e| anyhow!("invalid ed25519 signature bytes: {e}"))?;
-                Ok::<CommitSig, anyhow::Error>(CommitSig::BlockIdFlagCommit {
-                    validator_address: addr,
-                    timestamp: time,
-                    signature: Some(signature),
-                })
+                match sig_res {
+                    Ok(sig_bytes) => {
+                        let signature = Signature::try_from(sig_bytes.as_slice())
+                            .map_err(|e| anyhow!("invalid ed25519 signature bytes: {e}"))?;
+                        Ok::<(u64, CommitSig), anyhow::Error>((
+                            voting_power,
+                            CommitSig::BlockIdFlagCommit {
+                                validator_address: addr,
+                                timestamp: time,
+                                signature: Some(signature),
+                            },
+                        ))
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            validator = %addr,
+                            height,
+                            error = %e,
+                            "remote KMS unavailable; recording BlockIdFlagAbsent for this validator"
+                        );
+                        Ok::<(u64, CommitSig), anyhow::Error>((0u64, CommitSig::BlockIdFlagAbsent))
+                    }
+                }
             }
         });
         let results = join_all(futs).await;
         let mut signatures = Vec::with_capacity(results.len());
+        let mut signed_power: u128 = 0;
         for res in results {
-            signatures.push(res?);
+            let (vp, sig) = res?;
+            signed_power = signed_power.saturating_add(u128::from(vp));
+            signatures.push(sig);
         }
+        ensure!(
+            prepared.total_voting_power > 0
+                && signed_power.saturating_mul(3) > u128::from(prepared.total_voting_power).saturating_mul(2),
+            "insufficient 07-tendermint KMS quorum: signed_power={signed_power} total_voting_power={}",
+            prepared.total_voting_power
+        );
         Ok(signatures)
     }
 
@@ -639,6 +717,7 @@ impl SimplexTendermintBridge {
         prepared: PreparedFinalizedBlock,
         committed_app_hash: [u8; 32],
     ) {
+        self.record_height_and_rotate_validator_set(prepared.height);
         self.last_committed_app_hash = committed_app_hash;
         self.last_block_id = Some(prepared.block_id);
         self.last_commit_hash = Some(Hash::Sha256({
@@ -677,6 +756,7 @@ impl SimplexTendermintBridge {
             out
         }));
 
+        self.record_height_and_rotate_validator_set(prepared.height);
         self.signed_headers
             .insert(prepared.height, signed_header.clone());
         while self.signed_headers.len() > MAX_RETAINED_HEADERS {
@@ -704,7 +784,7 @@ impl SimplexTendermintBridge {
     ) -> Result<SignedHeader> {
         let prepared = self.prepare_finalized_block(height, timestamp_ms, header_app_hash)?;
         let mut signatures = Vec::with_capacity(prepared.signers.len());
-        for (addr, signer) in &prepared.signers {
+        for (addr, _, signer) in &prepared.signers {
             let sk = match signer {
                 ValidatorSignerBackend::Local(sk) => sk,
                 ValidatorSignerBackend::RemoteKms { endpoint, .. } => {
@@ -734,17 +814,23 @@ impl SimplexTendermintBridge {
             .iter()
             .filter(|s| matches!(s, CommitSig::BlockIdFlagCommit { .. }))
             .count();
+        let sh_height = sh.header.height.value();
+        let vs = self
+            .validator_sets_by_height
+            .get(&sh_height)
+            .cloned()
+            .unwrap_or_else(|| self.validator_set.clone());
         Some(SimplexSignedHeaderDto {
             chain_id: sh.header.chain_id.to_string(),
-            height: sh.header.height.value(),
+            height: sh_height,
             time_rfc3339: sh.header.time.to_rfc3339(),
             block_hash: hex::encode(sh.header.hash().as_bytes()),
             app_hash: hex::encode(sh.header.app_hash.as_bytes()),
             validators_hash: hex::encode(sh.header.validators_hash.as_bytes()),
             signer_count,
-            total_validators: self.validator_set.validators().len(),
+            total_validators: vs.validators().len(),
             signed_header: sh.clone(),
-            validator_set: self.validator_set.clone(),
+            validator_set: vs,
         })
     }
 
@@ -842,14 +928,30 @@ impl SimplexTendermintBridge {
         &self,
         height: Option<u64>,
     ) -> Result<endpoint::validators::Response> {
-        let block_height = match height {
-            Some(h) => Height::try_from(h).map_err(|e| anyhow!("invalid height: {e}"))?,
-            None => self
-                .signed_header(None)
-                .map(|sh| sh.header.height)
-                .unwrap_or_else(|| Height::from(1u32)),
+        let (block_height, vals) = match height {
+            Some(h) => {
+                let bh = Height::try_from(h).map_err(|e| anyhow!("invalid height: {e}"))?;
+                let vs = if let Some(hist) = self.validator_sets_by_height.get(&h) {
+                    hist.validators().clone()
+                } else if self.signed_headers.contains_key(&h)
+                    || self.validator_sets_by_height.is_empty()
+                {
+                    self.validator_set.validators().clone()
+                } else {
+                    return Err(anyhow!(
+                        "validators unavailable for requested height {h} (pruned or future)"
+                    ));
+                };
+                (bh, vs)
+            }
+            None => {
+                let bh = self
+                    .signed_header(None)
+                    .map(|sh| sh.header.height)
+                    .unwrap_or_else(|| Height::from(1u32));
+                (bh, self.validator_set.validators().clone())
+            }
         };
-        let vals = self.validator_set.validators().clone();
         let total = vals.len() as i32;
         Ok(endpoint::validators::Response::new(block_height, vals, total))
     }
@@ -1228,12 +1330,19 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_validator_updates_removes_zero_power_validator() -> Result<()> {
+    fn test_apply_validator_updates_delays_activation_and_tracks_history() -> Result<()> {
         let mut bridge = SimplexTendermintBridge::new("penumbra-2-test", 4)?;
+        let base_ms: u64 = 1_765_000_000_000;
         let hash_before = bridge.validators_hash();
         let target_pk_1 = bridge.validators[1].info.pub_key;
         let target_pk_3 = bridge.validators[3].info.pub_key;
 
+        // Commit H=1 under initial 4-validator set.
+        let sh1 = bridge.sign_finalized_block(1, base_ms, [0x00u8; 32], [0x11u8; 32])?;
+        assert_eq!(sh1.header.validators_hash, hash_before);
+        assert_eq!(sh1.header.next_validators_hash, hash_before);
+
+        // Stage removal of validator 1 after H=1: active set stays 4 until H+2!
         let remove_1 = tendermint::validator::Update {
             pub_key: target_pk_1,
             power: Power::from(0u32),
@@ -1241,14 +1350,34 @@ mod tests {
         let (applied_1, deltas_1) = bridge.apply_validator_updates(&[remove_1]);
         assert_eq!(applied_1, 1);
         assert_eq!(deltas_1, vec![(1, 0)]);
+        assert_eq!(bridge.validator_set().validators().len(), 4);
+        assert_eq!(bridge.validators_hash(), hash_before);
+
+        // H+1 (height 2): still signed by old 4-validator set, commits next_validators_hash = 3-val set.
+        let sh2 = bridge.sign_finalized_block(2, base_ms + 2_000, [0x11u8; 32], [0x22u8; 32])?;
+        assert_eq!(sh2.header.validators_hash, hash_before);
+        assert_ne!(sh2.header.next_validators_hash, hash_before);
         assert_eq!(bridge.validator_set().validators().len(), 3);
+        assert_eq!(bridge.validators_hash(), sh2.header.next_validators_hash);
+
+        // H+2 (height 3): signed by the new 3-validator set!
+        let sh3 = bridge.sign_finalized_block(3, base_ms + 4_000, [0x22u8; 32], [0x33u8; 32])?;
+        assert_eq!(sh3.header.validators_hash, sh2.header.next_validators_hash);
         assert!(bridge
             .validator_set()
             .validators()
             .iter()
             .all(|v| v.pub_key != target_pk_1));
-        assert_ne!(bridge.validators_hash(), hash_before);
 
+        // Historical /validators?height=2 returns pre-rotation (4), height=3 returns post-rotation (3).
+        let vals_2 = bridge.tm_validators_response(Some(2))?;
+        assert_eq!(vals_2.validators.len(), 4);
+        let vals_3 = bridge.tm_validators_response(Some(3))?;
+        assert_eq!(vals_3.validators.len(), 3);
+        // Pruned/future height errors.
+        assert!(bridge.tm_validators_response(Some(999)).is_err());
+
+        // Stage second removal (validator 3) and advance two blocks to activate.
         let remove_3 = tendermint::validator::Update {
             pub_key: target_pk_3,
             power: Power::from(0u32),
@@ -1256,12 +1385,82 @@ mod tests {
         let (applied_3, deltas_3) = bridge.apply_validator_updates(&[remove_3]);
         assert_eq!(applied_3, 1);
         assert_eq!(deltas_3, vec![(3, 0)]);
+        let sh4 = bridge.sign_finalized_block(4, base_ms + 6_000, [0x33u8; 32], [0x44u8; 32])?;
+        let sh5 = bridge.sign_finalized_block(5, base_ms + 8_000, [0x44u8; 32], [0x55u8; 32])?;
+        assert_eq!(sh5.header.validators_hash, sh4.header.next_validators_hash);
         assert_eq!(bridge.validator_set().validators().len(), 2);
         assert!(bridge
             .validator_set()
             .validators()
             .iter()
             .all(|v| v.pub_key != target_pk_3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_3_of_4_kms_quorum_succeeds_with_one_unreachable_endpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chain_id = "penumbra-2-q3";
+        let mut specs = Vec::with_capacity(4);
+        let mut tasks = Vec::new();
+        for i in 0..4u8 {
+            let seed = [0x90 + i; 32];
+            if i < 3 {
+                let wm_path = dir.path().join(format!("q3-val{i}.watermark.json"));
+                let (router, pk_bytes) = crate::kms_signer::build_kms_router(
+                    chain_id.to_string(),
+                    seed,
+                    wm_path,
+                    None,
+                )?;
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                tasks.push(tokio::spawn(async move {
+                    let _ = axum::serve(listener, router).await;
+                }));
+                specs.push(ValidatorKeySpec::RemoteKms {
+                    pubkey_bytes: pk_bytes,
+                    kms_url: format!("http://{addr}"),
+                    auth_token: None,
+                    voting_power: 100,
+                    name: format!("q3-val-{i}"),
+                });
+            } else {
+                let pk_bytes = SigningKey::from(seed).verification_key().to_bytes();
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let dead_addr = listener.local_addr()?;
+                drop(listener);
+                specs.push(ValidatorKeySpec::RemoteKms {
+                    pubkey_bytes: pk_bytes,
+                    kms_url: format!("http://{dead_addr}"),
+                    auth_token: None,
+                    voting_power: 100,
+                    name: "q3-val-dead".to_string(),
+                });
+            }
+        }
+
+        let mut bridge = SimplexTendermintBridge::from_validator_specs(chain_id, specs)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(400))
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let base_ms = 1_750_000_000_000u64;
+        let prep = bridge.prepare_finalized_block(1, base_ms, [0x11u8; 32])?;
+        let sigs = SimplexTendermintBridge::sign_prepared_block(&prep, &http).await?;
+        assert_eq!(sigs.len(), 4);
+        assert_eq!(
+            sigs.iter()
+                .filter(|s| matches!(s, CommitSig::BlockIdFlagAbsent))
+                .count(),
+            1
+        );
+        let sh = bridge.commit_signed_block(prep, sigs, [0x22u8; 32])?;
+        assert_eq!(sh.commit.signatures.len(), 4);
+
+        for t in tasks {
+            t.abort();
+        }
         Ok(())
     }
 }

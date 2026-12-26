@@ -12,9 +12,10 @@ pallet-revive-uapi = { version = "0.16.0", default-features = false }
 penumbra-pq-bridge-contract = { path = "../pq-bridge-contract", default-features = false }
 penumbra-pq-bridge-verifier = { path = "../pq-bridge-verifier", default-features = false }
 polkavm-derive = "0.38.0"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"

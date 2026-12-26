@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
+pub const CHAIN_ID_INJECTIVE_TESTNET: u64 = 1_439;
+pub const CHAIN_ID_POLKADOT_PASEO: u64 = 420_420_417;
 pub const CHAIN_ID_ETH_SEPOLIA: u64 = 11_155_111;
 pub const CHAIN_ID_BASE_SEPOLIA: u64 = 84_532;
 pub const CHAIN_ID_ARB_SEPOLIA: u64 = 421_614;
@@ -55,21 +57,115 @@ pub struct EvmTestnetSpec {
     pub native_symbol: String,
     pub supported_assets: Vec<String>,
     pub vault_contract: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapped_um_contract: Option<String>,
     pub default_rpc_url: String,
     pub explorer_tx_prefix: String,
     pub min_confirmations: u64,
 }
 
-/// All 4 supported EVM testnets: Ethereum Sepolia, Base Sepolia, Arbitrum Sepolia, and BSC Testnet.
+/// Curated ERC-20 / BEP-20 token metadata (arbitrary non-curated contracts still bridge
+/// permissionlessly under canonical denom `erc20/{chain_id}/{lowercase_0x_addr}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvmTokenMetadata {
+    pub chain_id: u64,
+    pub address: String,
+    pub symbol: String,
+    pub decimals: u8,
+    pub verified: bool,
+}
+
+/// Canonical deterministic `PenumbraWrappedUM` (`wUM`) ERC-20 address for `chain_id`.
+/// Pure function (no process-local env reads) so consensus denom mapping is 100% deterministic.
+pub fn wrapped_um_address_for_chain(chain_id: u64) -> Option<[u8; 20]> {
+    let default_hex = match chain_id {
+        CHAIN_ID_ETH_SEPOLIA => "0xa6921162ccec1a04f3f0b59b281e9cb5838248d3",
+        CHAIN_ID_BASE_SEPOLIA => "0x8e4759b7c739fb82d096dfcc3c5adb4c2a27ec31",
+        CHAIN_ID_ARB_SEPOLIA => "0xa002eb732e4a76f75828a752017b6bad3038bb96",
+        CHAIN_ID_BSC_TESTNET => "0x3a98569af846f7f9f165393d37a40ee7fa46f487",
+        CHAIN_ID_INJECTIVE_TESTNET => "0xa6921162ccec1a04f3f0b59b281e9cb5838248d3",
+        CHAIN_ID_POLKADOT_PASEO => "0xa002eb732e4a76f75828a752017b6bad3038bb96",
+        _ => return None,
+    };
+    parse_evm_address(default_hex).ok()
+}
+
+/// Lowercase `0x`-prefixed hex address of the chain's configured `PenumbraWrappedUM` (`wUM`).
+pub fn wrapped_um_contract_hex_for_chain(chain_id: u64) -> Option<String> {
+    wrapped_um_address_for_chain(chain_id).map(|b| format!("0x{}", hex::encode(b)))
+}
+
+/// Canonical Penumbra asset denom for a verified EVM deposit.
+/// Native coins (`token == [0; 20]`) map to chain native tickers (`ETH`, `BNB`, `INJ`, `PAS`);
+/// canonical `wUM` (`PENUMBRA_WUM_ADDR_<CHAIN_ID>`) unlocks native shielded `upenumbra` 1:1;
+/// all other ERC-20 / BEP-20 tokens map collision-freely to `erc20/{chain_id}/0x{lowercase_addr}`.
+pub fn canonical_evm_asset_denom(chain_id: u64, token: [u8; 20]) -> String {
+    if token == [0u8; 20] {
+        match chain_id {
+            CHAIN_ID_BSC_TESTNET => "BNB".to_string(),
+            CHAIN_ID_INJECTIVE_TESTNET => "INJ".to_string(),
+            CHAIN_ID_POLKADOT_PASEO => "PAS".to_string(),
+            _ => "ETH".to_string(),
+        }
+    } else if wrapped_um_address_for_chain(chain_id) == Some(token) {
+        "upenumbra".to_string()
+    } else {
+        format!("erc20/{chain_id}/0x{}", hex::encode(token))
+    }
+}
+
+/// Scale a raw on-chain token amount (`amount_raw` with `decimals` decimals, `<= 18`)
+/// into Penumbra 6-decimal micro units without overflow.
+pub fn scale_raw_amount_to_micro(amount_raw: u128, decimals: u8) -> Option<u64> {
+    if amount_raw == 0 || decimals > 18 {
+        return None;
+    }
+    let scaled = if decimals > 6 {
+        amount_raw / 10u128.pow((decimals - 6) as u32)
+    } else if decimals < 6 {
+        amount_raw.checked_mul(10u128.pow((6 - decimals) as u32))?
+    } else {
+        amount_raw
+    };
+    let micro = u64::try_from(scaled).ok()?;
+    (micro > 0).then_some(micro)
+}
+
+/// All 6 supported EVM testnets with offline light clients & `PenumbraV2BridgeVaultV2`.
 pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
     vec![
+        EvmTestnetSpec {
+            chain_id: CHAIN_ID_INJECTIVE_TESTNET,
+            slug: "injective-testnet".to_string(),
+            name: "Injective EVM Testnet".to_string(),
+            native_symbol: "INJ".to_string(),
+            supported_assets: vec!["INJ".into(), "UM".into(), "USDT".into(), "USDC".into()],
+            vault_contract: "0xe22b4d203b36729ab58686bcd648b85ded3e141b".to_string(),
+            wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_INJECTIVE_TESTNET),
+            default_rpc_url: "https://injectiveevm-testnet-rpc.polkachu.com".to_string(),
+            explorer_tx_prefix: "https://testnet.blockscout.injective.network/tx/".to_string(),
+            min_confirmations: 2,
+        },
+        EvmTestnetSpec {
+            chain_id: CHAIN_ID_POLKADOT_PASEO,
+            slug: "polkadot-paseo".to_string(),
+            name: "Polkadot Hub Paseo".to_string(),
+            native_symbol: "PAS".to_string(),
+            supported_assets: vec!["PAS".into(), "UM".into(), "USDT".into(), "USDC".into()],
+            vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
+            wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_POLKADOT_PASEO),
+            default_rpc_url: "https://eth-rpc-testnet.polkadot.io/".to_string(),
+            explorer_tx_prefix: "https://blockscout-testnet.polkadot.io/tx/".to_string(),
+            min_confirmations: 2,
+        },
         EvmTestnetSpec {
             chain_id: CHAIN_ID_ETH_SEPOLIA,
             slug: "ethereum-sepolia".to_string(),
             name: "Ethereum Sepolia".to_string(),
             native_symbol: "ETH".to_string(),
-            supported_assets: vec!["ETH".into(), "USDC".into(), "USDT".into()],
-            vault_contract: "0x5e901a0000000000000000000000000000000002".to_string(),
+            supported_assets: vec!["ETH".into(), "UM".into(), "USDC".into(), "USDT".into()],
+            vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
+            wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_ETH_SEPOLIA),
             default_rpc_url: "https://ethereum-sepolia-rpc.publicnode.com".to_string(),
             explorer_tx_prefix: "https://sepolia.etherscan.io/tx/".to_string(),
             min_confirmations: 2,
@@ -79,8 +175,9 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             slug: "base-sepolia".to_string(),
             name: "Base Sepolia".to_string(),
             native_symbol: "ETH".to_string(),
-            supported_assets: vec!["ETH".into(), "USDC".into()],
-            vault_contract: "0x8453200000000000000000000000000000000002".to_string(),
+            supported_assets: vec!["ETH".into(), "UM".into(), "USDC".into()],
+            vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
+            wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_BASE_SEPOLIA),
             default_rpc_url: "https://sepolia.base.org".to_string(),
             explorer_tx_prefix: "https://sepolia.basescan.org/tx/".to_string(),
             min_confirmations: 2,
@@ -90,8 +187,9 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             slug: "arbitrum-sepolia".to_string(),
             name: "Arbitrum Sepolia".to_string(),
             native_symbol: "ETH".to_string(),
-            supported_assets: vec!["ETH".into(), "USDC".into()],
-            vault_contract: "0x4216140000000000000000000000000000000002".to_string(),
+            supported_assets: vec!["ETH".into(), "UM".into(), "USDC".into()],
+            vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
+            wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_ARB_SEPOLIA),
             default_rpc_url: "https://sepolia-rollup.arbitrum.io/rpc".to_string(),
             explorer_tx_prefix: "https://sepolia.arbiscan.io/tx/".to_string(),
             min_confirmations: 2,
@@ -101,13 +199,69 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             slug: "bsc-testnet".to_string(),
             name: "BNB Smart Chain Testnet".to_string(),
             native_symbol: "BNB".to_string(),
-            supported_assets: vec!["BNB".into(), "bUSD".into(), "USDT".into(), "USDC".into()],
-            vault_contract: "0x0097000000000000000000000000000000000002".to_string(),
+            supported_assets: vec!["BNB".into(), "UM".into(), "bUSD".into(), "USDT".into(), "USDC".into()],
+            vault_contract: "0xe22b4d203b36729ab58686bcd648b85ded3e141b".to_string(),
+            wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_BSC_TESTNET),
             default_rpc_url: "https://bsc-testnet-rpc.publicnode.com".to_string(),
             explorer_tx_prefix: "https://testnet.bscscan.com/tx/".to_string(),
             min_confirmations: 3,
         },
     ]
+}
+
+/// Well-known curated testnet ERC-20 / BEP-20 tokens for UI display labels.
+/// Curated tokens only affect UI badges — consensus denoms are ALWAYS `erc20/{chain_id}/{addr}`,
+/// except configured canonical `wUM` which unlocks native shielded `upenumbra` 1:1.
+pub fn curated_evm_tokens() -> Vec<EvmTokenMetadata> {
+    let mut out = vec![
+        EvmTokenMetadata {
+            chain_id: CHAIN_ID_ETH_SEPOLIA,
+            address: "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238".into(),
+            symbol: "USDC".into(),
+            decimals: 6,
+            verified: true,
+        },
+        EvmTokenMetadata {
+            chain_id: CHAIN_ID_BASE_SEPOLIA,
+            address: "0x036cbd53842c5426634e7929541ec2318f3dcf7e".into(),
+            symbol: "USDC".into(),
+            decimals: 6,
+            verified: true,
+        },
+        EvmTokenMetadata {
+            chain_id: CHAIN_ID_ARB_SEPOLIA,
+            address: "0x75faf114eafb1bdbe2f0316df893fd58ce46aa4d".into(),
+            symbol: "USDC".into(),
+            decimals: 6,
+            verified: true,
+        },
+        EvmTokenMetadata {
+            chain_id: CHAIN_ID_BSC_TESTNET,
+            address: "0x64544969ed7ebf5f083679233325356ebe738930".into(),
+            symbol: "USDC".into(),
+            decimals: 18,
+            verified: true,
+        },
+        EvmTokenMetadata {
+            chain_id: CHAIN_ID_BSC_TESTNET,
+            address: "0x337610d27c682e347c9cd60bd4b3b107c9d34ddd".into(),
+            symbol: "USDT".into(),
+            decimals: 18,
+            verified: true,
+        },
+    ];
+    for spec in supported_evm_testnets() {
+        if let Some(addr) = spec.wrapped_um_contract {
+            out.push(EvmTokenMetadata {
+                chain_id: spec.chain_id,
+                address: addr,
+                symbol: "wUM".into(),
+                decimals: 6,
+                verified: true,
+            });
+        }
+    }
+    out
 }
 
 pub fn evm_testnet_by_id(chain_id: u64) -> Result<EvmTestnetSpec, EvmBridgeError> {
@@ -195,6 +349,20 @@ pub struct VerifiedEvmReceipt {
     pub confirmations: u64,
     #[serde(alias = "state_proof_hash")]
     pub receipt_commitment: Hash32,
+}
+
+/// Canonical Keccak-256 topic0 for Solidity event:
+/// `ShieldedDeposit(uint256 indexed chainId, address indexed token, address indexed sender, uint256 amount, bytes32 recipientPqAddr, uint64 nonce)`
+/// emitted by `contracts/PenumbraV2BridgeVault.sol`.
+pub const SHIELDED_DEPOSIT_TOPIC0: &str =
+    "0xd5b87d6cb3b136eee4e481c07a4d0afe5520d654a8dbaddf671c0722d5d4b74e";
+
+#[cfg(test)]
+fn sha256_bytes32(input: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
 }
 
 /// Canonical topic0 for `Deposited(bytes32 indexed assetTopic, bytes32 indexed recipientTopic, uint256 amountMicro)`.
@@ -332,6 +500,14 @@ pub async fn verify_evm_deposit_rpc(
             continue;
         }
         let t0 = topics[0].as_str().unwrap_or_default();
+        if t0.eq_ignore_ascii_case(SHIELDED_DEPOSIT_TOPIC0) {
+            // Security fix: reject unscaled/untyped V1 ShieldedDeposit logs in favor of V2.
+            mismatch_reason = Some(
+                "ShieldedDeposit V1 log rejected (requires ShieldedDepositV2 with locked decimals)"
+                    .into(),
+            );
+            continue;
+        }
         let t1 = topics[1].as_str().unwrap_or_default();
         let t2 = topics[2].as_str().unwrap_or_default();
         if !t0.eq_ignore_ascii_case(&want_t0) {
@@ -459,7 +635,7 @@ mod tests {
     #[tokio::test]
     async fn test_evm_testnet_rpc_verification_and_fail_closed_guards() {
         let tx_hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
-        let bsc_vault = "0x0097000000000000000000000000000000000002";
+        let bsc_vault = "0xC798999BA7db45A6F7AC34b8aE6de0332cf1dc51";
         let t0 = format!("0x{}", hex::encode(evm_deposit_topic0()));
         let t1_usdc = format!("0x{}", hex::encode(evm_asset_topic("USDC")));
         let t2_alice = format!("0x{}", hex::encode(evm_recipient_topic("penumbra2_alice")));
@@ -642,6 +818,107 @@ mod tests {
         // 4. Address parsing checks
         assert!(parse_evm_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").is_ok());
         assert!(parse_evm_address("not_an_evm_address").is_err());
-        assert_eq!(supported_evm_testnets().len(), 4);
+        let chains = supported_evm_testnets();
+        assert_eq!(chains.len(), 6);
+        assert!(chains.iter().all(|c| c.supported_assets.iter().any(|a| a == "UM")));
+    }
+
+    #[test]
+    fn wrapped_um_maps_to_upenumbra_and_preserves_6_decimals() {
+        let wum_hex = "0x8e4759b7c739fb82d096dfcc3c5adb4c2a27ec31"; // Canonical Base Sepolia wUM
+        let wum_bytes = parse_evm_address(wum_hex).unwrap();
+        let other_bytes = parse_evm_address("0x2222222222222222222222222222222222222222").unwrap();
+
+        assert_eq!(canonical_evm_asset_denom(CHAIN_ID_BASE_SEPOLIA, wum_bytes), "upenumbra");
+        assert_eq!(
+            canonical_evm_asset_denom(CHAIN_ID_BASE_SEPOLIA, other_bytes),
+            "erc20/84532/0x2222222222222222222222222222222222222222"
+        );
+        assert_eq!(scale_raw_amount_to_micro(1_250_000, 6), Some(1_250_000));
+    }
+
+    #[tokio::test]
+    async fn test_verify_shielded_deposit_solidity_event() {
+        let vault = "0xC798999BA7db45A6F7AC34b8aE6de0332cf1dc51";
+        let tx = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let recipient = "penumbra21testrecipient";
+        let recip_hash = sha256_bytes32(recipient.as_bytes());
+        // 0.01 INJ = 10_000_000_000_000_000 wei = 10_000 micro
+        let amount_wei: u128 = 10_000_000_000_000_000;
+        let data = format!(
+            "0x{:064x}{}{:064x}",
+            amount_wei,
+            hex::encode(recip_hash),
+            1u64
+        );
+        let chain_topic = format!("0x{:064x}", CHAIN_ID_INJECTIVE_TESTNET);
+        let zero_topic = format!("0x{:064x}", 0u64);
+        let sender_topic = format!("0x{:064x}", 0x1234u64);
+        let receipt = json!({
+            "status": "0x1",
+            "to": vault,
+            "blockNumber": "0x10",
+            "blockHash": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "logs": [{
+                "address": vault,
+                "topics": [SHIELDED_DEPOSIT_TOPIC0, chain_topic, zero_topic, sender_topic],
+                "data": data,
+            }]
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 { continue; }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("eth_chainId") {
+                    json!({"jsonrpc":"2.0","id":1,"result": format!("0x{:x}", CHAIN_ID_INJECTIVE_TESTNET)})
+                } else if req.contains("eth_getTransactionReceipt") {
+                    json!({"jsonrpc":"2.0","id":1,"result": receipt})
+                } else {
+                    json!({"jsonrpc":"2.0","id":1,"result":"0x12"})
+                };
+                let s = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    s.len(),
+                    s
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let rpc_url = format!("http://{addr}");
+        // Unscaled V1 ShieldedDeposit logs MUST be rejected in favor of V2!
+        let v1_res = verify_evm_deposit_rpc(
+            &rpc_url,
+            CHAIN_ID_INJECTIVE_TESTNET,
+            tx,
+            vault,
+            "INJ",
+            10_000,
+            recipient,
+            2,
+        )
+        .await;
+        assert!(matches!(v1_res, Err(EvmBridgeError::InvalidDepositLog(_))));
+
+        let wrong_recip = verify_evm_deposit_rpc(
+            &rpc_url,
+            CHAIN_ID_INJECTIVE_TESTNET,
+            tx,
+            vault,
+            "INJ",
+            10_000,
+            "penumbra21someoneelse",
+            2,
+        )
+        .await;
+        assert!(matches!(wrong_recip, Err(EvmBridgeError::InvalidDepositLog(_))));
+        server.abort();
     }
 }

@@ -142,35 +142,62 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
     }
     let upstream_model = p.serve.get(&ch.model_id).cloned().ok_or_else(|| err(StatusCode::NOT_FOUND, "this provider does not serve the channel's model"))?;
 
-    // payment: everything consumed so far must be paid, by a token at that depth
-    if paid < ch.consumed_units {
-        return Err(err(StatusCode::PAYMENT_REQUIRED, format!("pay for {} consumed units first", ch.consumed_units)));
-    }
+    // Require at least 1 unit paid upfront (eliminates free unauthenticated drain on paid == consumed).
     let mut ch = ch;
+    let min_required_paid = ch.consumed_units.saturating_add(1);
+    if paid < min_required_paid {
+        return Err(err(
+            StatusCode::PAYMENT_REQUIRED,
+            format!("pay for at least {min_required_paid} units upfront"),
+        ));
+    }
     if paid > ch.paid_units {
         let t = token.ok_or_else(|| err(StatusCode::PAYMENT_REQUIRED, "x-compute-token missing"))?;
         let tb: [u8; 32] = hex::decode(&t).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| err(StatusCode::BAD_REQUEST, "bad token"))?;
-        if paid > ch.credits || hex::encode(chain_hash(&tb, paid)) != ch.hash_root {
+        if paid > ch.credits {
+            return Err(err(StatusCode::PAYMENT_REQUIRED, "paid units exceed channel credits"));
+        }
+        let expected_root = ch.hash_root.clone();
+        let valid = tokio::task::spawn_blocking(move || hex::encode(chain_hash(&tb, paid)) == expected_root)
+            .await
+            .unwrap_or(false);
+        if !valid {
             return Err(err(StatusCode::PAYMENT_REQUIRED, "token does not pay for these units"));
         }
         ch.paid_units = paid;
         ch.token = Some(t);
+        // Persist valid payment token immediately BEFORE forwarding to upstream!
+        g.book.channels.insert(cid.clone(), ch.clone());
+        p.save(&g.book)?;
     }
-    let remaining = ch.credits - ch.consumed_units;
+    let remaining = ch.credits.saturating_sub(ch.consumed_units);
     if remaining == 0 {
         return Err(err(StatusCode::PAYMENT_REQUIRED, "channel exhausted"));
     }
 
-    // cap the request at what the channel can still pay for
-    let cap_tokens = remaining.saturating_mul(ch.ai_tokens_per_credit);
+    // Cap request strictly to pre-paid balance and per-request budget (strip amplification fields).
+    let prepaid_remaining = ch.paid_units.saturating_sub(ch.consumed_units).min(remaining).min(4);
+    if prepaid_remaining == 0 {
+        return Err(err(StatusCode::PAYMENT_REQUIRED, "pay for next unit before requesting"));
+    }
+    let cap_tokens = prepaid_remaining.saturating_mul(ch.ai_tokens_per_credit);
     let asked = body["max_tokens"].as_u64().unwrap_or(cap_tokens);
-    body["max_tokens"] = asked.min(cap_tokens).into();
+    let capped = asked.min(cap_tokens);
+    body["max_tokens"] = capped.into();
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("n");
+        obj.remove("best_of");
+        obj.remove("max_completion_tokens");
+    }
     body["model"] = upstream_model.into();
     body["stream"] = false.into();
+    // Release global mutex during upstream HTTP inference call.
+    drop(g);
 
     let resp = p
         .http
         .post(format!("{}/chat/completions", p.upstream))
+        .timeout(std::time::Duration::from_secs(120))
         .json(&body)
         .send()
         .await
@@ -178,12 +205,14 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
     let status = resp.status();
     let mut out: serde_json::Value = resp.json().await.map_err(|e| err(StatusCode::BAD_GATEWAY, format!("upstream: {e}")))?;
     if !status.is_success() {
-        g.book.channels.insert(cid, ch);
         return Ok((StatusCode::BAD_GATEWAY, Json(out)).into_response());
     }
+    let mut g = p.inner.lock().await;
+    let ch = g.book.channels.entry(cid.clone()).or_insert(ch);
+    let remaining_now = ch.credits.saturating_sub(ch.consumed_units);
     let tokens = out["usage"]["total_tokens"].as_u64().unwrap_or(0);
-    let units = tokens.div_ceil(ch.ai_tokens_per_credit).clamp(1, remaining);
-    ch.consumed_units += units;
+    let units = tokens.div_ceil(ch.ai_tokens_per_credit).clamp(1, remaining_now.max(1));
+    ch.consumed_units = ch.consumed_units.saturating_add(units).min(ch.credits);
     out["penumbra_compute"] = serde_json::json!({
         "channel": cid,
         "request_units": units,
@@ -191,7 +220,6 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
         "credits": ch.credits,
     });
     let consumed = ch.consumed_units;
-    g.book.channels.insert(cid, ch);
     p.save(&g.book)?;
     Ok((
         [("x-compute-consumed-units", consumed.to_string()), ("x-compute-request-units", units.to_string())],
@@ -206,12 +234,26 @@ async fn pay(State(p): State<Prov>, headers: HeaderMap) -> Result<Json<serde_jso
     let cid = header(&headers, "x-compute-channel").ok_or_else(|| err(StatusCode::BAD_REQUEST, "x-compute-channel missing"))?.to_ascii_lowercase();
     let paid: u64 = header(&headers, "x-compute-paid-units").unwrap_or("0").parse().map_err(|_| err(StatusCode::BAD_REQUEST, "bad x-compute-paid-units"))?;
     let token = header(&headers, "x-compute-token").ok_or_else(|| err(StatusCode::BAD_REQUEST, "x-compute-token missing"))?.to_ascii_lowercase();
+    let (credits, hash_root, paid_units) = {
+        let g = p.inner.lock().await;
+        let ch = g.book.channels.get(&cid).ok_or_else(|| err(StatusCode::NOT_FOUND, "unknown channel"))?;
+        (ch.credits, ch.hash_root.clone(), ch.paid_units)
+    };
+    let tb: [u8; 32] = hex::decode(&token).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| err(StatusCode::BAD_REQUEST, "bad token"))?;
+    if paid > credits {
+        return Err(err(StatusCode::BAD_REQUEST, "paid units exceed channel credits"));
+    }
+    if paid > paid_units {
+        let expected_root = hash_root;
+        let valid = tokio::task::spawn_blocking(move || hex::encode(chain_hash(&tb, paid)) == expected_root)
+            .await
+            .unwrap_or(false);
+        if !valid {
+            return Err(err(StatusCode::BAD_REQUEST, "token does not pay for these units"));
+        }
+    }
     let mut g = p.inner.lock().await;
     let ch = g.book.channels.get_mut(&cid).ok_or_else(|| err(StatusCode::NOT_FOUND, "unknown channel"))?;
-    let tb: [u8; 32] = hex::decode(&token).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| err(StatusCode::BAD_REQUEST, "bad token"))?;
-    if paid > ch.credits || hex::encode(chain_hash(&tb, paid)) != ch.hash_root {
-        return Err(err(StatusCode::BAD_REQUEST, "token does not pay for these units"));
-    }
     if paid > ch.paid_units {
         ch.paid_units = paid;
         ch.token = Some(token);
@@ -267,7 +309,6 @@ pub async fn run(bind: SocketAddr, upstream: String, pq_rpc: String, provider_id
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/models", get(models))
-        .route("/provider/channels", get(channels))
         .route("/v1/compute/pay", post(pay))
         .with_state(p);
     axum::serve(tokio::net::TcpListener::bind(bind).await?, app).await?;

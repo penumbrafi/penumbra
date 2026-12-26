@@ -1,0 +1,23 @@
+[package]
+name = "p2-arena"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Penumbra v2 multi-CMM UM/USDC trading arena & Ligerito TPS/verification limit harness"
+
+[dependencies]
+penumbra-pq-pool = { path = "../pq-pool" }
+mm-core = { path = "/steam/rotko/terminator/mm-core" }
+clap = { version = "3.2", features = ["derive"] }
+reqwest = { version = "0.12.9", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1.39.0", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }
+serde = { version = "1.0.186", features = ["derive"] }
+serde_json = "1.0.96"
+postcard = { workspace = true }
+hex = { workspace = true }
+blake3 = "1.5"
+rand = { workspace = true }
+
+[[bin]]
+name = "p2-arena"
+path = "src/main.rs"

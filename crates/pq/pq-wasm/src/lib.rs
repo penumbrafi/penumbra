@@ -24,6 +24,8 @@ pub struct WasmNoteDto {
     pub amount: u64,
     pub position: u64,
     pub note_hex: String,
+    #[serde(default)]
+    pub asset_id_hex: String,
 }
 
 fn now_ms() -> f64 {
@@ -126,6 +128,7 @@ fn encode_note_dto(denom: &str, note: &PqNote, position: u64) -> Result<WasmNote
         amount: note.amount,
         position,
         note_hex: hex::encode(raw),
+        asset_id_hex: hex::encode(note.asset_id),
     })
 }
 
@@ -359,6 +362,11 @@ pub fn pq_prove_lp_ladder(
     epoch: u64,
     qrom: bool,
 ) -> Result<String, JsValue> {
+    if qrom {
+        return Err(err_js(
+            "pq_prove_lp_ladder is disabled on mainnet (Qrom128) until LP NFT ownership outputs are minted in-circuit",
+        ));
+    }
     if levels == 0 || levels > 64 {
         return Err(err_js("levels must be in 1..=64"));
     }
@@ -743,6 +751,7 @@ pub fn pq_prove_gov_vote(
     let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
     let vote_nullifier = sk.derive_gov_vote_nullifier(proposal_id, &del_note.commitment());
+    let spend_nullifier = sk.derive_nullifier(epoch, &del_note.commitment());
     let voting_power = del_note.amount;
 
     let gv = GovVoteWitness {
@@ -762,6 +771,8 @@ pub fn pq_prove_gov_vote(
             vote_choice,
             validator_id,
             voting_power,
+            snapshot_anchor: anchor,
+            spend_nullifier,
             vote_nullifier,
         }],
     };
@@ -809,6 +820,7 @@ pub fn pq_prove_lqt_vote(
     let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
     let lqt_scope_id = 0x4C51_5400_0000_0000u64 ^ epoch_index;
     let vote_nullifier = sk.derive_gov_vote_nullifier(lqt_scope_id, &del_note.commitment());
+    let spend_nullifier = sk.derive_nullifier(epoch, &del_note.commitment());
     let voting_power = del_note.amount;
     let incentivized_asset = asset_id_from_denom(incentivized_asset_symbol.trim());
 
@@ -829,6 +841,8 @@ pub fn pq_prove_lqt_vote(
             incentivized_asset,
             validator_id,
             voting_power,
+            snapshot_anchor: anchor,
+            spend_nullifier,
             vote_nullifier,
         }],
     };
@@ -847,6 +861,81 @@ pub fn pq_prove_lqt_vote(
         "profile": profile,
         "voting_power": voting_power,
         "vote_nullifier": hex::encode(vote_nullifier),
+    }))
+    .map_err(err_js)
+}
+
+/// Prove a zero-knowledge non-spending `ExternalValueFlow::CompanyProposalVote` in browser WASM!
+/// Proves ownership of a real shielded Permanent Company (VOC) share note at the proposal's
+/// `snapshot_anchor_hex` with both vote-nullifier and canonical spend-nullifier binding.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_company_vote(
+    seed_hex: &str,
+    share_note_json: &str,
+    witness_hex: &str,
+    company_id_hex: &str,
+    proposal_id: u64,
+    vote_choice: u8,
+    snapshot_anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    if vote_choice > 2 {
+        return Err(err_js("vote_choice must be 0 (Abstain), 1 (Yes), or 2 (No)"));
+    }
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let snapshot_anchor = hex_decode_32(snapshot_anchor_hex.trim()).map_err(err_js)?;
+    let company_id = hex_decode_32(company_id_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, share_note) = decode_note_dto(share_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let share_asset_id = share_note.asset_id;
+    let scope = penumbra_pq_pool::COMPANY_VOTE_SCOPE_BASE ^ proposal_id;
+    let vote_nullifier = sk.derive_gov_vote_nullifier(scope, &share_note.commitment());
+    let spend_nullifier = sk.derive_nullifier(epoch, &share_note.commitment());
+    let voting_power = share_note.amount;
+
+    let gv = GovVoteWitness {
+        proposal_id: scope,
+        vote_choice,
+        validator_id: company_id,
+        delegation_note: share_note,
+        path,
+    };
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![],
+        outputs: vec![],
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::CompanyProposalVote {
+            company_id,
+            proposal_id,
+            share_asset_id,
+            vote_choice,
+            voting_power,
+            snapshot_anchor,
+            spend_nullifier,
+            vote_nullifier,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_votes(&plan, snapshot_anchor, &[], &[gv], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "voting_power": voting_power,
+        "vote_nullifier": hex::encode(vote_nullifier),
+        "spend_nullifier": hex::encode(spend_nullifier),
     }))
     .map_err(err_js)
 }
@@ -1309,11 +1398,14 @@ pub fn pq_prove_escrow_open(
         None
     };
 
+    let mut party_a_in = [0u8; 48];
+    party_a_in[..16].copy_from_slice(&sk.spend_tag()[..16]);
+    party_a_in[16..48].copy_from_slice(&escrow_id);
     let mut external_flows = vec![ExternalValueFlow::EscrowOpen {
         escrow_id,
         asset_id: spend_note.asset_id,
         amount,
-        party_a_pk: blake3_hash(b"party-pk", &sk.spend_tag()),
+        party_a_pk: blake3_hash(b"party-pk-v2", &party_a_in),
         party_b_pk,
         program_id,
         initial_state_hash,
@@ -1912,6 +2004,45 @@ pub fn pq_prove_syndicate_subscribe(
     .map_err(err_js)
 }
 
+/// Derive the wallet's public 1184-byte FIPS 203 ML-KEM-768 memo encapsulation key hex.
+#[wasm_bindgen]
+pub fn pq_derive_memo_ek(seed_hex: &str) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    Ok(sk.memo_encapsulation_key_hex())
+}
+
+/// Encrypt a `WasmNoteDto` for a third-party recipient using FIPS 203 **ML-KEM-768** +
+/// BLAKE3-CTR Encrypt-then-MAC (`P2KM` envelope hex).
+#[wasm_bindgen]
+pub fn pq_encrypt_note_memo_mlkem768(
+    recipient_ek_hex: &str,
+    denom: &str,
+    note_json: &str,
+) -> Result<String, JsValue> {
+    let ek_raw = hex::decode(recipient_ek_hex.trim()).map_err(err_js)?;
+    let ek: [u8; penumbra_pq_pool::MLKEM768_EK_BYTES] = ek_raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| err_js("ML-KEM-768 encapsulation key must be 1184 bytes (2368 hex chars)"))?;
+    let (_dto, note) = decode_note_dto(note_json)?;
+    let cm = note.commitment();
+    let payload = serde_json::to_vec(&EncryptedNotePayload {
+        denom: denom.to_string(),
+        note_hex: hex::encode(postcard::to_allocvec(&note).map_err(|e| err_js(format!("{e:?}")))?),
+    })
+    .map_err(err_js)?;
+    let env = penumbra_pq_pool::PqKemEncryptedMemo::encrypt_to_ek(
+        &ek,
+        DaMemoTier::Standard512,
+        &payload,
+        &cm,
+    )
+    .map_err(err_js)?;
+    let bytes = env.to_envelope_bytes().map_err(err_js)?;
+    Ok(hex::encode(bytes))
+}
+
 /// Encrypt a `WasmNoteDto` into a 512-byte padded `PqEncryptedMemo` hex blob for `POST /submit_tx`.
 /// Set `self_note = true` to encrypt under the wallet's private `ivk` (for cross-device change/swap
 /// recovery) or `false` to encrypt for a peer's `PqAddress`.
@@ -1947,6 +2078,35 @@ pub fn pq_try_decrypt_note_memo(
     let sk = PqSpendKey::from_seed(seed);
     let expected_cm = hex_decode_32(expected_commitment_hex.trim()).map_err(err_js)?;
     let memo_bytes = hex::decode(memo_hex.trim()).map_err(err_js)?;
+    // 1. Prefer FIPS 203 ML-KEM-768 (`P2KM` envelope) third-party encrypted memo.
+    if let Some(kem_res) = penumbra_pq_pool::PqKemEncryptedMemo::from_envelope_bytes(&memo_bytes) {
+        let kem_memo = kem_res.map_err(err_js)?;
+        if let Ok(plain) = kem_memo.decrypt_with_ivk(sk.ivk(), &expected_cm) {
+            if let Ok(payload) = serde_json::from_slice::<EncryptedNotePayload>(&plain) {
+                if let Ok(note_raw) = hex::decode(&payload.note_hex) {
+                    if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
+                        if note.commitment() == expected_cm && sk.owns_address(&note.address) {
+                            let safe_denom = if asset_id_from_denom(&payload.denom) == note.asset_id {
+                                payload.denom
+                            } else {
+                                format!("unknown_{}", hex::encode(note.asset_id))
+                            };
+                            let dto = encode_note_dto(&safe_denom, &note, position)?;
+                            return serde_json::to_string(&serde_json::json!({
+                                "matched": true,
+                                "scheme": "ml-kem-768",
+                                "note": dto,
+                            }))
+                            .map_err(err_js);
+                        }
+                    }
+                }
+            }
+        }
+        return serde_json::to_string(&serde_json::json!({ "matched": false })).map_err(err_js);
+    }
+
+    // 2. Fallback: symmetric self-send / legacy testnet memo.
     let memo: PqEncryptedMemo =
         postcard::from_bytes(&memo_bytes).map_err(|e| err_js(format!("memo decode: {e:?}")))?;
 
@@ -1962,7 +2122,14 @@ pub fn pq_try_decrypt_note_memo(
                 if let Ok(note_raw) = hex::decode(&payload.note_hex) {
                     if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
                         if note.commitment() == expected_cm && sk.owns_address(&note.address) {
-                            let dto = encode_note_dto(&payload.denom, &note, position)?;
+                            // Cross-asset spoofing protection: only trust payload.denom if it hashes
+                            // to the note's real on-chain asset_id!
+                            let safe_denom = if asset_id_from_denom(&payload.denom) == note.asset_id {
+                                payload.denom
+                            } else {
+                                format!("unknown_{}", hex::encode(note.asset_id))
+                            };
+                            let dto = encode_note_dto(&safe_denom, &note, position)?;
                             return serde_json::to_string(&serde_json::json!({
                                 "matched": true,
                                 "note": dto,
@@ -1975,6 +2142,60 @@ pub fn pq_try_decrypt_note_memo(
         }
     }
     serde_json::to_string(&serde_json::json!({ "matched": false })).map_err(err_js)
+}
+
+/// Multi-input shielded send with optional FIPS 203 **ML-KEM-768** recipient memo encryption
+/// (pass `""` for self-sends or when recipient memo EK is unavailable).
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_multi_send_mlkem(
+    seed_hex: &str,
+    notes_json_array: &str,
+    witnesses_hex_array: &str,
+    recipient_addr: &str,
+    recipient_memo_ek_hex: &str,
+    amount: u64,
+    fee: u64,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let raw = pq_prove_multi_send(
+        seed_hex,
+        notes_json_array,
+        witnesses_hex_array,
+        recipient_addr,
+        amount,
+        fee,
+        anchor_hex,
+        epoch,
+        qrom,
+    )?;
+    let ek_trim = recipient_memo_ek_hex.trim();
+    if ek_trim.is_empty() {
+        return Ok(raw);
+    }
+    let mut val: serde_json::Value = serde_json::from_str(&raw).map_err(err_js)?;
+    let recip_note_json = serde_json::to_string(
+        val.get("recipient_note")
+            .ok_or_else(|| err_js("missing recipient_note"))?,
+    )
+    .map_err(err_js)?;
+    let denom = val
+        .pointer("/recipient_note/denom")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mlkem_memo = pq_encrypt_note_memo_mlkem768(ek_trim, &denom, &recip_note_json)?;
+    if let Some(arr) = val
+        .get_mut("encrypted_memos")
+        .and_then(|v| v.as_array_mut())
+    {
+        if !arr.is_empty() {
+            arr[0] = serde_json::Value::String(mlkem_memo);
+        }
+    }
+    serde_json::to_string(&val).map_err(err_js)
 }
 
 /// Multi-input shielded send & auto-consolidation (`1..=8` notes spent in ONE Ligerito HVZK proof!).
@@ -2048,8 +2269,13 @@ pub fn pq_prove_multi_send(
     let change_amt = total_in - total_needed;
     let out_note = PqNote::new(asset_id, amount, recipient, random_32());
     let mut outputs = vec![out_note.clone()];
+    let recip_memo_key = if sk.owns_address(&recipient) {
+        *sk.ivk()
+    } else {
+        address_memo_key(&recipient)
+    };
     let mut encrypted_memos = vec![encrypt_note_for_inbox(
-        &address_memo_key(&recipient),
+        &recip_memo_key,
         &denom,
         &out_note,
     )?];
@@ -2133,6 +2359,39 @@ pub fn pq_verify_tx_standalone(tx_hex: &str, anchor_hex: &str) -> Result<String,
         }))
         .map_err(err_js),
     }
+}
+
+/// Produce a real grinded Ligerito PoW proof for `faucet.penumbra.fi` in browser/Chromium WASM.
+#[wasm_bindgen]
+pub fn pq_prove_faucet_pow(
+    seed_hex: &str,
+    recipient: &str,
+    round_index: u64,
+    log_size: u32,
+    num_queries: u32,
+    grind_bits: u32,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let t0 = now_ms();
+    let proof_bytes = penumbra_pq_pool::faucet_pow::prove_faucet_pow(
+        &seed,
+        recipient.trim(),
+        round_index,
+        log_size,
+        num_queries as usize,
+        grind_bits,
+    )
+    .map_err(err_js)?;
+    let prove_ms = now_ms() - t0;
+    serde_json::to_string(&serde_json::json!({
+        "proof_hex": hex::encode(&proof_bytes),
+        "proof_bytes": proof_bytes.len(),
+        "prove_ms": prove_ms,
+        "round_index": round_index,
+        "log_size": log_size,
+        "grind_bits": grind_bits,
+    }))
+    .map_err(err_js)
 }
 
 #[cfg(test)]

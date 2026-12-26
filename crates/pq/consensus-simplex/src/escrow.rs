@@ -386,6 +386,7 @@ fn redpallas_challenge(r: &PallasP, pk: &PallasP, msg: &[u8]) -> PallasS {
 }
 
 fn redpallas_binding_factor(
+    group_key: &PallasP,
     seat: u32,
     msg: &[u8],
     commitments: &[(u32, PallasP, PallasP)],
@@ -394,7 +395,9 @@ fn redpallas_binding_factor(
         .hash_length(64)
         .personal(b"Penumbra2_RP_RHO")
         .to_state();
+    h.update(group_key.compress().as_ref());
     h.update(&seat.to_le_bytes());
+    h.update(&(msg.len() as u64).to_le_bytes());
     h.update(msg);
     for (s, d, e) in commitments {
         h.update(&s.to_le_bytes());
@@ -462,8 +465,8 @@ impl ZcashNestedEscrowRoom {
             ),
         ];
 
-        let rho1 = redpallas_binding_factor(SEAT_ALICE, payout_sighash, &commits);
-        let rho2 = redpallas_binding_factor(SEAT_BOB, payout_sighash, &commits);
+        let rho1 = redpallas_binding_factor(&self.group_key, SEAT_ALICE, payout_sighash, &commits);
+        let rho2 = redpallas_binding_factor(&self.group_key, SEAT_BOB, payout_sighash, &commits);
         let r1 = commits[0].1.add(&commits[0].2.mul_scalar(&rho1));
         let r2 = commits[1].1.add(&commits[1].2.mul_scalar(&rho2));
         let r_agg = r1.add(&r2);
@@ -598,8 +601,8 @@ impl ZcashNestedEscrowRoom {
             ),
             (SEAT_PENUMBRA, d_nested2, e_nested2),
         ];
-        let rho_w2 = redpallas_binding_factor(winner_seat, presented_sighash, &outer_commits2);
-        let rho_32 = redpallas_binding_factor(SEAT_PENUMBRA, presented_sighash, &outer_commits2);
+        let rho_w2 = redpallas_binding_factor(&self.group_key, winner_seat, presented_sighash, &outer_commits2);
+        let rho_32 = redpallas_binding_factor(&self.group_key, SEAT_PENUMBRA, presented_sighash, &outer_commits2);
         let r_w2 = outer_commits2[0].1.add(&outer_commits2[0].2.mul_scalar(&rho_w2));
         let r_32 = outer_commits2[1].1.add(&outer_commits2[1].2.mul_scalar(&rho_32));
         let r_agg2 = r_w2.add(&r_32);

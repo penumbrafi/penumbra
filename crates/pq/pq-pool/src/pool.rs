@@ -223,6 +223,207 @@ pub struct DaPinRegistry {
     pub total_locked_deposit_uum: u64,
 }
 
+impl DaPinRegistry {
+    /// Deterministic commitment over all active DA pins and locked UM deposits.
+    /// Returns `None` when empty to preserve backwards compatibility with existing `pq_pool/state_root`
+    /// hashes (matching `ComputeMarket::commitment()`).
+    pub fn commitment(&self) -> Option<Hash32> {
+        if self.active.is_empty() && self.total_locked_deposit_uum == 0 {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(16 + self.active.len() * 80);
+        buf.extend_from_slice(&self.total_locked_deposit_uum.to_le_bytes());
+        buf.extend_from_slice(&(self.active.len() as u64).to_le_bytes());
+        for (id, rec) in &self.active {
+            buf.extend_from_slice(id);
+            buf.extend_from_slice(&rec.blob_hash);
+            buf.extend_from_slice(&rec.deposit_uum.to_le_bytes());
+        }
+        Some(crate::keys::blake3_hash(b"penumbra2-da-pins-root-v1", &buf))
+    }
+}
+
+/// Snapshot metadata for a protocol or Permanent Company (VOC) governance proposal.
+/// Enforces Penumbra v1 `DelegatorVoteProof` soundness: voting notes MUST exist in
+/// `snapshot_anchor` (blocking post-start transfer-and-revote) and MUST NOT have been spent
+/// prior to `start_height`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovProposalSnapshot {
+    pub proposal_id: u64,
+    pub snapshot_anchor: Hash32,
+    pub start_height: u64,
+    pub end_height: u64,
+    /// `None` for protocol governance (delegation tokens); `Some(share_asset_id)` for company votes.
+    pub eligible_asset: Option<AssetId>,
+}
+
+/// Governance-controlled per-module activation flags and bounded compute risk parameters.
+/// All module flags default to `false` for a minimal, fail-closed mainnet launch surface.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqGovernanceConfig {
+    pub enable_staking_governance: bool,
+    pub enable_dex_auctions: bool,
+    pub enable_escrow: bool,
+    pub enable_lending_margin: bool,
+    pub enable_syndicates: bool,
+    pub enable_compute_router: bool,
+    pub enable_token_factory: bool,
+    pub compute_auditor_bounty_bps: u64,
+    pub compute_min_provider_bond_um: u64,
+    pub compute_bf16_max_drift_ppm: u32,
+    pub compute_fp8_max_drift_ppm: u32,
+    pub compute_q4_max_drift_ppm: u32,
+    pub token_factory_create_fee_um: u64,
+    pub token_factory_max_epoch_spend_bps: u64,
+    pub config_version: u64,
+}
+
+impl Default for PqGovernanceConfig {
+    fn default() -> Self {
+        Self {
+            enable_staking_governance: false,
+            enable_dex_auctions: false,
+            enable_escrow: false,
+            enable_lending_margin: false,
+            enable_syndicates: false,
+            enable_compute_router: false,
+            enable_token_factory: false,
+            compute_auditor_bounty_bps: crate::compute::AUDITOR_BOUNTY_BPS,
+            compute_min_provider_bond_um: crate::compute::MIN_PROVIDER_BOND_UM,
+            compute_bf16_max_drift_ppm: 15_000,
+            compute_fp8_max_drift_ppm: 90_000,
+            compute_q4_max_drift_ppm: 250_000,
+            token_factory_create_fee_um: 10_000_000,
+            token_factory_max_epoch_spend_bps: 2_500,
+            config_version: 0,
+        }
+    }
+}
+
+impl PqGovernanceConfig {
+    /// Enforce hard protocol safety bounds and strict tier drift ordering (`bf16 < fp8 < q4`).
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.compute_auditor_bounty_bps > 5_000 {
+            return Err("compute_auditor_bounty_bps exceeds 50% cap");
+        }
+        if self.compute_min_provider_bond_um < 100_000_000 {
+            return Err("compute_min_provider_bond_um below 100 UM floor");
+        }
+        if !(1_000..=50_000).contains(&self.compute_bf16_max_drift_ppm) {
+            return Err("compute_bf16_max_drift_ppm out of bounds");
+        }
+        if !(10_000..=150_000).contains(&self.compute_fp8_max_drift_ppm) {
+            return Err("compute_fp8_max_drift_ppm out of bounds");
+        }
+        if !(50_000..=400_000).contains(&self.compute_q4_max_drift_ppm) {
+            return Err("compute_q4_max_drift_ppm out of bounds");
+        }
+        if !(self.compute_bf16_max_drift_ppm < self.compute_fp8_max_drift_ppm
+            && self.compute_fp8_max_drift_ppm < self.compute_q4_max_drift_ppm)
+        {
+            return Err("compute drift limits must satisfy bf16 < fp8 < q4");
+        }
+        if self.token_factory_create_fee_um < 10_000_000 {
+            return Err("token_factory_create_fee_um below 10 UM anti-spam floor");
+        }
+        if self.token_factory_max_epoch_spend_bps == 0
+            || self.token_factory_max_drift_guard()
+        {
+            return Err("token_factory_max_epoch_spend_bps must be in 1..=2500");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn token_factory_max_drift_guard(&self) -> bool {
+        self.token_factory_max_epoch_spend_bps > 2_500
+    }
+}
+
+/// Consensus-tracked governance & LQT snapshot registry (persisted atomically in Cnidarium JMT
+/// under `pq_pool/gov_registry_snapshot` with `#[serde(skip)]` on `PqShieldedPool`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovProposalRegistry {
+    pub proposals: BTreeMap<u64, GovProposalSnapshot>,
+    /// `epoch_index -> (snapshot_anchor, start_height)`.
+    pub lqt_epoch_anchors: BTreeMap<u64, (Hash32, u64)>,
+    /// Canonical spend nullifier -> block height at which it was spent.
+    pub spent_nullifier_heights: BTreeMap<Nullifier, u64>,
+    pub current_height: u64,
+    /// Per-module governance activation flags and bounded compute risk parameters.
+    #[serde(default)]
+    pub config: PqGovernanceConfig,
+}
+
+impl GovProposalRegistry {
+    /// Validate and activate a governance config update, monotonically bumping `config_version`.
+    pub fn apply_governance_config(
+        &mut self,
+        mut next: PqGovernanceConfig,
+    ) -> Result<(), &'static str> {
+        next.validate()?;
+        next.config_version = self.config.config_version.saturating_add(1);
+        self.config = next;
+        Ok(())
+    }
+
+    /// Deterministic commitment over registered snapshots and spent heights.
+    /// Returns `None` when empty to preserve backwards compatibility with existing `pq_pool/state_root`.
+    pub fn commitment(&self) -> Option<Hash32> {
+        if self.proposals.is_empty()
+            && self.lqt_epoch_anchors.is_empty()
+            && self.spent_nullifier_heights.is_empty()
+            && self.config.config_version == 0
+        {
+            return None;
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(self.proposals.len() as u64).to_le_bytes());
+        for (id, p) in &self.proposals {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&p.snapshot_anchor);
+            buf.extend_from_slice(&p.start_height.to_le_bytes());
+            buf.extend_from_slice(&p.end_height.to_le_bytes());
+            if let Some(a) = p.eligible_asset {
+                buf.push(1);
+                buf.extend_from_slice(&a);
+            } else {
+                buf.push(0);
+            }
+        }
+        buf.extend_from_slice(&(self.lqt_epoch_anchors.len() as u64).to_le_bytes());
+        for (ep, (anchor, h)) in &self.lqt_epoch_anchors {
+            buf.extend_from_slice(&ep.to_le_bytes());
+            buf.extend_from_slice(anchor);
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.spent_nullifier_heights.len() as u64).to_le_bytes());
+        for (nf, h) in &self.spent_nullifier_heights {
+            buf.extend_from_slice(nf);
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+        if self.config.config_version > 0 {
+            let c = &self.config;
+            buf.push(c.enable_staking_governance as u8);
+            buf.push(c.enable_dex_auctions as u8);
+            buf.push(c.enable_escrow as u8);
+            buf.push(c.enable_lending_margin as u8);
+            buf.push(c.enable_syndicates as u8);
+            buf.push(c.enable_compute_router as u8);
+            buf.push(c.enable_token_factory as u8);
+            buf.extend_from_slice(&c.compute_auditor_bounty_bps.to_le_bytes());
+            buf.extend_from_slice(&c.compute_min_provider_bond_um.to_le_bytes());
+            buf.extend_from_slice(&c.compute_bf16_max_drift_ppm.to_le_bytes());
+            buf.extend_from_slice(&c.compute_fp8_max_drift_ppm.to_le_bytes());
+            buf.extend_from_slice(&c.compute_q4_max_drift_ppm.to_le_bytes());
+            buf.extend_from_slice(&c.token_factory_create_fee_um.to_le_bytes());
+            buf.extend_from_slice(&c.token_factory_max_epoch_spend_bps.to_le_bytes());
+            buf.extend_from_slice(&c.config_version.to_le_bytes());
+        }
+        Some(crate::keys::blake3_hash(b"penumbra2-gov-registry-root-v1", &buf))
+    }
+}
+
 /// Live `penumbra-2` post-quantum shielded pool state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqShieldedPool {
@@ -328,6 +529,14 @@ pub struct PqShieldedPool {
     /// `pq_pool/da_pins_snapshot` so existing `PqShieldedPool` postcard decoding stays compatible).
     #[serde(skip)]
     pub da_pins: DaPinRegistry,
+    /// Ephemeral consensus-hook authorization map for `ExternalValueFlow::RelayerReward`
+    /// (`proof_hash -> exact authorized uUM bounty`). `#[serde(skip)]` preserves positional
+    /// postcard compatibility with existing `pq_pool_state.postcard` snapshots.
+    #[serde(skip)]
+    pub authorized_relayer_proofs: BTreeMap<Hash32, u64>,
+    /// Governance & LQT proposal snapshot registry for v1-parity shielded voting soundness.
+    #[serde(skip)]
+    pub gov_registry: GovProposalRegistry,
 }
 
 impl Default for PqShieldedPool {
@@ -358,6 +567,10 @@ pub struct TxApplyPolicy {
     /// claims (`DexSwapClaim`, non-zero `DexPositionWithdraw`, non-zero `output_amount` in
     /// `DutchAuctionWithdraw`). MUST be `false` on mainnet until in-pool execution binding lands.
     pub allow_unverified_dex_claims: bool,
+    /// Whether public transactions may carry unaudited/experimental DeFi flows (lending, margin,
+    /// syndicate, staking undelegate claim, governance/LQT vote, escrow, LP/auction open/close).
+    /// MUST be `false` on mainnet until full consensus-state binding & audits are complete.
+    pub allow_experimental_defi_flows: bool,
 }
 
 impl TxApplyPolicy {
@@ -370,6 +583,7 @@ impl TxApplyPolicy {
             allow_public_migration: false,
             min_security_profile: SecurityProfile::Qrom128,
             allow_unverified_dex_claims: false,
+            allow_experimental_defi_flows: false,
         }
     }
 
@@ -382,6 +596,7 @@ impl TxApplyPolicy {
             allow_public_migration: false,
             min_security_profile: SecurityProfile::Classical100,
             allow_unverified_dex_claims: true,
+            allow_experimental_defi_flows: true,
         }
     }
 
@@ -394,6 +609,7 @@ impl TxApplyPolicy {
             allow_public_migration: true,
             min_security_profile: SecurityProfile::Classical100,
             allow_unverified_dex_claims: true,
+            allow_experimental_defi_flows: true,
         }
     }
 }
@@ -457,6 +673,7 @@ pub fn tx_contains_privileged_mint(tx: &PqTransaction) -> bool {
                 | ExternalValueFlow::IbcV1Mint { .. }
                 | ExternalValueFlow::IbcV1TimeoutRefund { .. }
                 | ExternalValueFlow::IbcV2EvmMint { .. }
+                | ExternalValueFlow::RelayerReward { .. }
         )
     })
 }
@@ -512,6 +729,16 @@ impl PqShieldedPool {
             min_security_profile: SecurityProfile::Classical100,
             compute: Default::default(),
             da_pins: Default::default(),
+            authorized_relayer_proofs: Default::default(),
+            gov_registry: Default::default(),
+        }
+    }
+
+    /// Authorize a consensus-verified relayer bounty proof so the next `apply_tx_with_policy`
+    /// may admit the matching `ExternalValueFlow::RelayerReward` (consumed atomically on apply).
+    pub fn authorize_relayer_proof(&mut self, proof_hash: Hash32, amount_um: u64) {
+        if proof_hash != [0u8; 32] && amount_um > 0 {
+            self.authorized_relayer_proofs.insert(proof_hash, amount_um);
         }
     }
 
@@ -637,6 +864,8 @@ impl PqShieldedPool {
                 min_security_profile: v5.min_security_profile,
                 compute: Default::default(),
             da_pins: Default::default(),
+            authorized_relayer_proofs: Default::default(),
+            gov_registry: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -717,6 +946,8 @@ impl PqShieldedPool {
                 min_security_profile: v4.min_security_profile,
                 compute: Default::default(),
             da_pins: Default::default(),
+            authorized_relayer_proofs: Default::default(),
+            gov_registry: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -791,6 +1022,8 @@ impl PqShieldedPool {
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
             da_pins: Default::default(),
+            authorized_relayer_proofs: Default::default(),
+            gov_registry: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -860,6 +1093,8 @@ impl PqShieldedPool {
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
             da_pins: Default::default(),
+            authorized_relayer_proofs: Default::default(),
+            gov_registry: Default::default(),
             });
         }
         #[derive(Deserialize)]
@@ -922,6 +1157,8 @@ impl PqShieldedPool {
                 min_security_profile: SecurityProfile::Classical100,
                 compute: Default::default(),
             da_pins: Default::default(),
+            authorized_relayer_proofs: Default::default(),
+            gov_registry: Default::default(),
             })
     }
 
@@ -944,7 +1181,56 @@ impl PqShieldedPool {
         if let Some(c) = self.compute.commitment() {
             buf.extend_from_slice(&c);
         }
+        if let Some(c) = self.da_pins.commitment() {
+            buf.extend_from_slice(&c);
+        }
+        if let Some(c) = self.gov_registry.commitment() {
+            buf.extend_from_slice(&c);
+        }
         crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
+    }
+
+    /// Update the consensus block height tracked for governance voting windows and spend heights.
+    pub fn set_block_height(&mut self, height: u64) {
+        self.gov_registry.current_height = height;
+    }
+
+    /// Register a protocol or Permanent Company (VOC) governance proposal anchored at the current
+    /// `state_tree.root()`, preventing post-start transfer-and-revote and pre-spent note voting.
+    pub fn register_gov_proposal(
+        &mut self,
+        proposal_id: u64,
+        start_height: u64,
+        end_height: u64,
+        eligible_asset: Option<AssetId>,
+    ) -> Result<GovProposalSnapshot, PqPoolError> {
+        if end_height < start_height {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "proposal end_height < start_height".into(),
+            ));
+        }
+        if self.gov_registry.proposals.contains_key(&proposal_id) {
+            return Err(PqPoolError::NullifierAlreadySpent);
+        }
+        let snap = GovProposalSnapshot {
+            proposal_id,
+            snapshot_anchor: self.state_tree.root(),
+            start_height,
+            end_height,
+            eligible_asset,
+        };
+        self.gov_registry.proposals.insert(proposal_id, snap.clone());
+        Ok(snap)
+    }
+
+    /// Register an LQT epoch snapshot anchor at `start_height`.
+    pub fn register_lqt_epoch_snapshot(&mut self, epoch_index: u64, start_height: u64) -> Hash32 {
+        let anchor = self.state_tree.root();
+        self.gov_registry
+            .lqt_epoch_anchors
+            .entry(epoch_index)
+            .or_insert((anchor, start_height))
+            .0
     }
 
     /// Verify and apply a `penumbra-2` transaction atomically under default devnet policy.
@@ -998,26 +1284,53 @@ impl PqShieldedPool {
                         });
                     }
                 }
-                ExternalValueFlow::StakeUndelegateClaim {
-                    validator_id,
-                    unbonding_asset_id,
-                    ..
-                } => {
-                    let cur = self.nullifiers.current_epoch;
-                    let max_mature = cur.checked_sub(policy.min_unbonding_epochs);
-                    let is_mature = match max_mature {
-                        None => false,
-                        Some(m) => (0..=m).any(|e| {
-                            crate::keys::unbonding_asset_id(validator_id, e) == *unbonding_asset_id
-                        }),
-                    };
-                    if !is_mature {
-                        return Err(PqPoolError::UnbondingNotMature {
-                            start_epoch: cur,
-                            current_epoch: cur,
-                            required_delay: policy.min_unbonding_epochs,
-                        });
-                    }
+                ExternalValueFlow::StakeUndelegateClaim { .. }
+                | ExternalValueFlow::GovernanceDelegatorVote { .. }
+                | ExternalValueFlow::LqtVote { .. }
+                    if !(policy.allow_experimental_defi_flows
+                        || self.gov_registry.config.enable_staking_governance) =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                ExternalValueFlow::CompanyProposalVote { .. }
+                    if !(policy.allow_experimental_defi_flows
+                        || self.gov_registry.config.enable_token_factory) =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                ExternalValueFlow::EscrowZkSettle { .. }
+                | ExternalValueFlow::EscrowOpen { .. }
+                | ExternalValueFlow::EscrowRelease { .. }
+                    if !(policy.allow_experimental_defi_flows
+                        || self.gov_registry.config.enable_escrow) =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                ExternalValueFlow::LoanOfferOpen { .. }
+                | ExternalValueFlow::LoanOfferCancel { .. }
+                | ExternalValueFlow::MarginPositionOpen { .. }
+                | ExternalValueFlow::MarginPositionClose { .. }
+                    if !(policy.allow_experimental_defi_flows
+                        || self.gov_registry.config.enable_lending_margin) =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                ExternalValueFlow::SyndicateSubscribe { .. }
+                | ExternalValueFlow::SyndicateRedeem { .. }
+                    if !(policy.allow_experimental_defi_flows
+                        || self.gov_registry.config.enable_syndicates
+                        || self.gov_registry.config.enable_token_factory) =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
+                }
+                ExternalValueFlow::DexPositionOpen { .. }
+                | ExternalValueFlow::DexPositionClose { .. }
+                | ExternalValueFlow::DutchAuctionSchedule { .. }
+                | ExternalValueFlow::DutchAuctionWithdraw { .. }
+                    if !(policy.allow_experimental_defi_flows
+                        || self.gov_registry.config.enable_dex_auctions) =>
+                {
+                    return Err(PqPoolError::UnauthorizedPrivilegedMint);
                 }
                 ExternalValueFlow::DexSwapClaim { .. } if !policy.allow_unverified_dex_claims => {
                     return Err(PqPoolError::UnauthorizedPrivilegedMint);
@@ -1138,6 +1451,36 @@ impl PqShieldedPool {
         defer_tree: bool,
     ) -> Result<TxVerifyMetrics, PqPoolError> {
         self.check_tx_policy(tx, policy)?;
+        // Enforce StakeUndelegateClaim maturity strictly AFTER ZK proof verification (blocks
+        // pre-proof O(epoch) hash-scan DoS while preserving unbonding delay invariants).
+        if policy.allow_experimental_defi_flows
+            || self.gov_registry.config.enable_staking_governance
+        {
+            for flow in &tx.body.external_flows {
+                if let ExternalValueFlow::StakeUndelegateClaim {
+                    validator_id,
+                    unbonding_asset_id,
+                    ..
+                } = flow
+                {
+                    let cur = self.nullifiers.current_epoch;
+                    let max_mature = cur.checked_sub(policy.min_unbonding_epochs);
+                    let is_mature = match max_mature {
+                        None => false,
+                        Some(m) => (0..=m).any(|e| {
+                            crate::keys::unbonding_asset_id(validator_id, e) == *unbonding_asset_id
+                        }),
+                    };
+                    if !is_mature {
+                        return Err(PqPoolError::UnbondingNotMature {
+                            start_epoch: cur,
+                            current_epoch: cur,
+                            required_delay: policy.min_unbonding_epochs,
+                        });
+                    }
+                }
+            }
+        }
         // Guard state commitment tree capacity before mutating anything.
         if self
             .state_tree
@@ -1164,6 +1507,7 @@ impl PqShieldedPool {
         let mut seen_settled_escrows: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_da_pins: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_da_unpins: BTreeSet<Hash32> = BTreeSet::new();
+        let mut seen_relayer_proofs: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_opened_loans: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_cancelled_loans: BTreeSet<Hash32> = BTreeSet::new();
         let mut seen_opened_margin: BTreeSet<Hash32> = BTreeSet::new();
@@ -1171,6 +1515,7 @@ impl PqShieldedPool {
         let mut batch_offer_borrows: BTreeMap<Hash32, u64> = BTreeMap::new();
         let mut batch_syn_sub_quote: BTreeMap<(Hash32, AssetId), u128> = BTreeMap::new();
         let mut batch_syn_sub_shares: BTreeMap<Hash32, u128> = BTreeMap::new();
+        let mut batch_syn_quote_asset: BTreeMap<Hash32, AssetId> = BTreeMap::new();
         let mut seen_syn_sub_tokens: BTreeSet<Hash32> = BTreeSet::new();
         let mut batch_syn_redeem_quote: BTreeMap<(Hash32, AssetId), u128> = BTreeMap::new();
         let mut batch_syn_redeem_shares: BTreeMap<Hash32, u128> = BTreeMap::new();
@@ -1245,6 +1590,12 @@ impl PqShieldedPool {
                     packet_seq,
                     ..
                 } => {
+                    // Reserve bit 63 for RelayerReward replay-key domain separation.
+                    if (*evm_chain_id & (1u64 << 63)) != 0 {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "evm_chain_id bit 63 is reserved".into(),
+                        ));
+                    }
                     let key = (*evm_chain_id, *packet_seq);
                     if self.ibcv2_received_packets.contains(&key)
                         || !seen_ibcv2_packets.insert(key)
@@ -1312,8 +1663,123 @@ impl PqShieldedPool {
                         ));
                     }
                 }
-                ExternalValueFlow::GovernanceDelegatorVote { vote_nullifier, .. }
-                | ExternalValueFlow::LqtVote { vote_nullifier, .. } => {
+                ExternalValueFlow::GovernanceDelegatorVote {
+                    proposal_id,
+                    snapshot_anchor,
+                    spend_nullifier,
+                    vote_nullifier,
+                    ..
+                } => {
+                    let prop = self
+                        .gov_registry
+                        .proposals
+                        .get(proposal_id)
+                        .ok_or_else(|| {
+                            PqPoolError::ConstraintUnsatisfied(
+                                "unregistered governance proposal".into(),
+                            )
+                        })?;
+                    if self.gov_registry.current_height < prop.start_height
+                        || self.gov_registry.current_height > prop.end_height
+                    {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "proposal voting window is not active".into(),
+                        ));
+                    }
+                    if *snapshot_anchor != prop.snapshot_anchor {
+                        return Err(PqPoolError::UnknownAnchor);
+                    }
+                    if self.spent_canonical_nullifiers.contains(spend_nullifier) {
+                        let spent_h = self
+                            .gov_registry
+                            .spent_nullifier_heights
+                            .get(spend_nullifier)
+                            .copied()
+                            .unwrap_or(0);
+                        if spent_h < prop.start_height {
+                            return Err(PqPoolError::NullifierAlreadySpent);
+                        }
+                    }
+                    if self.used_vote_nullifiers.contains(vote_nullifier)
+                        || !seen_vote_nfs.insert(*vote_nullifier)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::CompanyProposalVote {
+                    proposal_id,
+                    share_asset_id,
+                    snapshot_anchor,
+                    spend_nullifier,
+                    vote_nullifier,
+                    ..
+                } => {
+                    let scope = crate::tx::COMPANY_VOTE_SCOPE_BASE ^ *proposal_id;
+                    let prop = self.gov_registry.proposals.get(&scope).ok_or_else(|| {
+                        PqPoolError::ConstraintUnsatisfied("unregistered company proposal".into())
+                    })?;
+                    if self.gov_registry.current_height < prop.start_height
+                        || self.gov_registry.current_height > prop.end_height
+                    {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "company proposal voting window is not active".into(),
+                        ));
+                    }
+                    if prop.eligible_asset != Some(*share_asset_id) {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "company vote share_asset_id mismatch".into(),
+                        ));
+                    }
+                    if *snapshot_anchor != prop.snapshot_anchor {
+                        return Err(PqPoolError::UnknownAnchor);
+                    }
+                    if self.spent_canonical_nullifiers.contains(spend_nullifier) {
+                        let spent_h = self
+                            .gov_registry
+                            .spent_nullifier_heights
+                            .get(spend_nullifier)
+                            .copied()
+                            .unwrap_or(0);
+                        if spent_h < prop.start_height {
+                            return Err(PqPoolError::NullifierAlreadySpent);
+                        }
+                    }
+                    if self.used_vote_nullifiers.contains(vote_nullifier)
+                        || !seen_vote_nfs.insert(*vote_nullifier)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                }
+                ExternalValueFlow::LqtVote {
+                    epoch_index,
+                    snapshot_anchor,
+                    spend_nullifier,
+                    vote_nullifier,
+                    ..
+                } => {
+                    let &(expected_anchor, start_h) = self
+                        .gov_registry
+                        .lqt_epoch_anchors
+                        .get(epoch_index)
+                        .ok_or_else(|| {
+                            PqPoolError::ConstraintUnsatisfied(
+                                "unregistered LQT epoch snapshot".into(),
+                            )
+                        })?;
+                    if *snapshot_anchor != expected_anchor {
+                        return Err(PqPoolError::UnknownAnchor);
+                    }
+                    if self.spent_canonical_nullifiers.contains(spend_nullifier) {
+                        let spent_h = self
+                            .gov_registry
+                            .spent_nullifier_heights
+                            .get(spend_nullifier)
+                            .copied()
+                            .unwrap_or(0);
+                        if spent_h < start_h {
+                            return Err(PqPoolError::NullifierAlreadySpent);
+                        }
+                    }
                     if self.used_vote_nullifiers.contains(vote_nullifier)
                         || !seen_vote_nfs.insert(*vote_nullifier)
                     {
@@ -1385,6 +1851,37 @@ impl PqShieldedPool {
                         return Err(PqPoolError::ConstraintUnsatisfied(
                             "DaUnpin bucket or receipt_nft_id mismatch".into(),
                         ));
+                    }
+                }
+                ExternalValueFlow::RelayerReward {
+                    evm_chain_id,
+                    slot_or_seq,
+                    proof_hash,
+                    um_asset_id,
+                    amount_um,
+                } => {
+                    let expected_um = crate::keys::asset_id_from_denom("upenumbra");
+                    if *um_asset_id != expected_um || *amount_um == 0 || *proof_hash == [0u8; 32] {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "invalid RelayerReward flow".into(),
+                        ));
+                    }
+                    if !seen_relayer_proofs.insert(*proof_hash) {
+                        return Err(PqPoolError::NullifierAlreadySpent);
+                    }
+                    match self.authorized_relayer_proofs.get(proof_hash) {
+                        Some(&auth_amt) if auth_amt == *amount_um => {}
+                        _ => {
+                            return Err(PqPoolError::ConstraintUnsatisfied(
+                                "unauthorized RelayerReward proof_hash or amount".into(),
+                            ));
+                        }
+                    }
+                    let replay_key = (*evm_chain_id | (1u64 << 63), *slot_or_seq);
+                    if self.ibcv2_received_packets.contains(&replay_key)
+                        || !seen_ibcv2_packets.insert(replay_key)
+                    {
+                        return Err(PqPoolError::NullifierAlreadySpent);
                     }
                 }
                 ExternalValueFlow::EscrowRelease {
@@ -1568,6 +2065,20 @@ impl PqShieldedPool {
                     ..
                 } => {
                     seen_syn_sub_tokens.insert(*token_id_hash);
+                    // Enforce a single canonical quote asset per syndicate across both persisted
+                    // treasury balances and same-transaction batches (prevents junk-asset dilution).
+                    if self.syndicate_treasuries.iter().any(|((t, qa), bal)| {
+                        *t == *token_id_hash && *qa != *quote_asset_id && *bal > 0
+                    }) {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                    if let Some(&prev_qa) = batch_syn_quote_asset.get(token_id_hash) {
+                        if prev_qa != *quote_asset_id {
+                            return Err(PqPoolError::BalanceMismatch);
+                        }
+                    } else {
+                        batch_syn_quote_asset.insert(*token_id_hash, *quote_asset_id);
+                    }
                     let key = (*token_id_hash, *quote_asset_id);
                     let cur_q = self.syndicate_treasuries.get(&key).copied().unwrap_or(0);
                     let cur_s = self
@@ -1600,6 +2111,13 @@ impl PqShieldedPool {
                     ..
                 } => {
                     seen_syn_redeem_tokens.insert(*token_id_hash);
+                    if let Some(&prev_qa) = batch_syn_quote_asset.get(token_id_hash) {
+                        if prev_qa != *quote_asset_id {
+                            return Err(PqPoolError::BalanceMismatch);
+                        }
+                    } else {
+                        batch_syn_quote_asset.insert(*token_id_hash, *quote_asset_id);
+                    }
                     let key = (*token_id_hash, *quote_asset_id);
                     let cur_q = self.syndicate_treasuries.get(&key).copied().unwrap_or(0);
                     let req_q = batch_syn_redeem_quote.entry(key).or_default();
@@ -1652,7 +2170,69 @@ impl PqShieldedPool {
         if tx.body.external_flows.iter().any(|f| crate::compute::compute_flow_items(f).is_some()) {
             let um = crate::keys::asset_id_from_denom("upenumbra");
             let mut scratch = self.compute.clone();
+            let gov_cfg = &self.gov_registry.config;
+            scratch.gov_auditor_bounty_bps = Some(gov_cfg.compute_auditor_bounty_bps);
+            scratch.gov_min_provider_bond_um = Some(gov_cfg.compute_min_provider_bond_um);
+            scratch.gov_drift_ppm = Some((
+                gov_cfg.compute_bf16_max_drift_ppm,
+                gov_cfg.compute_fp8_max_drift_ppm,
+                gov_cfg.compute_q4_max_drift_ppm,
+            ));
+            let router_enabled = policy.allow_experimental_defi_flows || gov_cfg.enable_compute_router;
+            let mut total_payword_steps: u64 = 0;
+            let mut seen_router_deposit = false;
+            let mut seen_router_withdraw = false;
+            let mut seen_zoda_slash = false;
             for flow in &tx.body.external_flows {
+                match flow {
+                    ExternalValueFlow::ComputeRouterPoolDeposit { .. } => {
+                        if !router_enabled {
+                            return Err(PqPoolError::ComputeRejected(
+                                "ComputeRouterPoolDeposit disabled by governance".into(),
+                            ));
+                        }
+                        seen_router_deposit = true;
+                    }
+                    ExternalValueFlow::ComputeRouterPoolWithdraw { .. } => {
+                        // Un-hostage emergency pause: existing LPs can always exit while shares exist.
+                        if !router_enabled && scratch.router_pool.total_lp_shares == 0 {
+                            return Err(PqPoolError::ComputeRejected(
+                                "ComputeRouterPoolWithdraw disabled by governance".into(),
+                            ));
+                        }
+                        seen_router_withdraw = true;
+                    }
+                    ExternalValueFlow::ComputePropAmmQuoteUpdate { .. }
+                    | ExternalValueFlow::ComputeSpeedAttest { .. } => {
+                        if !router_enabled {
+                            return Err(PqPoolError::ComputeRejected(
+                                "experimental compute flow disabled by governance".into(),
+                            ));
+                        }
+                    }
+                    ExternalValueFlow::ComputeZodaSlash { .. } => {
+                        if !router_enabled {
+                            return Err(PqPoolError::ComputeRejected(
+                                "ComputeZodaSlash disabled by governance".into(),
+                            ));
+                        }
+                        seen_zoda_slash = true;
+                    }
+                    ExternalValueFlow::ComputeChannelSettle { units, .. } => {
+                        total_payword_steps = total_payword_steps.saturating_add(*units);
+                        if total_payword_steps > crate::compute::MAX_TX_PAYWORD_STEPS {
+                            return Err(PqPoolError::ComputeRejected(
+                                "aggregate PayWord hash steps exceed per-tx limit".into(),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                if seen_router_deposit && (seen_router_withdraw || seen_zoda_slash) {
+                    return Err(PqPoolError::ComputeRejected(
+                        "same-tx RouterPool deposit cannot be combined with withdraw or ZODA slash".into(),
+                    ));
+                }
                 if crate::compute::compute_flow_items(flow).is_some() {
                     scratch
                         .check(flow, &um)
@@ -1671,6 +2251,9 @@ impl PqShieldedPool {
         for &nf in &tx.body.nullifiers {
             self.nullifiers.insert(nf);
             self.spent_canonical_nullifiers.insert(nf);
+            self.gov_registry
+                .spent_nullifier_heights
+                .insert(nf, self.gov_registry.current_height);
         }
         for &cm in &tx.body.output_commitments {
             if defer_tree {
@@ -1848,6 +2431,23 @@ impl PqShieldedPool {
                         _ => {}
                     }
                 }
+                ExternalValueFlow::CompanyProposalVote {
+                    proposal_id,
+                    vote_choice,
+                    voting_power,
+                    vote_nullifier,
+                    ..
+                } => {
+                    self.used_vote_nullifiers.insert(*vote_nullifier);
+                    let scope = crate::tx::COMPANY_VOTE_SCOPE_BASE ^ *proposal_id;
+                    let tally = self.gov_tallies.entry(scope).or_default();
+                    match *vote_choice {
+                        0 => tally.abstain = tally.abstain.saturating_add(*voting_power as u128),
+                        1 => tally.yes = tally.yes.saturating_add(*voting_power as u128),
+                        2 => tally.no = tally.no.saturating_add(*voting_power as u128),
+                        _ => {}
+                    }
+                }
                 ExternalValueFlow::LqtVote { vote_nullifier, .. } => {
                     self.used_vote_nullifiers.insert(*vote_nullifier);
                 }
@@ -1945,6 +2545,16 @@ impl PqShieldedPool {
                             .total_locked_deposit_uum
                             .saturating_sub(rec.deposit_uum);
                     }
+                }
+                ExternalValueFlow::RelayerReward {
+                    evm_chain_id,
+                    slot_or_seq,
+                    proof_hash,
+                    ..
+                } => {
+                    self.authorized_relayer_proofs.remove(proof_hash);
+                    self.ibcv2_received_packets
+                        .insert((*evm_chain_id | (1u64 << 63), *slot_or_seq));
                 }
                 ExternalValueFlow::LoanOfferOpen {
                     offer_id,
@@ -2119,11 +2729,56 @@ impl PqShieldedPool {
 
     /// Compute the 32-byte combined state root of `penumbra-2` (for Simplex consensus headers).
     pub fn state_root(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(104);
+        let mut buf = Vec::with_capacity(136);
         buf.extend_from_slice(&self.state_tree.root());
         buf.extend_from_slice(&self.nullifiers.historical_accumulator_root);
         buf.extend_from_slice(&self.swap_outputs.root());
         buf.extend_from_slice(&self.nullifiers.current_epoch.to_le_bytes());
+        if let Some(c) = self.da_pins.commitment() {
+            buf.extend_from_slice(&c);
+        }
+        if let Some(c) = self.gov_registry.commitment() {
+            buf.extend_from_slice(&c);
+        }
         blake3_hash(b"penumbra2-pool-state-root", &buf)
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::mul_le_mul_u128;
+    use crate::tx::DaPinBucket;
+
+    #[kani::proof]
+    fn prove_mul_le_mul_u128_monotonic_and_sound() {
+        let a: u128 = kani::any();
+        let b: u128 = kani::any();
+        let c: u128 = kani::any();
+        let d: u128 = kani::any();
+        if a <= c && b <= d {
+            kani::assert(mul_le_mul_u128(a, b, c, d), "monotonicity violated");
+        }
+        // Reflexivity & commutativity
+        kani::assert(mul_le_mul_u128(a, b, b, a), "commutativity violated");
+        kani::assert(mul_le_mul_u128(a, b, a, b), "reflexivity violated");
+    }
+
+    #[kani::proof]
+    fn prove_da_pin_bucket_injective_and_positive() {
+        let buckets = [
+            DaPinBucket::Small4Kb,
+            DaPinBucket::Medium64Kb,
+            DaPinBucket::Large1Mb,
+        ];
+        for i in 0..buckets.len() {
+            kani::assert(buckets[i].deposit_uum() > 0, "deposit must be positive");
+            for j in (i + 1)..buckets.len() {
+                kani::assert(buckets[i].tag() != buckets[j].tag(), "bucket tags must be distinct");
+                kani::assert(
+                    buckets[i].deposit_uum() < buckets[j].deposit_uum(),
+                    "bucket deposits must be strictly ordered",
+                );
+            }
+        }
     }
 }

@@ -695,6 +695,40 @@ impl App {
         Ok(())
     }
 
+    /// Close an open DEX liquidity position by ID and return its canonical pair and remaining reserves
+    /// `(asset_1, r1, asset_2, r2)` if found. Idempotent if the position is already closed.
+    pub async fn close_dex_position(
+        &mut self,
+        id: &penumbra_sdk_dex::lp::position::Id,
+    ) -> Result<
+        Option<(
+            penumbra_sdk_asset::asset::Id,
+            u128,
+            penumbra_sdk_asset::asset::Id,
+            u128,
+        )>,
+    > {
+        use penumbra_sdk_dex::component::{PositionManager as _, PositionRead as _};
+        let mut state_tx = self
+            .state
+            .try_begin_transaction()
+            .ok_or_else(|| anyhow::anyhow!("state Arc referenced elsewhere"))?;
+        let Some(pos) = state_tx.position_by_id(id).await? else {
+            return Ok(None);
+        };
+        let out = (
+            pos.phi.pair.asset_1(),
+            pos.reserves.r1.value(),
+            pos.phi.pair.asset_2(),
+            pos.reserves.r2.value(),
+        );
+        if pos.state == penumbra_sdk_dex::lp::position::State::Opened {
+            state_tx.close_position_by_id(id).await?;
+            state_tx.apply();
+        }
+        Ok(Some(out))
+    }
+
     /// Route a verified `penumbra-2` PQ shielded swap directly into Penumbra's real DEX batch
     /// auction engine so `end_block` clears it against live liquidity positions!
     pub async fn execute_pq_dex_swap(
@@ -720,6 +754,16 @@ impl App {
         state_tx.add_recently_accessed_asset(pair.asset_2(), fixed_candidates);
         state_tx.apply();
         Ok(())
+    }
+
+    /// Read the cleared `BatchSwapOutputData` for `(height, pair)` from the current block's state.
+    pub async fn get_batch_swap_output_data(
+        &self,
+        height: u64,
+        pair: penumbra_sdk_dex::TradingPair,
+    ) -> Result<Option<penumbra_sdk_dex::BatchSwapOutputData>> {
+        use penumbra_sdk_dex::component::StateReadExt as _;
+        self.state.output_data(height, pair).await
     }
 
     /// Write a `penumbra-2` PQ `IbcV1Withdrawal` ICS-04 packet commitment directly into Cnidarium's
@@ -877,6 +921,7 @@ impl App {
         snapshot_bytes: Option<Vec<u8>>,
         compute_snapshot_bytes: Option<Vec<u8>>,
         da_pins_snapshot_bytes: Option<Vec<u8>>,
+        gov_registry_snapshot_bytes: Option<Vec<u8>>,
     ) -> Result<()> {
         let mut state_tx = self
             .state
@@ -896,6 +941,9 @@ impl App {
         }
         if let Some(bytes) = da_pins_snapshot_bytes {
             state_tx.nonverifiable_put_raw(b"pq_pool/da_pins_snapshot".to_vec(), bytes);
+        }
+        if let Some(bytes) = gov_registry_snapshot_bytes {
+            state_tx.nonverifiable_put_raw(b"pq_pool/gov_registry_snapshot".to_vec(), bytes);
         }
         state_tx.apply();
         Ok(())

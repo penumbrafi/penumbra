@@ -244,7 +244,7 @@ impl PqLiquidityTournamentEngine {
     }
 
     pub fn snapshot(&self, margin: &LendingMarginEngine) -> LqtSnapshot {
-        let total_votes: u64 = self.gauges.values().map(|g| g.votes_power).sum();
+        let total_votes: u128 = self.gauges.values().map(|g| g.votes_power as u128).sum();
         let lp_pool = (self.epoch_emission_um_micro as u128 * self.lp_share_pct as u128 / 100) as u64;
         let del_pool = self.epoch_emission_um_micro.saturating_sub(lp_pool);
 
@@ -253,22 +253,27 @@ impl PqLiquidityTournamentEngine {
             .values()
             .cloned()
             .map(|mut g| {
-                let share = if total_votes > 0 {
-                    (g.votes_power as f64) / (total_votes as f64)
+                if total_votes > 0 {
+                    let vp = g.votes_power as u128;
+                    g.vote_share_pct = (vp as f64) * 100.0 / (total_votes as f64);
+                    // Exact integer floor division so sum of rewards NEVER exceeds lp_pool.
+                    g.est_lp_reward_um_micro = ((lp_pool as u128) * vp / total_votes) as u64;
                 } else {
-                    0.0
-                };
-                g.vote_share_pct = share * 100.0;
-                g.est_lp_reward_um_micro = ((lp_pool as f64) * share).round() as u64;
+                    g.vote_share_pct = 0.0;
+                    g.est_lp_reward_um_micro = 0;
+                }
                 g
             })
             .collect();
         gauges.sort_by(|a, b| b.votes_power.cmp(&a.votes_power));
 
-        // Compute per-LP rewards strictly proportional to real fees generated in each gauge
-        let mut fees_by_asset: BTreeMap<String, u64> = BTreeMap::new();
+        // Compute per-LP rewards strictly proportional to real non-zero fees generated in each gauge
+        let mut fees_by_asset: BTreeMap<String, u128> = BTreeMap::new();
         for e in self.lp_entries.values() {
-            *fees_by_asset.entry(e.asset_symbol.clone()).or_default() += e.fees_paid_micro.max(1);
+            if e.fees_paid_micro > 0 {
+                let entry = fees_by_asset.entry(e.asset_symbol.clone()).or_default();
+                *entry = entry.saturating_add(e.fees_paid_micro as u128);
+            }
         }
         let gauge_reward_map: BTreeMap<String, u64> = gauges
             .iter()
@@ -281,10 +286,12 @@ impl PqLiquidityTournamentEngine {
             .cloned()
             .map(|mut e| {
                 let asset_pool = gauge_reward_map.get(&e.asset_symbol).copied().unwrap_or(0);
-                let total_fees = fees_by_asset.get(&e.asset_symbol).copied().unwrap_or(1).max(1);
-                e.est_reward_um_micro =
-                    ((asset_pool as u128) * (e.fees_paid_micro as u128) / (total_fees as u128))
-                        as u64;
+                let total_fees = fees_by_asset.get(&e.asset_symbol).copied().unwrap_or(0);
+                e.est_reward_um_micro = if total_fees > 0 && e.fees_paid_micro > 0 {
+                    ((asset_pool as u128) * (e.fees_paid_micro as u128) / total_fees) as u64
+                } else {
+                    0
+                };
                 e
             })
             .collect();
@@ -363,7 +370,7 @@ impl PqLiquidityTournamentEngine {
             epoch_emission_um_micro: self.epoch_emission_um_micro,
             lp_share_pct: self.lp_share_pct,
             delegator_share_pct: 100u32.saturating_sub(self.lp_share_pct),
-            total_votes,
+            total_votes: total_votes.min(u64::MAX as u128) as u64,
             gauges,
             lp_leaderboard,
             delegator_leaderboard,

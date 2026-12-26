@@ -317,12 +317,20 @@ pub enum RootCommand {
         /// Bind address for full Penumbra gRPC + gRPC-Web server (`DexService`, `AppService`, `CompactBlock`, etc.).
         #[clap(long)]
         grpc_bind: Option<SocketAddr>,
-        /// Bind address for `penumbra-2` PQ JSON RPC (`/status`, `/witness/:pos`, `/submit_tx`, `/sign_withdrawal`).
+        /// Bind address for `penumbra-2` PQ JSON RPC (`/status`, `/witness/:pos`, `/submit_tx`).
         #[clap(long)]
         pq_rpc_bind: Option<SocketAddr>,
+        /// Bind address for privileged/operator admin RPC (defaults to `127.0.0.1:26659`).
+        #[clap(long, env = "PENUMBRA_ADMIN_RPC_BIND")]
+        admin_rpc_bind: Option<SocketAddr>,
         /// JAM-style deterministic block slot duration in ms (defaults from `node.toml` or 3000).
         #[clap(long)]
         slot_ms: Option<u64>,
+        /// Idle heartbeat interval in ms when no transactions are queued (defaults from `<home>/node.toml` or `60000`, i.e. 60s).
+        /// Active blocks (queued txs, overflow, or the 1 follow-up block committing `app_hash` after a non-empty block) still pace at `--slot-ms`.
+        /// Set to `0` (or `<= slot_ms`) to restore continuous empty blocks every `--slot-ms`.
+        #[clap(long, env = "PENUMBRA_EMPTY_BLOCK_INTERVAL_MS")]
+        empty_block_interval_ms: Option<u64>,
         /// Number of PQ Simplex validators in local devnet mode (defaults from `node.toml` or 7).
         #[clap(long)]
         validators: Option<usize>,
@@ -368,6 +376,19 @@ pub enum RootCommand {
         /// Ignored when `chain_id` is `penumbra-1` or `PENUMBRA_MAINNET_MODE=1`.
         #[clap(long)]
         unsafe_devnet: bool,
+        /// Keep all historical JMT versions forever (archive / RPC / snapshot node).
+        /// Disables online JMT pruning.
+        #[clap(long, env = "PENUMBRA_ARCHIVE")]
+        archive: bool,
+        /// Number of recent JMT state versions to retain when not running with `--archive`
+        /// (defaults from `<home>/node.toml` or `10000`, ~5.5 hours at 2s slots).
+        /// Non-verifiable data (`compactblock/*`) is never pruned.
+        #[clap(long, env = "PENUMBRA_JMT_KEEP_VERSIONS")]
+        jmt_keep_versions: Option<u64>,
+        /// Use NOMT-style unversioned in-place JMT storage (`RetentionPolicy::LatestOnly`).
+        /// Must be enabled on a fresh DB; mutually exclusive with `--archive`.
+        #[clap(long, env = "PENUMBRA_JMT_IN_PLACE", conflicts_with = "archive")]
+        jmt_in_place: bool,
     },
     /// Run an isolated operator threshold custody signer holding ONLY this operator's OsRng share.
     CustodyNode {
@@ -392,6 +413,187 @@ pub enum RootCommand {
         /// Optional path for the persisted anti-equivocation withdrawal ledger (defaults to `<share_file>.withdrawals.json`).
         #[clap(long)]
         ledger_file: Option<PathBuf>,
+    },
+    /// Permissionless Ethereum Sepolia Beacon light-client relayer (earns Community Pool UM bounties).
+    RelayEvm {
+        /// Ethereum Beacon REST API URL.
+        #[clap(long, default_value = "https://ethereum-sepolia-beacon-api.publicnode.com")]
+        beacon_rpc: String,
+        /// Ethereum execution JSON-RPC URL.
+        #[clap(long, default_value = "https://ethereum-sepolia-rpc.publicnode.com")]
+        eth_rpc: String,
+        /// Target Penumbra v2 `pd` HTTP RPC URL.
+        #[clap(long, default_value = "https://pq.penumbra2.rotko.net")]
+        pd_rpc: String,
+        /// Optional `penumbra2_...` address to receive shielded UM relayer bounties.
+        #[clap(long)]
+        relayer_address: Option<String>,
+        /// Vault contract address to scan for `ShieldedDeposit` events.
+        #[clap(long, default_value = "0xC798999BA7db45A6F7AC34b8aE6de0332cf1dc51")]
+        vault_address: String,
+        /// Number of recent finalized execution blocks to scan for deposit receipt proofs (0 disables).
+        #[clap(long, default_value_t = 64)]
+        scan_blocks: u64,
+        /// Verify bit-exact receipts MPT root parity against the given block tag (e.g. `finalized` or `0x...`) and exit.
+        #[clap(long)]
+        verify_receipts_block: Option<String>,
+        /// Poll interval in seconds.
+        #[clap(long, default_value_t = 30)]
+        poll_secs: u64,
+        /// Run a single sync/relay pass and exit.
+        #[clap(long)]
+        once: bool,
+    },
+    /// Permissionless BNB Smart Chain Testnet Parlia + BEP-126 BLS12-381 relayer (earns Community Pool UM bounties).
+    RelayBnb {
+        /// BSC Testnet execution JSON-RPC URL.
+        #[clap(long, default_value = "https://bsc-testnet-rpc.publicnode.com")]
+        bsc_rpc: String,
+        /// Target Penumbra v2 `pd` HTTP RPC URL.
+        #[clap(long, default_value = "https://pq.penumbra2.rotko.net")]
+        pd_rpc: String,
+        /// Optional `penumbra2_...` address to receive shielded UM relayer bounties.
+        #[clap(long)]
+        relayer_address: Option<String>,
+        /// Vault contract address to scan for `ShieldedDeposit` events.
+        #[clap(long, default_value = "0xC798999BA7db45A6F7AC34b8aE6de0332cf1dc51")]
+        vault_address: String,
+        /// Number of recent finalized execution blocks to scan for deposit receipt proofs (0 disables).
+        #[clap(long, default_value_t = 64)]
+        scan_blocks: u64,
+        /// Verify live BSC block header hash, BEP-126 BLS12-381 VoteAttestation, and receiptsRoot parity then exit.
+        #[clap(long)]
+        verify_block: Option<String>,
+        /// Poll interval in seconds.
+        #[clap(long, default_value_t = 30)]
+        poll_secs: u64,
+        /// Run a single sync/relay pass and exit.
+        #[clap(long)]
+        once: bool,
+    },
+    /// Permissionless Base + Arbitrum Sepolia L2 light-client relayer (anchored to Sepolia L1 LC).
+    RelayL2 {
+        #[clap(long, default_value = "https://ethereum-sepolia-rpc.publicnode.com")]
+        eth_rpc: String,
+        #[clap(long, default_value = "https://base-sepolia-rpc.publicnode.com")]
+        base_rpc: String,
+        #[clap(long, default_value = "https://sepolia-rollup.arbitrum.io/rpc")]
+        arb_rpc: String,
+        #[clap(long, default_value = "https://pq.penumbra2.rotko.net")]
+        pd_rpc: String,
+        #[clap(long)]
+        relayer_address: Option<String>,
+        #[clap(long, default_value = "0x982494c173b3482821d8b2e845f044704d24fb57")]
+        vault_address: String,
+        #[clap(long)]
+        verify_arb: bool,
+        #[clap(long)]
+        verify_base: bool,
+        #[clap(long, default_value_t = 60)]
+        poll_secs: u64,
+        #[clap(long)]
+        once: bool,
+    },
+    /// Permissionless Injective EVM Testnet (`injective-888`) CometBFT + ICS-23 IAVL relayer.
+    RelayInj {
+        #[clap(long, default_value = "https://testnet.sentry.tm.injective.network:443")]
+        tm_rpc: String,
+        #[clap(long, default_value = "https://injectiveevm-testnet-rpc.polkachu.com")]
+        evm_rpc: String,
+        #[clap(long, default_value = "https://pq.penumbra2.rotko.net")]
+        pd_rpc: String,
+        #[clap(long)]
+        relayer_address: Option<String>,
+        #[clap(long, default_value = "0xe22b4d203b36729ab58686bcd648b85ded3e141b")]
+        vault_address: String,
+        #[clap(long)]
+        verify_live: bool,
+        #[clap(long, default_value_t = 30)]
+        poll_secs: u64,
+        #[clap(long)]
+        once: bool,
+    },
+    /// Permissionless Polkadot Hub Paseo GRANDPA + 4-hop Blake2-256 trie relayer.
+    RelayDot {
+        #[clap(long, default_value = "https://paseo-rpc.n.dwellir.com")]
+        relay_rpc: String,
+        #[clap(long, default_value = "https://asset-hub-paseo-rpc.n.dwellir.com")]
+        ah_rpc: String,
+        #[clap(long, default_value = "https://eth-rpc-testnet.polkadot.io/")]
+        evm_rpc: String,
+        #[clap(long, default_value = "https://pq.penumbra2.rotko.net")]
+        pd_rpc: String,
+        #[clap(long)]
+        relayer_address: Option<String>,
+        #[clap(long, default_value = "0x982494c173b3482821d8b2e845f044704d24fb57")]
+        vault_address: String,
+        #[clap(long)]
+        verify_live: bool,
+        #[clap(long, default_value_t = 30)]
+        poll_secs: u64,
+        #[clap(long)]
+        once: bool,
+    },
+    /// Burn-verified outbound wUM mint relayer (verifies QMDB MMR proofs locally before minting).
+    RelayWum {
+        #[clap(long, default_value = "http://127.0.0.1:26657")]
+        pd_rpc: String,
+        #[clap(long, default_value = "/opt/penumbra2/keys/wum-minter.key")]
+        minter_key_file: std::path::PathBuf,
+        #[clap(long, default_value_t = 10_000_000_000)]
+        max_mint_micro: u64,
+        #[clap(long, default_value_t = 10)]
+        poll_secs: u64,
+        #[clap(long)]
+        once: bool,
+    },
+    /// Permissionless Zcash Equihash(200, 9) / ZIP-221 FlyClient verifier and relayer.
+    RelayZcash {
+        #[clap(long, default_value = "http://127.0.0.1:18232")]
+        zcash_rpc: String,
+        #[clap(long, default_value = "https://pq.penumbra2.rotko.net")]
+        pd_rpc: String,
+        #[clap(long)]
+        verify_live: bool,
+        #[clap(long, default_value_t = 30)]
+        poll_secs: u64,
+        #[clap(long)]
+        once: bool,
+        #[clap(long, default_value_t = 8)]
+        window_blocks: u32,
+        #[clap(long, default_value_t = 6)]
+        min_confirmations: u32,
+        #[clap(long)]
+        state_file: Option<PathBuf>,
+        #[clap(long)]
+        epoch_start: Option<u32>,
+    },
+    /// Standalone permissionless fast-bridge intent filler (real Ligerito HVZK fills).
+    FillBridge {
+        #[clap(long, default_value = "http://127.0.0.1:26657")]
+        pd_rpc: String,
+        #[clap(long, default_value = "https://ethereum-sepolia-rpc.publicnode.com")]
+        eth_rpc: String,
+        #[clap(long, default_value = "https://sepolia-rollup.arbitrum.io/rpc")]
+        arb_rpc: String,
+        #[clap(long, default_value = "https://base-sepolia-rpc.publicnode.com")]
+        base_rpc: String,
+        #[clap(long, default_value = "0x982494c173b3482821d8b2e845f044704d24fb57")]
+        vault_address: String,
+        #[clap(long, default_value = "/opt/penumbra2/filler.seed")]
+        seed_file: PathBuf,
+        #[clap(long, default_value_t = 10)]
+        fee_bps: u16,
+        #[clap(long, default_value_t = 2)]
+        min_confirmations: u64,
+        #[clap(long, default_value_t = 500_000)]
+        max_fill_micro: u64,
+        #[clap(long, default_value_t = 5)]
+        poll_secs: u64,
+        #[clap(long)]
+        qrom: bool,
+        #[clap(long)]
+        once: bool,
     },
     /// Generate/load a `chmod 0600` OsRng custody share file and print ONLY its public operator entry JSON.
     CustodyKeygen {
@@ -437,6 +639,30 @@ pub enum RootCommand {
         /// Optional path to pinned `custody-manifest.json` (`CustodyOperatorManifest`).
         #[clap(long)]
         manifest: Option<PathBuf>,
+    },
+    /// Initialize a distributed Orchard + RedPallas FROST + ZODA-VSS `GF(2^32)` committee (`chmod 0600` per-operator share bundles + public manifest with real Bech32m `orchard_ufvk`).
+    CustodyInitCommittee {
+        /// Output directory for `operator-<i>.share.json` (`0600`) and `custody-manifest.json`.
+        #[clap(long)]
+        out_dir: PathBuf,
+        /// Comma-separated base URLs of the independent `pd custody-node` operator daemons.
+        #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
+        urls: Vec<String>,
+        /// RedPallas FROST signing threshold (`t` of `n`).
+        #[clap(long)]
+        frost_threshold: u32,
+        /// Optional ZODA-VSS `GF(2^32)` recovery fault tolerance (`n >= 3*t + 1`).
+        #[clap(long)]
+        zoda_t: Option<usize>,
+        /// Network label (`test` or `main`).
+        #[clap(long, default_value = "test")]
+        network: String,
+        /// Custody epoch number.
+        #[clap(long, default_value_t = 1)]
+        epoch: u64,
+        /// Optional path to existing `zcash_custody_vault_<net>.json` to split its existing Orchard `sk` with zero deposit address change.
+        #[clap(long)]
+        existing_vault: Option<PathBuf>,
     },
     /// Run a standalone external Ed25519 `CanonicalVote` KMS signer daemon (`tmkms`-style) with persisted anti-double-sign watermark.
     KmsSigner {

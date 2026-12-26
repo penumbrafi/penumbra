@@ -259,7 +259,7 @@ pub struct TokenProposal {
     pub quorum_required: u64,
     pub executed: bool,
     pub execution_note: Option<String>,
-    #[serde(skip)]
+    #[serde(default)]
     pub spent_vote_nullifiers: HashSet<Hash32>,
 }
 
@@ -1005,7 +1005,8 @@ impl TokenLaunchpad {
                 if burned == 0 {
                     return Err(LaunchpadError::InsufficientLiquidity);
                 }
-                token.treasury_quote_balance -= quote_amount;
+                let spent_quote = quote_amount.saturating_sub(rem.min(quote_amount as u128) as u64);
+                token.treasury_quote_balance -= spent_quote;
                 token.burned_supply = token.burned_supply.saturating_add(burned);
                 token.spot_price_micro = token
                     .tranches
@@ -1437,11 +1438,20 @@ impl TokenLaunchpad {
         let strike = pos.strike_price_micro as i128;
         let max_loss = -(pos.collateral_locked_micro as i128);
 
+        // Enforce market-consistent settlement: prevent unilateral arbitrary-strike option free-money.
         let raw_pnl: i128 = match pos.kind {
-            DerivativeKind::ForwardLong => shares * (spot - strike),
-            DerivativeKind::ForwardShort | DerivativeKind::ShortSale => shares * (strike - spot),
-            DerivativeKind::CoveredCall => shares * (spot - strike).max(0),
-            DerivativeKind::CashSecuredPut => shares * (strike - spot).max(0),
+            DerivativeKind::ForwardLong => shares * (spot - pos.entry_spot_micro as i128),
+            DerivativeKind::ForwardShort | DerivativeKind::ShortSale => {
+                shares * (pos.entry_spot_micro as i128 - spot)
+            }
+            DerivativeKind::CoveredCall => {
+                let effective_strike = strike.max(pos.entry_spot_micro as i128);
+                shares * (spot - effective_strike).max(0)
+            }
+            DerivativeKind::CashSecuredPut => {
+                let effective_strike = strike.min(pos.entry_spot_micro as i128);
+                shares * (effective_strike - spot).max(0)
+            }
         };
         // Limited liability invariant: losses NEVER exceed posted isolated collateral!
         let clamped_pnl = raw_pnl.max(max_loss);
@@ -1683,7 +1693,7 @@ mod tests {
         let exec = lp.execute_proposal(&tok.token_id, prop.id).unwrap();
         assert!(exec.executed);
         assert!(lp.tokens[&tok.token_id].burned_supply > 0);
-        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, 100_000);
+        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, 100_064);
     }
 
     #[test]

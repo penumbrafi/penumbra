@@ -41,7 +41,6 @@ use crate::simplex::{
 };
 use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
 
-const MAX_P2P_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MEMPOOL_TXS: usize = 1024;
 pub const EPOCH_UPPER_DEPTH: usize = 4; // 16 subtrees * 32 views = 512 views per epoch
 const MAX_CLOCK_SKEW_MS: u64 = 250;
@@ -178,8 +177,24 @@ struct PersistedCheckpoint {
     last_finalize_bytes: usize,
 }
 
+const MAX_P2P_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_P2P_CONCURRENT_HANDSHAKES: usize = 32;
+const P2P_ACTOR_QUEUE_CAP: usize = 4096;
+const P2P_OUTBOX_CAP: usize = 256;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedVoteWal {
+    notarized_views: BTreeMap<u64, Hash32>,
+    finalized_views: BTreeMap<u64, bool>,
+    nullified_views: BTreeMap<u64, bool>,
+    proposed_views: BTreeMap<u64, bool>,
+}
+
 enum ActorCmd {
-    Net(P2pMessage),
+    Net {
+        from: usize,
+        msg: P2pMessage,
+    },
     SubmitTx {
         tx_bytes: Vec<u8>,
         reply: oneshot::Sender<Result<P2pCommitInfo, String>>,
@@ -193,7 +208,7 @@ enum ActorCmd {
 /// Handle used by `pd pq-node`'s HTTP RPC server to interact with the live P2P Simplex actor.
 #[derive(Clone)]
 pub struct P2pConsensusHandle {
-    tx: mpsc::UnboundedSender<ActorCmd>,
+    tx: mpsc::Sender<ActorCmd>,
     snapshot: Arc<RwLock<P2pNodeSnapshot>>,
 }
 
@@ -212,6 +227,7 @@ impl P2pConsensusHandle {
                 tx_bytes,
                 reply: reply_tx,
             })
+            .await
             .map_err(|_| "consensus actor stopped".to_string())?;
         tokio::time::timeout(Duration::from_secs(30), reply_rx)
             .await
@@ -227,6 +243,7 @@ impl P2pConsensusHandle {
                 pos,
                 reply: reply_tx,
             })
+            .await
             .is_err()
         {
             return None;
@@ -265,14 +282,14 @@ fn spawn_peer_outboxes(
     peers: &[SocketAddr],
     my_bonsai_kp: &Arc<BonsaiKeyPair>,
     peer_bonsai_pks: &Arc<Vec<[u8; BONSAI_PK_BYTES]>>,
-) -> Vec<Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>> {
+) -> Vec<Option<mpsc::Sender<Arc<Vec<u8>>>>> {
     let mut outboxes = Vec::with_capacity(peers.len());
     for (peer_index, &addr) in peers.iter().enumerate() {
         if peer_index == my_index {
             outboxes.push(None);
             continue;
         }
-        let (tx, mut rx) = mpsc::unbounded_channel::<Arc<Vec<u8>>>();
+        let (tx, mut rx) = mpsc::channel::<Arc<Vec<u8>>>(P2P_OUTBOX_CAP);
         let kp = my_bonsai_kp.clone();
         let pks = peer_bonsai_pks.clone();
         tokio::spawn(async move {
@@ -316,25 +333,25 @@ fn spawn_peer_outboxes(
 }
 
 fn send_msg_outbox(
-    outboxes: &[Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>],
+    outboxes: &[Option<mpsc::Sender<Arc<Vec<u8>>>>],
     peer_index: usize,
     msg: &P2pMessage,
 ) {
     if let Some(Some(tx)) = outboxes.get(peer_index) {
         if let Ok(bytes) = postcard::to_allocvec(msg) {
-            let _ = tx.send(Arc::new(bytes));
+            let _ = tx.try_send(Arc::new(bytes));
         }
     }
 }
 
 fn broadcast_msg_outbox(
-    outboxes: &[Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>],
+    outboxes: &[Option<mpsc::Sender<Arc<Vec<u8>>>>],
     msg: &P2pMessage,
 ) {
     if let Ok(bytes) = postcard::to_allocvec(msg) {
         let payload = Arc::new(bytes);
         for tx in outboxes.iter().flatten() {
-            let _ = tx.send(payload.clone());
+            let _ = tx.try_send(payload.clone());
         }
     }
 }
@@ -598,30 +615,38 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         "PQ Simplex P2P validator listening (mutually Bonsai-authenticated PQ3: X25519+ML-KEM-768+ChaCha20Poly1305)"
     );
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::channel(P2P_ACTOR_QUEUE_CAP);
 
-    // Spawn mutually Bonsai-authenticated PQ3 TCP listener task.
+    // Spawn mutually Bonsai-authenticated PQ3 TCP listener task with bounded concurrency.
     let net_tx = cmd_tx.clone();
     let srv_index = cfg.validator_index;
     let srv_kp = my_bonsai_kp.clone();
     let srv_pks = peer_bonsai_pks.clone();
+    let handshake_sem = Arc::new(tokio::sync::Semaphore::new(MAX_P2P_CONCURRENT_HANDSHAKES));
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _remote)) => {
+                    let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                        continue;
+                    };
                     let tx = net_tx.clone();
                     let kp = srv_kp.clone();
                     let pks = srv_pks.clone();
                     tokio::spawn(async move {
-                        if let Ok(Ok(mut sess)) = tokio::time::timeout(
-                            Duration::from_secs(15),
+                        let sess_res = tokio::time::timeout(
+                            Duration::from_secs(10),
                             PqAuthSession::accept_server(stream, srv_index, &kp, &pks),
                         )
-                        .await
-                        {
+                        .await;
+                        drop(permit);
+                        if let Ok(Ok(mut sess)) = sess_res {
+                            let peer_idx = sess.peer_index;
                             while let Ok(buf) = sess.reader.recv_frame(MAX_P2P_FRAME_BYTES).await {
                                 if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
-                                    if tx.send(ActorCmd::Net(msg)).is_err() {
+                                    if tx.try_send(ActorCmd::Net { from: peer_idx, msg }).is_err()
+                                        && tx.is_closed()
+                                    {
                                         break;
                                     }
                                 }
@@ -643,12 +668,25 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         &peer_bonsai_pks,
     );
 
+    let total_power: u128 = identities.iter().map(|id| id.voting_power as u128).sum();
+    let quorum_power: u128 = if total_power > 0 {
+        (total_power * 2) / 3 + 1
+    } else {
+        ((2 * n) / 3 + 1) as u128
+    };
+    let wal_path = cfg.data_dir.as_ref().map(|d| d.join("vote_wal.postcard"));
+    let restored_wal: PersistedVoteWal = wal_path
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| postcard::from_bytes(&b).ok())
+        .unwrap_or_default();
     let mut actor = SimplexP2pActor {
         my_index: cfg.validator_index,
         peers: cfg.peers,
         peer_outboxes,
         zoda_cfg,
         quorum,
+        quorum_power,
         slot_ms: cfg.slot_ms,
         genesis_unix_ms,
         nullify_timeout_ms: cfg.nullify_timeout_ms.max(100),
@@ -657,6 +695,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         identities,
         app,
         qmdb,
+        wal_path,
         height,
         view,
         last_header_digest,
@@ -676,10 +715,10 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
         nullifies: BTreeMap::new(),
-        notarized_views: BTreeMap::new(),
-        finalized_views: BTreeMap::new(),
-        nullified_views: BTreeMap::new(),
-        proposed_views: BTreeMap::new(),
+        notarized_views: restored_wal.notarized_views.keys().map(|&v| (v, true)).collect(),
+        finalized_views: restored_wal.finalized_views,
+        nullified_views: restored_wal.nullified_views,
+        proposed_views: restored_wal.proposed_views,
         tx_waiters: HashMap::new(),
         snapshot: snapshot.clone(),
     };
@@ -696,9 +735,11 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
 struct SimplexP2pActor {
     my_index: usize,
     peers: Vec<SocketAddr>,
-    peer_outboxes: Vec<Option<mpsc::UnboundedSender<Arc<Vec<u8>>>>>,
+    peer_outboxes: Vec<Option<mpsc::Sender<Arc<Vec<u8>>>>>,
     zoda_cfg: ZodaConfig,
+    #[allow(dead_code)]
     quorum: usize,
+    quorum_power: u128,
     slot_ms: u64,
     genesis_unix_ms: u64,
     nullify_timeout_ms: u64,
@@ -707,6 +748,7 @@ struct SimplexP2pActor {
     identities: Vec<ValidatorIdentity>,
     app: PqPoolApp,
     qmdb: Option<QmdbStore>,
+    wal_path: Option<PathBuf>,
     height: u64,
     view: u64,
     last_header_digest: Hash32,
@@ -726,7 +768,7 @@ struct SimplexP2pActor {
     proposals: BTreeMap<u64, StagedProposal>,
     buffered_proposals: BTreeMap<u64, (SimplexBlockHeader, Vec<Vec<u8>>, ZodaShard)>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
-    finalizes: BTreeMap<u64, BTreeMap<usize, (Hash32, FinalizeFastVote)>>,
+    finalizes: BTreeMap<u64, BTreeMap<usize, FinalizeFastVote>>,
     nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
     notarized_views: BTreeMap<u64, bool>,
     finalized_views: BTreeMap<u64, bool>,
@@ -737,7 +779,39 @@ struct SimplexP2pActor {
 }
 
 impl SimplexP2pActor {
-    async fn run(&mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
+    fn persist_vote_wal(&self) -> Result<(), String> {
+        let Some(ref path) = self.wal_path else {
+            return Ok(());
+        };
+        let wal = PersistedVoteWal {
+            notarized_views: self
+                .notarized_views
+                .keys()
+                .map(|&v| (v, [0u8; 32]))
+                .collect(),
+            finalized_views: self.finalized_views.clone(),
+            nullified_views: self.nullified_views.clone(),
+            proposed_views: self.proposed_views.clone(),
+        };
+        let bytes = postcard::to_allocvec(&wal).map_err(|e| format!("wal encode: {e}"))?;
+        let tmp = path.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("wal create: {e}"))?;
+        use std::io::Write as _;
+        f.write_all(&bytes).map_err(|e| format!("wal write: {e}"))?;
+        f.sync_data().map_err(|e| format!("wal fsync: {e}"))?;
+        drop(f);
+        std::fs::rename(&tmp, path).map_err(|e| format!("wal rename: {e}"))?;
+        Ok(())
+    }
+
+    fn sum_power<I: IntoIterator<Item = usize>>(&self, idxs: I) -> u128 {
+        idxs.into_iter()
+            .filter_map(|i| self.identities.get(i))
+            .map(|id| id.voting_power as u128)
+            .sum()
+    }
+
+    async fn run(&mut self, mut rx: mpsc::Receiver<ActorCmd>) {
         let mut ticker = tokio::time::interval(Duration::from_millis(50));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -751,8 +825,8 @@ impl SimplexP2pActor {
                         ActorCmd::SubmitTx { tx_bytes, reply } => {
                             self.handle_submit_tx(tx_bytes, reply);
                         }
-                        ActorCmd::Net(msg) => {
-                            self.handle_net(msg);
+                        ActorCmd::Net { from, msg } => {
+                            self.handle_net(Some(from), msg);
                         }
                     }
                 }
@@ -800,9 +874,20 @@ impl SimplexP2pActor {
             return;
         }
         let key = tx_waiter_key(&tx_bytes);
-        self.tx_waiters.entry(key).or_default().push(reply);
+        // Prune closed waiters and only register waiter if mempool accepted (or already has) tx.
+        self.tx_waiters.retain(|_, v| {
+            v.retain(|s| !s.is_closed());
+            !v.is_empty()
+        });
+        let inserted = self.enqueue_mempool(tx_bytes.clone());
+        if inserted || self.mempool_seen.contains(&key) {
+            self.tx_waiters.entry(key).or_default().push(reply);
+        } else {
+            let _ = reply.send(Err("mempool full".to_string()));
+            return;
+        }
 
-        if self.enqueue_mempool(tx_bytes.clone()) {
+        if inserted {
             // Gossip to ALL peers so if the current slot leader is offline, the next leader
             // already holds the batched mempool after NullifyVote skips the dead slot!
             broadcast_msg_outbox(
@@ -817,7 +902,7 @@ impl SimplexP2pActor {
         }
     }
 
-    fn handle_net(&mut self, msg: P2pMessage) {
+    fn handle_net(&mut self, from_peer: Option<usize>, msg: P2pMessage) {
         match msg {
             P2pMessage::TxGossip { tx_bytes } => {
                 if postcard::from_bytes::<PqTransaction>(&tx_bytes).is_ok() {
@@ -832,6 +917,17 @@ impl SimplexP2pActor {
                 tx_blobs,
                 shard,
             } => {
+                let expected_leader = (header.view as usize) % self.peers.len();
+                if from_peer.is_some_and(|p| p != expected_leader) {
+                    tracing::warn!(
+                        validator = self.my_index,
+                        ?from_peer,
+                        expected_leader,
+                        view = header.view,
+                        "dropping spoofed non-leader Propose"
+                    );
+                    return;
+                }
                 if header.view > self.view
                     && header.view <= self.view.saturating_add(4)
                     && header.height == self.height + 1
@@ -840,7 +936,7 @@ impl SimplexP2pActor {
                         .entry(header.view)
                         .or_insert((header, tx_blobs, shard));
                 } else {
-                    self.handle_propose(header, tx_blobs, shard);
+                    self.handle_propose(from_peer, header, tx_blobs, shard);
                 }
             }
             P2pMessage::Notarize {
@@ -926,12 +1022,18 @@ impl SimplexP2pActor {
         if self.nullified_views.contains_key(&view) || self.finalized_views.contains_key(&view) {
             return;
         }
+        if !self.node.epoch_tree().registration().contains(view) {
+            return;
+        }
+        self.nullified_views.insert(view, true);
+        if self.persist_vote_wal().is_err() {
+            self.nullified_views.remove(&view);
+            return;
+        }
         let nvote = self.node.sign_nullify(view);
         let vote_bytes = nvote.to_bytes();
         let subtree_root = self.identities[self.my_index].epoch_root;
         let upper_path = self.node.upper_path_for_view(view);
-
-        self.nullified_views.insert(view, true);
         self.nullifies
             .entry(view)
             .or_default()
@@ -1048,7 +1150,7 @@ impl SimplexP2pActor {
         }
 
         let my_shard = encoded_da.shards[self.my_index].clone();
-        self.handle_propose(header, valid_blobs, my_shard);
+        self.handle_propose(Some(self.my_index), header, valid_blobs, my_shard);
     }
 
     fn fail_txs(&mut self, tx_blobs: &[Vec<u8>], err: String) {
@@ -1066,10 +1168,18 @@ impl SimplexP2pActor {
 
     fn handle_propose(
         &mut self,
+        from_peer: Option<usize>,
         header: SimplexBlockHeader,
         tx_blobs: Vec<Vec<u8>>,
         shard: ZodaShard,
     ) {
+        let expected_leader = (header.view as usize) % self.peers.len();
+        if from_peer.is_some_and(|p| p != expected_leader) {
+            return;
+        }
+        if !self.node.epoch_tree().registration().contains(header.view) {
+            return;
+        }
         if header.view != self.view || header.height != self.height + 1 {
             return;
         }
@@ -1175,7 +1285,15 @@ impl SimplexP2pActor {
             return;
         }
 
-        // 4. Sign 368 B PQ WOTS+C NotarizeVote!
+        // 4. Sign 368 B PQ WOTS+C NotarizeVote (persist vote WAL first)!
+        if self.notarized_views.contains_key(&header.view) {
+            return;
+        }
+        self.notarized_views.insert(header.view, true);
+        if self.persist_vote_wal().is_err() {
+            self.notarized_views.remove(&header.view);
+            return;
+        }
         let vote = match self.node.verify_da_and_notarize(&header, &shard) {
             Ok(v) => v,
             Err(e) => {
@@ -1254,11 +1372,18 @@ impl SimplexP2pActor {
         &mut self,
         view: u64,
         validator_index: usize,
-        header_digest: Hash32,
+        _header_digest: Hash32,
         vote_bytes: Vec<u8>,
     ) {
         let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
         if view < self.view || view > max_view || validator_index >= self.identities.len() {
+            return;
+        }
+        if self
+            .finalizes
+            .get(&view)
+            .is_some_and(|m| m.contains_key(&validator_index))
+        {
             return;
         }
         let v = &self.identities[validator_index];
@@ -1273,7 +1398,8 @@ impl SimplexP2pActor {
         self.finalizes
             .entry(view)
             .or_default()
-            .insert(validator_index, (header_digest, fvote));
+            .entry(validator_index)
+            .or_insert(fvote);
 
         self.try_advance_view(view);
     }
@@ -1314,8 +1440,13 @@ impl SimplexP2pActor {
         if view != self.view {
             return;
         }
+        let power = self
+            .nullifies
+            .get(&view)
+            .map(|m| self.sum_power(m.keys().copied()))
+            .unwrap_or(0);
         let count = self.nullifies.get(&view).map(|m| m.len()).unwrap_or(0);
-        if count >= self.quorum {
+        if power >= self.quorum_power {
             self.view += 1;
             self.nullified_slots += 1;
             self.view_tx_pending_since_ms = if self.mempool.is_empty() {
@@ -1327,7 +1458,8 @@ impl SimplexP2pActor {
             self.persist_checkpoint_if_configured(None);
             self.refresh_snapshot();
             if let Some((hdr, blobs, sh)) = self.buffered_proposals.remove(&self.view) {
-                self.handle_propose(hdr, blobs, sh);
+                let leader = (hdr.view as usize) % self.peers.len();
+                self.handle_propose(Some(leader), hdr, blobs, sh);
             }
             tracing::info!(
                 validator = self.my_index,
@@ -1433,24 +1565,41 @@ impl SimplexP2pActor {
             return;
         };
 
-        // Phase 1: Check >= 2f+1 matching NotarizeVotes -> cast 144 B FinalizeFastVote!
+        // Phase 1: Check >= 2/3 stake matching NotarizeVotes -> cast 144 B FinalizeFastVote!
         // BFT safety invariant: NEVER cast FinalizeFastVote if we already cast NullifyVote for `view`!
+        let notarize_power = self
+            .notarizes
+            .get(&view)
+            .map(|m| {
+                self.sum_power(
+                    m.iter()
+                        .filter(|(_, (d, _))| *d == header_digest)
+                        .map(|(&idx, _)| idx),
+                )
+            })
+            .unwrap_or(0);
         let notarize_count = self
             .notarizes
             .get(&view)
             .map(|m| m.values().filter(|(d, _)| *d == header_digest).count())
             .unwrap_or(0);
-        if notarize_count >= self.quorum
+        if notarize_power >= self.quorum_power
             && !self.finalized_views.contains_key(&view)
             && !self.nullified_views.contains_key(&view)
+            && self.node.epoch_tree().registration().contains(view)
         {
+            self.finalized_views.insert(view, true);
+            if self.persist_vote_wal().is_err() {
+                self.finalized_views.remove(&view);
+                return;
+            }
             let (fast, _full) = self.node.sign_finalize_fast(&header);
             let fast_bytes = fast.to_bytes();
-            self.finalized_views.insert(view, true);
             self.finalizes
                 .entry(view)
                 .or_default()
-                .insert(self.my_index, (header_digest, fast));
+                .entry(self.my_index)
+                .or_insert(fast);
             broadcast_msg_outbox(
                 &self.peer_outboxes,
                 &P2pMessage::Finalize {
@@ -1462,13 +1611,16 @@ impl SimplexP2pActor {
             );
         }
 
-        // Phase 2: Check >= 2f+1 matching FinalizeFastVotes -> atomic COMMIT + QMDB persist!
-        let finalize_count = self
+        // Phase 2: Require BOTH >= 2/3 stake Notarize quorum AND >= 2/3 stake Finalize quorum
+        // (since FinalizeFastVote does not bind header_digest, committing without Notarize quorum
+        // would allow f=1 Byzantine equivocation/fork!).
+        let finalize_power = self
             .finalizes
             .get(&view)
-            .map(|m| m.values().filter(|(d, _)| *d == header_digest).count())
+            .map(|m| self.sum_power(m.keys().copied()))
             .unwrap_or(0);
-        if finalize_count >= self.quorum {
+        let finalize_count = self.finalizes.get(&view).map(|m| m.len()).unwrap_or(0);
+        if notarize_power >= self.quorum_power && finalize_power >= self.quorum_power {
             if let Some(staged) = self.proposals.remove(&view) {
                 let block_ms = staged.started_at.elapsed().as_secs_f64() * 1000.0;
                 let slot_time_ms = self.slot_open_ms(view);

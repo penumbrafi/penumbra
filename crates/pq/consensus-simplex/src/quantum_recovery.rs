@@ -389,10 +389,11 @@ pub fn derive_orchard_qr_keys(sk: &[u8; 32]) -> Option<(PallasS, PallasP, Orchar
 
     let nk_wide = orchard_prf_expand(sk, 0x07);
     let rivk_wide = orchard_prf_expand(sk, 0x08);
-    let mut nk_bytes = [0u8; 32];
-    let mut rivk_bytes = [0u8; 32];
-    nk_bytes.copy_from_slice(&nk_wide[..32]);
-    rivk_bytes.copy_from_slice(&rivk_wide[..32]);
+    // Zcash Protocol Spec §4.2.3:
+    // - nk = ToBase(PRF_expand(sk, 0x07))  (reduce 512-bit LE mod Pallas base field p_P)
+    // - rivk = ToScalar(PRF_expand(sk, 0x08)) (reduce 512-bit LE mod Pallas scalar field q_P)
+    let nk_bytes = reduce_le64_mod_pallas_base(&nk_wide);
+    let rivk_bytes = PallasS::from_bytes_wide(&rivk_wide).to_bytes();
     let sk_commitment = hash_sk_commitment(sk);
 
     let mut commit_buf = [0u8; 128];
@@ -497,12 +498,55 @@ pub fn bip341_tagged_hash(tag: &[u8], msg: &[u8]) -> Hash32 {
     arr
 }
 
+/// Reduce a 64-byte little-endian integer modulo the Pallas base field modulus
+/// `p_P = 0x40000000000000000000000000000000224698fc094cf91b992d30ed00000001`.
+fn reduce_le64_mod_pallas_base(wide: &[u8; 64]) -> [u8; 32] {
+    const P: [u64; 4] = [
+        0x992d_30ed_0000_0001,
+        0x2246_98fc_094c_f91b,
+        0x0000_0000_0000_0000,
+        0x4000_0000_0000_0000,
+    ];
+    let mut r = [0u64; 4];
+    for byte_idx in (0..64).rev() {
+        let b = wide[byte_idx];
+        for bit_idx in (0..8).rev() {
+            let mut carry = ((b >> bit_idx) & 1) as u64;
+            for limb in r.iter_mut() {
+                let next_carry = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next_carry;
+            }
+            let ge = carry > 0
+                || r[3] > P[3]
+                || (r[3] == P[3]
+                    && (r[2] > P[2]
+                        || (r[2] == P[2] && (r[1] > P[1] || (r[1] == P[1] && r[0] >= P[0])))));
+            if ge {
+                let mut borrow = 0u64;
+                for i in 0..4 {
+                    let (d1, b1) = r[i].overflowing_sub(P[i]);
+                    let (d2, b2) = d1.overflowing_sub(borrow);
+                    r[i] = d2;
+                    borrow = (b1 as u64) + (b2 as u64);
+                }
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, limb) in r.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    out
+}
+
 /// Real BIP-341 TapLeaf committing a Penumbra PQ recovery root inside the Bitcoin Taproot tweak.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bip341PqTapLeaf {
     /// 32-byte PQ recovery policy root `BLAKE3(validator_pq_root || sk_commitment)`.
     pub pq_recovery_root: Hash32,
-    /// Exact BIP-342 Tapscript bytes (`OP_PUSHBYTES_32 <pq_recovery_root> OP_DROP OP_SUCCESS176`).
+    /// Exact BIP-342 Tapscript bytes (`OP_FALSE OP_RETURN OP_PUSHBYTES_32 <pq_recovery_root>`),
+    /// consensus-unspendable pre-Q-day (never `OP_NOP1` or `OP_SUCCESSx` which are anyone-can-spend!).
     pub script_bytes: Vec<u8>,
     /// Exact BIP-341 `TapLeaf` hash (`merkle_root` passed to `tweak(Some(&merkle_root))`).
     pub tapleaf_merkle_root: Hash32,
@@ -519,14 +563,14 @@ impl Bip341PqTapLeaf {
         root_in[32..64].copy_from_slice(sk_commitment);
         let pq_recovery_root = blake3_hash(b"penumbra2-btc-pq-tapleaf-v1", &root_in);
 
-        // Tapscript: OP_PUSHBYTES_32 (0x20) || pq_recovery_root (32B) || OP_DROP (0x75) || OP_SUCCESS176 (0xb0)
-        // Invisible during normal key-path FROST spends; commits the exact PQ recovery root on-chain
-        // before Q-day so a BIP-360 / P2QRH soft-fork recovery rule can verify pre-Q-day commitment!
+        // Tapscript: OP_FALSE (0x00) || OP_RETURN (0x6a) || OP_PUSHBYTES_32 (0x20) || pq_recovery_root (32B)
+        // Provably unspendable under Bitcoin consensus rules (no anyone-can-spend script-path drain!)
+        // while still committing the exact PQ recovery root into the BIP-341 TapTree tweak.
         let mut script_bytes = Vec::with_capacity(35);
+        script_bytes.push(0x00);
+        script_bytes.push(0x6a);
         script_bytes.push(0x20);
         script_bytes.extend_from_slice(&pq_recovery_root);
-        script_bytes.push(0x75);
-        script_bytes.push(0xb0);
 
         // BIP-341 TapLeaf: leaf_version (0xc0) || compact_size(script_len) || script
         let mut leaf_msg = Vec::with_capacity(2 + script_bytes.len());
@@ -546,10 +590,10 @@ impl Bip341PqTapLeaf {
     /// Independently re-verify that `tapleaf_merkle_root` is the exact BIP-341 TapLeaf hash of `script_bytes`.
     pub fn verify_leaf_hash(&self) -> bool {
         if self.script_bytes.len() != 35
-            || self.script_bytes[0] != 0x20
-            || self.script_bytes[1..33] != self.pq_recovery_root
-            || self.script_bytes[33] != 0x75
-            || self.script_bytes[34] != 0xb0
+            || self.script_bytes[0] != 0x00
+            || self.script_bytes[1] != 0x6a
+            || self.script_bytes[2] != 0x20
+            || self.script_bytes[3..35] != self.pq_recovery_root
         {
             return false;
         }
@@ -596,5 +640,9 @@ mod tests {
         let next = vault.reshare_dealerless(6, &alloc_next, &[1, 3]).expect("reshare");
         assert_eq!(next.epoch, 6);
         assert_eq!(next.reconstruct_from_shares(&[2, 4]).expect("reconstruct"), sk);
+        // BIP-341 TapLeaf MUST be consensus-unspendable OP_FALSE OP_RETURN (never OP_NOP1/OP_SUCCESS)!
+        let leaf = Bip341PqTapLeaf::new(&[0x11; 32], &[0x22; 32]);
+        assert_eq!(&leaf.script_bytes[..3], &[0x00, 0x6a, 0x20]);
+        assert!(leaf.verify_leaf_hash());
     }
 }

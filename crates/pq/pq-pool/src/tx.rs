@@ -270,21 +270,38 @@ pub enum ExternalValueFlow {
         claimed_um: u64,
     },
     /// Zero-knowledge shielded governance vote (`0=Abstain, 1=Yes, 2=No`) proving ownership of a
-    /// staked delegation note at `anchor_root` WITHOUT spending it (proposal-scoped nullifier!).
+    /// staked delegation note at the proposal's `snapshot_anchor` WITHOUT spending it
+    /// (proposal-scoped nullifier + canonical `spend_nullifier` checked unspent before start!).
     GovernanceDelegatorVote {
         proposal_id: u64,
         vote_choice: u8,
         validator_id: Hash32,
         voting_power: u64,
+        snapshot_anchor: Hash32,
+        spend_nullifier: Hash32,
         vote_nullifier: Hash32,
     },
     /// Zero-knowledge non-spending Liquidity Tournament v2 vote proving ownership of a staked
-    /// delegation note at `anchor_root` with an epoch-scoped nullifier (zero unbonding needed!).
+    /// delegation note at the epoch's `snapshot_anchor` with an epoch-scoped nullifier.
     LqtVote {
         epoch_index: u64,
         incentivized_asset: AssetId,
         validator_id: Hash32,
         voting_power: u64,
+        snapshot_anchor: Hash32,
+        spend_nullifier: Hash32,
+        vote_nullifier: Hash32,
+    },
+    /// Zero-knowledge shielded Permanent Company (VOC) shareholder vote proving ownership of a
+    /// `share_asset_id` note at the company proposal's `snapshot_anchor` (v1 parity!).
+    CompanyProposalVote {
+        company_id: Hash32,
+        proposal_id: u64,
+        share_asset_id: AssetId,
+        vote_choice: u8,
+        voting_power: u64,
+        snapshot_anchor: Hash32,
+        spend_nullifier: Hash32,
         vote_nullifier: Hash32,
     },
     /// Schedule a private Dutch auction locking `input_amount` behind a shielded `auctionnft` UTXO.
@@ -476,6 +493,74 @@ pub enum ExternalValueFlow {
         bucket: DaPinBucket,
         um_asset_id: AssetId,
         receipt_nft_id: AssetId,
+    },
+    /// Community-pool `UM` bounty paid to a permissionless relayer for a consensus-verified
+    /// external light-client update or deposit receipt proof. Admitted fail-closed only when
+    /// authorized by `PqShieldedPool::authorized_relayer_proofs` and replay-protected via
+    /// `ibcv2_received_packets`.
+    RelayerReward {
+        evm_chain_id: u64,
+        slot_or_seq: u64,
+        proof_hash: Hash32,
+        um_asset_id: AssetId,
+        amount_um: u64,
+    },
+    // ---- PropAMM RouterPool, ZODA Fraud-Slash & Simplex-Slot Speed Attestation (`compute.rs`) ----
+    /// Deposit shielded `UM` into the `RouterPool` vault and mint ERC-4626 LP shares.
+    ComputeRouterPoolDeposit {
+        um_asset_id: AssetId,
+        lp_share_asset_id: AssetId,
+        amount_um: u64,
+        shares_minted: u64,
+    },
+    /// Burn `RouterPool` LP shares to withdraw proportional `UM` equity (including spreads & slash recoveries).
+    ComputeRouterPoolWithdraw {
+        lp_share_asset_id: AssetId,
+        um_asset_id: AssetId,
+        shares_burned: u64,
+        um_out: u64,
+    },
+    /// Update a provider's dynamic PropAMM utilization curve and SLA terms (provider NFT `seq -> seq + 1`).
+    ComputePropAmmQuoteUpdate {
+        provider_id: Hash32,
+        provider_nft_in: AssetId,
+        provider_nft_out: AssetId,
+        model_id: Hash32,
+        precision_tier: u8,
+        base_price_um: u64,
+        slope_bps: u64,
+        capacity_tps: u64,
+        sla_target_ttft_ms: u32,
+        sla_target_tps: u32,
+        sla_penalty_bps: u32,
+    },
+    /// Slash a provider whose ZODA 1-layer SwiGLU MLP spot-check exceeded `max_allowed_ppm` drift.
+    /// Pays `auditor_bounty_um` (20%) to the auditor's shielded note and `pool_recovery_um` (80%) to `RouterPool` LP equity.
+    ComputeZodaSlash {
+        provider_id: Hash32,
+        zoda_root: Hash32,
+        challenged_layer: u32,
+        declared_tier: u8,
+        measured_drift_ppm: u32,
+        max_allowed_ppm: u32,
+        slash_bps: u64,
+        um_asset_id: AssetId,
+        auditor_bounty_um: u64,
+        pool_recovery_um: u64,
+    },
+    /// Record a Simplex-slot-anchored Proof-of-Throughput bound to a ZODA-committed trace (`batch_session_id == prompt_seed`).
+    ComputeSpeedAttest {
+        provider_id: Hash32,
+        provider_nft_in: AssetId,
+        provider_nft_out: AssetId,
+        model_id: Hash32,
+        start_slot: u64,
+        start_block_hash: Hash32,
+        end_slot: u64,
+        tokens_generated: u32,
+        prompt_seed: Hash32,
+        batch_session_id: Hash32,
+        zoda_root: Hash32,
     },
 }
 
@@ -994,18 +1079,59 @@ fn compute_and_check_balance(
             ExternalValueFlow::GovernanceDelegatorVote {
                 vote_choice,
                 voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
                 ..
             } => {
-                if *vote_choice > 2 || *voting_power == 0 {
+                if *vote_choice > 2
+                    || *voting_power == 0
+                    || *snapshot_anchor == [0u8; 32]
+                    || *spend_nullifier == [0u8; 32]
+                    || *vote_nullifier == [0u8; 32]
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
-                        "invalid governance vote choice or zero voting power".into(),
+                        "invalid governance vote choice, zero power, or zero anchor/nullifier".into(),
                     ));
                 }
             }
-            ExternalValueFlow::LqtVote { voting_power, .. } => {
-                if *voting_power == 0 {
+            ExternalValueFlow::LqtVote {
+                voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
+                ..
+            } => {
+                if *voting_power == 0
+                    || *snapshot_anchor == [0u8; 32]
+                    || *spend_nullifier == [0u8; 32]
+                    || *vote_nullifier == [0u8; 32]
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
-                        "zero LQT voting power".into(),
+                        "zero LQT voting power or zero anchor/nullifier".into(),
+                    ));
+                }
+            }
+            ExternalValueFlow::CompanyProposalVote {
+                company_id,
+                share_asset_id,
+                vote_choice,
+                voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
+                ..
+            } => {
+                if *vote_choice > 2
+                    || *voting_power == 0
+                    || *company_id == [0u8; 32]
+                    || *share_asset_id == [0u8; 32]
+                    || *snapshot_anchor == [0u8; 32]
+                    || *spend_nullifier == [0u8; 32]
+                    || *vote_nullifier == [0u8; 32]
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid company proposal vote parameters".into(),
                     ));
                 }
             }
@@ -1080,7 +1206,11 @@ fn compute_and_check_balance(
                 escrow_nft_id,
                 ..
             } => {
-                if *amount == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                if *escrow_id == [0u8; 32]
+                    || *amount == 0
+                    || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id)
+                    || asset_id == escrow_nft_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid EscrowOpen amount or nft id".into(),
                     ));
@@ -1138,6 +1268,23 @@ fn compute_and_check_balance(
                     .checked_add(bucket.deposit_uum() as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
+            ExternalValueFlow::RelayerReward {
+                proof_hash,
+                um_asset_id,
+                amount_um,
+                ..
+            } => {
+                let expected_um = crate::keys::asset_id_from_denom("upenumbra");
+                if *amount_um == 0 || *proof_hash == [0u8; 32] || *um_asset_id != expected_um {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid RelayerReward amount, proof_hash, or um_asset_id".into(),
+                    ));
+                }
+                let e_um = visible.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_add(*amount_um as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
             ExternalValueFlow::EscrowRelease {
                 escrow_id,
                 escrow_nft_id,
@@ -1148,7 +1295,11 @@ fn compute_and_check_balance(
                 let total = party_a_payout
                     .checked_add(*party_b_payout)
                     .ok_or(PqPoolError::BalanceMismatch)?;
-                if total == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                if *escrow_id == [0u8; 32]
+                    || total == 0
+                    || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id)
+                    || asset_id == escrow_nft_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid EscrowRelease payout or nft id".into(),
                     ));
@@ -1161,6 +1312,7 @@ fn compute_and_check_balance(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::EscrowZkSettle {
+                escrow_id,
                 asset_id,
                 program_id,
                 party_a_payout,
@@ -1170,10 +1322,12 @@ fn compute_and_check_balance(
                 let total = party_a_payout
                     .checked_add(*party_b_payout)
                     .ok_or(PqPoolError::BalanceMismatch)?;
-                if total == 0 || *program_id == [0u8; 32] {
-                    return Err(PqPoolError::ConstraintUnsatisfied(
-                        "invalid EscrowZkSettle program_id or zero payout".into(),
-                    ));
+                if *escrow_id == [0u8; 32]
+                    || total == 0
+                    || *program_id == [0u8; 32]
+                    || *asset_id == crate::keys::escrow_nft_asset_id(escrow_id)
+                {
+                    return Err(PqPoolError::BalanceMismatch);
                 }
                 let e_out = visible.entry(*asset_id).or_default();
                 *e_out = e_out
@@ -1187,8 +1341,10 @@ fn compute_and_check_balance(
                 loan_offer_nft_id,
                 ..
             } => {
-                if *amount == 0
+                if *offer_id == [0u8; 32]
+                    || *amount == 0
                     || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                    || asset_id == loan_offer_nft_id
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid LoanOfferOpen amount or nft id".into(),
@@ -1207,8 +1363,10 @@ fn compute_and_check_balance(
                 asset_id,
                 refund_amount,
             } => {
-                if *refund_amount == 0
+                if *offer_id == [0u8; 32]
+                    || *refund_amount == 0
                     || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                    || asset_id == loan_offer_nft_id
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid LoanOfferCancel amount or nft id".into(),
@@ -1225,13 +1383,17 @@ fn compute_and_check_balance(
                 position_id,
                 collateral_asset_id,
                 collateral_amount,
+                borrow_asset_id,
                 borrow_amount,
                 position_nft_id,
                 ..
             } => {
-                if *collateral_amount == 0
+                if *position_id == [0u8; 32]
+                    || *collateral_amount == 0
                     || *borrow_amount == 0
                     || *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id)
+                    || collateral_asset_id == position_nft_id
+                    || borrow_asset_id == position_nft_id
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid MarginPositionOpen amounts or nft id".into(),
@@ -1250,7 +1412,10 @@ fn compute_and_check_balance(
                 payout_asset_id,
                 payout_amount,
             } => {
-                if *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id) {
+                if *position_id == [0u8; 32]
+                    || *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id)
+                    || payout_asset_id == position_nft_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid MarginPositionClose nft id".into(),
                     ));
@@ -1332,7 +1497,12 @@ fn compute_and_check_balance(
             | ExternalValueFlow::ComputeProviderExit { .. }
             | ExternalValueFlow::ComputeModelPublish { .. }
             | ExternalValueFlow::ComputeProviderEndpoint { .. }
-            | ExternalValueFlow::ComputeProviderClaimBond { .. }) => {
+            | ExternalValueFlow::ComputeProviderClaimBond { .. }
+            | ExternalValueFlow::ComputeRouterPoolDeposit { .. }
+            | ExternalValueFlow::ComputeRouterPoolWithdraw { .. }
+            | ExternalValueFlow::ComputePropAmmQuoteUpdate { .. }
+            | ExternalValueFlow::ComputeZodaSlash { .. }
+            | ExternalValueFlow::ComputeSpeedAttest { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -1924,18 +2094,59 @@ pub fn verify_tx_independent_with_min_profile(
             ExternalValueFlow::GovernanceDelegatorVote {
                 vote_choice,
                 voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
                 ..
             } => {
-                if *vote_choice > 2 || *voting_power == 0 {
+                if *vote_choice > 2
+                    || *voting_power == 0
+                    || *snapshot_anchor == [0u8; 32]
+                    || *spend_nullifier == [0u8; 32]
+                    || *vote_nullifier == [0u8; 32]
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
-                        "invalid governance vote choice or zero voting power".into(),
+                        "invalid governance vote choice, zero power, or zero anchor/nullifier".into(),
                     ));
                 }
             }
-            ExternalValueFlow::LqtVote { voting_power, .. } => {
-                if *voting_power == 0 {
+            ExternalValueFlow::LqtVote {
+                voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
+                ..
+            } => {
+                if *voting_power == 0
+                    || *snapshot_anchor == [0u8; 32]
+                    || *spend_nullifier == [0u8; 32]
+                    || *vote_nullifier == [0u8; 32]
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
-                        "zero LQT voting power".into(),
+                        "zero LQT voting power or zero anchor/nullifier".into(),
+                    ));
+                }
+            }
+            ExternalValueFlow::CompanyProposalVote {
+                company_id,
+                share_asset_id,
+                vote_choice,
+                voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
+                ..
+            } => {
+                if *vote_choice > 2
+                    || *voting_power == 0
+                    || *company_id == [0u8; 32]
+                    || *share_asset_id == [0u8; 32]
+                    || *snapshot_anchor == [0u8; 32]
+                    || *spend_nullifier == [0u8; 32]
+                    || *vote_nullifier == [0u8; 32]
+                {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid company proposal vote parameters".into(),
                     ));
                 }
             }
@@ -2010,7 +2221,11 @@ pub fn verify_tx_independent_with_min_profile(
                 escrow_nft_id,
                 ..
             } => {
-                if *amount == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                if *escrow_id == [0u8; 32]
+                    || *amount == 0
+                    || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id)
+                    || asset_id == escrow_nft_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid EscrowOpen amount or nft id".into(),
                     ));
@@ -2068,6 +2283,23 @@ pub fn verify_tx_independent_with_min_profile(
                     .checked_add(bucket.deposit_uum() as i128)
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
+            ExternalValueFlow::RelayerReward {
+                proof_hash,
+                um_asset_id,
+                amount_um,
+                ..
+            } => {
+                let expected_um = crate::keys::asset_id_from_denom("upenumbra");
+                if *amount_um == 0 || *proof_hash == [0u8; 32] || *um_asset_id != expected_um {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "invalid RelayerReward amount, proof_hash, or um_asset_id".into(),
+                    ));
+                }
+                let e_um = expected_vis.entry(*um_asset_id).or_default();
+                *e_um = e_um
+                    .checked_add(*amount_um as i128)
+                    .ok_or(PqPoolError::BalanceMismatch)?;
+            }
             ExternalValueFlow::EscrowRelease {
                 escrow_id,
                 escrow_nft_id,
@@ -2078,7 +2310,11 @@ pub fn verify_tx_independent_with_min_profile(
                 let total = party_a_payout
                     .checked_add(*party_b_payout)
                     .ok_or(PqPoolError::BalanceMismatch)?;
-                if total == 0 || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id) {
+                if *escrow_id == [0u8; 32]
+                    || total == 0
+                    || *escrow_nft_id != crate::keys::escrow_nft_asset_id(escrow_id)
+                    || asset_id == escrow_nft_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid EscrowRelease payout or nft id".into(),
                     ));
@@ -2091,6 +2327,7 @@ pub fn verify_tx_independent_with_min_profile(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::EscrowZkSettle {
+                escrow_id,
                 asset_id,
                 program_id,
                 party_a_payout,
@@ -2100,7 +2337,11 @@ pub fn verify_tx_independent_with_min_profile(
                 let total = party_a_payout
                     .checked_add(*party_b_payout)
                     .ok_or(PqPoolError::BalanceMismatch)?;
-                if total == 0 || *program_id == [0u8; 32] {
+                if *escrow_id == [0u8; 32]
+                    || total == 0
+                    || *program_id == [0u8; 32]
+                    || *asset_id == crate::keys::escrow_nft_asset_id(escrow_id)
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid EscrowZkSettle program_id or zero payout".into(),
                     ));
@@ -2117,8 +2358,10 @@ pub fn verify_tx_independent_with_min_profile(
                 loan_offer_nft_id,
                 ..
             } => {
-                if *amount == 0
+                if *offer_id == [0u8; 32]
+                    || *amount == 0
                     || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                    || asset_id == loan_offer_nft_id
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid LoanOfferOpen amount or nft id".into(),
@@ -2137,8 +2380,10 @@ pub fn verify_tx_independent_with_min_profile(
                 asset_id,
                 refund_amount,
             } => {
-                if *refund_amount == 0
+                if *offer_id == [0u8; 32]
+                    || *refund_amount == 0
                     || *loan_offer_nft_id != crate::keys::loan_offer_nft_asset_id(offer_id)
+                    || asset_id == loan_offer_nft_id
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid LoanOfferCancel amount or nft id".into(),
@@ -2155,13 +2400,17 @@ pub fn verify_tx_independent_with_min_profile(
                 position_id,
                 collateral_asset_id,
                 collateral_amount,
+                borrow_asset_id,
                 borrow_amount,
                 position_nft_id,
                 ..
             } => {
-                if *collateral_amount == 0
+                if *position_id == [0u8; 32]
+                    || *collateral_amount == 0
                     || *borrow_amount == 0
                     || *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id)
+                    || collateral_asset_id == position_nft_id
+                    || borrow_asset_id == position_nft_id
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid MarginPositionOpen amounts or nft id".into(),
@@ -2180,7 +2429,10 @@ pub fn verify_tx_independent_with_min_profile(
                 payout_asset_id,
                 payout_amount,
             } => {
-                if *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id) {
+                if *position_id == [0u8; 32]
+                    || *position_nft_id != crate::keys::margin_position_nft_asset_id(position_id)
+                    || payout_asset_id == position_nft_id
+                {
                     return Err(PqPoolError::ConstraintUnsatisfied(
                         "invalid MarginPositionClose nft id".into(),
                     ));
@@ -2262,7 +2514,12 @@ pub fn verify_tx_independent_with_min_profile(
             | ExternalValueFlow::ComputeProviderExit { .. }
             | ExternalValueFlow::ComputeModelPublish { .. }
             | ExternalValueFlow::ComputeProviderEndpoint { .. }
-            | ExternalValueFlow::ComputeProviderClaimBond { .. }) => {
+            | ExternalValueFlow::ComputeProviderClaimBond { .. }
+            | ExternalValueFlow::ComputeRouterPoolDeposit { .. }
+            | ExternalValueFlow::ComputeRouterPoolWithdraw { .. }
+            | ExternalValueFlow::ComputePropAmmQuoteUpdate { .. }
+            | ExternalValueFlow::ComputeZodaSlash { .. }
+            | ExternalValueFlow::ComputeSpeedAttest { .. }) => {
                 if !crate::compute::compute_flow_static_ok(f) {
                     return Err(PqPoolError::ZeroAmountFlow);
                 }
@@ -2331,23 +2588,61 @@ pub fn tx_statement(body: &PqTransactionBody) -> Result<TxPublic, PqPoolError> {
     let mut votes = Vec::new();
     for flow in &body.external_flows {
         match flow {
-            ExternalValueFlow::GovernanceDelegatorVote { proposal_id, validator_id, voting_power, vote_nullifier, .. } => {
+            ExternalValueFlow::GovernanceDelegatorVote {
+                proposal_id,
+                validator_id,
+                voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
+                ..
+            } => {
                 votes.push(VotePublic {
                     scope: *proposal_id,
+                    anchor: digest_from_bytes(snapshot_anchor),
                     allowed_assets: vec![digest_from_bytes(&crate::keys::delegation_asset_id(validator_id))],
                     power: *voting_power,
                     nullifier: digest_from_bytes(vote_nullifier),
+                    spend_nullifier: digest_from_bytes(spend_nullifier),
                 });
             }
-            ExternalValueFlow::LqtVote { epoch_index, validator_id, voting_power, vote_nullifier, .. } => {
+            ExternalValueFlow::LqtVote {
+                epoch_index,
+                validator_id,
+                voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
+                ..
+            } => {
                 votes.push(VotePublic {
                     scope: LQT_SCOPE_BASE ^ *epoch_index,
+                    anchor: digest_from_bytes(snapshot_anchor),
                     allowed_assets: vec![
                         digest_from_bytes(&um),
                         digest_from_bytes(&crate::keys::delegation_asset_id(validator_id)),
                     ],
                     power: *voting_power,
                     nullifier: digest_from_bytes(vote_nullifier),
+                    spend_nullifier: digest_from_bytes(spend_nullifier),
+                });
+            }
+            ExternalValueFlow::CompanyProposalVote {
+                proposal_id,
+                share_asset_id,
+                voting_power,
+                snapshot_anchor,
+                spend_nullifier,
+                vote_nullifier,
+                ..
+            } => {
+                votes.push(VotePublic {
+                    scope: COMPANY_VOTE_SCOPE_BASE ^ *proposal_id,
+                    anchor: digest_from_bytes(snapshot_anchor),
+                    allowed_assets: vec![digest_from_bytes(share_asset_id)],
+                    power: *voting_power,
+                    nullifier: digest_from_bytes(vote_nullifier),
+                    spend_nullifier: digest_from_bytes(spend_nullifier),
                 });
             }
             _ => {}
@@ -2368,6 +2663,9 @@ pub const MAX_BALANCE_SLOTS: usize = 16;
 
 /// Vote nullifier scope for LQT round `epoch_index` (matches `pq-wasm`'s `lqt_scope_id`).
 pub const LQT_SCOPE_BASE: u64 = 0x4C51_5400_0000_0000;
+
+/// Vote nullifier scope for Permanent Company (VOC) shareholder proposals.
+pub const COMPANY_VOTE_SCOPE_BASE: u64 = 0x434F_4D50_0000_0000;
 
 
 /// Public value flows of a transaction body as `(asset, amount, inflow)` items for the balance
@@ -2479,7 +2777,8 @@ pub fn public_flow_items(swaps: &[PqSwapBody], external_flows: &[ExternalValueFl
                     }
                 }
                 ExternalValueFlow::GovernanceDelegatorVote { .. }
-                | ExternalValueFlow::LqtVote { .. } => {}
+                | ExternalValueFlow::LqtVote { .. }
+                | ExternalValueFlow::CompanyProposalVote { .. } => {}
                 ExternalValueFlow::DutchAuctionSchedule {
                     input_asset,
                     input_amount,
@@ -2531,6 +2830,13 @@ pub fn public_flow_items(swaps: &[PqSwapBody], external_flows: &[ExternalValueFl
                 } => {
                     items.push((*receipt_nft_id, 1, false));
                     items.push((*um_asset_id, bucket.deposit_uum(), true));
+                }
+                ExternalValueFlow::RelayerReward {
+                    um_asset_id,
+                    amount_um,
+                    ..
+                } => {
+                    items.push((*um_asset_id, *amount_um, true));
                 }
                 ExternalValueFlow::EscrowRelease {
                     escrow_nft_id,

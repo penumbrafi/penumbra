@@ -21,11 +21,14 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroize as _;
 
 use crate::quantum_recovery::{
     derive_orchard_qr_keys, sample_distributed_orchard_sk, split_pallas_ask_feldman,
     Bip341PqTapLeaf, Gf32ShamirVault, OrchardQrMetadata,
 };
+use crate::zoda::ZodaVssCommitment;
+use crate::zoda_mpc::{share_secret_words, MpcShare, ZodaMpcConfig};
 
 #[derive(Debug, Error)]
 pub enum CustodyError {
@@ -453,16 +456,32 @@ impl ZcashFrostCommittee {
     pub fn from_orchard_sk(
         epoch: u64,
         allocation: StakeWeightedAllocation,
-        sk: [u8; 32],
+        mut sk: [u8; 32],
     ) -> Result<Self, CustodyError> {
+        if let Err(e) = allocation.validate() {
+            sk.zeroize();
+            return Err(e);
+        }
         if allocation.active_validators().is_empty() {
+            sk.zeroize();
             return Err(CustodyError::InvalidAllocation("no active validators".into()));
         }
-        let (ask, ak, meta) = derive_orchard_qr_keys(&sk).ok_or_else(|| {
-            CustodyError::InvalidAllocation("invalid Orchard spending key sk".into())
-        })?;
-        let qr_vault = Gf32ShamirVault::split_secret(epoch, &sk, &allocation)?;
-        let shares = split_pallas_ask_feldman(&ask, &ak, &allocation)?;
+        let (mut ask, ak, meta) = match derive_orchard_qr_keys(&sk) {
+            Some(v) => v,
+            None => {
+                sk.zeroize();
+                return Err(CustodyError::InvalidAllocation(
+                    "invalid Orchard spending key sk".into(),
+                ));
+            }
+        };
+        let qr_vault = Gf32ShamirVault::split_secret(epoch, &sk, &allocation);
+        sk.zeroize();
+        let qr_vault = qr_vault?;
+        let shares = split_pallas_ask_feldman(&ask, &ak, &allocation);
+        ask = PallasS::zero();
+        let _ = ask;
+        let shares = shares?;
 
         Ok(Self {
             epoch,
@@ -654,17 +673,19 @@ impl ZcashFrostCommittee {
             nonces.push(k);
         }
 
-        // Round 2: RedPallas challenge & partial signature shares
+        // Round 2: RedPallas challenge & partial signature shares (zeroize nonces immediately after use)
         let c = redpallas_challenge(&r_agg, &self.group_key, sighash);
         let mut s_agg = PallasS::zero();
-        for ((&idx, lam), k_i) in active.iter().zip(lambdas.iter()).zip(nonces.iter()) {
+        for ((&idx, lam), k_i) in active.iter().zip(lambdas.iter()).zip(nonces.iter_mut()) {
             let x_i = self.shares.get(&idx).ok_or_else(|| {
                 CustodyError::InvalidAllocation(format!("missing Zcash share index {idx}"))
             })?;
             // s_i = k_i + c * lambda_i * x_i
             let s_i = k_i.add(&c.mul(&lam.mul(x_i)));
+            *k_i = PallasS::zero();
             s_agg = s_agg.add(&s_i);
         }
+        nonces.clear();
 
         // Independent Schnorr verification: s·G == R + c·Y
         let lhs = PallasP::generator().mul_scalar(&s_agg);
@@ -1109,4 +1130,495 @@ mod tests {
         assert!(btc.reshare_stake_weighted(5, alloc3.clone(), &[1, 2]).is_err());
         assert!(btc.reshare_stake_weighted(4, alloc3, &[1, 2]).is_err());
     }
+
+    #[test]
+    fn test_distributed_redpallas_frost_2round_and_zoda_vss_recovery() {
+        use crate::zoda_mpc::{open_verified, reshare_mpc_shares};
+
+        let sk = [0x42u8; 32];
+        // Security: reject ZODA-VSS t+1 < frost_threshold (prevents <2/3 recovery bypass!)
+        assert!(split_orchard_sk_for_operators(sk, 4, 3, Some(1)).is_err());
+        let split = split_orchard_sk_for_operators(sk, 4, 3, None).expect("split");
+        assert_eq!(split.operator_shares.len(), 4);
+        assert!(split.zoda_vss_commitment.is_none());
+
+        let sighash = b"penumbra2-orchard-tx-sighash-test-v1";
+        let active = &split.operator_shares[..3]; // 3-of-4 quorum
+
+        // Round 1: independent single-use nonce commitments
+        let mut secrets = Vec::new();
+        let mut commits = Vec::new();
+        for op in active {
+            let (sec, com) = frost_pallas_round1_commit(op.share_index);
+            secrets.push(sec);
+            commits.push(com);
+        }
+
+        // Round 2: independent partial signatures
+        let mut partials = Vec::new();
+        for (op, sec) in active.iter().zip(secrets.into_iter()) {
+            let z_i = frost_pallas_round2_sign(
+                op.share_index,
+                &op.pallas_share_bytes,
+                sec,
+                &split.ak_bytes,
+                sighash,
+                &commits,
+                3,
+                4,
+            )
+            .expect("round2 sign");
+            assert!(frost_pallas_verify_partial(
+                op.share_index,
+                &op.pallas_vk_bytes,
+                &split.ak_bytes,
+                sighash,
+                &commits,
+                &z_i
+            )
+            .expect("verify partial"));
+            partials.push((op.share_index, op.pallas_vk_bytes, z_i));
+        }
+
+        // Identifiable abort: tampering with 1 partial fails aggregation cleanly
+        let mut bad_partials = partials.clone();
+        bad_partials[1].2[0] ^= 0xff;
+        assert!(frost_pallas_aggregate(&split.ak_bytes, sighash, &commits, &bad_partials).is_err());
+
+        // Valid aggregation produces a 64-byte RedPallas signature verifying under Orchard ak
+        let sig64 = frost_pallas_aggregate(&split.ak_bytes, sighash, &commits, &partials)
+            .expect("aggregate");
+        assert!(redpallas_verify_sig(&split.ak_bytes, sighash, &sig64));
+        assert!(!redpallas_verify_sig(&split.ak_bytes, b"wrong-msg", &sig64));
+        // Identity-point forgery MUST be rejected!
+        assert!(!redpallas_verify_sig(&[0u8; 32], sighash, &[0u8; 64]));
+        assert!(!redpallas_verify_sig(&split.ak_bytes, sighash, &[0u8; 64]));
+
+        // Standalone ZODA-VSS GF(2^32) post-quantum recovery shares reshare + recover sk even with 1 Byzantine share
+        let cfg = ZodaMpcConfig { n: 4, t: 1 };
+        let mut sk_words = [0u32; 8];
+        for (i, ch) in sk.chunks_exact(4).enumerate() {
+            sk_words[i] = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        }
+        let (_, initial_shares) = crate::zoda_mpc::share_secret_words(&sk_words, cfg).expect("share");
+        let reshared = reshare_mpc_shares(&initial_shares, cfg, cfg).expect("reshare");
+        let mut corrupted = reshared;
+        corrupted[3].words[0] ^= 0xdead_beef;
+        let recovered_words = open_verified(&corrupted, cfg).expect("berlekamp-welch recover");
+        let mut recovered_sk = [0u8; 32];
+        for (i, w) in recovered_words.iter().enumerate() {
+            recovered_sk[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(recovered_sk, sk);
+    }
+}
+
+// ============================================================================
+// 3. Distributed 2-Round RedPallas FROST + ZODA-VSS GF(2^32) Operator Primitives
+// ============================================================================
+
+/// Per-operator isolated cryptographic share bundle produced by keygen / DKG.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorCryptoShare {
+    /// 1-indexed Shamir evaluation index (`1..=n`).
+    pub share_index: u32,
+    /// Operator's Pallas FROST signing share scalar (`s_i`).
+    pub pallas_share_bytes: [u8; 32],
+    /// Operator's public Pallas verifying share point (`Y_i = [s_i]·G`).
+    pub pallas_vk_bytes: [u8; 32],
+    /// Optional `GF(2^32)` ZODA-VSS share of the 32-byte Orchard `sk` preimage (for Q-day recovery).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoda_gf32_share: Option<MpcShare>,
+}
+
+/// Output of splitting a Zcash Orchard spending key `sk` across `n` isolated operator shares.
+#[derive(Clone, Debug)]
+pub struct OrchardThresholdSplit {
+    pub ak_bytes: [u8; 32],
+    pub qr_metadata: OrchardQrMetadata,
+    pub zoda_vss_commitment: Option<ZodaVssCommitment>,
+    pub operator_shares: Vec<OperatorCryptoShare>,
+}
+
+/// Split an Orchard `sk` into `n` 1-indexed Pallas FROST shares (`threshold = frost_threshold`)
+/// plus optional ZODA-VSS `GF(2^32)` recovery shares (`n >= 3*t + 1`), then zeroize `sk`.
+pub fn split_orchard_sk_for_operators(
+    mut sk: [u8; 32],
+    n: usize,
+    frost_threshold: u32,
+    zoda_t: Option<usize>,
+) -> Result<OrchardThresholdSplit, CustodyError> {
+    if n == 0 || n > u32::MAX as usize {
+        sk.zeroize();
+        return Err(CustodyError::InvalidAllocation("invalid operator count".into()));
+    }
+    let alloc = match StakeWeightedAllocation::equal_weight(n as u32, frost_threshold) {
+        Ok(a) => a,
+        Err(e) => {
+            sk.zeroize();
+            return Err(e);
+        }
+    };
+    let (ask, ak, qr_metadata) = match derive_orchard_qr_keys(&sk) {
+        Some(v) => v,
+        None => {
+            sk.zeroize();
+            return Err(CustodyError::InvalidAllocation(
+                "invalid Orchard spending key sk".into(),
+            ));
+        }
+    };
+    let pallas_shares = match split_pallas_ask_feldman(&ask, &ak, &alloc) {
+        Ok(s) => s,
+        Err(e) => {
+            sk.zeroize();
+            return Err(e);
+        }
+    };
+
+    let (zoda_vss_commitment, zoda_shares) = match zoda_t {
+        Some(t) => {
+            // Security invariant: NEVER split the live Orchard `sk` at a lower Shamir threshold
+            // than `frost_threshold` (otherwise `t + 1` operators bypass `frost_threshold`-of-`n`!).
+            if t.saturating_add(1) < frost_threshold as usize {
+                sk.zeroize();
+                return Err(CustodyError::InvalidAllocation(format!(
+                    "ZODA-VSS recovery threshold t+1 ({}) must be >= frost_threshold ({frost_threshold})",
+                    t.saturating_add(1)
+                )));
+            }
+            let cfg = ZodaMpcConfig { n, t };
+            let mut words = [0u32; 8];
+            for (i, chunk) in sk.chunks_exact(4).enumerate() {
+                words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            let (comm, shares) = match share_secret_words(&words, cfg) {
+                Ok(v) => v,
+                Err(e) => {
+                    words.zeroize();
+                    sk.zeroize();
+                    return Err(CustodyError::QuantumRecoveryFailed(e.to_string()));
+                }
+            };
+            words.zeroize();
+            (Some(comm), Some(shares))
+        }
+        None => (None, None),
+    };
+    sk.zeroize();
+
+    let ak_arr: [u8; 32] = ak
+        .compress()
+        .as_ref()
+        .try_into()
+        .map_err(|_| CustodyError::InvalidAllocation("ak compress length".into()))?;
+
+    let mut operator_shares = Vec::with_capacity(n);
+    for i in 0..n {
+        let share_index = (i + 1) as u32;
+        let s_i = pallas_shares.get(&share_index).ok_or_else(|| {
+            CustodyError::InvalidAllocation(format!("missing Pallas share {share_index}"))
+        })?;
+        let y_i = PallasP::generator().mul_scalar(s_i);
+        let y_arr: [u8; 32] = y_i
+            .compress()
+            .as_ref()
+            .try_into()
+            .map_err(|_| CustodyError::InvalidAllocation("vk compress length".into()))?;
+        let zoda_gf32_share = zoda_shares.as_ref().map(|zs| zs[i].clone());
+        operator_shares.push(OperatorCryptoShare {
+            share_index,
+            pallas_share_bytes: s_i.to_bytes(),
+            pallas_vk_bytes: y_arr,
+            zoda_gf32_share,
+        });
+    }
+
+    Ok(OrchardThresholdSplit {
+        ak_bytes: ak_arr,
+        qr_metadata,
+        zoda_vss_commitment,
+        operator_shares,
+    })
+}
+
+/// Non-`Clone`, zeroizing-on-`Drop` single-use FROST Round 1 secret nonces `(d, e)`.
+pub struct FrostRound1Secret {
+    d: [u8; 32],
+    e: [u8; 32],
+}
+
+impl Drop for FrostRound1Secret {
+    fn drop(&mut self) {
+        self.d.zeroize();
+        self.e.zeroize();
+    }
+}
+
+/// Public RFC 9591 Round 1 nonce commitment `(D_i = [d_i]·G, E_i = [e_i]·G)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrostRound1Commitment {
+    pub share_index: u32,
+    pub d_pub: [u8; 32],
+    pub e_pub: [u8; 32],
+}
+
+/// Generate a fresh single-use RFC 9591 Round 1 nonce pair and public commitment for `share_index`.
+pub fn frost_pallas_round1_commit(share_index: u32) -> (FrostRound1Secret, FrostRound1Commitment) {
+    let mut rng = OsRng;
+    let d_s = PallasS::random(&mut rng);
+    let e_s = PallasS::random(&mut rng);
+    let d_p = PallasP::generator().mul_scalar(&d_s);
+    let e_p = PallasP::generator().mul_scalar(&e_s);
+    let mut d_pub = [0u8; 32];
+    let mut e_pub = [0u8; 32];
+    d_pub.copy_from_slice(d_p.compress().as_ref());
+    e_pub.copy_from_slice(e_p.compress().as_ref());
+    (
+        FrostRound1Secret {
+            d: d_s.to_bytes(),
+            e: e_s.to_bytes(),
+        },
+        FrostRound1Commitment {
+            share_index,
+            d_pub,
+            e_pub,
+        },
+    )
+}
+
+fn frost_pallas_binding_factors(
+    ak_bytes: &[u8; 32],
+    sighash: &[u8],
+    sorted_commitments: &[FrostRound1Commitment],
+) -> Result<(Vec<PallasS>, PallasP), CustodyError> {
+    let mut encoded = Vec::with_capacity(sorted_commitments.len() * 68);
+    for c in sorted_commitments {
+        encoded.extend_from_slice(&c.share_index.to_le_bytes());
+        encoded.extend_from_slice(&c.d_pub);
+        encoded.extend_from_slice(&c.e_pub);
+    }
+    let mut rhos = Vec::with_capacity(sorted_commitments.len());
+    let mut r_agg = PallasP::identity();
+    for c in sorted_commitments {
+        let mut h = blake2b_simd::Params::new()
+            .hash_length(64)
+            .personal(b"P2_FROST_P_Bind_")
+            .to_state();
+        h.update(ak_bytes);
+        h.update(&(sighash.len() as u64).to_le_bytes());
+        h.update(sighash);
+        h.update(&encoded);
+        h.update(&c.share_index.to_le_bytes());
+        let out = h.finalize();
+        let mut wide = [0u8; 64];
+        wide.copy_from_slice(out.as_bytes());
+        let rho = PallasS::from_bytes_wide(&wide);
+        let d_pt = PallasP::decompress(&c.d_pub)
+            .filter(|p| *p != PallasP::identity())
+            .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 D point".into()))?;
+        let e_pt = PallasP::decompress(&c.e_pub)
+            .filter(|p| *p != PallasP::identity())
+            .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 E point".into()))?;
+        let r_i = d_pt.add(&e_pt.mul_scalar(&rho));
+        r_agg = r_agg.add(&r_i);
+        rhos.push(rho);
+    }
+    if r_agg == PallasP::identity() {
+        return Err(CustodyError::InvalidSignature);
+    }
+    Ok((rhos, r_agg))
+}
+
+fn sort_and_validate_commitments(
+    commitments: &[FrostRound1Commitment],
+) -> Result<Vec<FrostRound1Commitment>, CustodyError> {
+    if commitments.is_empty() {
+        return Err(CustodyError::InsufficientSigners { needed: 1, got: 0 });
+    }
+    let mut sorted = commitments.to_vec();
+    sorted.sort_by_key(|c| c.share_index);
+    for c in &sorted {
+        if c.share_index == 0 || c.d_pub == [0u8; 32] || c.e_pub == [0u8; 32] {
+            return Err(CustodyError::InvalidAllocation(
+                "invalid Round 1 commitment index or identity point".into(),
+            ));
+        }
+    }
+    for w in sorted.windows(2) {
+        if w[0].share_index == w[1].share_index {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "duplicate Round 1 commitment for share_index {}",
+                w[0].share_index
+            )));
+        }
+    }
+    Ok(sorted)
+}
+
+/// RFC 9591 Round 2: consume `r1_secret` by value (strictly single-use) and compute the
+/// operator's RedPallas FROST partial signature `z_i = d_i + ρ_i·e_i + c·λ_i·s_i`.
+pub fn frost_pallas_round2_sign(
+    share_index: u32,
+    pallas_share_bytes: &[u8; 32],
+    r1_secret: FrostRound1Secret,
+    ak_bytes: &[u8; 32],
+    sighash: &[u8],
+    commitments: &[FrostRound1Commitment],
+    min_signers: usize,
+    max_signers: u32,
+) -> Result<[u8; 32], CustodyError> {
+    let sorted = sort_and_validate_commitments(commitments)?;
+    if min_signers == 0 || sorted.len() < min_signers {
+        return Err(CustodyError::InsufficientSigners {
+            needed: min_signers.max(1),
+            got: sorted.len(),
+        });
+    }
+    if max_signers > 0 && sorted.iter().any(|c| c.share_index > max_signers) {
+        return Err(CustodyError::InvalidAllocation(
+            "commitment share_index exceeds committee size".into(),
+        ));
+    }
+    let pos = sorted
+        .iter()
+        .position(|c| c.share_index == share_index)
+        .ok_or_else(|| {
+            CustodyError::InvalidAllocation(format!(
+                "own share_index {share_index} missing from commitment set"
+            ))
+        })?;
+    let d_s = PallasS::from_canonical_bytes(&r1_secret.d)
+        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 d scalar".into()))?;
+    let e_s = PallasS::from_canonical_bytes(&r1_secret.e)
+        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 e scalar".into()))?;
+    let s_i = PallasS::from_canonical_bytes(pallas_share_bytes)
+        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Pallas share scalar".into()))?;
+
+    // Verify our secret nonces match our committed points in the signing package.
+    let my_d_pub = PallasP::generator().mul_scalar(&d_s);
+    let my_e_pub = PallasP::generator().mul_scalar(&e_s);
+    if my_d_pub.compress().as_ref() != sorted[pos].d_pub
+        || my_e_pub.compress().as_ref() != sorted[pos].e_pub
+    {
+        return Err(CustodyError::InvalidSignature);
+    }
+
+    let ak_pt = PallasP::decompress(ak_bytes)
+        .filter(|p| *p != PallasP::identity())
+        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Orchard ak bytes".into()))?;
+    let (rhos, r_agg) = frost_pallas_binding_factors(ak_bytes, sighash, &sorted)?;
+    let c = redpallas_challenge(&r_agg, &ak_pt, sighash);
+    let indices: Vec<u32> = sorted.iter().map(|cm| cm.share_index).collect();
+    let lambdas = compute_lagrange_coefficients::<PallasS>(&indices)
+        .map_err(|e| CustodyError::Frostito(format!("{e:?}")))?;
+
+    let z_i = d_s.add(&rhos[pos].mul(&e_s)).add(&c.mul(&lambdas[pos].mul(&s_i)));
+    Ok(z_i.to_bytes())
+}
+
+/// Independently verify one operator's Round 2 RedPallas partial signature against their pinned
+/// verifying key share `Y_i`: `[z_i]·G == D_i + [ρ_i]·E_i + [c·λ_i]·Y_i`.
+pub fn frost_pallas_verify_partial(
+    share_index: u32,
+    pallas_vk_bytes: &[u8; 32],
+    ak_bytes: &[u8; 32],
+    sighash: &[u8],
+    commitments: &[FrostRound1Commitment],
+    z_i_bytes: &[u8; 32],
+) -> Result<bool, CustodyError> {
+    let sorted = sort_and_validate_commitments(commitments)?;
+    let Some(pos) = sorted.iter().position(|c| c.share_index == share_index) else {
+        return Ok(false);
+    };
+    let Some(z_i) = PallasS::from_canonical_bytes(z_i_bytes) else {
+        return Ok(false);
+    };
+    let Some(y_i) = PallasP::decompress(pallas_vk_bytes).filter(|p| *p != PallasP::identity())
+    else {
+        return Ok(false);
+    };
+    let Some(ak_pt) = PallasP::decompress(ak_bytes).filter(|p| *p != PallasP::identity()) else {
+        return Ok(false);
+    };
+    let (rhos, r_agg) = frost_pallas_binding_factors(ak_bytes, sighash, &sorted)?;
+    let d_pt = PallasP::decompress(&sorted[pos].d_pub)
+        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 D point".into()))?;
+    let e_pt = PallasP::decompress(&sorted[pos].e_pub)
+        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 E point".into()))?;
+    let r_i = d_pt.add(&e_pt.mul_scalar(&rhos[pos]));
+    let c = redpallas_challenge(&r_agg, &ak_pt, sighash);
+    let indices: Vec<u32> = sorted.iter().map(|cm| cm.share_index).collect();
+    let lambdas = compute_lagrange_coefficients::<PallasS>(&indices)
+        .map_err(|e| CustodyError::Frostito(format!("{e:?}")))?;
+
+    let lhs = PallasP::generator().mul_scalar(&z_i);
+    let rhs = r_i.add(&y_i.mul_scalar(&c.mul(&lambdas[pos])));
+    Ok(lhs == rhs)
+}
+
+/// Verify EVERY partial signature (identifiable abort on any tampered share), aggregate into a
+/// standard 64-byte RedPallas signature `R || z`, and verify `[z]·G == R + [c]·ak`.
+///
+/// Each item in `partials` is `(share_index, pallas_vk_bytes, z_i_bytes)`.
+pub fn frost_pallas_aggregate(
+    ak_bytes: &[u8; 32],
+    sighash: &[u8],
+    commitments: &[FrostRound1Commitment],
+    partials: &[(u32, [u8; 32], [u8; 32])],
+) -> Result<[u8; 64], CustodyError> {
+    let sorted = sort_and_validate_commitments(commitments)?;
+    if partials.len() != sorted.len() {
+        return Err(CustodyError::InsufficientSigners {
+            needed: sorted.len(),
+            got: partials.len(),
+        });
+    }
+    let mut z_agg = PallasS::zero();
+    let mut seen = BTreeSet::new();
+    for &(idx, ref vk_bytes, ref z_bytes) in partials {
+        if !seen.insert(idx) {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "duplicate partial signature for share_index {idx}"
+            )));
+        }
+        let ok = frost_pallas_verify_partial(idx, vk_bytes, ak_bytes, sighash, &sorted, z_bytes)?;
+        if !ok {
+            return Err(CustodyError::InvalidSignature);
+        }
+        let z_i = PallasS::from_canonical_bytes(z_bytes).ok_or(CustodyError::InvalidSignature)?;
+        z_agg = z_agg.add(&z_i);
+    }
+    let (_, r_agg) = frost_pallas_binding_factors(ak_bytes, sighash, &sorted)?;
+    let mut sig64 = [0u8; 64];
+    sig64[..32].copy_from_slice(r_agg.compress().as_ref());
+    sig64[32..].copy_from_slice(&z_agg.to_bytes());
+    if !redpallas_verify_sig(ak_bytes, sighash, &sig64) {
+        return Err(CustodyError::InvalidSignature);
+    }
+    Ok(sig64)
+}
+
+/// Independently verify a 64-byte RedPallas signature `R || z` under Orchard verifying key `ak`.
+pub fn redpallas_verify_sig(ak_bytes: &[u8; 32], sighash: &[u8], sig64: &[u8; 64]) -> bool {
+    if ak_bytes == &[0u8; 32] || sig64[..32] == [0u8; 32] {
+        return false;
+    }
+    let Some(ak_pt) = PallasP::decompress(ak_bytes).filter(|p| *p != PallasP::identity()) else {
+        return false;
+    };
+    let Some(r_pt) = PallasP::decompress(&sig64[..32]).filter(|p| *p != PallasP::identity()) else {
+        return false;
+    };
+    let z_arr: [u8; 32] = match sig64[32..].try_into() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let Some(z_s) = PallasS::from_canonical_bytes(&z_arr) else {
+        return false;
+    };
+    let c = redpallas_challenge(&r_pt, &ak_pt, sighash);
+    let lhs = PallasP::generator().mul_scalar(&z_s);
+    let rhs = r_pt.add(&ak_pt.mul_scalar(&c));
+    lhs == rhs
 }

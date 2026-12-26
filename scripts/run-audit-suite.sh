@@ -62,14 +62,29 @@ else
 fi
 
 # 2. Penumbra workspace checks (run from inside PENUMBRA_DIR so rust-toolchain.toml 1.91.0 applies)
-run_step "penumbra-pq-pool --lib" \
-  bash -c "cd '$PENUMBRA_DIR' && cargo test --offline --release -p penumbra-pq-pool --lib"
+run_step "penumbra-pq-bridge-verifier --release" \
+  bash -c "cd '$PENUMBRA_DIR' && cargo test --offline --release -p penumbra-pq-bridge-verifier"
+
+run_step "penumbra-pq-bridge-contract --release" \
+  bash -c "cd '$PENUMBRA_DIR' && cargo test --offline --release -p penumbra-pq-bridge-contract && cargo check --offline -p penumbra-pq-bridge-contract --no-default-features"
+
+run_step "penumbra-pq-pool (unit + FV + ML-KEM-768 + voting)" \
+  bash -c "cd '$PENUMBRA_DIR' && cargo test --offline --release -p penumbra-pq-pool"
+
+run_step "penumbra-pq-wasm wasm32 check (ML-KEM-768)" \
+  bash -c "cd '$PENUMBRA_DIR' && cargo check --offline -p penumbra-pq-wasm --target wasm32-unknown-unknown"
+
+run_step "penumbra-consensus-simplex FV" \
+  bash -c "cd '$PENUMBRA_DIR' && cargo test --offline --release -p penumbra-consensus-simplex --test formal_verification"
 
 run_step "penumbra-consensus-simplex --lib (4 threads)" \
   bash -c "cd '$PENUMBRA_DIR' && cargo test --offline --release -p penumbra-consensus-simplex --lib -- --test-threads=4"
 
 run_step "pd --lib (1.91.0)" \
   bash -c "cd '$PENUMBRA_DIR' && cargo test --offline --release -p pd --lib"
+
+run_step "Solidity FV + real solc --storage-layout" \
+  bash -c "python3 '$PENUMBRA_DIR/scripts/verify_solidity_fv.py'"
 
 # 3. Optional live shadow-mainnet soak & chaos drill
 if [ "$WITH_SOAK" -eq 1 ]; then

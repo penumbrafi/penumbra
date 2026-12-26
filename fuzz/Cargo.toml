@@ -1,0 +1,38 @@
+[workspace]
+
+[package]
+name = "penumbra-security-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+penumbra-pq-pool = { path = "../crates/pq/pq-pool" }
+penumbra-consensus-simplex = { path = "../crates/pq/consensus-simplex" }
+penumbra-pq-bridge-contract = { path = "../crates/pq/pq-bridge-contract" }
+
+[[bin]]
+name = "fuzz_pq_tx_verify"
+path = "fuzz_targets/fuzz_pq_tx_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_qmdb_proof"
+path = "fuzz_targets/fuzz_qmdb_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bridge_contract"
+path = "fuzz_targets/fuzz_bridge_contract.rs"
+test = false
+doc = false
+bench = false

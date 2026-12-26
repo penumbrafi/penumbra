@@ -7,7 +7,7 @@ interface IERC20 {
 }
 
 /**
- * @title PenumbraV2BridgeVault
+ * @title PenumbraV2BridgeVault (DEPRECATED — use PenumbraV2BridgeVaultV2)
  * @notice Minimal, auditable EVM deposit & withdrawal vault for Penumbra v2
  *         (deployed first on BNB Smart Chain Testnet chainId=97; identical
  *         bytecode deploys cleanly to Base Sepolia, Arbitrum Sepolia, and Ethereum Sepolia).
@@ -29,6 +29,7 @@ contract PenumbraV2BridgeVault {
 
     mapping(address => bool) public allowedTokens;
     mapping(uint64 => bool) public executedWithdrawals;
+    uint256 private _reentrancyStatus;
 
     event ShieldedDeposit(
         uint256 indexed chainId,
@@ -55,14 +56,44 @@ contract PenumbraV2BridgeVault {
     error TokenNotAllowed();
     error WithdrawalAlreadyExecuted();
     error TransferFailed();
+    error Reentrancy();
+    error ZeroRoot();
+    error UseDepositNative();
 
     modifier onlyGuardian() {
         if (msg.sender != guardian) revert OnlyGuardian();
         _;
     }
 
+    modifier nonReentrant() {
+        if (_reentrancyStatus == 2) revert Reentrancy();
+        _reentrancyStatus = 2;
+        _;
+        _reentrancyStatus = 1;
+    }
+
     constructor(address _guardian) {
         guardian = _guardian == address(0) ? msg.sender : _guardian;
+        _reentrancyStatus = 1;
+    }
+
+    function _balanceOf(address token, address owner) internal view returns (uint256) {
+        if (token.code.length == 0) revert TransferFailed();
+        (bool ok, bytes memory ret) = token.staticcall(abi.encodeWithSelector(0x70a08231, owner));
+        if (!ok || ret.length < 32) revert TransferFailed();
+        return abi.decode(ret, (uint256));
+    }
+
+    function _safeTransferFrom(address token, address from, address to, uint256 amount) internal {
+        if (token.code.length == 0) revert TransferFailed();
+        (bool ok, bytes memory ret) = token.call(abi.encodeWithSelector(0x23b872dd, from, to, amount));
+        if (!ok || (ret.length > 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
+    }
+
+    function _safeTransfer(address token, address to, uint256 amount) internal {
+        if (token.code.length == 0) revert TransferFailed();
+        (bool ok, bytes memory ret) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));
+        if (!ok || (ret.length > 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
     }
 
     function setAllowedToken(address token, bool allowed) external onlyGuardian {
@@ -77,7 +108,7 @@ contract PenumbraV2BridgeVault {
     /**
      * @notice Deposit native coin (BNB on BSC, ETH on Base/Arbitrum/Ethereum) into Penumbra v2.
      */
-    function depositNative(bytes32 recipientPqAddr) external payable returns (uint64 nonce) {
+    function depositNative(bytes32 recipientPqAddr) external payable nonReentrant returns (uint64 nonce) {
         if (msg.value == 0) revert ZeroAmount();
         if (recipientPqAddr == bytes32(0)) revert ZeroRecipient();
         nonce = ++depositNonce;
@@ -85,23 +116,27 @@ contract PenumbraV2BridgeVault {
     }
 
     /**
-     * @notice Deposit an allowlisted ERC-20 (USDC / USDT / etc.) into Penumbra v2.
+     * @notice Deposit an allowlisted ERC-20 (fee-on-transfer & non-standard safe).
      */
-    function depositErc20(address token, uint256 amount, bytes32 recipientPqAddr) external returns (uint64 nonce) {
+    function depositErc20(address token, uint256 amount, bytes32 recipientPqAddr) external nonReentrant returns (uint64 nonce) {
         if (!allowedTokens[token]) revert TokenNotAllowed();
         if (amount == 0) revert ZeroAmount();
         if (recipientPqAddr == bytes32(0)) revert ZeroRecipient();
-        bool ok = IERC20(token).transferFrom(msg.sender, address(this), amount);
-        if (!ok) revert TransferFailed();
+        uint256 beforeBal = _balanceOf(token, address(this));
+        _safeTransferFrom(token, msg.sender, address(this), amount);
+        uint256 afterBal = _balanceOf(token, address(this));
+        if (afterBal <= beforeBal) revert ZeroAmount();
+        uint256 received = afterBal - beforeBal;
         nonce = ++depositNonce;
-        emit ShieldedDeposit(block.chainid, token, msg.sender, amount, recipientPqAddr, nonce);
+        emit ShieldedDeposit(block.chainid, token, msg.sender, received, recipientPqAddr, nonce);
     }
 
     /**
      * @notice Commit the latest Simplex-finalized Penumbra v2 QMDB BLAKE3 MMR root.
      */
     function updateQmdbRoot(uint64 penumbraHeight, bytes32 qmdbRoot) external onlyGuardian {
-        require(penumbraHeight >= latestPenumbraHeight, "stale height");
+        if (qmdbRoot == bytes32(0)) revert ZeroRoot();
+        require(penumbraHeight > latestPenumbraHeight || (penumbraHeight == latestPenumbraHeight && qmdbRoot == latestQmdbRoot), "stale height");
         latestPenumbraHeight = penumbraHeight;
         latestQmdbRoot = qmdbRoot;
         emit QmdbRootUpdated(penumbraHeight, qmdbRoot);
@@ -116,10 +151,11 @@ contract PenumbraV2BridgeVault {
         address payable recipient,
         uint256 amount,
         bytes32 qmdbRoot
-    ) external onlyGuardian {
+    ) external onlyGuardian nonReentrant {
         if (executedWithdrawals[sequence]) revert WithdrawalAlreadyExecuted();
         if (recipient == address(0)) revert ZeroRecipient();
         if (amount == 0) revert ZeroAmount();
+        if (qmdbRoot == bytes32(0)) revert ZeroRoot();
         require(qmdbRoot == latestQmdbRoot, "root mismatch");
         executedWithdrawals[sequence] = true;
 
@@ -127,21 +163,12 @@ contract PenumbraV2BridgeVault {
             (bool ok, ) = recipient.call{value: amount}("");
             if (!ok) revert TransferFailed();
         } else {
-            bool ok = IERC20(token).transfer(recipient, amount);
-            if (!ok) revert TransferFailed();
+            _safeTransfer(token, recipient, amount);
         }
         emit ShieldedWithdrawalReleased(sequence, token, recipient, amount, qmdbRoot);
     }
 
-    receive() external payable {
-        uint64 nonce = ++depositNonce;
-        emit ShieldedDeposit(
-            block.chainid,
-            address(0),
-            msg.sender,
-            msg.value,
-            bytes32(uint256(uint160(msg.sender))),
-            nonce
-        );
+    receive() external payable nonReentrant {
+        revert UseDepositNative();
     }
 }

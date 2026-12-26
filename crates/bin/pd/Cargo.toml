@@ -14,9 +14,10 @@ rust-version = "1.75"
 dist = true
 
 [features]
-default = ["download-proving-keys"]
+default = ["download-proving-keys", "devnet-experimental"]
 std = ["ibc-types/std"]
 download-proving-keys = ["penumbra-sdk-proof-params/download-proving-keys"]
+devnet-experimental = []
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -52,6 +53,7 @@ ibc-proto                        = { workspace = true, default-features = false,
 ibc-types                        = { workspace = true, default-features = true }
 ics23                            = { workspace = true }
 jmt                              = { workspace = true }
+k256                             = { version = "0.13", features = ["ecdsa"] }
 metrics                          = { workspace = true }
 metrics-exporter-prometheus      = { workspace = true }
 metrics-process                  = "2.4.0"
@@ -62,6 +64,7 @@ once_cell                        = { workspace = true }
 orchard                          = { package = "zakura-orchard", version = "=1.0.0", default-features = false, features = ["std"] }
 pbjson-types                     = { workspace = true }
 penumbra-consensus-simplex       = { workspace = true }
+penumbra-pq-bridge-verifier      = { workspace = true }
 penumbra-pq-pool                 = { workspace = true, features = ["parallel"] }
 penumbra-sdk-app                     = { workspace = true, default-features = true }
 penumbra-sdk-asset                   = { workspace = true, default-features = true }
@@ -99,6 +102,7 @@ serde                            = { workspace = true, features = ["derive"] }
 serde_json                       = { workspace = true }
 serde_with                       = { workspace = true, features = ["hex"] }
 sha2                             = { workspace = true }
+sha3                             = "0.10"
 subtle                           = "2.6"
 tar                              = "0.4.40"
 tempfile                         = { workspace = true }
@@ -129,6 +133,7 @@ url = { workspace = true }
 zip = "0.6"
 
 [dev-dependencies]
+penumbra-pq-bridge-contract = { workspace = true }
 penumbra-sdk-proof-params = { workspace = true, features = [
     "bundled-proving-keys",
     "download-proving-keys",

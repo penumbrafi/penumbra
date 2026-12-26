@@ -167,6 +167,11 @@ pub fn validate_and_hash_icon(mime: &str, bytes: &[u8]) -> Result<String, Regist
                 "<use",
                 "<animate",
                 "<set",
+                "<style",
+                "<filter",
+                "<fe",
+                "url(",
+                "@import",
                 "<!doctype",
                 "<!entity",
                 "javascript:",
@@ -382,13 +387,34 @@ impl OnChainRegistry {
         }
         if clean_name.is_empty()
             || clean_name.len() > 32
-            || clean_name.chars().any(|c| c.is_control())
+            || !clean_name.chars().all(|c| c.is_ascii_graphic() || c == ' ')
         {
             return Err(RegistryError::InvalidMetadata(
-                "name must be 1..=32 printable characters".into(),
+                "name must be 1..=32 printable ASCII characters".into(),
             ));
         }
         if RESERVED_TICKERS.contains(&sym.as_str()) {
+            return Err(RegistryError::ReservedTicker(sym));
+        }
+        const MAX_REGISTRY_ASSETS: usize = 10_000;
+        if self.assets.len() >= MAX_REGISTRY_ASSETS || self.icons.len() >= MAX_REGISTRY_ASSETS {
+            return Err(RegistryError::InvalidMetadata(
+                "registry asset/icon capacity reached".into(),
+            ));
+        }
+        // Derive asset_id canonically from base denom (never trust caller-supplied asset_id!).
+        let base_denom = format!("tf/{token_id}/{sym}");
+        let derived_asset_id = hex::encode(penumbra_pq_pool::asset_id_from_denom(&base_denom));
+        let _ = asset_id;
+        if self.assets.contains_key(&derived_asset_id) {
+            return Err(RegistryError::InvalidMetadata(
+                "asset_id already registered".into(),
+            ));
+        }
+        if self.assets.values().any(|a| {
+            matches!(a.tier, AssetTier::Canonical | AssetTier::Verified)
+                && a.symbol.eq_ignore_ascii_case(&sym)
+        }) {
             return Err(RegistryError::ReservedTicker(sym));
         }
         let clean_desc: String = description
@@ -412,8 +438,8 @@ impl OnChainRegistry {
         );
 
         let entry = OnChainAssetMetadata {
-            asset_id: asset_id.to_string(),
-            base: format!("tf/{token_id}/{sym}"),
+            asset_id: derived_asset_id.clone(),
+            base: base_denom,
             display: sym.to_lowercase(),
             symbol: sym,
             name: clean_name,
@@ -428,7 +454,7 @@ impl OnChainRegistry {
             launch_zoda_root,
             registered_height: height,
         };
-        self.assets.insert(asset_id.to_string(), entry.clone());
+        self.assets.insert(derived_asset_id, entry.clone());
         self.version += 1;
         Ok(entry)
     }
@@ -517,10 +543,11 @@ mod tests {
         ));
 
         // 3. Valid TokenFactory launch auto-registers as Community with BLAKE3-pinned icon!
+        let expected_asset_id = hex::encode(penumbra_pq_pool::asset_id_from_denom("tf/tok3/ZPOKER"));
         let meta = reg
             .register_token_factory_asset(
                 "tok3",
-                "asset3",
+                "spoofed-ignored-id",
                 "ZPOKER",
                 "ZK Poker Guild",
                 "Shielded poker guild with keyless treasury",
@@ -529,13 +556,14 @@ mod tests {
                 12,
             )
             .unwrap();
+        assert_eq!(meta.asset_id, expected_asset_id);
         assert_eq!(meta.tier, AssetTier::Community);
         let icon_hash = meta.icon_hash.as_deref().unwrap();
         let blob = reg.get_verified_icon(icon_hash).unwrap();
         assert_eq!(blob.mime, "image/svg+xml");
 
         // 4. Bonding-curve graduation promotes Community -> Verified!
-        let promoted = reg.promote_to_verified("asset3").unwrap();
+        let promoted = reg.promote_to_verified(&expected_asset_id).unwrap();
         assert_eq!(promoted.tier, AssetTier::Verified);
         assert_eq!(reg.snapshot().total_assets, 7);
     }

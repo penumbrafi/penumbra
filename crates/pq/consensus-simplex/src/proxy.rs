@@ -441,6 +441,16 @@ impl EscrowProxyRegistry {
         validator_root_id: Hash16,
         voting_power: u64,
     ) -> Hash32 {
+        self.register_validator_vault_at_epoch(validator_index, validator_root_id, voting_power, 0)
+    }
+
+    pub fn register_validator_vault_at_epoch(
+        &mut self,
+        validator_index: usize,
+        validator_root_id: Hash16,
+        voting_power: u64,
+        current_epoch: u64,
+    ) -> Hash32 {
         let vault_id = derive_keyless_vault_id(&validator_root_id);
         if let Some(existing) = self.vaults.get_mut(&validator_index) {
             existing.voting_power = voting_power;
@@ -450,7 +460,7 @@ impl EscrowProxyRegistry {
                 existing.current_generation = existing.current_generation.saturating_add(1);
                 if let Some(prev) = existing.active_nft.take() {
                     existing.unbonding_nfts.push(UnbondingOperatorNft {
-                        slashable_until_epoch: prev.issued_epoch.saturating_add(1),
+                        slashable_until_epoch: prev.issued_epoch.max(current_epoch).saturating_add(1),
                         nft: prev,
                     });
                 }
@@ -592,11 +602,22 @@ impl EscrowProxyRegistry {
         let nft_revoked = fault.revokes_operator_nft();
         if nft_revoked {
             vault.current_generation += 1;
-            vault.active_nft = None;
+            if let Some(prev) = vault.active_nft.take() {
+                // Keep revoked NFT in unbonding_nfts on partial (<100%) slash so a self-reported
+                // minor fault CANNOT shield remaining stake from a 100% theft slash!
+                if stake_after > 0 {
+                    vault.unbonding_nfts.push(UnbondingOperatorNft {
+                        nft: prev,
+                        slashable_until_epoch: current_epoch.saturating_add(1),
+                    });
+                }
+            }
             vault.pending_announcement = None;
-            vault
-                .unbonding_nfts
-                .retain(|u| u.nft.generation != blamed_generation);
+            if stake_after == 0 {
+                vault
+                    .unbonding_nfts
+                    .retain(|u| u.nft.generation != blamed_generation);
+            }
         } else if let Some(active) = vault.active_nft.as_mut() {
             active.proxy_identity.voting_power = stake_after;
         }
@@ -748,7 +769,10 @@ impl EscrowProxyRegistry {
         }
         if nft.scope != active.scope
             || nft.expires_epoch != active.expires_epoch
+            || nft.proxy_identity.index != active.proxy_identity.index
             || nft.proxy_identity.validator_id != active.proxy_identity.validator_id
+            || nft.proxy_identity.epoch_root != active.proxy_identity.epoch_root
+            || nft.proxy_identity.registration != active.proxy_identity.registration
         {
             return Err(ProxyError::InvalidNftAssetId);
         }
@@ -1054,5 +1078,37 @@ mod tests {
             Err(ProxyError::InvalidAmount)
         ));
         assert_eq!(budget.escrowed_pbtc_sat, 0);
+
+        // 5. Partial (<100%) revoking slash MUST keep blamed generation in unbonding_nfts
+        // so a self-reported minor fault cannot shield remaining stake from a 100% theft slash!
+        let mut reg_evade = EscrowProxyRegistry::new();
+        reg_evade.register_validator_vault_at_epoch(0, [0x77; 16], 1000, 10);
+        let nft_evade = reg_evade
+            .mint_operator_nft(0, EscrowProxyScope(0x0f), nft.proxy_identity.clone(), 10, None, "op-evade")
+            .unwrap();
+        let r25 = reg_evade
+            .apply_escrow_slash(
+                0,
+                nft_evade.generation,
+                10,
+                EscrowSlashFault::FalseDepositAttestation {
+                    chain_tag: "zcash".into(),
+                    txid: "deadbeef".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(r25.stake_after, 750);
+        let r100 = reg_evade
+            .apply_escrow_slash(
+                0,
+                nft_evade.generation,
+                10,
+                EscrowSlashFault::UnauthorizedL1Spend {
+                    chain_tag: "zcash".into(),
+                    sighash_hex: "00".repeat(32),
+                },
+            )
+            .unwrap();
+        assert_eq!(r100.stake_after, 0);
     }
 }

@@ -86,6 +86,10 @@ pub enum CustodySignerCommand {
         /// Decrypted Orchard memo recipient PQ address (required with --orchard-cmx).
         #[clap(long)]
         decrypted_memo_recipient: Option<String>,
+        /// Explicitly allow trusting caller-supplied --decrypted-value/--decrypted-memo-recipient
+        /// without cryptographic ciphertext verification (unsafe on mainnet).
+        #[clap(long, default_value_t = false)]
+        allow_unverified_decrypted_note: bool,
     },
     /// Verify a Bitcoin Mainnet Taproot (P2TR) deposit against the validator's local `bitcoind` JSON-RPC (fail-closed).
     VerifyBitcoin {
@@ -128,6 +132,8 @@ pub struct PqStatusResponse {
     pub last_block_ms: f64,
     pub slot_ms: u64,
     #[serde(default)]
+    pub empty_block_interval_ms: u64,
+    #[serde(default)]
     pub max_block_pq_txs: usize,
     #[serde(default)]
     pub max_block_pq_bytes: usize,
@@ -160,10 +166,21 @@ pub struct PqWithdrawalDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PqMintedNoteDto {
+    pub denom: String,
+    pub amount: u64,
+    pub position: u64,
+    pub note_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqSubmitTxRequest {
     pub tx_hex: String,
     #[serde(default)]
     pub encrypted_memos: Vec<String>,
+    /// Optional `penumbra2_…` recipient address to receive batch-cleared DEX swap output notes.
+    #[serde(default)]
+    pub swap_recipient_pq_addr: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,6 +196,8 @@ pub struct PqSubmitTxResponse {
     pub notarize_bytes: usize,
     pub finalize_bytes: usize,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swap_output_notes: Vec<PqMintedNoteDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -284,6 +303,7 @@ impl DevnetState {
             last_finalize_bytes: self.last_finalize_bytes,
             last_block_ms: self.last_block_ms,
             slot_ms: 0,
+            empty_block_interval_ms: 0,
             max_block_pq_txs: penumbra_consensus_simplex::effective_max_block_pq_txs(),
             max_block_pq_bytes: penumbra_consensus_simplex::effective_max_block_pq_bytes(),
             pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks(),
@@ -367,6 +387,7 @@ impl DevnetState {
                     notarize_bytes: self.last_notarize_bytes,
                     finalize_bytes: self.last_finalize_bytes,
                     error: None,
+                    swap_output_notes: Vec::new(),
                 }
             }
             Err(e) => PqSubmitTxResponse {
@@ -381,6 +402,7 @@ impl DevnetState {
                 notarize_bytes: 0,
                 finalize_bytes: 0,
                 error: Some(e.to_string()),
+                swap_output_notes: Vec::new(),
             },
         }
     }
@@ -457,6 +479,7 @@ async fn handle_submit_tx(
                     notarize_bytes: 0,
                     finalize_bytes: 0,
                     error: Some(format!("invalid hex: {e}")),
+                    swap_output_notes: Vec::new(),
                 }),
             );
         }
@@ -475,6 +498,7 @@ async fn handle_submit_tx(
             notarize_bytes: 0,
             finalize_bytes: 0,
             error: Some("state lock poisoned".into()),
+            swap_output_notes: Vec::new(),
         },
     };
     let code = if resp.ok {
@@ -577,6 +601,7 @@ async fn handle_p2p_status(
         last_finalize_bytes: snap.last_finalize_bytes,
         last_block_ms: snap.last_block_ms,
         slot_ms: snap.slot_ms,
+        empty_block_interval_ms: 0,
         max_block_pq_txs: penumbra_consensus_simplex::effective_max_block_pq_txs(),
         max_block_pq_bytes: penumbra_consensus_simplex::effective_max_block_pq_bytes(),
         pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks(),
@@ -645,6 +670,7 @@ async fn handle_p2p_submit_tx(
                 notarize_bytes: 0,
                 finalize_bytes: 0,
                 error: Some(format!("invalid tx_hex: {e}")),
+                swap_output_notes: Vec::new(),
             });
         }
     };
@@ -661,6 +687,7 @@ async fn handle_p2p_submit_tx(
             notarize_bytes: c.notarize_bytes,
             finalize_bytes: c.finalize_bytes,
             error: None,
+            swap_output_notes: Vec::new(),
         }),
         Err(e) => Json(PqSubmitTxResponse {
             ok: false,
@@ -674,6 +701,7 @@ async fn handle_p2p_submit_tx(
             notarize_bytes: 0,
             finalize_bytes: 0,
             error: Some(e),
+            swap_output_notes: Vec::new(),
         }),
     }
 }
@@ -857,14 +885,23 @@ pub fn run_pq_keygen(
     }
     let mut seed = [0u8; 32];
     OsRng.fill_bytes(&mut seed);
-    let hex_seed = format!("{}\n", hex::encode(seed));
-    std::fs::write(&seed_out, hex_seed.as_bytes())
-        .with_context(|| format!("write validator seed to {}", seed_out.display()))?;
-    #[cfg(unix)]
+    let hex_seed = zeroize::Zeroizing::new(format!("{}\n", hex::encode(seed)));
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&seed_out, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod 0600 {}", seed_out.display()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        use std::io::Write as _;
+        let mut f = opts
+            .open(&seed_out)
+            .with_context(|| format!("create validator seed at {}", seed_out.display()))?;
+        f.write_all(hex_seed.as_bytes())
+            .with_context(|| format!("write validator seed to {}", seed_out.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync validator seed at {}", seed_out.display()))?;
     }
     let upper_depth = epoch_upper_depth.unwrap_or(EPOCH_UPPER_DEPTH);
     let node = SimplexValidatorNode::new(validator_id, seed, 0, upper_depth);
@@ -927,13 +964,15 @@ pub async fn run_pq_node(
     .await
     .map_err(|e| anyhow!("{e}"))?;
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/status", get(handle_p2p_status))
         .route("/witness/:pos", get(handle_p2p_witness))
         .route("/submit_tx", post(handle_p2p_submit_tx))
         .route("/zoda_shard", get(handle_p2p_zoda_shard))
-        .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(handle);
+    if !mainnet_mode {
+        app = app.layer(tower_http::cors::CorsLayer::permissive());
+    }
 
     let listener = tokio::net::TcpListener::bind(rpc_bind)
         .await
@@ -1208,11 +1247,20 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
             orchard_cmx,
             decrypted_value,
             decrypted_memo_recipient,
+            allow_unverified_decrypted_note,
         } => {
             let auth = rpc_user
                 .as_deref()
                 .map(|u| (u, rpc_pass.as_deref().unwrap_or("")));
             let target = if let Some(cmx) = orchard_cmx {
+                if !allow_unverified_decrypted_note {
+                    anyhow::bail!(
+                        "refusing --orchard-cmx without --allow-unverified-decrypted-note: \
+                         --decrypted-value and --decrypted-memo-recipient are NOT cryptographically \
+                         verified against the on-chain Orchard ciphertext. On mainnet, use \
+                         sender-side Orchard payment proofs or transparent --vault-spk."
+                    );
+                }
                 let decrypted_value_zat = decrypted_value.ok_or_else(|| {
                     anyhow!("--decrypted-value is required when --orchard-cmx is set")
                 })?;

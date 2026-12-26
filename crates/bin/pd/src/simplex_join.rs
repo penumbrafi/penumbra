@@ -104,6 +104,8 @@ pub struct SimplexNodeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p2p_bind: Option<SocketAddr>,
     pub slot_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_block_interval_ms: Option<u64>,
     pub nullify_timeout_ms: u64,
     pub genesis_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +128,12 @@ pub struct SimplexNodeConfig {
     pub kms_token_file: Option<PathBuf>,
     #[serde(default)]
     pub unsafe_devnet: bool,
+    #[serde(default)]
+    pub archive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jmt_keep_versions: Option<u64>,
+    #[serde(default)]
+    pub jmt_in_place: bool,
 }
 
 impl SimplexNodeConfig {
@@ -266,8 +274,14 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
         .await
         .with_context(|| format!("parse bootstrap JSON from {endpoint}"))?;
 
-    if info.chain_id.trim().is_empty() {
-        anyhow::bail!("bootstrap response missing chain_id");
+    if info.chain_id.trim().is_empty()
+        || info.chain_id.len() > 64
+        || !info
+            .chain_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("bootstrap response has invalid chain_id (allowed: [A-Za-z0-9._-]{{1,64}})");
     }
     if info.validators.is_empty() {
         anyhow::bail!("bootstrap response contains zero validators");
@@ -369,6 +383,13 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(default_moniker);
+    if moniker.len() > 64
+        || !moniker
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        anyhow::bail!("invalid moniker (allowed: [A-Za-z0-9._-]{{1,64}})");
+    }
 
     // 5. Public registration bundle (ZERO secret material).
     let public_bundle = ValidatorPublicBundle {
@@ -402,6 +423,7 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
         pq_rpc_bind: opts.pq_rpc_bind,
         p2p_bind: Some(opts.p2p_bind),
         slot_ms: info.slot_ms,
+        empty_block_interval_ms: None,
         nullify_timeout_ms: info.nullify_timeout_ms,
         genesis_unix_ms: info.genesis_unix_ms,
         epoch_upper_depth: Some(info.epoch_upper_depth),
@@ -415,6 +437,9 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
         kms_bind: Some(opts.kms_bind),
         kms_token_file: Some(PathBuf::from(KMS_TOKEN_FILENAME)),
         unsafe_devnet: false,
+        archive: false,
+        jmt_keep_versions: Some(10_000),
+        jmt_in_place: false,
     };
     let cfg_toml = toml::to_string_pretty(&cfg).context("serialize node.toml")?;
     std::fs::write(&config_path, cfg_toml)

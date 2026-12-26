@@ -574,6 +574,7 @@ pub async fn verify_zcash_deposit(
             let expected_vault_spk = validate_zec_vault_spk_hex(vault_spk_hex)?;
             let zec_recip_spk = zec_recipient_op_return_hex(clean_recipient);
             let mut has_zec_recip_commit = false;
+            let mut op_return_count = 0usize;
             let mut paid_sats = 0u64;
             if let Some(vouts) = tx.get("vout").and_then(|v| v.as_array()) {
                 for vout in vouts {
@@ -582,6 +583,9 @@ pub async fn verify_zcash_deposit(
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_ascii_lowercase();
+                    if spk.starts_with("6a") {
+                        op_return_count += 1;
+                    }
                     if spk == expected_vault_spk {
                         if let Some(sats) = vout.get("value").and_then(parse_btc_value_to_sats) {
                             paid_sats =
@@ -595,7 +599,7 @@ pub async fn verify_zcash_deposit(
                     }
                 }
             }
-            if !has_zec_recip_commit {
+            if op_return_count != 1 || !has_zec_recip_commit {
                 return Err(WatcherError::OutputMismatch {
                     expected: expected_amount_zat,
                     got: 0,
@@ -779,6 +783,7 @@ async fn verify_bitcoin_deposit_inner(
     let expected_recip_op_return = btc_recipient_op_return_hex(clean_recipient);
     let mut paid_sats = 0u64;
     let mut has_recipient_commit = !require_op_return;
+    let mut op_return_count = 0usize;
     if let Some(vouts) = tx.get("vout").and_then(|v| v.as_array()) {
         for vout in vouts {
             let spk = vout
@@ -786,6 +791,9 @@ async fn verify_bitcoin_deposit_inner(
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_lowercase();
+            if spk.starts_with("6a") {
+                op_return_count += 1;
+            }
             if spk == expected_spk {
                 if let Some(sats) = vout.get("value").and_then(parse_btc_value_to_sats) {
                     paid_sats = paid_sats.checked_add(sats).ok_or(WatcherError::OutputMismatch {
@@ -798,7 +806,7 @@ async fn verify_bitcoin_deposit_inner(
             }
         }
     }
-    if !has_recipient_commit {
+    if require_op_return && (op_return_count != 1 || !has_recipient_commit) {
         return Err(WatcherError::OutputMismatch {
             expected: expected_amount_sats,
             got: 0,

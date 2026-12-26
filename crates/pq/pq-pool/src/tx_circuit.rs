@@ -120,14 +120,20 @@ pub struct TxPublic {
     pub votes: Vec<VotePublic>,
 }
 
-/// A non-spending vote: proves an owned note in the tree with `amount == power` and an asset in
-/// `allowed_assets`, and publishes a scope-bound nullifier.
+/// A non-spending vote: proves an owned note in the tree at the proposal's `snapshot_anchor`
+/// with `amount == power` and an asset in `allowed_assets`, publishing both the scope-bound
+/// vote nullifier and canonical spend nullifier (so consensus verifies unspent-before-start,
+/// matching Penumbra v1 `DelegatorVoteProof`!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VotePublic {
     pub scope: u64,
+    /// Proposal / epoch snapshot Merkle root (prevents transfer-and-revote after voting starts!).
+    pub anchor: Digest,
     pub allowed_assets: Vec<Digest>,
     pub power: u64,
     pub nullifier: Digest,
+    /// Canonical spend nullifier `H(D_NF, nk, cm)` checked unspent before `start_height`.
+    pub spend_nullifier: Digest,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +174,11 @@ fn enforce_digest_eq(cs: &mut Cs, a: &DigestLc, b: [Var; 2]) {
     cs.enforce_eq(a[1].clone(), Lc::var(b[1]));
 }
 
+fn enforce_digest_eq_lc(cs: &mut Cs, a: &DigestLc, b: &DigestLc) {
+    cs.enforce_eq(a[0].clone(), b[0].clone());
+    cs.enforce_eq(a[1].clone(), b[1].clone());
+}
+
 /// A value item in the balance: its asset (as two linear combinations) and amount bits.
 struct ValueItem {
     asset: DigestLc,
@@ -187,7 +198,7 @@ struct OwnedNote {
 /// A note owned by the prover's spend key and present in the tree at `anchor`:
 /// keys `ak = H(ask)`, `ivk = H(ak ‖ nk)`, the note's `pk_d = H(ivk ‖ d)` (so the address belongs
 /// to the key by construction), `cm = H(note)`, and a 24-level path from `cm` to the anchor.
-fn owned_note(cs: &mut Cs, sw: Option<&SpendWitness>, anchor: [Var; 2]) -> OwnedNote {
+fn owned_note(cs: &mut Cs, sw: Option<&SpendWitness>, anchor: &DigestLc) -> OwnedNote {
     let ask = witness_digest(cs, sw.map(|s| s.secrets.ask));
     let nk = witness_digest(cs, sw.map(|s| s.secrets.nk));
     let ak = gadgets::hash_elems(cs, D_AK, &ask);
@@ -218,7 +229,7 @@ fn owned_note(cs: &mut Cs, sw: Option<&SpendWitness>, anchor: [Var; 2]) -> Owned
         }
         cur = gadgets::compress(cs, &l, &r);
     }
-    enforce_digest_eq(cs, &cur, anchor);
+    enforce_digest_eq_lc(cs, &cur, anchor);
     OwnedNote { nk, asset, bits, cm }
 }
 
@@ -237,9 +248,10 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
 
     let mut items: Vec<ValueItem> = Vec::new();
 
+    let anchor_lc = [Lc::var(anchor[0]), Lc::var(anchor[1])];
     for (i, nf_pub) in nfs.iter().enumerate() {
         let sw = w.map(|w| &w.spends[i]);
-        let owned = owned_note(cs, sw, anchor);
+        let owned = owned_note(cs, sw, &anchor_lc);
         let nf = gadgets::hash_elems(cs, D_NF, &[owned.nk[0].clone(), owned.nk[1].clone(), owned.cm[0].clone(), owned.cm[1].clone()]);
         enforce_digest_eq(cs, &nf, *nf_pub);
         let slot = w.map_or(0, |w| w.slot_of(&w.spends[i].note.asset));
@@ -248,7 +260,8 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
 
     for (i, v) in public.votes.iter().enumerate() {
         let vw = w.map(|w| &w.votes[i]);
-        let owned = owned_note(cs, vw, anchor);
+        let vote_anchor = public_digest_late(cs, v.anchor);
+        let owned = owned_note(cs, vw, &vote_anchor);
         // amount == public voting power
         enforce_bits_eq(cs, &owned.bits, &const_bits(v.power as u128, 64));
         // asset ∈ allowed_assets: asset = Σ sel_k·allowed_k with strict one-hot selectors
@@ -274,8 +287,15 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
             &[owned.nk[0].clone(), owned.nk[1].clone(), Lc::constant(fe(v.scope as u128)), owned.cm[0].clone(), owned.cm[1].clone()],
         );
         let nf_pub = public_digest_late(cs, v.nullifier);
-        cs.enforce_eq(nf[0].clone(), nf_pub[0].clone());
-        cs.enforce_eq(nf[1].clone(), nf_pub[1].clone());
+        enforce_digest_eq_lc(cs, &nf, &nf_pub);
+        // Bind canonical spend nullifier so consensus verifies note was unspent before snapshot.
+        let spend_nf = gadgets::hash_elems(
+            cs,
+            D_NF,
+            &[owned.nk[0].clone(), owned.nk[1].clone(), owned.cm[0].clone(), owned.cm[1].clone()],
+        );
+        let spend_nf_pub = public_digest_late(cs, v.spend_nullifier);
+        enforce_digest_eq_lc(cs, &spend_nf, &spend_nf_pub);
     }
 
     for (i, cm_pub) in cms.iter().enumerate() {
@@ -465,9 +485,11 @@ mod tests {
                 n_slots: 0,
                 votes: vec![VotePublic {
                     scope: 42,
+                    anchor,
                     allowed_assets: vec![um, del],
                     power: 100,
                     nullifier: vote_nullifier(&alice.nk, 42, &note.commitment()),
+                    spend_nullifier: nullifier(&alice.nk, &note.commitment()),
                 }],
             },
             witness: TxWitness {
@@ -500,12 +522,21 @@ mod tests {
         let mut p = f.public.clone();
         p.votes[0].nullifier = d(7, 7);
         assert_forgery_rejected("double vote", &p, &f.witness);
+        // tampered snapshot anchor (transfer-and-revote attempt)
+        let mut p = f.public.clone();
+        p.votes[0].anchor = d(0xDEAD, 0xBEEF);
+        assert_forgery_rejected("wrong snapshot anchor", &p, &f.witness);
+        // tampered spend nullifier (bypass unspent-before-start check)
+        let mut p = f.public.clone();
+        p.votes[0].spend_nullifier = d(0x1337, 0x1337);
+        assert_forgery_rejected("tampered spend nullifier", &p, &f.witness);
         // someone else's note
         let mut w = f.witness.clone();
         let mallory = SpendSecrets::from_seed(&[9u8; 32]);
         w.votes[0].secrets = mallory;
         let mut p = f.public.clone();
         p.votes[0].nullifier = vote_nullifier(&mallory.nk, 42, &w.votes[0].note.commitment());
+        p.votes[0].spend_nullifier = nullifier(&mallory.nk, &w.votes[0].note.commitment());
         assert_forgery_rejected("foreign vote", &p, &w);
     }
 

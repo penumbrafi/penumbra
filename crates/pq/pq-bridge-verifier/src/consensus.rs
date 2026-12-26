@@ -94,6 +94,11 @@ pub fn verify_simplex_finality(
     let view = proof.header.view;
 
     // 1. Decode, deduplicate, and check >2/3 stake for NotarizeVotes.
+    if proof.notarizations.len() > validators.len()
+        || proof.finalizations.len() > validators.len()
+    {
+        return Err(VerifyError::DuplicateSigner);
+    }
     let mut seen_not = BTreeSet::new();
     let mut not_power: u128 = 0;
     let mut parsed_not: Vec<(usize, NotarizeVote)> = Vec::with_capacity(proof.notarizations.len());
@@ -253,6 +258,9 @@ pub fn verify_bonsai_quorum(
     if threshold_weight == 0 {
         return Err(VerifyError::InsufficientQuorum);
     }
+    if sigs.len() > operators.len() {
+        return Err(VerifyError::DuplicateSigner);
+    }
     let mut seen = BTreeSet::new();
     let mut verified_weight: u128 = 0;
     for &(idx_u32, raw_sig) in sigs {
@@ -277,4 +285,45 @@ pub fn verify_bonsai_quorum(
         return Err(VerifyError::InsufficientQuorum);
     }
     Ok(verified_weight)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_prealloc_amplification_before_decoding() {
+        let validators = vec![ValidatorEntry {
+            validator_id: [1u8; 16],
+            base_view: 0,
+            upper_depth: 4,
+            epoch_root: [2u8; 16],
+            voting_power: 1,
+        }];
+        let proof = SimplexFinalityProof {
+            header: SimplexHeader {
+                height: 1,
+                view: 0,
+                parent_hash: [0u8; 32],
+                app_state_root: [0u8; 32],
+                zoda_root: [0u8; 32],
+                da_payload_bytes: 0,
+                tx_count: 0,
+            },
+            notarizations: vec![(0, vec![]), (0, vec![])],
+            finalizations: vec![],
+        };
+        assert_eq!(
+            verify_simplex_finality(&proof, &validators),
+            Err(VerifyError::DuplicateSigner)
+        );
+        let ops = vec![BonsaiOperator {
+            bonsai_pk: [0u8; BONSAI_PK_BYTES],
+            weight: 1,
+        }];
+        assert_eq!(
+            verify_bonsai_quorum(&[0u8; 32], &ops, 1, &[(0, &[]), (0, &[])]),
+            Err(VerifyError::DuplicateSigner)
+        );
+    }
 }

@@ -643,10 +643,22 @@ impl ShieldedPerpEngine {
                 pos.status = "liquidated".to_string();
                 pos.realized_pnl_micro = -(pos.margin_micro.min(i64::MAX as u64) as i64);
                 pos.payout_micro = 0;
-                // Residual maintenance buffer flows into the Insurance Fund
-                mkt.insurance_fund_micro = mkt
-                    .insurance_fund_micro
-                    .saturating_add(pos.margin_micro / 20);
+                // Compute actual equity at mark price; debit bad debt from insurance fund instead of
+                // unconditionally inflating insurance on underwater gap liquidations!
+                let delta_p: i128 = if pos.is_long {
+                    (mark as i128) - (pos.entry_price_micro as i128)
+                } else {
+                    (pos.entry_price_micro as i128) - (mark as i128)
+                };
+                let price_pnl: i128 = (pos.size_base_micro as i128) * delta_p / MICRO;
+                let equity: i128 = (pos.margin_micro as i128) + price_pnl;
+                if equity > 0 {
+                    let residual = (equity as u64).min(pos.margin_micro / 20);
+                    mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_add(residual);
+                } else {
+                    let bad_debt = equity.unsigned_abs().min(u64::MAX as u128) as u64;
+                    mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_sub(bad_debt);
+                }
                 if pos.is_long {
                     mkt.total_long_oi_micro = mkt.total_long_oi_micro.saturating_sub(pos.notional_micro);
                 } else {

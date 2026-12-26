@@ -303,7 +303,18 @@ impl DexCandleStore {
     }
 
     pub fn ingest_record(&mut self, rec: DexExecutionRecord) {
+        const MAX_TRACKED_PAIRS: usize = 4096;
         let key = (rec.asset_start_hex.clone(), rec.asset_end_hex.clone());
+        if !self.pairs.contains_key(&key) && self.pairs.len() >= MAX_TRACKED_PAIRS {
+            if let Some(evict_key) = self
+                .pairs
+                .iter()
+                .min_by_key(|(_, v)| v.last_time_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.pairs.remove(&evict_key);
+            }
+        }
         self.pairs.entry(key).or_default().ingest(&rec);
         self.recent_fills.push_back(rec);
         while self.recent_fills.len() > MAX_RECENT_FILLS {
@@ -479,7 +490,17 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create dir {}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let mut f = std::fs::File::create(&tmp)
         .with_context(|| format!("create temp archive {}", tmp.display()))?;
     f.write_all(bytes)
