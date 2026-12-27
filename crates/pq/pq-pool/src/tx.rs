@@ -688,12 +688,13 @@ impl SecurityProfile {
             Self::Classical100 => 101.0,
             Self::Qrom128 => 128.0,
         };
-        let mut q = ligerito::queries_for_bits_udr_grinded(3, target, grind_bits)
-            .unwrap_or_else(|| self.num_queries());
         let policy = self.admission_policy();
+        let eff_grind = crate::r1cs_proof::effective_grind_bits(grind_bits, policy);
+        let mut q = ligerito::queries_for_bits_udr_grinded(3, target, eff_grind)
+            .unwrap_or_else(|| self.num_queries());
         for _ in 0..8 {
-            let ok_16 = ligerito::admit(&ligerito::verifier_config_narrow_r8(16, q), grind_bits, policy).is_ok();
-            let ok_20 = ligerito::admit(&ligerito::verifier_config_narrow_r8(20, q), grind_bits, policy).is_ok();
+            let ok_16 = ligerito::admit(&ligerito::verifier_config_narrow_r8(16, q), eff_grind, policy).is_ok();
+            let ok_20 = ligerito::admit(&ligerito::verifier_config_narrow_r8(20, q), eff_grind, policy).is_ok();
             if ok_16 && ok_20 {
                 break;
             }
@@ -3154,5 +3155,25 @@ mod forgery_tests {
         let applied = pool.apply_tx(&tx);
         eprintln!("pool accepts migration backed by a made-up v1 nullifier: {}", applied.is_ok());
         assert!(applied.is_err(), "VULNERABLE: migrated {amount} with no penumbra-1 funds");
+    }
+
+    #[test]
+    fn qrom128_query_grinding_halved_for_grover() {
+        let q_qrom = SecurityProfile::Qrom128.num_queries_with_grind(12);
+        let q_unhalved =
+            ligerito::queries_for_bits_udr_grinded(3, 128.0, 12).expect("unhalved queries");
+        assert!(
+            q_qrom > q_unhalved,
+            "Qrom128 must halve grind_bits for Grover ({q_qrom} <= {q_unhalved})"
+        );
+        assert!(
+            ligerito::admit(
+                &ligerito::verifier_config_narrow_r8(16, q_qrom),
+                6,
+                ligerito::AdmissionPolicy::Release128,
+            )
+            .is_ok(),
+            "Qrom128 query count must satisfy Release128 at halved grind_bits = 6"
+        );
     }
 }

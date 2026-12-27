@@ -6,7 +6,10 @@ liquidity-tournament voting, and programmable shielded escrow.
 
 Constants:
 
-- `TREE_DEPTH = 24` — depth of the Vision-4 note commitment Merkle tree.
+- `TREE_DEPTH = 24` — depth of the Vision-4 note commitment Merkle tree
+  (**testnet-only parameter**: $2^{24} = 16.7\text{M}$ leaves fills in ~23 h at
+  100 TPS or ~3 days at 32 TPS. Raising to depth `32` or rolling epoch trees is
+  a **mandatory `v2.0` mainnet launch blocker**).
 - `SUM_BITS = 72` — bit width of per-asset integer balance accumulators (prevents
   overflow when summing up to 255 64-bit values).
 - Domain separators `D_ASK..D_VOTE` are defined in
@@ -114,13 +117,28 @@ For each output $i$: enforce 64-bit range check on $\mathsf{amount}$ and
 
 $$\mathsf{Vision}_4(D_{\text{CM}},\; \mathsf{asset}_0, \mathsf{asset}_1, \mathsf{amount}, d, \mathsf{pk}_{d,0}, \mathsf{pk}_{d,1}, \mathsf{rseed}_0, \mathsf{rseed}_1) = \mathsf{cm}_i$$
 
+#### Spend Authorization (`WOTS+C`) & Cold-Signing Limitation
+
+Outside R1CS, each spent note carries a per-note 272-byte BLAKE3 **WOTS+C**
+one-time signature (`NoteWotsAuth`, verified via `ligerito_wots::verify_one`
+against `tx_effect_hash`).
+
+> **Cold-Signing Limitation (v2.0):** Because `owned_note` currently witnesses
+> `ask` directly inside R1CS to compute $\mathsf{ak} = \mathsf{Vision}_4(D_{\text{AK}}, \mathsf{ask})$,
+> the hot prover must hold `ask`. True cold hardware-wallet signing separation
+> (keeping `ask` strictly offline) requires migrating `owned_note` to witness
+> `ak` and bind spend authorization externally in a future circuit revision.
+
 #### Multi-Asset Value Balance
 
 Collect all spends (`inflow = true`), outputs (`inflow = false`), and public
 external items into `items`. For each item $j$ and slot $s \in \{0, \dots, k-1\}$:
 
-1. Allocate selector bit $\text{sel}_{j,s} \in \{0, 1\}$ and enforce
-   $\sum_{s=0}^{k-1} \text{sel}_{j,s} = 1$.
+1. Allocate selector bits $\text{sel}_{j,s} \in \{0, 1\}$ and enforce strict
+   **prefix-disjoint `enforce_one_hot`** (`tx_circuit.rs:339`). A naive linear
+   sum $\sum_{s=0}^{k-1} \text{sel}_{j,s} = 1$ is **unsound in characteristic 2**
+   for $k \ge 3$ because $1 + 1 + 1 = 1$, which would let a prover credit one
+   input note into three slots simultaneously.
 2. Enforce $\text{sel}_{j,s} \cdot (\text{asset}_{j,e} + \text{slot\_asset}_{s,e}) = 0$
    for $e \in \{0, 1\}$ (characteristic-2 equality).
 3. Add $\text{sel}_{j,s} \cdot \text{amount}_j$ (zero-extended to `SUM_BITS`)
@@ -170,6 +188,13 @@ state roots) together with `spent_nullifier_heights`:
 Because the vote nullifier uses `D_VOTE` and binds `scope`, voting never
 prevents spending the note later, and the same note cannot vote twice in the
 same proposal or gauge epoch.
+
+> **Privacy Tradeoff (v2.0):** Because `VotePublic` publishes the canonical
+> `spend_nullifier` and plaintext note amount (`power`) so consensus can check
+> unspent-before-start against `spent_nullifier_heights`, voting links a note's
+> plaintext balance to its eventual spend transaction and links multiple votes
+> cast by the same note. Full unlinkable voting requires snapshot
+> spent-nullifier non-membership proofs (tracked for `v2.1`).
 
 ### Permanent Company (VOC) Governance (`CompanyProposalVote`)
 

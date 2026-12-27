@@ -75,14 +75,14 @@ accepting it. `pd simplex-join` never calls a faucet or requests free tokens;
 validator promotion uses standard on-chain `ValidatorDefinition` upload and
 delegation.
 
-### Running a 4-Node Replicated PQ3 P2P Cluster (Manual / Local)
+### Running a 4-Node Replicated PQ4 P2P Cluster (Manual / Local)
 
 > [!NOTE]
 > **Validator Onboarding Status:** The live `https://pq.penumbra2.rotko.net`
 > endpoint currently runs in single-host simulated 7-validator mode while the
-> multi-operator public PQ3 P2P testnet genesis is finalized. Operators can
+> multi-operator public PQ4 P2P testnet genesis is finalized. Operators can
 > sync live today with `pd simplex-join` + `pd simplex-start` above, or run a
-> local 4-node replicated PQ3 P2P cluster via `scripts/soak-shadow-mainnet.sh`
+> local 4-node replicated PQ4 P2P cluster via `scripts/soak-shadow-mainnet.sh`
 > (`cargo build --release -p pd` works standalone directly from crates.io).
 
 For real multi-process consensus (separate validator processes communicating
@@ -154,7 +154,7 @@ Penumbra v2 builds standalone on pinned Rust **`1.91.0`** (`rust-toolchain.toml`
 with zero sibling repo checkouts required:
 
 ```bash
-git clone -b penumbra2pqpool https://github.com/penumbrafi/penumbra.git
+git clone https://github.com/penumbrafi/penumbra.git
 cd penumbra
 cargo build --release -p pd
 ```

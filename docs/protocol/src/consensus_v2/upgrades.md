@@ -43,7 +43,7 @@ Before securing significant real-world value on mainnet, deployments require:
 1. An independent third-party cryptographic audit covering the $\mathbb{F}_{2^{128}}$
    Vision-4 implementation, the Ligerito masked-zerocheck HVZK layer and query
    grinding soundness accounting, the `tx_circuit` R1CS constraints, and the
-   `PQ3` handshake.
+   `PQ4` handshake.
 2. Multi-machine, multi-operator testnet operation with continuous IBC relayer
    activity and realistic network faults.
 3. Independent multi-operator key generation ceremonies for the pinned

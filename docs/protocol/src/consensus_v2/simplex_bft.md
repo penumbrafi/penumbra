@@ -168,8 +168,10 @@ are surfaced directly on `/status` (`max_block_pq_txs`, `max_block_pq_bytes`).
 
 All benchmarks used real shielded PQ transactions generated on `bkk07` `CT 977`
 (64 EPYC cores) via `p2-arena tps-ramp` targeting live `CT 1120`
-(`penumbra2-testnet`, 7-validator Simplex BFT + ZODA `k=3, n=7`), funded via
-real `penumbra-1 → penumbra-2` consensus migration with zero privileged mints.
+(`penumbra2-testnet`, **single-host simulated 7-validator Simplex BFT + ZODA
+`k=3, n=7`** with zero cross-host network RTT or PQ4 transport overhead),
+funded via real `penumbra-1 → penumbra-2` consensus migration with zero
+privileged mints.
 
 | Configuration | Cores | Workload | Peak `tx/blk` | Sustained TPS | `verify_par_ms` | `commit + flush` | `jmt_commit_ms` | `zoda_bft_ms` | `block_ms` avg/max | Slot Util |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -203,10 +205,11 @@ subsequent blocks instead of view nullification.
 - **State growth & remaining mainnet roadmap items:**
   - **ZODA DA & proofs:** Prunable after DA retention (`~864 GB/day` raw at
     100 TPS sustained; never kept in live consensus RAM).
-  - **State tree depth:** `PqStateTree` currently uses `TREE_DEPTH = 24`
-    (`16.7M` leaves). At 100 TPS × 2 outputs/tx, a depth-24 tree fills in
-    ~23 hours; mainnet requires raising depth (e.g. `32` = `4.29B` leaves) or
-    rolling epoch trees.
+  - **State tree depth (hard `v2.0` mainnet launch blocker):** `PqStateTree`
+    currently uses `TREE_DEPTH = 24` (`16.7M` leaves). At 100 TPS × 2 outputs/tx,
+    a depth-24 tree fills in ~23 hours (~3 days at 32 TPS); mainnet **must**
+    raise depth (e.g. `32` = `4.29B` leaves) or adopt rolling epoch trees before
+    launch.
   - **Nullifier set:** `spent_canonical_nullifiers` currently grows linearly
     with spent notes until `v2.1` introduces disk-backed **NOMT** storage and
     recursive cross-epoch Tachyon non-membership proofs (`O(1 epoch)` active

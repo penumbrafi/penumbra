@@ -28,7 +28,6 @@ pub mod tournament;
 pub mod watcher;
 pub mod zcash_pq_custody;
 pub mod zoda;
-pub mod zoda_mpc;
 
 pub use chat::{
     ChannelSnapshot, ChatError, ChatMessageView, OwnershipTierProof, TieredSyndicateChat,
@@ -139,16 +138,6 @@ pub use zoda::{
     encode_block_da, encode_vss, encode_vss_with_seed, reconstruct_and_verify, reconstruct_vss,
     verify_shard, verify_vss_shard, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard,
     ZodaVssCommitment, ZodaVssDeal, ZodaVssShard, ZODA_VSS_CHECKS,
-};
-pub use zoda_mpc::{
-    add_public_const, add_shares, berlekamp_welch_decode, compute_custody_manifest_root,
-    generate_beaver_triples, identify_cheating_triple_dealers, mpc_coin_flip_bytes_32,
-    mpc_coin_flip_gf32, mpc_mul_beaver, mpc_spn7_gf32_hash_batch, mpc_wots_keygen, mpc_wots_sign,
-    open_verified, reshare_mpc_shares, scale_share, share_secret_words, spn7_gf32_hash,
-    spn7_gf32_perm, verify_beaver_triples_sacrifice_128, verify_mpc_wots_sig, BeaverTripleShare,
-    MpcShare, MpcWotsOneTimeKey, MpcWotsPublicKey, MpcWotsSignature, ZodaMpcConfig, ZodaMpcError,
-    BEAVER_SACRIFICE_CHECKS, SPN7_ROUNDS, SPN7_STATE_WORDS, WOTS_CSUM_CHAINS, WOTS_MSG_CHAINS,
-    WOTS_TOTAL_CHAINS, WOTS_W,
 };
 
 #[cfg(test)]

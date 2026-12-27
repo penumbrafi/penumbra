@@ -23,14 +23,32 @@ pub fn val(x: F) -> u128 {
     x.poly().value()
 }
 
-/// Inversion with 0 ↦ 0.
+/// Branchless, table-free Itoh–Tsujii inversion over GF(2^128): computes `x^(2^128 - 2)`
+/// using only field multiplications, mapping `0 ↦ 0` with zero secret-dependent branches
+/// or nibble lookup tables.
 #[inline]
 pub fn inv_or_zero(x: F) -> F {
-    if x == F::zero() {
-        F::zero()
-    } else {
-        x.inv()
+    #[inline(always)]
+    fn sq_n(mut v: F, n: usize) -> F {
+        for _ in 0..n {
+            v = v.mul(&v);
+        }
+        v
     }
+    let t1 = x;
+    let t2 = sq_n(t1, 1).mul(&t1);
+    let t3 = sq_n(t2, 1).mul(&t1);
+    let t6 = sq_n(t3, 3).mul(&t3);
+    let t7 = sq_n(t6, 1).mul(&t1);
+    let t14 = sq_n(t7, 7).mul(&t7);
+    let t15 = sq_n(t14, 1).mul(&t1);
+    let t30 = sq_n(t15, 15).mul(&t15);
+    let t31 = sq_n(t30, 1).mul(&t1);
+    let t62 = sq_n(t31, 31).mul(&t31);
+    let t63 = sq_n(t62, 1).mul(&t1);
+    let t126 = sq_n(t63, 63).mul(&t63);
+    let t127 = sq_n(t126, 1).mul(&t1);
+    t127.mul(&t127)
 }
 
 /// `B_fwd(x) = c0 + c1·x + c2·x² + c3·x⁴`.
@@ -168,6 +186,24 @@ mod tests {
 
     fn hex32(b: &[u8; 32]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn inv_or_zero_branchless_matches_field_inverse() {
+        assert_eq!(inv_or_zero(F::zero()), F::zero());
+        assert_eq!(inv_or_zero(F::one()), F::one());
+        for raw in [
+            0x0123456789abcdef_fedcba9876543210u128,
+            0x1111222233334444_5555666677778888u128,
+            0xdeadbeef_12345678_9abcdef0_0fedcba9u128,
+            2u128,
+            1u128 << 127,
+        ] {
+            let x = fe(raw);
+            let ix = inv_or_zero(x);
+            assert_eq!(ix, x.inv());
+            assert_eq!(x.mul(&ix), F::one());
+        }
     }
 
     #[test]

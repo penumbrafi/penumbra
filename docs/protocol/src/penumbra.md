@@ -29,7 +29,7 @@ Use the search icon (or press `s`) to search across both specifications.
 | Encrypted memos | ChaCha20-Poly1305, fixed payload | Fixed-bucket BLAKE3-CTR + Encrypt-then-MAC (`0`/`512`/`2048` B) |
 | Consensus | CometBFT | Simplex BFT with ZODA erasure-coded DA |
 | Validator signatures | Ed25519 | 160-bit Bonsai WOTS+ / `EpochTree` |
-| P2P transport | SecretConnection (X25519) | Mutually Bonsai-authenticated `ML-KEM-768` + `X25519` + `ChaCha20-Poly1305` (`PQ3`) |
+| P2P transport | SecretConnection (X25519) | Mutually Bonsai-authenticated `ML-KEM-768` + `X25519` + `ChaCha20-Poly1305` (`PQ4`) |
 | IBC continuity | Native CometBFT headers | `07-tendermint` bridge (`Header(H+1).app_hash == JMT(H)`) |
 | Signing isolation | Local `priv_validator_key.json` | Standalone `pd kms-signer` with `fsync`ed watermark |
 | Bridge custody | — | External 67-of-100 threshold custody (`pd custody-node`) |

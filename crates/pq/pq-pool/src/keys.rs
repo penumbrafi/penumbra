@@ -66,8 +66,17 @@ impl PqFullViewingKey {
     }
 
     /// Public 1184-byte FIPS 203 ML-KEM-768 encapsulation key for third-party shielded memos.
+    /// Deprecated for unlinkability: prefer [`Self::diversified_memo_encapsulation_key`].
     pub fn memo_encapsulation_key(&self) -> [u8; crate::memo::MLKEM768_EK_BYTES] {
         crate::memo::mlkem768_encapsulation_key_from_ivk(&self.ivk)
+    }
+
+    /// Diversified 1184-byte FIPS 203 ML-KEM-768 encapsulation key bound to `(ivk, diversifier)`.
+    pub fn diversified_memo_encapsulation_key(
+        &self,
+        diversifier: &[u8; 16],
+    ) -> [u8; crate::memo::MLKEM768_EK_BYTES] {
+        crate::memo::mlkem768_encapsulation_key_from_ivk_diversified(&self.ivk, diversifier)
     }
 
     pub fn memo_encapsulation_key_hex(&self) -> String {
@@ -316,8 +325,17 @@ impl PqSpendKey {
     }
 
     /// Public 1184-byte FIPS 203 ML-KEM-768 encapsulation key for third-party shielded memos.
+    /// Deprecated for unlinkability: prefer [`Self::diversified_memo_encapsulation_key`].
     pub fn memo_encapsulation_key(&self) -> [u8; crate::memo::MLKEM768_EK_BYTES] {
         crate::memo::mlkem768_encapsulation_key_from_ivk(&self.ivk)
+    }
+
+    /// Diversified 1184-byte FIPS 203 ML-KEM-768 encapsulation key bound to `(ivk, diversifier)`.
+    pub fn diversified_memo_encapsulation_key(
+        &self,
+        diversifier: &[u8; 16],
+    ) -> [u8; crate::memo::MLKEM768_EK_BYTES] {
+        crate::memo::mlkem768_encapsulation_key_from_ivk_diversified(&self.ivk, diversifier)
     }
 
     pub fn memo_encapsulation_key_hex(&self) -> String {

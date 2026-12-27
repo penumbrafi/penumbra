@@ -146,8 +146,12 @@ QUERY_GRIND_DOMAIN = b"ligerito-query-grind-v1"
 
 At difficulty `grind_bits` $\in [0, \texttt{MAX\_GRIND\_BITS}]$, a valid nonce
 reduces the required query count at each folding phase while preserving the
-verifier's per-level `query_bits` target. Verifiers validate both the grinding
-nonces and the resulting soundness report through `admit(vcfg, grind_bits, policy)`.
+verifier's per-level `query_bits` target. Because Grover's algorithm halves the
+work of PoW grinding in the QROM, `AdmissionPolicy::Release128` (`Qrom128`)
+credits only `effective_grind_bits = grind_bits / 2` toward admission
+(`DEFAULT_GRIND_BITS = 12` yields `6` credited bits; classical `Release100`
+credits full `grind_bits`). Verifiers validate both the grinding nonces and the
+resulting soundness report through `admit(vcfg, eff_grind, policy)`.
 
 ## Soundness Accounting
 
@@ -157,13 +161,16 @@ term scaling as:
 
 $$\varepsilon_{\text{gap}} \approx \frac{k \cdot n}{2^{128}}$$
 
-For log sizes `16..=20`, this term bounds conservative union-bound and
-average-case soundness to approximately `108.4`–`111.6` bits even when the
-query-opening soundness exceeds `127` bits at every level. `AdmissionPolicy`
-reflects this directly:
+For log sizes `16..=20`, this **classical** proximity-gap term bounds
+conservative union-bound and average-case soundness to approximately
+`108.4`–`111.6` bits even when the query-opening soundness exceeds `127` bits
+at every level. `AdmissionPolicy` reflects this directly:
 
 - `AdmissionPolicy::Release128` requires `lvl.query_bits >= 127.0` at every
-  folding level **and** `total_bits >= 108.0` and `average_case_bits >= 108.0`.
+  folding level **and** `total_bits >= 108.0` and `average_case_bits >= 108.0`
+  (with Grover-halved `grind_bits / 2`). The `Qrom128` profile name is retained
+  for wire/serde compatibility; a formal QROM BCS proof over
+  $\mathbb{F}_{2^{128}}$ remains an open external-audit deliverable.
 - `AdmissionPolicy::Release100` requires `lvl.bits() >= 99.0` at every level
   and `total_bits >= 97.0`.
 - `AdmissionPolicy::Experimental` requires `total_bits >= 80.0` and is disabled

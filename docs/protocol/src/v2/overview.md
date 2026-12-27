@@ -13,9 +13,13 @@ no trusted setup.
 1. **No trusted setup.** Every proof system parameter is derived deterministically
    from the field definition, the Vision-4 constants, and the verifier-synthesized
    R1CS constraint system.
-2. **Post-quantum soundness and privacy.** Native `UM`, shielded transfers,
-   governance votes, shielded escrows, validator consensus votes, and P2P
-   transport contain zero discrete-logarithm or pairing assumptions.
+2. **Post-quantum native stack (with explicit IBC v1 boundary).** Native
+   `UM`, shielded transfers, governance votes, shielded escrows, Simplex BFT
+   consensus votes, and P2P validator transport contain zero discrete-logarithm
+   or pairing assumptions. For backwards compatibility with existing Cosmos
+   chains, `07-tendermint` IBC v1 headers still use isolated external Ed25519
+   signatures via `pd kms-signer` until Cosmos counterparties adopt PQ light
+   clients.
 3. **Verifiable admission.** Verifiers derive circuit matrices directly from
    public transaction data and enforce an explicit soundness floor via
    `AdmissionPolicy` before accepting any proof.
@@ -41,10 +45,14 @@ prior to deserialization.
 
 Under `Release128`, the gap between the `127.0`-bit per-level query floor and
 the `108.0`-bit union-bound and average-case floor reflects the conservative
-$\frac{k \cdot n}{2^{128}}$ proximity-gap loss term over $\mathbb{F}_{2^{128}}$
-for log sizes `16..=20`. Rather than assuming unconditional 128-bit soundness
-from a 128-bit field alone, `AdmissionPolicy::Release128` states and enforces
-that bound explicitly.
+$\frac{k \cdot n}{2^{128}}$ **classical** proximity-gap loss term over
+$\mathbb{F}_{2^{128}}$ for log sizes `16..=20`. Rather than assuming
+unconditional 128-bit soundness from a 128-bit field alone,
+`AdmissionPolicy::Release128` states and enforces that bound explicitly. The
+`Qrom128` enum name is retained for wire/serde compatibility; Fiat-Shamir query
+grinding is conservatively halved (`grind_bits / 2`) for Grover resistance, and
+a formal QROM BCS proof over $\mathbb{F}_{2^{128}}$ remains an open
+external-audit deliverable.
 
 `SecurityProfile::default()` and `PqTxProver::new()` default to `Qrom128`, and
 `TxApplyPolicy::mainnet()` rejects `Classical100` unconditionally.
@@ -96,8 +104,10 @@ to scale up:
   and 2.5× faster finality than `penumbra-1`).
 - **One-line cap scaling:** `PENUMBRA_MAX_BLOCK_PQ_TXS` and
   `PENUMBRA_MAX_BLOCK_PQ_BYTES` override the defaults at runtime (surfaced on
-  `/status`). On `bkk07` (32 EPYC vCPUs), raising the cap to `256 tx / 32 MiB`
-  sustained **`105.69 TPS`** (`2,145 ok / 0 err`, **`19.7%` of the 2 s slot**).
+  `/status`). On `bkk07` (32 EPYC vCPUs, **single-host simulated 7-validator
+  mode** with zero cross-host network RTT or PQ4 transport overhead), raising the
+  cap to `256 tx / 32 MiB` sustained **`105.69 TPS`** (`2,145 ok / 0 err`,
+  **`19.7%` of the 2 s slot**).
 - **Clean congestion spillover:** Excess transactions stay queued for the next
   block rather than triggering Simplex `NullifyVote` loops, while `CheckTx`
   mempool pre-verification spreads proof checking smoothly across the slot.

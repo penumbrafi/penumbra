@@ -7,12 +7,32 @@ combining:
 2. **PropAMM liquidity pooling (`RouterPool`)** — turning OpenRouter-style
    multi-provider aggregation into permissionless `UM`-denominated LP yield with
    dynamic utilization pricing and zero impermanent loss.
-3. **ZODA $\mathbb{F}_{2^{32}}$ 1-layer SwiGLU MLP verification** — enabling
-   any 8 GiB consumer GPU to audit a single random layer of a 70B+ model with
-   zero KV cache and slash unauthorized quantization.
-4. **Simplex-slot-anchored Proof-of-Throughput (`SpeedCertificate`) & SLA
-   routing** — establishing unforgeable, wash-trade-resistant `tok/s` lower
-   bounds and automatic per-request SLA discounts.
+3. **ZODA $\mathbb{F}_{2^{32}}$ 1-layer SwiGLU MLP auditing (prototype)** —
+   local activation-consistency spot-checking over ZODA data availability for
+   a single sampled layer (see Known Cryptographic Limitations below).
+4. **Simplex-slot-anchored `SpeedCertificate` prototype & SLA routing** —
+   experimental throughput attestation bound to Simplex slot hashes (see Known
+   Cryptographic Limitations below).
+
+> **Known Cryptographic Limitations (Prototype / Mainnet-Gated OFF):**
+> - **No end-to-end inference binding:** A 1-layer SwiGLU MLP spot-check only
+>   verifies local `output ≈ MLP_layer(input)` consistency for
+>   provider-committed `(input, output)` pairs. It does **not** bind
+>   `input`/`output` to the buyer's prompt, returned text, attention layers, or
+>   inter-layer residual stream continuity. A dishonest provider can answer the
+>   user with a tiny/quantized model while committing valid `(x, MLP(x))` pairs
+>   computed independently.
+> - **`SpeedCertificate` is spoofable as prototyped:** Checking
+>   `batch.session_id == prompt_seed` plus a 1-layer MLP audit does **not**
+>   prove autoregressive token generation. A dishonest provider can evaluate
+>   one MLP layer in parallel over dummy vectors stamped with `prompt_seed` to
+>   forge a high `tok/s` badge.
+> - **Scope of Lean 4 proofs:** The 32 theorems in `ComputePropAmm.lean` verify
+>   accounting conservation, governance gating, and replay-check logic — **not**
+>   end-to-end ML execution soundness.
+> - `enable_compute_router` remains **hard-gated OFF** on mainnet until full
+>   end-to-end forward-pass commitment chains / prompt-to-logit verification
+>   close these gaps.
 
 > **Implementation & Audit Scope:**
 > - **Implemented in `penumbra-2`:** The base compute credit & PayWord channel
@@ -186,7 +206,9 @@ therefore audit providers serving massive models.
 ZODA itself proves *data availability and non-equivocation* (preventing a
 provider from withholding disputed activations or retroactively patching
 layers), not arithmetic correctness. Combining ZODA with 1-layer spot-checking
-yields a complete fraud-proof mechanism:
+yields a **local activation-consistency check** (not a complete end-to-end
+inference fraud proof — see the prompt/output/inter-layer binding caveat at the
+top of this chapter):
 
 1. **Binary serialization (`MlpTraceBatch`, magic `MZODA1\0\0`):**
    - `model_id: [u8; 32]`
@@ -252,16 +274,18 @@ Hopper/Ada remains to be measured on full checkpoints before locking mainnet
 
 ---
 
-## 4. Simplex-Slot-Anchored Proof-of-Throughput (`SpeedCertificate`) & SLA Routing
+## 4. Simplex-Slot-Anchored `SpeedCertificate` (Prototype) & SLA Routing
 
 No pure zero-knowledge proof can prove wall-clock execution speed on its own: a
 slow CPU running for hours produces an identical algebraic proof to a GPU
-running in milliseconds. Proving throughput therefore requires **both** an
-unpredictable challenge (defeating precomputation) and an external consensus
-clock (defeating forged timestamps). Penumbra v2's **2.0-second Simplex BFT
-slots** (`SIMPLEX_SLOT_MS = 2_000`) provide both natively.
+running in milliseconds. Proving throughput therefore requires an unpredictable
+challenge, an external consensus clock, **and** a binding to genuine sequential
+autoregressive work. Penumbra v2's **2.0-second Simplex BFT slots**
+(`SIMPLEX_SLOT_MS = 2_000`) supply the challenge and clock, while end-to-end
+autoregressive binding remains an **open requirement** before mainnet
+activation.
 
-### 4.1 Unforgeable Throughput Lower Bound
+### 4.1 Prototype Throughput Calculation (`SpeedCertificate`)
 
 1. **Challenge derivation (block `start_slot`):**
    $$\text{prompt\_seed} = \text{BLAKE3\_Sponge}(\text{"penumbra2-speed-vrf-v1"},\, \text{start\_slot}_{\text{le}} \parallel \text{block\_hash} \parallel \text{model\_id} \parallel \text{target\_tokens}_{\text{le}})$$
@@ -276,9 +300,12 @@ slots** (`SIMPLEX_SLOT_MS = 2_000`) provide both natively.
    - Re-derive `prompt_seed` from `(start_slot, start_block_hash, model_id, tokens_generated)` and reject mismatches.
    - Run the ZODA 1-layer SwiGLU MLP audit on `zoda_root` against `declared_tier`.
    - **Replay defense:** Enforce `zoda_audit.batch_session_id == cert.prompt_seed`, rejecting any recycled trace from an earlier burst.
-   - Compute the sustained throughput lower bound:
+   - Compute the **nominal** slot-window rate (subject to the autoregressive
+     binding limitation above):
      $$\text{proven\_tok\_per\_s} = \frac{T}{(\text{end\_slot} - \text{start\_slot}) \cdot (\text{slot\_ms} / 1000)}$$
-     *(Example: 512 tokens landing within 3 Simplex slots / 6.0 s cryptographically proves $\ge 85.3\text{ tok/s}$.)*
+     *(Note: in the current prototype, this reflects 512 committed batch entries
+     landing within 3 slots / 6.0 s = `85.3/s`, not yet verified sequential
+     autoregressive decoding from `prompt_seed`.)*
 4. **Badge or slash:** Passing attestations award the provider an objective
    `SpeedTier` badge; failing the ZODA check slashes `provider.bond_um` (defeating
    tiny-model or Q4 speed spoofing).
@@ -317,13 +344,13 @@ provider's declared SLA (`sla_target_ttft_ms`, `sla_target_tps`,
 
 ## 5. Threat Model & Mitigations
 
-| Attack | Mitigation |
+| Attack | Current Status / Mitigation |
 |---|---|
-| Silent quantization (e.g., serving Q4/FP8 on a BF16 SKU) | ZODA 1-layer SwiGLU MLP spot-check flags `rel_l2_drift > ε`; slashes `bond_um` (20% bounty / 80% LP recovery) and quarantines provider immediately |
-| Tiny-model or Q4 speed spoofing | `SpeedCertificate` runs ZODA MLP verification on the burst trace against `declared_tier`; cheating forfeits bond instead of earning a badge |
-| Precomputed trace / response replay | `SpeedChallenge` binds `start_block_hash` (unpredictable before `start_slot`); verifier enforces `batch.session_id == prompt_seed` |
-| Withholding disputed layer activations | ZODA $\mathbb{F}_{2^{32}}$ RS encoding (`k`-of-`n`) guarantees availability once `zoda_root` is accepted; any `k` shards reconstruct the full batch |
-| Wash-traded fake `tok/s` reputation | Speed badges come exclusively from consensus-slot-anchored `SpeedCertificate`s, never self-reported buyer metrics |
+| Silent quantization on **honestly bound** traces | ZODA 1-layer SwiGLU MLP spot-check flags `rel_l2_drift > ε`; slashes `bond_um` (20% bounty / 80% LP recovery) |
+| **Fake / decoupled MLP trace** (run tiny model for user, commit unrelated valid MLP pairs) | **OPEN GAP (gated OFF on mainnet):** requires prompt/output & inter-layer residual-stream binding |
+| **Parallel dummy `SpeedCertificate`** (evaluate 1 MLP layer on dummy vectors with `session_id = prompt_seed`) | **OPEN GAP (gated OFF on mainnet):** requires autoregressive commitment chaining from `prompt_seed` |
+| Withholding disputed layer activations | ZODA $\mathbb{F}_{2^{32}}$ RS encoding (`k`-of-`n`) guarantees availability once `zoda_root` is accepted |
+| Precomputed trace replay (identical `prompt_seed`) | Verifier enforces `batch.session_id == prompt_seed` (does not by itself prevent fresh dummy traces) |
 | ERC-4626 LP share-inflation attack | Floor-rounding share minting and exact balance conservation invariant (`pool_cash_um == lp_equity_um + buyers + providers_owed + auditors`) |
 | Provider exit hostage | `ComputeCreditRefund` draws solely from `s.backing_um`, independent of `provider.bond_um`; exit delay enforces the 7-day slash window |
 | Partial-layer cheating (cheat only fraction $p$ of layers) | Each random audit catches a cheated layer with probability $p$; over $m$ independent audits, detection probability is $1 - (1 - p)^m$ |

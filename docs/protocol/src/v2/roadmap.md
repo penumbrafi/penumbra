@@ -47,7 +47,7 @@ transparent, post-quantum constructions.
 - **Consensus & transport:** Simplex BFT with ZODA erasure-coded DA, uniform
   160-bit Bonsai validator identities, `EpochTree` rollover, verified
   `BlockSync`, objective equivocation fault proofs, and mutually Bonsai-authenticated
-  `PQ3` streams (`ML-KEM-768 + X25519 + ChaCha20-Poly1305`).
+  `PQ4` streams (`ML-KEM-768 + X25519 + ChaCha20-Poly1305`).
 - **Execution & storage pipeline:** `CheckTx` mempool pre-verification cache
   (`PreverifyCache`), batched parallel `PqStateTree` hashing, parallel ZODA
   encoding, Cnidarium JMT (`Header(H+1).app_hash == JMT(H)`) with atomic
@@ -61,9 +61,15 @@ transparent, post-quantum constructions.
 
 ### Pre-Mainnet Launch Gates (`v2.0`)
 
-Before enabling real-value mainnet activation, four external gates remain:
+Before enabling real-value mainnet activation, five gates remain:
 
-1. **Registry releases:** **Completed for standalone `pd` builds** —
+1. **Commitment tree depth (`TREE_DEPTH = 24 → 32` or rolling epoch trees):**
+   **Mandatory `v2.0` mainnet blocker.** `v2.0`'s current `TREE_DEPTH = 24`
+   (`16,777,216` leaves) fills in roughly **23 hours** at sustained 100 TPS
+   × 2 outputs/tx (or ~3 days at the default 32 TPS cap), making it a trivial
+   DoS exhaustion target. Mainnet **must** ship depth `32` (`4.29B` leaves) or
+   rolling per-epoch subtrees anchored into a QMDB epoch-root accumulator.
+2. **Registry releases:** **Completed for standalone `pd` builds** —
    `ligerito` / `ligerito-binary-fields` / `ligerito-wots` (`0.10.0`) and
    `frostito` (`0.9.0`) are published on crates.io, `penumbra-ibc-client-bnb`
    is vendored in-repo at `crates/util/ibc-client-bnb`, and non-core
@@ -71,16 +77,17 @@ Before enabling real-value mainnet activation, four external gates remain:
    v2.0 L1 core scope so the audit surface stays focused. Only `cnidarium` /
    `ledger-lib` git pins remain before full `penumbra-sdk-*` crates.io
    publication.
-2. **Multi-operator PQ3 P2P testnet:** Operate a geographically distributed,
-   multi-operator PQ3 P2P testnet with continuous IBC relayers, realistic fault
+3. **Multi-operator PQ4 P2P testnet:** Operate a geographically distributed,
+   multi-operator PQ4 P2P testnet with continuous IBC relayers, realistic fault
    injection, and live continuous-height upgrade drills.
-3. **Independent third-party audit:** Complete external cryptographic and
+4. **Independent third-party audit:** Complete external cryptographic and
    distributed-systems audit sign-off covering Vision-4, Ligerito HVZK + query
-   grinding soundness accounting, R1CS circuits, `PQ3` handshake, Simplex BFT,
-   and external KMS/custody boundaries.
-4. **67-of-100 custody ceremony:** Execute independent multi-operator HSM-backed
-   key generation and reshare ceremonies for the pinned
-   `CustodyOperatorManifest` before lifting bridge deposit caps.
+   grinding (including formal QROM BCS proof over $\mathbb{F}_{2^{128}}$), R1CS
+   circuits, `PQ4` handshake, Simplex BFT, and external KMS/custody boundaries.
+5. **67-of-100 Bitcoin custody ceremony (and Zcash NU8 validation):** Execute
+   independent multi-operator HSM-backed key generation and reshare ceremonies
+   for the pinned Bitcoin Taproot `CustodyOperatorManifest` before lifting
+   bridge deposit caps.
 
 ---
 
@@ -184,9 +191,10 @@ flowchart LR
   (`custody_epoch` bump) to native post-quantum Zcash custody as upstream
   support matures.
 - **Client proving & scanning:** Ship WASM `simd128` / WebGPU Ligerito client
-  proving (`< 150–300 ms`), cold/hot hardware signing separation (`~58 µs`
-  per-note WOTS+C signing), and PIR / oblivious scanning over ZODA shards to
-  replace classical `decaf377` S-FMD.
+  proving (`< 150–300 ms`), decouple `ask` from the R1CS `owned_note` witness
+  to enable true cold/hot hardware signing separation (`~58 µs` per-note WOTS+C
+  signing), and PIR / oblivious scanning over ZODA shards to replace classical
+  `decaf377` S-FMD.
 
 ---
 

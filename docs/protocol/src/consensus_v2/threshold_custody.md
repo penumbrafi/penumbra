@@ -62,14 +62,12 @@ Before releasing a partial signature for a withdrawal request, each
   `(frost_threshold, total_shares, orchard_ak_hex)` alongside the operator's
   shares. `load_operator_secrets` fails closed on Unix unless the share file has
   no group/world permissions (`mode & 0o077 == 0`), and `Drop` zeroizes
-  `bonsai_seed`, `pallas_share`, `orchard_ak`, and `zoda_share.words`.
+  `bonsai_seed`, `pallas_share`, and `orchard_ak`.
 - **Untrusted header rejection:** `handle_signer_frost_round2` resolves
   `ak_bytes` exclusively from the operator's pinned share bundle or
   `PENUMBRA_CUSTODY_ORCHARD_AK_HEX` — never from an unverified
   `x-orchard-ak-hex` header (and rejects mismatches with `HTTP 400`).
-- **Threshold & recovery invariants:** `split_orchard_sk_for_operators` rejects
-  `zoda_t + 1 < frost_threshold` so post-quantum recovery can never drop below
-  the active signing quorum. For anti-equivocation quorum intersection across
+- **Threshold invariants:** For anti-equivocation quorum intersection across
   two signing subsets, production deployments must satisfy
   `2 * frost_threshold > n` (e.g. `3`-of-`4` or `67`-of-`100`).
 - **RedPallas point validation:** `frost_pallas_binding_factors` binds
@@ -118,12 +116,9 @@ assumptions of the external L1 asset itself:
   versioned in `CustodyOperatorManifest`, threshold backends can be rotated as
   external L1 chains adopt post-quantum signature schemes.
 
-## Threshold Privacy & ZODA-VSS MPC
+## Coordinator Quorum Privacy
 
 `pd custody-coordinator` computes `custody_merkle_root_hex` strictly from the
 full pinned `CustodyOperatorManifest` (never from the responding subset) and
 truncates responses to **exact `threshold`** verifiable Bonsai-160 partial
-signatures (zero excess-responder count leak). For the audit-hardened
-`ZODA-VSS` `GF(2^32)` MPC kernel producing constant-size, publicly verifiable
-1-of-1 `WOTS-SPN7` threshold signatures, see
-[ZODA-VSS MPC & Threshold Privacy](./zoda_mpc.md).
+signatures (zero excess-responder count leak).

@@ -95,8 +95,17 @@ Holders govern the treasury using `ExternalValueFlow::CompanyProposalVote`:
    across *all* proposals in an epoch (measured against the epoch's snapshotted
    `epoch_treasury_base_quote`) are capped by
    `token_factory_max_epoch_spend_bps <= 2_500` (`25%`), preventing
-   multi-proposal splitting attacks and guaranteeing at least **`75%`** of
-   permanent capital survives any single-epoch governance capture.
+   multi-proposal splitting attacks within one epoch. **Epoch-length caveat:**
+   Because a `25%` per-epoch cap compounds, a sustained 51% attacker can drain
+   $1 - 0.75^4 \approx 68\%$ of the treasury across 4 consecutive epochs — only
+   ~4 hours under the 1-hour testnet epoch (`1,800` blocks). Meaningful
+   protection on mainnet requires multi-day or weekly governance epochs.
+
+> **Voting Privacy Tradeoff (v2.0):** `CompanyProposalVote` reuses
+> `VotePublic`, which publishes the note's canonical `spend_nullifier` and
+> plaintext balance (`power`) until `v2.1` adds snapshot spent-nullifier
+> non-membership proofs. See
+> [R1CS Circuits & Shielded Escrow](./circuits.md#private-governance--lqt-voting).
 
 ---
 

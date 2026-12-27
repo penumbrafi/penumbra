@@ -27,7 +27,7 @@ use futures::future::join_all;
 use penumbra_consensus_simplex::{
     frost_pallas_aggregate, frost_pallas_round1_commit, frost_pallas_round2_sign,
     frost_pallas_verify_partial, split_orchard_sk_for_operators, BonsaiValidatorSigner,
-    FrostRound1Commitment, FrostRound1Secret, MpcShare, PqValidatorKey, WeightedBonsaiVault,
+    FrostRound1Commitment, FrostRound1Secret, PqValidatorKey, WeightedBonsaiVault,
     ZcashPqNetwork, ZpqKeyMode, DEFAULT_QUORUM_THRESHOLD_BPS, SIGHASH_ALL_BYTE,
 };
 use penumbra_consensus_simplex::pq_transport::{
@@ -276,9 +276,6 @@ pub struct CustodyOperatorEntry {
     /// Optional public Pallas FROST verifying share `Y_i = [s_i]·G` (32 bytes compressed hex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pallas_vk_hex: Option<String>,
-    /// Optional BLAKE3 digest of this operator's `GF(2^32)` ZODA-VSS recovery share.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoda_share_digest_hex: Option<String>,
     /// Optional stake weight for Zakura v7 stake-weighted Bonsai (`ZPQ-B2SB-160`) custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stake_weight: Option<u64>,
@@ -302,12 +299,6 @@ pub struct CustodyOperatorManifest {
     /// Public 32-byte compressed Orchard spend-auth verifying key `ak`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_ak_hex: Option<String>,
-    /// Public ZODA-VSS `GF(2^32)` commitment root for Q-day post-quantum recovery shares.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoda_vss_root_hex: Option<String>,
-    /// Fault tolerance `t` of the ZODA-VSS `GF(2^32)` recovery sharing (`n >= 3*t + 1`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoda_mpc_t: Option<usize>,
     /// Optional weighted quorum threshold in basis points (`6667` = strict `> 2/3` stake).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weighted_threshold_bps: Option<u32>,
@@ -328,8 +319,6 @@ pub struct OperatorShareBundle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pallas_share_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoda_gf32_share: Option<MpcShare>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frost_threshold: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_shares: Option<u32>,
@@ -340,7 +329,6 @@ pub struct OperatorShareBundle {
 struct LoadedOperatorSecrets {
     bonsai_seed: [u8; 32],
     pallas_share: Option<[u8; 32]>,
-    zoda_share: Option<MpcShare>,
     frost_threshold: Option<u32>,
     total_shares: Option<u32>,
     orchard_ak: Option<[u8; 32]>,
@@ -352,9 +340,6 @@ impl Drop for LoadedOperatorSecrets {
         self.bonsai_seed.zeroize();
         if let Some(ref mut ps) = self.pallas_share {
             ps.zeroize();
-        }
-        if let Some(ref mut zs) = self.zoda_share {
-            zs.words.zeroize();
         }
         if let Some(ref mut ak) = self.orchard_ak {
             ak.zeroize();
@@ -417,7 +402,6 @@ fn load_operator_secrets(path: &Path) -> Result<LoadedOperatorSecrets> {
         return Ok(LoadedOperatorSecrets {
             bonsai_seed,
             pallas_share,
-            zoda_share: bundle.zoda_gf32_share,
             frost_threshold: bundle.frost_threshold,
             total_shares: bundle.total_shares,
             orchard_ak,
@@ -427,21 +411,19 @@ fn load_operator_secrets(path: &Path) -> Result<LoadedOperatorSecrets> {
     Ok(LoadedOperatorSecrets {
         bonsai_seed,
         pallas_share: None,
-        zoda_share: None,
         frost_threshold: None,
         total_shares: None,
         orchard_ak: None,
     })
 }
 
-/// Initialize a distributed Orchard + 2-round RedPallas FROST + optional ZODA-VSS `GF(2^32)`
-/// custody committee, writing `n` isolated `chmod 0600` `operator-<i>.share.json` files and the
-/// public `custody-manifest.json` (with real Bech32m `orchard_ufvk`). Zeroizes `sk` before returning.
+/// Initialize a distributed Orchard + 2-round RedPallas FROST custody committee, writing `n`
+/// isolated `chmod 0600` `operator-<i>.share.json` files and the public `custody-manifest.json`
+/// (with real Bech32m `orchard_ufvk`). Zeroizes `sk` before returning.
 pub fn init_orchard_zoda_committee(
     out_dir: &Path,
     urls: &[String],
     frost_threshold: u32,
-    zoda_t: Option<usize>,
     network_str: &str,
     custody_epoch: u64,
     existing_vault_path: Option<&Path>,
@@ -481,14 +463,9 @@ pub fn init_orchard_zoda_committee(
     let ufvk = crate::zcash_scanner::encode_orchard_ufvk(&fvk, net_type)
         .map_err(|e| anyhow!("encode Orchard UFVK: {e}"))?;
 
-    let split = split_orchard_sk_for_operators(sk, urls.len(), frost_threshold, zoda_t)
+    let split = split_orchard_sk_for_operators(sk, urls.len(), frost_threshold)
         .map_err(|e| anyhow!("split Orchard sk: {e}"))?;
     sk.zeroize();
-
-    let zoda_vss_root_hex = split
-        .zoda_vss_commitment
-        .as_ref()
-        .map(|c| hex::encode(c.vss_root));
 
     let mut operators = Vec::with_capacity(urls.len());
     for (i, url) in urls.iter().enumerate() {
@@ -496,20 +473,12 @@ pub fn init_orchard_zoda_committee(
         let mut bonsai_seed = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *bonsai_seed);
         let (bonsai_kp, share_commitment) = derive_signer_identity(&bonsai_seed);
-        let zoda_share_digest_hex = op_share.zoda_gf32_share.as_ref().map(|zs| {
-            let mut buf = Vec::with_capacity(zs.words.len() * 4);
-            for w in &zs.words {
-                buf.extend_from_slice(&w.to_le_bytes());
-            }
-            hex::encode(domain_hash("penumbra2-zoda-share-digest-v1", &buf))
-        });
 
         let bundle = OperatorShareBundle {
             version: 2,
             signer_index: i,
             bonsai_seed_hex: hex::encode(*bonsai_seed),
             pallas_share_hex: Some(hex::encode(op_share.pallas_share_bytes)),
-            zoda_gf32_share: op_share.zoda_gf32_share.clone(),
             frost_threshold: Some(frost_threshold),
             total_shares: Some(urls.len() as u32),
             orchard_ak_hex: Some(hex::encode(split.ak_bytes)),
@@ -525,7 +494,6 @@ pub fn init_orchard_zoda_committee(
             bonsai_pk_hex: hex::encode(bonsai_kp.pk.to_bytes()),
             share_commitment_hex: hex::encode(share_commitment),
             pallas_vk_hex: Some(hex::encode(op_share.pallas_vk_bytes)),
-            zoda_share_digest_hex,
             stake_weight: None,
             zpq_bonsai_pk_hex: None,
         });
@@ -539,8 +507,6 @@ pub fn init_orchard_zoda_committee(
         operators,
         orchard_ufvk: Some(ufvk),
         orchard_ak_hex: Some(hex::encode(split.ak_bytes)),
-        zoda_vss_root_hex,
-        zoda_mpc_t: zoda_t,
         weighted_threshold_bps: None,
         zcash_pq_script_commitment_hex: None,
         zcash_pq_address: None,
@@ -587,7 +553,6 @@ pub fn init_zcash_pq_bonsai_committee(
             signer_index: i,
             bonsai_seed_hex: hex::encode(*bonsai_seed),
             pallas_share_hex: None,
-            zoda_gf32_share: None,
             frost_threshold: None,
             total_shares: None,
             orchard_ak_hex: None,
@@ -608,7 +573,6 @@ pub fn init_zcash_pq_bonsai_committee(
             bonsai_pk_hex: hex::encode(bonsai_kp.pk.to_bytes()),
             share_commitment_hex: hex::encode(share_commitment),
             pallas_vk_hex: None,
-            zoda_share_digest_hex: None,
             stake_weight: Some(stake),
             zpq_bonsai_pk_hex: Some(hex::encode(zpq_pk)),
         });
@@ -632,8 +596,6 @@ pub fn init_zcash_pq_bonsai_committee(
         operators,
         orchard_ufvk: None,
         orchard_ak_hex: None,
-        zoda_vss_root_hex: None,
-        zoda_mpc_t: None,
         weighted_threshold_bps: Some(vault.threshold_bps),
         zcash_pq_script_commitment_hex: Some(hex::encode(vault.script_commitment)),
         zcash_pq_address: Some(vault.pq_address),
@@ -671,7 +633,6 @@ pub fn load_or_init_operator_entry(
         bonsai_pk_hex: hex::encode(bonsai_kp.pk.to_bytes()),
         share_commitment_hex: hex::encode(share_commitment),
         pallas_vk_hex: None,
-        zoda_share_digest_hex: None,
         stake_weight: None,
         zpq_bonsai_pk_hex: None,
     })
@@ -1859,6 +1820,39 @@ async fn handle_coordinator_deposit_address(
     }))
 }
 
+fn compute_custody_manifest_root(entries: &[(usize, [u8; 40])]) -> [u8; 32] {
+    use penumbra_pq_pool::blake3_hash;
+    let mut sorted = entries.to_vec();
+    sorted.sort_by_key(|(idx, _)| *idx);
+    if sorted.is_empty() {
+        return blake3_hash(b"penumbra2-custody-manifest-empty-v1", &[]);
+    }
+    let mut level: Vec<[u8; 32]> = sorted
+        .iter()
+        .map(|(idx, pk)| {
+            let mut buf = [0u8; 48];
+            buf[..8].copy_from_slice(&(*idx as u64).to_le_bytes());
+            buf[8..48].copy_from_slice(pk);
+            blake3_hash(b"penumbra2-custody-manifest-leaf-v1", &buf)
+        })
+        .collect();
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let mut buf = [0u8; 64];
+            buf[..32].copy_from_slice(&pair[0]);
+            if pair.len() == 2 {
+                buf[32..64].copy_from_slice(&pair[1]);
+            } else {
+                buf[32..64].copy_from_slice(&pair[0]);
+            }
+            next.push(blake3_hash(b"penumbra2-custody-manifest-node-v1", &buf));
+        }
+        level = next;
+    }
+    level[0]
+}
+
 async fn handle_coordinator_sign_withdrawal(
     State(st): State<CoordinatorState>,
     headers: HeaderMap,
@@ -1888,7 +1882,7 @@ async fn handle_coordinator_sign_withdrawal(
                 Some((e.signer_index, pk))
             })
             .collect();
-        hex::encode(penumbra_consensus_simplex::compute_custody_manifest_root(&manifest_entries))
+        hex::encode(compute_custody_manifest_root(&manifest_entries))
     });
 
     // When a pinned Orchard committee (`ak` + per-operator `pallas_vk_hex`) is configured, run
@@ -2723,7 +2717,6 @@ mod tests {
                 bonsai_pk_hex: hex::encode(kp.pk.to_bytes()),
                 share_commitment_hex: hex::encode(commit),
                 pallas_vk_hex: None,
-                zoda_share_digest_hex: None,
                 stake_weight: None,
                 zpq_bonsai_pk_hex: None,
             });
@@ -2737,8 +2730,6 @@ mod tests {
             operators: operators.clone(),
             orchard_ufvk: None,
             orchard_ak_hex: None,
-            zoda_vss_root_hex: None,
-            zoda_mpc_t: None,
             weighted_threshold_bps: None,
             zcash_pq_script_commitment_hex: None,
             zcash_pq_address: None,
@@ -2966,32 +2957,17 @@ mod tests {
             listeners.push(listener);
         }
 
-        // Verify ZODA-VSS recovery threshold invariant: t+1 (2) < frost_threshold (3) MUST fail closed.
-        assert!(init_orchard_zoda_committee(
-            tmp.path(),
-            &urls,
-            3,
-            Some(1),
-            "test",
-            7,
-            None,
-        )
-        .is_err());
-
-        // Valid 3-of-4 committee (2*3 > 4 guarantees anti-equivocation quorum intersection;
-        // zoda_t = None avoids lowering recovery threshold below frost_threshold = 3).
+        // Valid 3-of-4 committee (2*3 > 4 guarantees anti-equivocation quorum intersection).
         let manifest = init_orchard_zoda_committee(
             tmp.path(),
             &urls,
             3,
-            None,
             "test",
             7,
             None,
         )
         .expect("init committee");
         assert!(manifest.orchard_ufvk.as_deref().unwrap().starts_with("uviewtest1"));
-        assert!(manifest.zoda_vss_root_hex.is_none());
         assert_eq!(manifest.operators.len(), 4);
 
         let token = Some("frost-4-token".to_string());
@@ -3000,7 +2976,6 @@ mod tests {
             let share_path = tmp.path().join(format!("operator-{i}.share.json"));
             let loaded = load_operator_secrets(&share_path).expect("load share bundle");
             assert!(loaded.pallas_share.is_some());
-            assert!(loaded.zoda_share.is_none());
             assert_eq!(loaded.frost_threshold, Some(3));
             assert_eq!(loaded.total_shares, Some(4));
             assert!(loaded.orchard_ak.is_some());

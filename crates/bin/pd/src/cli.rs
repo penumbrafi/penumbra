@@ -640,7 +640,7 @@ pub enum RootCommand {
         #[clap(long)]
         manifest: Option<PathBuf>,
     },
-    /// Initialize a distributed Orchard + RedPallas FROST + ZODA-VSS `GF(2^32)` committee (`chmod 0600` per-operator share bundles + public manifest with real Bech32m `orchard_ufvk`).
+    /// Initialize a distributed Orchard + RedPallas FROST committee (`chmod 0600` per-operator share bundles + public manifest with real Bech32m `orchard_ufvk`).
     CustodyInitCommittee {
         /// Output directory for `operator-<i>.share.json` (`0600`) and `custody-manifest.json`.
         #[clap(long)]
@@ -651,9 +651,6 @@ pub enum RootCommand {
         /// RedPallas FROST signing threshold (`t` of `n`).
         #[clap(long)]
         frost_threshold: u32,
-        /// Optional ZODA-VSS `GF(2^32)` recovery fault tolerance (`n >= 3*t + 1`).
-        #[clap(long)]
-        zoda_t: Option<usize>,
         /// Network label (`test` or `main`).
         #[clap(long, default_value = "test")]
         network: String,

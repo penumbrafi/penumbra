@@ -12,7 +12,8 @@ circuit breaker.
 |---|---|---|---|---|---|
 | **`penumbra-1` Migration Turnstile** | `UM`, legacy IBC denoms | Burn via v1 `Ics20Withdrawal` on consensus-only channel `18446744073709551615` → queued mint into `PqShieldedPool` | One-way migration (no v1 re-mint) | Legacy `penumbra-1` Groth16 / curve security up to migration point | `turnstile_caps`, per-epoch velocity breaker (`turnstile_window_bps`), `legacy_v1_frozen` kill switch, anti-squatting rejection |
 | **Cosmos IBC v1 (`07-tendermint` + Native PQ ICS-20)** | `USDC` (`transfer/channel-2/uusdc`), Cosmos assets | Relayed via Hermes against `07-tendermint` light client → `IbcV1Mint` / `IbcV1TimeoutRefund` | `IbcV1Withdrawal` committed into Cnidarium JMT (`ICS-23`) + `CanonicalVote` Ed25519 KMS headers | Counterparty classical Ed25519 / Tendermint finality | Replay sets (`ibcv1_received_packets`, `ibcv1_refunded_packets`), KMS anti-double-sign watermark, `Header(H+1).app_hash == JMT(H)` |
-| **67-of-100 Threshold L1 Custody** | `Zcash → opZEC`, `Bitcoin Taproot → pBTC` | Fail-closed L1 deposit watcher quorum (`watcher.rs`) → `FrostBridgeMint` | `FrostBridgeBurn` → keyless `custody-coordinator` + pinned `t`-of-`n` signer ledger | Honest `t`-of-`n` (`67/100`) operator quorum + L1 finality | Pinned `CustodyOperatorManifest`, epoch domain separation, `HTTP 409` anti-equivocation withdrawal ledger |
+| **Zcash Custody (Zakura NU8 PQ)** | `ZEC → opZEC` | Zakura `v1.9.3` NU8 (`0x42e13092`) `WeightedBonsaiVault` transparent PQ scripts (`tu1…` / `tutest1…`) | Stake-weighted `>= 2/3` Bonsai quorum verified directly by Zcash L1 consensus (zero-FROST) | Honest `>= 2/3` stake-weighted validators + Zakura NU8 consensus | Epoch-swept vault rotation, Ironwood `V3` payouts, legacy FROST migration-only |
+| **Bitcoin Custody (67-of-100 FROST)** | `BTC → pBTC` | Fail-closed L1 deposit watcher quorum (`watcher.rs`) → `FrostBridgeMint` | `FrostBridgeBurn` → keyless `custody-coordinator` + pinned `t`-of-`n` signer ledger | Honest `t`-of-`n` (`67/100`) operator quorum + Bitcoin finality | Pinned `CustodyOperatorManifest`, PQ TapLeaf commitment, `HTTP 409` anti-equivocation withdrawal ledger |
 | **BNB Chain (`IBC v2` + `xx-bnbchain`)** | `BNB`, `USDT`, `USDC` | In-repo `penumbra-ibc-client-bnb` (`crates/util/ibc-client-bnb`) Parlia fast-finality + MPT proofs → `IbcV2EvmMint` | `IbcV2EvmBurn` → QMDB BLAKE3 MMR + BEP-736 Hooke PQ precompiles (`0x71` ML-DSA-65, `0x72` SLH-DSA-SHA2-128s) | Parlia consensus / BEP-736 precompiles | Byte-safe `ibc-data/` commitment keys, `ibcv2_received_packets` replay set, frozen-client fail-closed checks |
 | **Ethereum L1 (`IBC v2` + Beacon Sync Committee)** | `ETH`, `USDC`, `USDT` | In-repo `penumbra-ibc-client-eth` (`crates/util/ibc-client-eth`) Deneb/Electra 512-member BLS12-381 + SSZ + RLP/MPT proofs | `IbcV2EvmBurn` → QMDB BLAKE3 MMR + PQ finality verification | Ethereum Beacon finalized checkpoint (`≥ 342/512` sync committee) | Trusting period, sync-committee rotation proofs, misbehaviour freeze, replay protection |
 | **Arbitrum One (2-Hop L1-Settled + Stylus)** | `ETH`, `USDC` | 2-hop verification in `penumbra-ibc-client-eth`: `L1 finalized state_root → RollupCore confirmed L2 hash → L2 header → Vault MPT` | `#![no_std]` `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` (`wasm32-unknown-unknown` for Arbitrum Stylus) | Ethereum L1 finality + Arbitrum RollupCore confirmation | Frozen-L1 guard, replay protection (`processed_packets`), `chain_id` pinning, Bonsai-160 epoch rotation |
@@ -247,13 +248,16 @@ How this maps to Penumbra v2 contract storage and cross-chain finality:
    public `POST /submit_tx` payload can execute `PoolMigrateIn`,
    `FrostBridgeMint`, `IbcV1Mint`, or `IbcV2EvmMint` without consensus
    authorization.
-3. **Formal verification (`fv/`):** All **114/114** core theorems in the Lean 4
-   verification suite (`fv/PenumbraV2/`) compile with zero `sorry`s and zero
-   custom axioms (`TxCircuit`, `TxBinding`, `AdmissionPolicy`, `KmsCustody`,
+3. **Formal verification (`fv/`):** All **189** theorems checked in
+   `fv/PenumbraV2/AxiomCheck.lean` compile with zero `sorry`s and standard Lean
+   axioms only (`TxCircuit`, `TxBinding`, `AdmissionPolicy`, `KmsCustody`,
    `PolkadotBridge`, `EthArbBridge`, `PqBridgeContract`, `PoolDeFi`,
    `QuantumRecovery`, `MarginSolvency`, `PerpsSolvency`, `ProxyCapability`,
-   `LaunchpadConservation`, `ComputeCustody`, `SecurityLockdown`, `SimplexBft`,
-   `PoolTurnstile`, `Gadgets`, `Field`, and `CrossCheck`).
+   `LaunchpadConservation`, `ComputeCustody`, `ComputePropAmm`,
+   `TokenFactoryGovernance`, `SecurityLockdown`, `TransportAndReplicated`,
+   `JoinAndMpc`, `SimplexBft`, `PoolTurnstile`, `Gadgets`, `Field`, and
+   `CrossCheck`). *Note: these proofs verify abstract state-machine and
+   algebraic models — not machine-checked equivalence to the Rust binaries.*
 4. **External deployment gates:** Production multi-operator DKG/reshare
    ceremonies, private WireGuard/mTLS links between `pd` / KMS / custody
    daemons, redeployment of the hardened `PenumbraV2BridgeVaultV2.sol`,

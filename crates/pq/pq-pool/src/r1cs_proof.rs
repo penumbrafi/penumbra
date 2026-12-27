@@ -704,6 +704,16 @@ pub(crate) fn prove_split_grinded(
     })
 }
 
+/// Effective Fiat-Shamir query-grinding bits credited under `policy`.
+/// Under `AdmissionPolicy::Release128` (`Qrom128`), Grover halves PoW grinding advantage,
+/// so only `grind_bits / 2` bits are credited toward soundness admission.
+pub(crate) fn effective_grind_bits(grind_bits: u32, policy: AdmissionPolicy) -> u32 {
+    match policy {
+        AdmissionPolicy::Release128 => grind_bits / 2,
+        _ => grind_bits,
+    }
+}
+
 /// Verify against a constraint system the verifier synthesized itself under an explicit
 /// [`AdmissionPolicy`]. Rejects oversized `proof.pcs` payloads BEFORE decoding.
 pub fn verify_with_policy(
@@ -729,7 +739,8 @@ pub fn verify_with_policy(
     else {
         return false;
     };
-    if log_size != proof.log_size || admit(&vcfg, proof.grind_bits, policy).is_err() {
+    let eff_grind = effective_grind_bits(proof.grind_bits, policy);
+    if log_size != proof.log_size || admit(&vcfg, eff_grind, policy).is_err() {
         return false;
     }
     if proof.pcs.len() > max_proof_bytes_for_config::<T, F>(&vcfg) {

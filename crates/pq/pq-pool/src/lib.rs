@@ -28,9 +28,10 @@ pub use keys::{
 };
 pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
 pub use memo::{
-    mlkem768_encapsulation_key_from_ivk, DaMemoTier, MemoError, PqEncryptedMemo, PqKemEncryptedMemo,
-    MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD, MLKEM768_CT_BYTES, MLKEM768_EK_BYTES,
-    MLKEM768_ENVELOPE_MAGIC,
+    mlkem768_encapsulation_key_from_ivk, mlkem768_encapsulation_key_from_ivk_diversified,
+    DaMemoTier, MemoError, PqEncryptedMemo, PqKemEncryptedMemo, MEMO_BUCKET_EXTENDED,
+    MEMO_BUCKET_STANDARD, MLKEM768_CT_BYTES, MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC,
+    MLKEM768_EK_BYTES, MLKEM768_ENVELOPE_MAGIC,
 };
 pub use pool::{
     tx_contains_privileged_mint, DaPinRecord, DaPinRegistry, DutchAuctionRecord,

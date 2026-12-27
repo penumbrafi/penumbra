@@ -136,29 +136,31 @@ and uses Encrypt-then-MAC over BLAKE3 (256-bit symmetric post-quantum security):
 
 Penumbra v2 supports third-party recipient encrypted memos using pure-Rust
 FIPS 203 **ML-KEM-768** (`ml-kem 0.3.2`, `no_std` + `alloc` + `zeroize`,
-verified on `wasm32-unknown-unknown`) wrapped in a `PqKemEncryptedMemo` envelope:
+verified on `wasm32-unknown-unknown`) wrapped in a `PqKemEncryptedMemo` envelope.
 
-- **Wire magic:** `MLKEM768_ENVELOPE_MAGIC = b"P2KM"` (4-byte prefix allowing
-  unambiguous detection alongside legacy symmetric memos in
-  `pq_try_decrypt_note_memo`).
-- **Deterministic viewing-key derivation:** A wallet's `PqFullViewingKey` (and
-  `PqSpendKey`) derives a 64-byte ML-KEM-768 decapsulation seed (`d || z`)
-  deterministically from `ivk`:
-  $$d = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-d-v1"},\; \mathsf{ivk}), \qquad z = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-z-v1"},\; \mathsf{ivk})$$
-  and exposes the resulting **1,184-byte** public encapsulation key via
-  `memo_encapsulation_key()` / `pq_derive_memo_ek` without exposing `ask`.
-- **Encapsulation & AAD binding (`encrypt_to_ek`):** The sender samples 32
-  bytes of randomness from `OsRng`, runs `ek.encapsulate_deterministic(&m)` to
-  produce `(ct[1088], ss)`, derives the symmetric memo key
-  $$K = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-memo-key-v1"},\; ss \parallel ct),$$
-  and encrypts the fixed-bucket `PqEncryptedMemo` with AAD bound to
-  `aad || ct`. Temporary seed and key buffers are volatile-zeroed after use.
-- **Decapsulation (`decrypt_with_ivk`):** The recipient checks
-  `|ct| == 1088`, re-derives the decapsulation key from `ivk`, recovers `ss` and
-  `K`, verifies `tag` over `aad || ct` in constant time, and decrypts.
-- **Backward compatibility:** `memo::encrypt_with_nonce` remains restricted to
-  `pub(crate)`. `pq-wasm` exports `pq_derive_memo_ek`,
-  `pq_encrypt_note_memo_mlkem768`, and `pq_prove_multi_send_mlkem`;
-  `pq_try_decrypt_note_memo` attempts `P2KM` ML-KEM-768 decapsulation first and
-  falls back to legacy symmetric decryption under `sk.ivk()` for older self-send
-  memos.
+- **Preferred diversified `P2K2` envelope (`MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC = b"P2K2"`):**
+  - Derives a unique 64-byte ML-KEM-768 decapsulation seed (`d || z`) bound to
+    **both** `ivk` and the payment address's 16-byte `diversifier`:
+    $$d = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-div-d-v2"},\; \mathsf{ivk} \parallel \mathsf{diversifier}), \qquad z = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-div-z-v2"},\; \mathsf{ivk} \parallel \mathsf{diversifier})$$
+    via `mlkem768_encapsulation_key_from_ivk_diversified(ivk, diversifier)`
+    (`diversified_memo_encapsulation_key` on `PqFullViewingKey` / `PqSpendKey`),
+    so distinct diversified addresses do **not** share a linkable static `ek`.
+  - **Encapsulation, contributory `H(ek)` KDF & AAD binding (`encrypt_to_ek_v2`):**
+    Computes $h_{ek} = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-ek-hash-v2"},\; ek)$,
+    derives
+    $$K = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-memo-key-v2"},\; ss \parallel ct \parallel h_{ek}),$$
+    and encrypts the fixed-bucket `PqEncryptedMemo` with AAD bound to
+    `aad || ct || h_ek`. Temporary seed and key buffers are volatile-zeroed.
+  - **Decapsulation (`decrypt_with_ivk_diversified`):** Re-derives the
+    diversified `dk` from `(ivk, diversifier)`, verifies `tag` over
+    `aad || ct || h_ek` in constant time, and decrypts.
+- **Legacy `P2KM` envelope (deprecated for unlinkability):** Earlier static-`ivk`
+  memos (`MLKEM768_ENVELOPE_MAGIC = b"P2KM"`, `encrypt_to_ek`,
+  `decrypt_with_ivk`) derive one shared `ek` from `ivk` without mixing in the
+  diversifier and do not bind `H(ek)` into the KDF. Exchanging a static `ek`
+  out-of-band links diversified addresses belonging to the same wallet; `P2KM`
+  is retained only for decrypting older memos.
+- **Traffic-analysis note:** Both `P2KM` and `P2K2` carry a 4-byte magic prefix
+  plus a 1,088-byte ML-KEM-768 ciphertext alongside the 512 B or 2,048 B memo
+  bucket, making third-party KEM memos distinguishable in wire size and header
+  from shorter legacy symmetric self-send memos.

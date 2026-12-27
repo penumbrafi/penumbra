@@ -27,8 +27,6 @@ use crate::quantum_recovery::{
     derive_orchard_qr_keys, sample_distributed_orchard_sk, split_pallas_ask_feldman,
     Bip341PqTapLeaf, Gf32ShamirVault, OrchardQrMetadata,
 };
-use crate::zoda::ZodaVssCommitment;
-use crate::zoda_mpc::{share_secret_words, MpcShare, ZodaMpcConfig};
 
 #[derive(Debug, Error)]
 pub enum CustodyError {
@@ -1132,15 +1130,10 @@ mod tests {
     }
 
     #[test]
-    fn test_distributed_redpallas_frost_2round_and_zoda_vss_recovery() {
-        use crate::zoda_mpc::{open_verified, reshare_mpc_shares};
-
+    fn test_distributed_redpallas_frost_2round() {
         let sk = [0x42u8; 32];
-        // Security: reject ZODA-VSS t+1 < frost_threshold (prevents <2/3 recovery bypass!)
-        assert!(split_orchard_sk_for_operators(sk, 4, 3, Some(1)).is_err());
-        let split = split_orchard_sk_for_operators(sk, 4, 3, None).expect("split");
+        let split = split_orchard_sk_for_operators(sk, 4, 3).expect("split");
         assert_eq!(split.operator_shares.len(), 4);
-        assert!(split.zoda_vss_commitment.is_none());
 
         let sighash = b"penumbra2-orchard-tx-sighash-test-v1";
         let active = &split.operator_shares[..3]; // 3-of-4 quorum
@@ -1193,28 +1186,11 @@ mod tests {
         // Identity-point forgery MUST be rejected!
         assert!(!redpallas_verify_sig(&[0u8; 32], sighash, &[0u8; 64]));
         assert!(!redpallas_verify_sig(&split.ak_bytes, sighash, &[0u8; 64]));
-
-        // Standalone ZODA-VSS GF(2^32) post-quantum recovery shares reshare + recover sk even with 1 Byzantine share
-        let cfg = ZodaMpcConfig { n: 4, t: 1 };
-        let mut sk_words = [0u32; 8];
-        for (i, ch) in sk.chunks_exact(4).enumerate() {
-            sk_words[i] = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-        }
-        let (_, initial_shares) = crate::zoda_mpc::share_secret_words(&sk_words, cfg).expect("share");
-        let reshared = reshare_mpc_shares(&initial_shares, cfg, cfg).expect("reshare");
-        let mut corrupted = reshared;
-        corrupted[3].words[0] ^= 0xdead_beef;
-        let recovered_words = open_verified(&corrupted, cfg).expect("berlekamp-welch recover");
-        let mut recovered_sk = [0u8; 32];
-        for (i, w) in recovered_words.iter().enumerate() {
-            recovered_sk[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        assert_eq!(recovered_sk, sk);
     }
 }
 
 // ============================================================================
-// 3. Distributed 2-Round RedPallas FROST + ZODA-VSS GF(2^32) Operator Primitives
+// 3. Distributed 2-Round RedPallas FROST Operator Primitives
 // ============================================================================
 
 /// Per-operator isolated cryptographic share bundle produced by keygen / DKG.
@@ -1226,9 +1202,6 @@ pub struct OperatorCryptoShare {
     pub pallas_share_bytes: [u8; 32],
     /// Operator's public Pallas verifying share point (`Y_i = [s_i]·G`).
     pub pallas_vk_bytes: [u8; 32],
-    /// Optional `GF(2^32)` ZODA-VSS share of the 32-byte Orchard `sk` preimage (for Q-day recovery).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub zoda_gf32_share: Option<MpcShare>,
 }
 
 /// Output of splitting a Zcash Orchard spending key `sk` across `n` isolated operator shares.
@@ -1236,17 +1209,15 @@ pub struct OperatorCryptoShare {
 pub struct OrchardThresholdSplit {
     pub ak_bytes: [u8; 32],
     pub qr_metadata: OrchardQrMetadata,
-    pub zoda_vss_commitment: Option<ZodaVssCommitment>,
     pub operator_shares: Vec<OperatorCryptoShare>,
 }
 
-/// Split an Orchard `sk` into `n` 1-indexed Pallas FROST shares (`threshold = frost_threshold`)
-/// plus optional ZODA-VSS `GF(2^32)` recovery shares (`n >= 3*t + 1`), then zeroize `sk`.
+/// Split an Orchard `sk` into `n` 1-indexed Pallas FROST shares (`threshold = frost_threshold`),
+/// then zeroize `sk`.
 pub fn split_orchard_sk_for_operators(
     mut sk: [u8; 32],
     n: usize,
     frost_threshold: u32,
-    zoda_t: Option<usize>,
 ) -> Result<OrchardThresholdSplit, CustodyError> {
     if n == 0 || n > u32::MAX as usize {
         sk.zeroize();
@@ -1276,35 +1247,6 @@ pub fn split_orchard_sk_for_operators(
         }
     };
 
-    let (zoda_vss_commitment, zoda_shares) = match zoda_t {
-        Some(t) => {
-            // Security invariant: NEVER split the live Orchard `sk` at a lower Shamir threshold
-            // than `frost_threshold` (otherwise `t + 1` operators bypass `frost_threshold`-of-`n`!).
-            if t.saturating_add(1) < frost_threshold as usize {
-                sk.zeroize();
-                return Err(CustodyError::InvalidAllocation(format!(
-                    "ZODA-VSS recovery threshold t+1 ({}) must be >= frost_threshold ({frost_threshold})",
-                    t.saturating_add(1)
-                )));
-            }
-            let cfg = ZodaMpcConfig { n, t };
-            let mut words = [0u32; 8];
-            for (i, chunk) in sk.chunks_exact(4).enumerate() {
-                words[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
-            let (comm, shares) = match share_secret_words(&words, cfg) {
-                Ok(v) => v,
-                Err(e) => {
-                    words.zeroize();
-                    sk.zeroize();
-                    return Err(CustodyError::QuantumRecoveryFailed(e.to_string()));
-                }
-            };
-            words.zeroize();
-            (Some(comm), Some(shares))
-        }
-        None => (None, None),
-    };
     sk.zeroize();
 
     let ak_arr: [u8; 32] = ak
@@ -1325,19 +1267,16 @@ pub fn split_orchard_sk_for_operators(
             .as_ref()
             .try_into()
             .map_err(|_| CustodyError::InvalidAllocation("vk compress length".into()))?;
-        let zoda_gf32_share = zoda_shares.as_ref().map(|zs| zs[i].clone());
         operator_shares.push(OperatorCryptoShare {
             share_index,
             pallas_share_bytes: s_i.to_bytes(),
             pallas_vk_bytes: y_arr,
-            zoda_gf32_share,
         });
     }
 
     Ok(OrchardThresholdSplit {
         ak_bytes: ak_arr,
         qr_metadata,
-        zoda_vss_commitment,
         operator_shares,
     })
 }

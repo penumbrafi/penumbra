@@ -30,11 +30,11 @@ $X + 1 = \texttt{0x3}$. Serialized field elements use little-endian byte order
 Multiplication is carryless polynomial multiplication modulo
 $X^{128} + X^7 + X^2 + X + 1$.
 
-Multiplicative inversion computes $a^{-1} = a^{2^{128} - 2}$ via an
-Itoh–Tsujii addition chain of squarings and multiplications, with $0^{-1}$
-defined as $0$ (`inv_or_zero`) inside the Vision-4 S-box. Because the exponent
-schedule is fixed and independent of $a$, inversion executes without
-secret-dependent branches.
+Multiplicative inversion inside the Vision-4 S-box (`inv_or_zero` in
+`crates/pq/pq-pool/src/vision.rs`) computes $a^{-1} = a^{2^{128} - 2}$ via a
+**branchless, table-free** Itoh–Tsujii addition chain of squarings and carryless
+multiplications (`127` squarings, `13` multiplications), mapping $0 \mapsto 0$
+automatically without an `if x == 0` branch or nibble lookup table.
 
 ### Test Vectors
 

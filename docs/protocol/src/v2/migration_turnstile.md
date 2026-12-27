@@ -24,7 +24,10 @@ rseed = BLAKE3("penumbra2-ibc-mint-rseed", "{channel}:{seq}:{is_refund}:{amount}
 
 Because `rseed` is deterministically derived from public packet metadata, the
 recipient can reconstruct and verify the minted note commitment independently
-without an out-of-band memo.
+without an out-of-band memo. As with any transparent-to-shielded mint, the
+resulting note's creation metadata and commitment are observable at mint time;
+recipients seeking forward unlinkability should churn the migrated note to a
+fresh shielded note after migration.
 
 ## Fail-Closed Mainnet Admission Policy
 
@@ -53,4 +56,6 @@ Groth16 circuit, the pool tracks two independent per-asset turnstile guards:
    `turnstile_window_bps / 10000` of `turnstile_caps[asset]` (for example,
    `1000` bps = `10%` per epoch). Attempting to exceed the epoch window sets
    `turnstile_breaker_tripped = true` and halts further migrations until
-   governance intervenes.
+   governance intervenes. **Warning:** `turnstile_window_bps == 0` disables the
+   velocity breaker entirely (fails open); mainnet deployments must set an
+   explicit non-zero window.

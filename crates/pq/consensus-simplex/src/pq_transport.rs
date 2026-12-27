@@ -500,7 +500,7 @@ impl PqAuthSession {
             let server_ek = &hello[4..4 + ML_KEM_768_EK_LEN];
             let server_x25519 = &hello[4 + ML_KEM_768_EK_LEN..];
 
-            // 2. ML-KEM-768 encapsulate + ephemeral X25519
+            // 2. ML-KEM-768 encapsulate + ephemeral X25519 (send NO client Bonsai signature yet!)
             let ek = EncapsulationKey::new(&ML_KEM_768, server_ek)
                 .map_err(|_| "invalid peer ML-KEM-768 ek".to_string())?;
             let (ct, ss_pq) = ek
@@ -527,58 +527,10 @@ impl PqAuthSession {
                 |km| Ok(Zeroizing::new(km.to_vec())),
             )?;
 
-            let (hdr_aad, k_hdr) = derive_hdr_key(
-                ss_pq.as_ref(),
-                &ss_x25519,
-                server_ek,
-                server_x25519,
-                ct_bytes,
-                &client_x_bytes,
-            );
-            let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
-            let (transcript, key_c2s, key_s2c) = derive_auth_session_keys(
-                expected_peer_u32,
-                my_index_u32,
-                &peer_bonsai_pks[expected_peer_index],
-                &my_bonsai_pk,
-                ss_pq.as_ref(),
-                &ss_x25519,
-                server_ek,
-                server_x25519,
-                ct_bytes,
-                &client_x_bytes,
-            );
-
-            // 3. Sign transcript and encrypt `my_index || client_sig` under `k_hdr` (zero cleartext index!).
-            let client_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v4-client-auth", &transcript);
-            let kp_clone = my_bonsai_kp.clone();
-            let client_sig_bytes = tokio::task::spawn_blocking(move || {
-                kp_clone.sign_deterministic(&client_auth_msg).to_bytes()
-            })
-            .await
-            .map_err(|_| "client Bonsai sign task panicked".to_string())?;
-            let mut client_payload = Vec::with_capacity(4 + BONSAI_SIG_BYTES);
-            client_payload.extend_from_slice(&my_index_u32.to_le_bytes());
-            client_payload.extend_from_slice(&client_sig_bytes);
-            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
-            let enc_client = hdr_cipher
-                .encrypt(
-                    Nonce::from_slice(&seq_nonce(0)),
-                    Payload {
-                        msg: &client_payload,
-                        aad: &hdr_aad,
-                    },
-                )
-                .map_err(|_| "encrypt client Bonsai auth failed".to_string())?;
-
-            let enc_len = u32::try_from(enc_client.len())
-                .map_err(|_| "client auth len overflow".to_string())?;
-            let mut out = Vec::with_capacity(AUTH_CLIENT_FINISH_HDR_LEN + 4 + enc_client.len());
+            let mut out = Vec::with_capacity(AUTH_CLIENT_FINISH_HDR_LEN);
             out.extend_from_slice(&MAGIC_AUTH_CLIENT_FINISH);
             out.extend_from_slice(ct_bytes);
             out.extend_from_slice(&client_x_bytes);
-            out.extend_from_slice(&enc_len.to_le_bytes());
-            out.extend_from_slice(&enc_client);
             stream
                 .write_all(&out)
                 .await
@@ -588,7 +540,18 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ4 ClientFinish: {e}"))?;
 
-            // 4. Read & verify ServerAuth encrypted `server_index || server_sig`
+            let (hdr_aad, k_hdr) = derive_hdr_key(
+                ss_pq.as_ref(),
+                &ss_x25519,
+                server_ek,
+                server_x25519,
+                ct_bytes,
+                &client_x_bytes,
+            );
+            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+
+            // 3. Read & verify ServerAuth encrypted `server_index || server_sig` BEFORE signing!
+            // An unauthenticated MITM can never elicit a client Bonsai signature.
             let mut slen_buf = [0u8; 4];
             stream
                 .read_exact(&mut slen_buf)
@@ -604,14 +567,12 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("read PQ4 ServerAuth body: {e}"))?;
 
-            let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_s2c));
-            let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_c2s));
-            let server_plain = s2c_cipher
+            let server_plain = hdr_cipher
                 .decrypt(
                     Nonce::from_slice(&seq_nonce(0)),
                     Payload {
                         msg: &s_enc,
-                        aad: &transcript,
+                        aad: &hdr_aad,
                     },
                 )
                 .map_err(|_| "decrypt PQ4 ServerAuth failed".to_string())?;
@@ -628,13 +589,69 @@ impl PqAuthSession {
             }
             let server_sig = BonsaiSignature::from_bytes(&server_plain[4..])
                 .ok_or_else(|| "decode server Bonsai sig failed".to_string())?;
-            let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v4-server-auth", &transcript);
+            let mut srv_auth_in = Vec::with_capacity(32 + 4 + BONSAI_PK_BYTES);
+            srv_auth_in.extend_from_slice(&hdr_aad);
+            srv_auth_in.extend_from_slice(&expected_peer_u32.to_le_bytes());
+            srv_auth_in.extend_from_slice(&peer_bonsai_pks[server_index]);
+            let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v4-server-auth", &srv_auth_in);
             let server_pk = BonsaiPublicKey::from_bytes(&peer_bonsai_pks[server_index]);
             if !verify_bonsai(&server_pk, &server_auth_msg, &server_sig) {
                 return Err(format!(
                     "PQ4 server {server_index} failed 160-bit Bonsai identity verification"
                 ));
             }
+
+            // 4. Only AFTER authenticating the server, sign transcript and send encrypted
+            // `my_index || client_sig` under `k_hdr` with `seq_nonce(1)`.
+            let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
+            let (transcript, key_c2s, key_s2c) = derive_auth_session_keys(
+                expected_peer_u32,
+                my_index_u32,
+                &peer_bonsai_pks[expected_peer_index],
+                &my_bonsai_pk,
+                ss_pq.as_ref(),
+                &ss_x25519,
+                server_ek,
+                server_x25519,
+                ct_bytes,
+                &client_x_bytes,
+            );
+            let client_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v4-client-auth", &transcript);
+            let kp_clone = my_bonsai_kp.clone();
+            let client_sig_bytes = tokio::task::spawn_blocking(move || {
+                kp_clone.sign_deterministic(&client_auth_msg).to_bytes()
+            })
+            .await
+            .map_err(|_| "client Bonsai sign task panicked".to_string())?;
+            let mut client_payload = Vec::with_capacity(4 + BONSAI_SIG_BYTES);
+            client_payload.extend_from_slice(&my_index_u32.to_le_bytes());
+            client_payload.extend_from_slice(&client_sig_bytes);
+            let enc_client = hdr_cipher
+                .encrypt(
+                    Nonce::from_slice(&seq_nonce(1)),
+                    Payload {
+                        msg: &client_payload,
+                        aad: &hdr_aad,
+                    },
+                )
+                .map_err(|_| "encrypt client Bonsai auth failed".to_string())?;
+            let enc_len = u32::try_from(enc_client.len())
+                .map_err(|_| "client auth len overflow".to_string())?;
+            stream
+                .write_all(&enc_len.to_le_bytes())
+                .await
+                .map_err(|e| format!("write PQ4 ClientAuth len: {e}"))?;
+            stream
+                .write_all(&enc_client)
+                .await
+                .map_err(|e| format!("write PQ4 ClientAuth body: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("flush PQ4 ClientAuth: {e}"))?;
+
+            let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_s2c));
+            let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_c2s));
 
             let (r_half, w_half) = stream.into_split();
             Ok(Self {
@@ -709,7 +726,7 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ4 ServerHello: {e}"))?;
 
-            // 2. Read ClientFinish header + encrypted `client_index || client_sig`
+            // 2. Read ClientFinish header (`PQ4C || client_ct || client_x25519`)
             let mut hdr = vec![0u8; AUTH_CLIENT_FINISH_HDR_LEN];
             stream
                 .read_exact(&mut hdr)
@@ -720,21 +737,6 @@ impl PqAuthSession {
             }
             let client_ct = &hdr[4..4 + ML_KEM_768_CT_LEN];
             let client_x25519 = &hdr[4 + ML_KEM_768_CT_LEN..];
-
-            let mut clen_buf = [0u8; 4];
-            stream
-                .read_exact(&mut clen_buf)
-                .await
-                .map_err(|e| format!("read PQ4 ClientAuth len: {e}"))?;
-            let clen = u32::from_le_bytes(clen_buf) as usize;
-            if clen != 4 + BONSAI_SIG_BYTES + 16 {
-                return Err(format!("unexpected PQ4 ClientAuth len: {clen}"));
-            }
-            let mut c_enc = vec![0u8; clen];
-            stream
-                .read_exact(&mut c_enc)
-                .await
-                .map_err(|e| format!("read PQ4 ClientAuth body: {e}"))?;
 
             let ss_pq = dk
                 .decapsulate(Ciphertext::from(client_ct))
@@ -755,9 +757,67 @@ impl PqAuthSession {
                 client_x25519,
             );
             let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+
+            // 3. Server authenticates FIRST under `k_hdr` (`seq_nonce(0)`) so clients never sign
+            // for an unauthenticated MITM responder.
+            let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
+            let mut srv_auth_in = Vec::with_capacity(32 + 4 + BONSAI_PK_BYTES);
+            srv_auth_in.extend_from_slice(&hdr_aad);
+            srv_auth_in.extend_from_slice(&my_index_u32.to_le_bytes());
+            srv_auth_in.extend_from_slice(&my_bonsai_pk);
+            let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v4-server-auth", &srv_auth_in);
+            let kp_clone = my_bonsai_kp.clone();
+            let server_sig_bytes = tokio::task::spawn_blocking(move || {
+                kp_clone.sign_deterministic(&server_auth_msg).to_bytes()
+            })
+            .await
+            .map_err(|_| "server Bonsai sign task panicked".to_string())?;
+            let mut server_payload = Vec::with_capacity(4 + BONSAI_SIG_BYTES);
+            server_payload.extend_from_slice(&my_index_u32.to_le_bytes());
+            server_payload.extend_from_slice(&server_sig_bytes);
+            let enc_srv = hdr_cipher
+                .encrypt(
+                    Nonce::from_slice(&seq_nonce(0)),
+                    Payload {
+                        msg: &server_payload,
+                        aad: &hdr_aad,
+                    },
+                )
+                .map_err(|_| "encrypt server Bonsai auth failed".to_string())?;
+            let slen = u32::try_from(enc_srv.len())
+                .map_err(|_| "server auth len overflow".to_string())?;
+            stream
+                .write_all(&slen.to_le_bytes())
+                .await
+                .map_err(|e| format!("write PQ4 ServerAuth len: {e}"))?;
+            stream
+                .write_all(&enc_srv)
+                .await
+                .map_err(|e| format!("write PQ4 ServerAuth body: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("flush PQ4 ServerAuth: {e}"))?;
+
+            // 4. Read & verify ClientAuth encrypted `client_index || client_sig` (`seq_nonce(1)`).
+            let mut clen_buf = [0u8; 4];
+            stream
+                .read_exact(&mut clen_buf)
+                .await
+                .map_err(|e| format!("read PQ4 ClientAuth len: {e}"))?;
+            let clen = u32::from_le_bytes(clen_buf) as usize;
+            if clen != 4 + BONSAI_SIG_BYTES + 16 {
+                return Err(format!("unexpected PQ4 ClientAuth len: {clen}"));
+            }
+            let mut c_enc = vec![0u8; clen];
+            stream
+                .read_exact(&mut c_enc)
+                .await
+                .map_err(|e| format!("read PQ4 ClientAuth body: {e}"))?;
+
             let client_plain = hdr_cipher
                 .decrypt(
-                    Nonce::from_slice(&seq_nonce(0)),
+                    Nonce::from_slice(&seq_nonce(1)),
                     Payload {
                         msg: &c_enc,
                         aad: &hdr_aad,
@@ -774,7 +834,6 @@ impl PqAuthSession {
                 return Err(format!("invalid PQ4 client_index {client_index}"));
             }
 
-            let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
             let (transcript, key_c2s, key_s2c) = derive_auth_session_keys(
                 my_index_u32,
                 client_index as u32,
@@ -797,43 +856,8 @@ impl PqAuthSession {
                     "PQ4 client {client_index} failed 160-bit Bonsai identity verification"
                 ));
             }
-
-            // 3. Only AFTER authenticating client, sign transcript and send encrypted `my_index || server_sig`
-            let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v4-server-auth", &transcript);
-            let kp_clone = my_bonsai_kp.clone();
-            let server_sig_bytes = tokio::task::spawn_blocking(move || {
-                kp_clone.sign_deterministic(&server_auth_msg).to_bytes()
-            })
-            .await
-            .map_err(|_| "server Bonsai sign task panicked".to_string())?;
-            let mut server_payload = Vec::with_capacity(4 + BONSAI_SIG_BYTES);
-            server_payload.extend_from_slice(&my_index_u32.to_le_bytes());
-            server_payload.extend_from_slice(&server_sig_bytes);
             let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_c2s));
             let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_s2c));
-            let enc_srv = s2c_cipher
-                .encrypt(
-                    Nonce::from_slice(&seq_nonce(0)),
-                    Payload {
-                        msg: &server_payload,
-                        aad: &transcript,
-                    },
-                )
-                .map_err(|_| "encrypt server Bonsai auth failed".to_string())?;
-            let slen = u32::try_from(enc_srv.len())
-                .map_err(|_| "server auth len overflow".to_string())?;
-            stream
-                .write_all(&slen.to_le_bytes())
-                .await
-                .map_err(|e| format!("write PQ4 ServerAuth len: {e}"))?;
-            stream
-                .write_all(&enc_srv)
-                .await
-                .map_err(|e| format!("write PQ4 ServerAuth body: {e}"))?;
-            stream
-                .flush()
-                .await
-                .map_err(|e| format!("flush PQ4 ServerAuth: {e}"))?;
 
             let (r_half, w_half) = stream.into_split();
             Ok(Self {
@@ -1001,10 +1025,34 @@ mod tests {
         });
         let imp_stream = TcpStream::connect(addr2).await.expect("connect2");
         let imp_res = PqAuthSession::connect_client(imp_stream, 1, 0, &imposter, &pks).await;
-        assert!(imp_res.is_err(), "imposter must fail Bonsai client auth");
         assert!(
             srv_task2.await.expect("join2").is_err(),
             "server must reject imposter Bonsai signature"
+        );
+        // Server authenticates first in 2-RTT PQ4, so the imposter finishes sending ClientAuth
+        // and is then immediately disconnected by the server on recv.
+        if let Ok(mut imp_sess) = imp_res {
+            assert!(
+                imp_sess.reader.recv_frame(1024 * 1024).await.is_err(),
+                "server must close connection without sending frames to imposter client"
+            );
+        }
+
+        // 3. Imposter SERVER must be rejected by client BEFORE client signs anything!
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.expect("bind3");
+        let addr3 = listener3.local_addr().expect("addr3");
+        let imp_srv = imposter.clone();
+        let srv_pks3 = pks.clone();
+        let srv_task3 = tokio::spawn(async move {
+            let (s, _) = listener3.accept().await.expect("accept3");
+            PqAuthSession::accept_server(s, 0, &imp_srv, &srv_pks3).await
+        });
+        let c_stream3 = TcpStream::connect(addr3).await.expect("connect3");
+        let c_res3 = PqAuthSession::connect_client(c_stream3, 1, 0, &kp1, &pks).await;
+        assert!(c_res3.is_err(), "client must reject imposter server before signing");
+        assert!(
+            srv_task3.await.expect("join3").is_err(),
+            "imposter server must not receive valid client auth"
         );
     }
 
