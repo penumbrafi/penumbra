@@ -24,11 +24,11 @@ pub fn load_admin_token_from_env() -> Option<String> {
 }
 
 /// Refuse binding the privileged admin listener to a non-loopback address unless
-/// `PENUMBRA_ADMIN_TOKEN` is configured.
+/// `PENUMBRA_ADMIN_TOKEN` is configured with at least 8 bytes.
 pub fn validate_admin_bind(bind: SocketAddr, admin_token: Option<&str>) -> Result<()> {
-    if !bind.ip().is_loopback() && admin_token.filter(|s| !s.is_empty()).is_none() {
+    if !bind.ip().is_loopback() && admin_token.filter(|s| s.len() >= 8).is_none() {
         bail!(
-            "refusing to bind admin RPC on non-loopback address {bind} without PENUMBRA_ADMIN_TOKEN set"
+            "refusing to bind admin RPC on non-loopback address {bind} without PENUMBRA_ADMIN_TOKEN (>= 8 chars) set"
         );
     }
     Ok(())
@@ -59,9 +59,9 @@ pub fn require_privileged_caller(
         });
 
     if let (Some(expected), Some(got)) = (admin_token.filter(|s| !s.is_empty()), candidate) {
-        if expected.as_bytes().len() == got.as_bytes().len()
-            && bool::from(expected.as_bytes().ct_eq(got.as_bytes()))
-        {
+        let exp_digest = penumbra_pq_pool::blake3_hash(b"penumbra2-admin-token-v1", expected.as_bytes());
+        let got_digest = penumbra_pq_pool::blake3_hash(b"penumbra2-admin-token-v1", got.as_bytes());
+        if bool::from(exp_digest.ct_eq(&got_digest)) {
             return Ok(());
         }
     }
@@ -69,7 +69,11 @@ pub fn require_privileged_caller(
     let has_proxy_header = headers.contains_key("x-forwarded-for")
         || headers.contains_key("forwarded")
         || headers.contains_key("cf-connecting-ip")
-        || headers.contains_key("x-real-ip");
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("via")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-forwarded-proto")
+        || headers.contains_key("true-client-ip");
     if peer.ip().is_loopback() && !has_proxy_header {
         return Ok(());
     }
@@ -136,7 +140,16 @@ mod tests {
         assert!(require_privileged_caller(remote, &empty, Some("secret")).is_err());
         assert!(require_privileged_caller(remote, &empty, None).is_err());
 
-        for hdr in ["x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip"] {
+        for hdr in [
+            "x-forwarded-for",
+            "forwarded",
+            "cf-connecting-ip",
+            "x-real-ip",
+            "via",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "true-client-ip",
+        ] {
             let mut proxied = HeaderMap::new();
             proxied.insert(hdr, HeaderValue::from_static("203.0.113.9"));
             assert!(
@@ -144,6 +157,10 @@ mod tests {
                 "expected {hdr} to block loopback bypass"
             );
         }
+
+        let mut short_bad_tok = HeaderMap::new();
+        short_bad_tok.insert("x-penumbra-admin-token", HeaderValue::from_static("x"));
+        assert!(require_privileged_caller(remote, &short_bad_tok, Some("secret")).is_err());
 
         let mut bad_tok = HeaderMap::new();
         bad_tok.insert("x-penumbra-admin-token", HeaderValue::from_static("wrong"));
@@ -172,6 +189,7 @@ mod tests {
         assert!(validate_admin_bind(lo6, None).is_ok());
         assert!(validate_admin_bind(any, None).is_err());
         assert!(validate_admin_bind(any, Some("")).is_err());
+        assert!(validate_admin_bind(any, Some("short")).is_err());
         assert!(validate_admin_bind(any, Some("strong-token")).is_ok());
     }
 

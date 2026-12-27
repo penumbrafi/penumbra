@@ -41,6 +41,10 @@ pub const MAX_TX_PAYWORD_STEPS: u64 = 25_000;
 pub const MAX_CHANNEL_DURATION: u64 = 1_296_000;
 /// Penumbra-2 Simplex consensus slot duration in milliseconds (2.0 s).
 pub const SIMPLEX_SLOT_MS: u64 = 2_000;
+/// Maximum number of finalized slot hashes retained in memory for `ComputeSpeedAttest` (~2.2 h at 2 s slots).
+pub const MAX_SPEED_SLOT_HISTORY: usize = 4_096;
+/// Maximum slot span (`end_slot - start_slot`) accepted by `ComputeSpeedAttest`.
+pub const MAX_SPEED_WINDOW_SLOTS: u64 = 1_024;
 /// Fraction of a ZODA-slashed provider bond paid to the auditor (20%; remaining 80% goes to `RouterPool` LPs).
 pub const AUDITOR_BOUNTY_BPS: u64 = 2_000;
 /// Denom of fungible ERC-4626 LP share asset for the `RouterPool` vault.
@@ -150,6 +154,10 @@ pub struct RouterPoolState {
     pub lp_equity_um: u64,
     pub total_lp_shares: u64,
     pub total_slashed_um: u64,
+    /// Slashed provider bond recovery permanently burned when `total_lp_shares == 0`,
+    /// preventing both zero-LP slash-immunity DoS and orphaned-recovery theft by the next depositor.
+    #[serde(default)]
+    pub total_burned_slash_um: u64,
 }
 
 const CHAIN_DOMAIN: &[u8] = b"penumbra2-compute-payword-v1";
@@ -313,10 +321,11 @@ pub struct ComputeMarket {
     #[serde(default)]
     pub slashed_zoda_roots: BTreeSet<Hash32>,
     /// Ephemeral consensus-hook authorization map for `ComputeZodaSlash`:
-    /// `(provider_id, zoda_root) -> (declared_tier, measured_drift_ppm)`.
+    /// `(provider_id, zoda_root) -> (declared_tier, measured_drift_ppm, slash_bps)`.
+    /// Pinning `slash_bps` prevents self-slash griefing (`slash_bps = 1` escape hatch).
     /// `#[serde(skip)]` preserves positional postcard compatibility with existing snapshots.
     #[serde(skip)]
-    pub authorized_zoda_slashes: BTreeMap<(Hash32, Hash32), (u8, u32)>,
+    pub authorized_zoda_slashes: BTreeMap<(Hash32, Hash32), (u8, u32, u64)>,
     /// Ephemeral consensus-hook map of finalized Simplex slot block hashes: `start_slot -> block_hash`.
     #[serde(skip)]
     pub authorized_slot_hashes: BTreeMap<u64, Hash32>,
@@ -358,20 +367,30 @@ impl ComputeMarket {
     }
 
     /// Authorize a consensus-verified ZODA fraud slash (consumed atomically on apply).
+    /// Consensus/governance pins exact `slash_bps` in `1..=10_000` so the offender cannot
+    /// front-run with `slash_bps = 1`. Out-of-range `slash_bps` fails closed (ignored).
     pub fn authorize_zoda_slash(
         &mut self,
         provider_id: Hash32,
         zoda_root: Hash32,
         declared_tier: u8,
         measured_drift_ppm: u32,
+        slash_bps: u64,
     ) {
+        if !(1..=10_000).contains(&slash_bps) {
+            return;
+        }
         self.authorized_zoda_slashes
-            .insert((provider_id, zoda_root), (declared_tier, measured_drift_ppm));
+            .insert((provider_id, zoda_root), (declared_tier, measured_drift_ppm, slash_bps));
     }
 
     /// Record a finalized Simplex slot block hash so `ComputeSpeedAttest` cannot forge `start_block_hash`.
+    /// Prunes the oldest entries to keep memory bounded by `MAX_SPEED_SLOT_HISTORY`.
     pub fn authorize_slot_hash(&mut self, slot: u64, block_hash: Hash32) {
         self.authorized_slot_hashes.insert(slot, block_hash);
+        while self.authorized_slot_hashes.len() > MAX_SPEED_SLOT_HISTORY {
+            self.authorized_slot_hashes.pop_first();
+        }
     }
 
     /// Authorize a ZODA-audited speed challenge trace (consumed atomically on apply).
@@ -407,13 +426,37 @@ impl ComputeMarket {
             && self.models.is_empty()
             && self.router_pool.total_lp_shares == 0
             && self.router_pool.pool_cash_um == 0
+            && self.router_pool.total_burned_slash_um == 0
             && self.slashed_zoda_roots.is_empty()
         {
             return None;
         }
-        let mut m = self.clone();
-        m.height = 0; // the block height is not market state
-        Some(blake3_hash(b"penumbra2-compute-market-v1", &postcard::to_allocvec(&m).expect("serializable")))
+        // Borrowed serialization view matching `ComputeMarket`'s exact field order with `height = 0`
+        // (bit-for-bit identical postcard bytes with zero deep cloning per block).
+        #[derive(Serialize)]
+        struct ComputeMarketCommitmentView<'a> {
+            height: u64,
+            providers: &'a BTreeMap<Hash32, ComputeProvider>,
+            skus: &'a BTreeMap<Hash32, ComputeSku>,
+            channels: &'a BTreeMap<Hash32, ComputeChannel>,
+            closed_channels: &'a BTreeSet<Hash32>,
+            models: &'a BTreeMap<Hash32, ModelRecord>,
+            router_pool: &'a RouterPoolState,
+            slashed_zoda_roots: &'a BTreeSet<Hash32>,
+        }
+        let view = ComputeMarketCommitmentView {
+            height: 0,
+            providers: &self.providers,
+            skus: &self.skus,
+            channels: &self.channels,
+            closed_channels: &self.closed_channels,
+            models: &self.models,
+            router_pool: &self.router_pool,
+            slashed_zoda_roots: &self.slashed_zoda_roots,
+        };
+        postcard::to_allocvec(&view)
+            .ok()
+            .map(|bytes| blake3_hash(b"penumbra2-compute-market-v1", &bytes))
     }
 }
 
@@ -595,6 +638,9 @@ impl ComputeMarket {
                 if p.exited || *provider_nft_in != provider_nft_asset_id(provider_id, p.nft_seq) {
                     return Err(bad("provider NFT is not the current one"));
                 }
+                if p.bond_um == 0 {
+                    return Err(bad("no remaining bond to exit"));
+                }
                 if *exit_ticket_id != provider_exit_ticket_asset_id(provider_id) {
                     return Err(bad("exit ticket id mismatch"));
                 }
@@ -718,14 +764,14 @@ impl ComputeMarket {
                     return Err(bad("slash payout must be UM"));
                 }
                 let p = self.providers.get(provider_id).ok_or(bad("unknown provider"))?;
-                if p.slashed || p.bond_claimed {
-                    return Err(bad("provider already slashed or bond claimed"));
+                if p.bond_claimed || p.bond_um == 0 {
+                    return Err(bad("provider bond already claimed or depleted"));
                 }
                 if *zoda_root == [0u8; 32] || self.slashed_zoda_roots.contains(zoda_root) {
                     return Err(bad("invalid or already-slashed zoda_root"));
                 }
                 if self.authorized_zoda_slashes.get(&(*provider_id, *zoda_root))
-                    != Some(&(*declared_tier, *measured_drift_ppm))
+                    != Some(&(*declared_tier, *measured_drift_ppm, *slash_bps))
                 {
                     return Err(bad("unauthorized ZODA slash: missing consensus audit attestation"));
                 }
@@ -736,17 +782,21 @@ impl ComputeMarket {
                 if *slash_bps == 0 || *slash_bps > 10_000 {
                     return Err(bad("slash_bps out of range"));
                 }
-                if self.router_pool.total_lp_shares == 0 {
-                    return Err(bad("router pool has no LP shares to receive recovery"));
-                }
                 let slashed = ((p.bond_um as u128 * *slash_bps as u128) / 10_000u128) as u64;
                 let bounty = ((slashed as u128 * self.effective_auditor_bounty_bps() as u128) / 10_000u128) as u64;
                 let recovery = slashed.saturating_sub(bounty);
                 if slashed == 0 || *auditor_bounty_um != bounty || *pool_recovery_um != recovery {
                     return Err(bad("ZODA slash split mismatch"));
                 }
-                self.router_pool.pool_cash_um.checked_add(recovery).ok_or(bad("router pool cash overflow"))?;
-                self.router_pool.lp_equity_um.checked_add(recovery).ok_or(bad("router pool equity overflow"))?;
+                if self.router_pool.total_lp_shares > 0 {
+                    self.router_pool.pool_cash_um.checked_add(recovery).ok_or(bad("router pool cash overflow"))?;
+                    self.router_pool.lp_equity_um.checked_add(recovery).ok_or(bad("router pool equity overflow"))?;
+                } else {
+                    self.router_pool
+                        .total_burned_slash_um
+                        .checked_add(recovery)
+                        .ok_or(bad("router pool burned slash overflow"))?;
+                }
             }
             F::ComputeSpeedAttest {
                 provider_id,
@@ -768,6 +818,12 @@ impl ComputeMarket {
                 }
                 if *end_slot <= *start_slot || *tokens_generated == 0 || *zoda_root == [0u8; 32] {
                     return Err(bad("invalid speed attestation interval, tokens, or zoda_root"));
+                }
+                if end_slot.saturating_sub(*start_slot) > MAX_SPEED_WINDOW_SLOTS {
+                    return Err(bad("speed attestation window exceeds MAX_SPEED_WINDOW_SLOTS"));
+                }
+                if self.slashed_zoda_roots.contains(zoda_root) {
+                    return Err(bad("zoda_root was already slashed"));
                 }
                 if *end_slot > self.height {
                     return Err(bad("speed attestation end_slot is in the future"));
@@ -829,7 +885,7 @@ impl ComputeMarket {
             }
             F::ComputeSkuRegister { provider_id, sku_id, model_id, ai_tokens_per_credit, price_um, capacity_per_epoch, .. } => {
                 if let Some(p) = self.providers.get_mut(provider_id) {
-                    p.nft_seq += 1;
+                    p.nft_seq = p.nft_seq.saturating_add(1);
                     p.skus.push(*sku_id);
                 }
                 self.skus.insert(
@@ -873,10 +929,10 @@ impl ComputeMarket {
             }
             F::ComputeChannelSettle { channel_id, provider_id, units, um_out, .. } => {
                 if let Some(p) = self.providers.get_mut(provider_id) {
-                    p.nft_seq += 1;
-                    p.settled_units += units;
-                    p.settled_um += *um_out as u128;
-                    p.channels_settled += 1;
+                    p.nft_seq = p.nft_seq.saturating_add(1);
+                    p.settled_units = p.settled_units.saturating_add(*units);
+                    p.settled_um = p.settled_um.saturating_add(*um_out as u128);
+                    p.channels_settled = p.channels_settled.saturating_add(1);
                 }
                 if let Some(c) = self.channels.get_mut(channel_id) {
                     c.settled_units = Some(*units);
@@ -891,7 +947,7 @@ impl ComputeMarket {
                     if c.settled_units.is_none() {
                         let provider = self.skus.get(&c.sku_id).map(|s| s.provider_id);
                         if let Some(p) = provider.and_then(|id| self.providers.get_mut(&id)) {
-                            p.channels_expired += 1;
+                            p.channels_expired = p.channels_expired.saturating_add(1);
                         }
                     }
                 }
@@ -907,11 +963,12 @@ impl ComputeMarket {
             F::ComputeProviderClaimBond { provider_id, .. } => {
                 if let Some(p) = self.providers.get_mut(provider_id) {
                     p.bond_claimed = true;
+                    p.bond_um = 0;
                 }
             }
             F::ComputeProviderEndpoint { provider_id, endpoint, .. } => {
                 if let Some(p) = self.providers.get_mut(provider_id) {
-                    p.nft_seq += 1;
+                    p.nft_seq = p.nft_seq.saturating_add(1);
                     p.endpoint = Some(endpoint.clone());
                 }
             }
@@ -952,7 +1009,7 @@ impl ComputeMarket {
                 ..
             } => {
                 if let Some(p) = self.providers.get_mut(provider_id) {
-                    p.nft_seq += 1;
+                    p.nft_seq = p.nft_seq.saturating_add(1);
                     p.propamm_quote = Some(PropAmmQuoteRecord {
                         model_id: *model_id,
                         precision_tier: *precision_tier,
@@ -977,8 +1034,12 @@ impl ComputeMarket {
                     p.bond_um = p.bond_um.saturating_sub(slashed);
                     p.slashed = true;
                 }
-                self.router_pool.pool_cash_um += *pool_recovery_um;
-                self.router_pool.lp_equity_um += *pool_recovery_um;
+                if self.router_pool.total_lp_shares > 0 {
+                    self.router_pool.pool_cash_um += *pool_recovery_um;
+                    self.router_pool.lp_equity_um += *pool_recovery_um;
+                } else {
+                    self.router_pool.total_burned_slash_um += *pool_recovery_um;
+                }
                 self.router_pool.total_slashed_um = self.router_pool.total_slashed_um.saturating_add(slashed);
                 self.slashed_zoda_roots.insert(*zoda_root);
                 self.authorized_zoda_slashes.remove(&(*provider_id, *zoda_root));
@@ -992,14 +1053,15 @@ impl ComputeMarket {
                 zoda_root,
                 ..
             } => {
-                let elapsed_ms = end_slot.saturating_sub(*start_slot).saturating_mul(SIMPLEX_SLOT_MS);
+                let elapsed_ms: u128 =
+                    (end_slot.saturating_sub(*start_slot) as u128) * (SIMPLEX_SLOT_MS as u128);
                 let milli_tps = if elapsed_ms == 0 {
                     0
                 } else {
-                    ((*tokens_generated as u128 * 1_000_000) / elapsed_ms as u128) as u64
+                    (((*tokens_generated as u128) * 1_000_000) / elapsed_ms).min(u64::MAX as u128) as u64
                 };
                 if let Some(p) = self.providers.get_mut(provider_id) {
-                    p.nft_seq += 1;
+                    p.nft_seq = p.nft_seq.saturating_add(1);
                     p.verified_milli_tps = milli_tps;
                     p.verified_speed_tier = speed_tier_from_milli_tps(milli_tps);
                     p.last_speed_slot = *end_slot;
@@ -1712,7 +1774,7 @@ mod tests {
             .is_err());
 
         // Adversarial: same-tx RouterPoolDeposit + ZodaSlash sandwich MUST fail closed!
-        net.pool.compute.authorize_zoda_slash(pid, zroot, 3, 210_000);
+        net.pool.compute.authorize_zoda_slash(pid, zroot, 3, 210_000, 10_000);
         let sw_um = net.note(um, 1_000_000, &auditor);
         let sw_pos = net.pool.state_tree.try_insert(sw_um.commitment()).unwrap();
         let sw_root = net.pool.state_tree.root();
@@ -1747,15 +1809,31 @@ mod tests {
             )
             .is_err());
 
-        // Adversarial: TxApplyPolicy::mainnet() MUST reject experimental compute flows!
-        let mainnet_plan = PqTransactionPlan {
+        // Adversarial: TxApplyPolicy::mainnet() MUST reject experimental RouterPoolDeposit and
+        // unauthorized ComputeZodaSlash while `enable_compute_router == false`!
+        let mainnet_dep_plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan { note: sw_um.clone(), position: sw_pos }],
+            swaps: vec![],
+            outputs: vec![sw_share_note.clone()],
+            external_flows: vec![F::ComputeRouterPoolDeposit {
+                um_asset_id: um,
+                lp_share_asset_id: lp_share,
+                amount_um: 1_000_000,
+                shares_minted: sw_shares,
+            }],
+        };
+        let (mainnet_dep_tx, _) = net.prover.prove_tx(&mainnet_dep_plan, &net.pool.state_tree, &auditor).unwrap();
+        assert!(net.pool.apply_tx_with_policy(&mainnet_dep_tx, TxApplyPolicy::mainnet()).is_err());
+
+        let mainnet_unauth_slash_plan = PqTransactionPlan {
             epoch: 0,
             spends: vec![],
             swaps: vec![],
             outputs: vec![aud_note.clone()],
             external_flows: vec![F::ComputeZodaSlash {
                 provider_id: pid,
-                zoda_root: zroot,
+                zoda_root: [0xFE; 32],
                 challenged_layer: 2,
                 declared_tier: 3,
                 measured_drift_ppm: 210_000,
@@ -1766,8 +1844,8 @@ mod tests {
                 pool_recovery_um: recovery,
             }],
         };
-        let (mainnet_tx, _) = net.prover.prove_tx(&mainnet_plan, &net.pool.state_tree, &auditor).unwrap();
-        assert!(net.pool.apply_tx_with_policy(&mainnet_tx, TxApplyPolicy::mainnet()).is_err());
+        let (mainnet_unauth_tx, _) = net.prover.prove_tx(&mainnet_unauth_slash_plan, &net.pool.state_tree, &auditor).unwrap();
+        assert!(net.pool.apply_tx_with_policy(&mainnet_unauth_tx, TxApplyPolicy::mainnet()).is_err());
 
         // Legitimate consensus-authorized ZODA fraud slash succeeds and consumes auth.
         net.tx_devnet(
@@ -1929,7 +2007,7 @@ mod tests {
         .expect("register provider");
 
         let zroot = [0x88; 32];
-        net.pool.compute.authorize_zoda_slash(pid, zroot, 3, 210_000);
+        net.pool.compute.authorize_zoda_slash(pid, zroot, 3, 210_000, 10_000);
         let bounty = bond * 3_000 / 10_000; // 30% governed bounty!
         let recovery = bond - bounty;        // 70% to LP vault
         let aud_note = net.note(um, bounty, &auditor);
@@ -2029,5 +2107,648 @@ mod tests {
         assert!(!net.pool.gov_registry.config.enable_compute_router);
         assert!(!net.pool.gov_registry.config.enable_escrow);
         assert!(!net.pool.gov_registry.config.enable_lending_margin);
+    }
+
+    #[test]
+    fn adversarial_zoda_self_slash_zero_lp_dos_speed_and_vote_snapshot_regressions() {
+        use crate::{GovVoteWitness, PqPoolError};
+
+        let mut net = Net::new();
+        let um = crate::keys::asset_id_from_denom("upenumbra");
+        let lp_share = router_lp_share_asset_id();
+        let prov = PqSpendKey::from_seed([0x41; 32]);
+        let auditor = PqSpendKey::from_seed([0x42; 32]);
+        let lp = PqSpendKey::from_seed([0x43; 32]);
+
+        // 0. Publish model and register provider (1,000 UM bond) with ZERO LPs in RouterPool.
+        let model_id = [0x91; 32];
+        let fee_in = net.fund(&prov, um, MODEL_PUBLISH_FEE_UM);
+        net.tx_devnet(
+            &prov,
+            vec![fee_in],
+            vec![],
+            vec![F::ComputeModelPublish {
+                model_id,
+                name: "audit-model".into(),
+                license: "apache-2.0".into(),
+                format: "bf16".into(),
+                total_bytes: 1_000_000,
+                parent_model_id: [0u8; 32],
+                um_asset_id: um,
+                fee_um: MODEL_PUBLISH_FEE_UM,
+            }],
+        )
+        .expect("publish model");
+
+        let pid = provider_id_from_nonce(&[0x51; 32]);
+        let nft0 = provider_nft_asset_id(&pid, 0);
+        let bond = MIN_PROVIDER_BOND_UM;
+        let bond_in = net.fund(&prov, um, bond);
+        let nft0_note = net.note(nft0, 1, &prov);
+        let (nft0_out, nft0_pos) = net
+            .tx_devnet(
+                &prov,
+                vec![bond_in],
+                vec![nft0_note],
+                vec![F::ComputeProviderRegister {
+                    provider_id: pid,
+                    um_asset_id: um,
+                    bond_um: bond,
+                    provider_nft_id: nft0,
+                }],
+            )
+            .expect("register provider")
+            .pop()
+            .unwrap();
+
+        // 1. Self-slash griefing: consensus pins slash_bps = 10_000 (100%).
+        //    Cheater attempting slash_bps = 1 (0.01%) MUST be rejected!
+        let zroot = [0x77; 32];
+        net.pool.compute.authorize_zoda_slash(pid, zroot, 3, 210_000, 10_000);
+        // Out-of-range slash_bps = 0 is ignored (fails closed).
+        let zroot_bad = [0x78; 32];
+        net.pool.compute.authorize_zoda_slash(pid, zroot_bad, 3, 210_000, 0);
+        assert!(!net.pool.compute.authorized_zoda_slashes.contains_key(&(pid, zroot_bad)));
+
+        let tiny_slashed = (bond as u128 * 1 / 10_000) as u64;
+        let tiny_bounty = (tiny_slashed as u128 * AUDITOR_BOUNTY_BPS as u128 / 10_000) as u64;
+        let tiny_recovery = tiny_slashed - tiny_bounty;
+        let tiny_note = net.note(um, tiny_bounty, &prov);
+        assert!(net
+            .tx_devnet(
+                &prov,
+                vec![],
+                vec![tiny_note],
+                vec![F::ComputeZodaSlash {
+                    provider_id: pid,
+                    zoda_root: zroot,
+                    challenged_layer: 0,
+                    declared_tier: 3,
+                    measured_drift_ppm: 210_000,
+                    max_allowed_ppm: 15_000,
+                    slash_bps: 1,
+                    um_asset_id: um,
+                    auditor_bounty_um: tiny_bounty,
+                    pool_recovery_um: tiny_recovery,
+                }],
+            )
+            .is_err());
+
+        // 2. Zero-LP slash-immunity DoS: with total_lp_shares == 0, full 100% slash STILL succeeds,
+        //    burns pool_recovery_um into total_burned_slash_um, keeps lp_equity_um == 0!
+        assert_eq!(net.pool.compute.router_pool.total_lp_shares, 0);
+        let bounty = (bond as u128 * AUDITOR_BOUNTY_BPS as u128 / 10_000) as u64;
+        let recovery = bond - bounty;
+        let aud_note = net.note(um, bounty, &auditor);
+        net.tx_devnet(
+            &auditor,
+            vec![],
+            vec![aud_note],
+            vec![F::ComputeZodaSlash {
+                provider_id: pid,
+                zoda_root: zroot,
+                challenged_layer: 0,
+                declared_tier: 3,
+                measured_drift_ppm: 210_000,
+                max_allowed_ppm: 15_000,
+                slash_bps: 10_000,
+                um_asset_id: um,
+                auditor_bounty_um: bounty,
+                pool_recovery_um: recovery,
+            }],
+        )
+        .expect("zero-LP slash must still execute and burn recovery");
+        assert_eq!(net.pool.compute.providers[&pid].bond_um, 0);
+        assert!(net.pool.compute.providers[&pid].slashed);
+        assert_eq!(net.pool.compute.router_pool.lp_equity_um, 0);
+        assert_eq!(net.pool.compute.router_pool.pool_cash_um, 0);
+        assert_eq!(net.pool.compute.router_pool.total_burned_slash_um, recovery);
+
+        // Next LP depositor gets exact 1:1 shares and cannot steal burned slash recovery!
+        let lp_amt = 10_000_000u64;
+        let lp_in = net.fund(&lp, um, lp_amt);
+        let sh = router_pool_calc_deposit_shares(&net.pool.compute.router_pool, lp_amt).unwrap();
+        assert_eq!(sh, lp_amt);
+        let sh_note = net.note(lp_share, sh, &lp);
+        let (sh_out, sh_pos) = net
+            .tx_devnet(
+                &lp,
+                vec![lp_in],
+                vec![sh_note],
+                vec![F::ComputeRouterPoolDeposit {
+                    um_asset_id: um,
+                    lp_share_asset_id: lp_share,
+                    amount_um: lp_amt,
+                    shares_minted: sh,
+                }],
+            )
+            .expect("post-burn LP deposit")
+            .pop()
+            .unwrap();
+        let w_out = router_pool_calc_withdraw_um(&net.pool.compute.router_pool, sh).unwrap();
+        assert_eq!(w_out, lp_amt);
+        let w_note = net.note(um, w_out, &lp);
+        net.tx_devnet(
+            &lp,
+            vec![(sh_out, sh_pos)],
+            vec![w_note],
+            vec![F::ComputeRouterPoolWithdraw {
+                lp_share_asset_id: lp_share,
+                um_asset_id: um,
+                shares_burned: sh,
+                um_out: w_out,
+            }],
+        )
+        .expect("LP withdraw gets only own deposit");
+
+        // 3. 100%-slashed provider (bond_um == 0) cannot mint a dead exit ticket!
+        let exit_ticket = provider_exit_ticket_asset_id(&pid);
+        let exit_note = net.note(exit_ticket, 1, &prov);
+        assert!(net
+            .tx_devnet(
+                &prov,
+                vec![(nft0_out, nft0_pos)],
+                vec![exit_note],
+                vec![F::ComputeProviderExit {
+                    provider_id: pid,
+                    provider_nft_in: nft0,
+                    exit_ticket_id: exit_ticket,
+                }],
+            )
+            .is_err());
+
+        // 4. ComputeSpeedAttest must reject a zoda_root already in slashed_zoda_roots!
+        let pid2 = provider_id_from_nonce(&[0x52; 32]);
+        let p2_nft0 = provider_nft_asset_id(&pid2, 0);
+        let p2_nft1 = provider_nft_asset_id(&pid2, 1);
+        let p2_bond_in = net.fund(&prov, um, bond);
+        let p2_nft0_note = net.note(p2_nft0, 1, &prov);
+        let (p2_n0_out, p2_n0_pos) = net
+            .tx_devnet(
+                &prov,
+                vec![p2_bond_in],
+                vec![p2_nft0_note],
+                vec![F::ComputeProviderRegister {
+                    provider_id: pid2,
+                    um_asset_id: um,
+                    bond_um: bond,
+                    provider_nft_id: p2_nft0,
+                }],
+            )
+            .expect("register provider 2")
+            .pop()
+            .unwrap();
+        let start_slot = 100u64;
+        let end_slot = 103u64;
+        let slot_hash = [0xAA; 32];
+        let prompt_seed = speed_vrf_prompt_seed(start_slot, &slot_hash, &model_id, 512);
+        net.pool.compute.height = 105;
+        net.pool.compute.authorize_slot_hash(start_slot, slot_hash);
+        net.pool.compute.authorize_speed_zoda_root(pid2, zroot, prompt_seed);
+        let p2_n1_note = net.note(p2_nft1, 1, &prov);
+        assert!(net
+            .tx_devnet(
+                &prov,
+                vec![(p2_n0_out, p2_n0_pos)],
+                vec![p2_n1_note],
+                vec![F::ComputeSpeedAttest {
+                    provider_id: pid2,
+                    provider_nft_in: p2_nft0,
+                    provider_nft_out: p2_nft1,
+                    model_id,
+                    start_slot,
+                    start_block_hash: slot_hash,
+                    end_slot,
+                    tokens_generated: 512,
+                    prompt_seed,
+                    batch_session_id: prompt_seed,
+                    zoda_root: zroot,
+                }],
+            )
+            .is_err());
+
+        // 5. Governance vote snapshot fail-closed checks:
+        //    (a) start_height == 0 rejected
+        assert!(matches!(
+            net.pool.register_gov_proposal(900, 0, 10, None),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
+        ));
+
+        let val_id = [0x33; 32];
+        let del_asset = crate::delegation_asset_id(&val_id);
+        let (dn_missing, pos_missing) = net.fund(&lp, del_asset, 100);
+        let (dn_equal, pos_equal) = net.fund(&lp, del_asset, 200);
+        net.pool.advance_block_height(110).expect("advance height");
+        let snap = net.pool.register_gov_proposal(901, 110, 120, None).expect("register prop 901");
+        let w_missing = net.pool.state_tree.witness(pos_missing).unwrap();
+        let w_equal = net.pool.state_tree.witness(pos_equal).unwrap();
+
+        // (b) nullifier in spent_canonical_nullifiers with NO height entry -> fail closed!
+        let nf_missing = lp.derive_nullifier(0, &dn_missing.commitment());
+        net.pool.spent_canonical_nullifiers.insert(nf_missing);
+        let (vote_missing, _) = net
+            .prover
+            .prove_tx_with_votes(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![],
+                    swaps: vec![],
+                    external_flows: vec![F::GovernanceDelegatorVote {
+                        proposal_id: 901,
+                        vote_choice: 1,
+                        validator_id: val_id,
+                        voting_power: 100,
+                        snapshot_anchor: snap.snapshot_anchor,
+                        spend_nullifier: nf_missing,
+                        vote_nullifier: lp.derive_gov_vote_nullifier(901, &dn_missing.commitment()),
+                    }],
+                },
+                net.pool.state_tree.root(),
+                &[],
+                &[GovVoteWitness {
+                    proposal_id: 901,
+                    vote_choice: 1,
+                    validator_id: val_id,
+                    delegation_note: dn_missing,
+                    path: w_missing,
+                }],
+                &lp,
+            )
+            .expect("prove missing-height vote");
+        assert!(matches!(
+            net.pool.apply_tx_with_policy(&vote_missing, TxApplyPolicy::devnet()),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+
+        // (c) nullifier spent AT exact start_height (spent_h == 110 == start_height) -> fail closed!
+        let nf_equal = lp.derive_nullifier(0, &dn_equal.commitment());
+        net.pool.spent_canonical_nullifiers.insert(nf_equal);
+        net.pool.gov_registry.spent_nullifier_heights.insert(nf_equal, 110);
+        let (vote_equal, _) = net
+            .prover
+            .prove_tx_with_votes(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![],
+                    swaps: vec![],
+                    external_flows: vec![F::GovernanceDelegatorVote {
+                        proposal_id: 901,
+                        vote_choice: 1,
+                        validator_id: val_id,
+                        voting_power: 200,
+                        snapshot_anchor: snap.snapshot_anchor,
+                        spend_nullifier: nf_equal,
+                        vote_nullifier: lp.derive_gov_vote_nullifier(901, &dn_equal.commitment()),
+                    }],
+                },
+                net.pool.state_tree.root(),
+                &[],
+                &[GovVoteWitness {
+                    proposal_id: 901,
+                    vote_choice: 1,
+                    validator_id: val_id,
+                    delegation_note: dn_equal,
+                    path: w_equal,
+                }],
+                &lp,
+            )
+            .expect("prove equal-height vote");
+        assert!(matches!(
+            net.pool.apply_tx_with_policy(&vote_equal, TxApplyPolicy::devnet()),
+            Err(PqPoolError::NullifierAlreadySpent)
+        ));
+    }
+
+    #[test]
+    fn consensus_audit_multi_slash_pause_slot_pruning_zero_copy_and_syndicate_orphan() {
+        use crate::pool::PqGovernanceConfig;
+        use crate::PqPoolError;
+
+        let mut net = Net::new();
+        let um = crate::keys::asset_id_from_denom("upenumbra");
+        let prov = PqSpendKey::from_seed([0x61; 32]);
+        let aud = PqSpendKey::from_seed([0x62; 32]);
+        let user = PqSpendKey::from_seed([0x63; 32]);
+
+        // Enable compute router on mainnet via governance config.
+        let mut cfg = PqGovernanceConfig::default();
+        cfg.enable_compute_router = true;
+        cfg.enable_syndicates = true;
+        net.pool.gov_registry.apply_governance_config(cfg).expect("enable modules");
+
+        // Publish model & register provider with 1,000 UM bond on mainnet.
+        let model_id = [0xA1; 32];
+        let fee_in = net.fund(&prov, um, MODEL_PUBLISH_FEE_UM);
+        net.tx(
+            &prov,
+            vec![fee_in],
+            vec![],
+            vec![F::ComputeModelPublish {
+                model_id,
+                name: "cons-audit-model".into(),
+                license: "apache-2.0".into(),
+                format: "bf16".into(),
+                total_bytes: 1_000_000,
+                parent_model_id: [0u8; 32],
+                um_asset_id: um,
+                fee_um: MODEL_PUBLISH_FEE_UM,
+            }],
+        )
+        .expect("publish model");
+
+        let pid = provider_id_from_nonce(&[0x71; 32]);
+        let nft0 = provider_nft_asset_id(&pid, 0);
+        let nft1 = provider_nft_asset_id(&pid, 1);
+        let bond = MIN_PROVIDER_BOND_UM; // 1,000 UM
+        let bond_in = net.fund(&prov, um, bond);
+        let n0 = net.note(nft0, 1, &prov);
+        let (n0_out, n0_pos) = net
+            .tx(
+                &prov,
+                vec![bond_in],
+                vec![n0],
+                vec![F::ComputeProviderRegister {
+                    provider_id: pid,
+                    um_asset_id: um,
+                    bond_um: bond,
+                    provider_nft_id: nft0,
+                }],
+            )
+            .expect("register provider")
+            .pop()
+            .unwrap();
+
+        // 1. Multi-offense slashing: first fraud slashes 30% (300 UM -> 700 UM left) and revokes authority.
+        let z1 = [0x11; 32];
+        net.pool.compute.authorize_zoda_slash(pid, z1, 3, 210_000, 3_000);
+        let s1 = (bond as u128 * 3_000 / 10_000) as u64;
+        let b1 = (s1 as u128 * AUDITOR_BOUNTY_BPS as u128 / 10_000) as u64;
+        let r1 = s1 - b1;
+        let a1 = net.note(um, b1, &aud);
+        net.tx(
+            &aud,
+            vec![],
+            vec![a1],
+            vec![F::ComputeZodaSlash {
+                provider_id: pid,
+                zoda_root: z1,
+                challenged_layer: 0,
+                declared_tier: 3,
+                measured_drift_ppm: 210_000,
+                max_allowed_ppm: 15_000,
+                slash_bps: 3_000,
+                um_asset_id: um,
+                auditor_bounty_um: b1,
+                pool_recovery_um: r1,
+            }],
+        )
+        .expect("first 30% slash");
+        let rem1 = bond - s1;
+        assert_eq!(net.pool.compute.providers[&pid].bond_um, rem1);
+        assert!(net.pool.compute.providers[&pid].slashed);
+
+        // Slashed provider immediately loses authority (`ComputeProviderEndpoint` rejected).
+        let n1 = net.note(nft1, 1, &prov);
+        assert!(net
+            .tx(
+                &prov,
+                vec![(n0_out, n0_pos)],
+                vec![n1],
+                vec![F::ComputeProviderEndpoint {
+                    provider_id: pid,
+                    provider_nft_in: nft0,
+                    provider_nft_out: nft1,
+                    endpoint: "https://evil.example".into(),
+                }],
+            )
+            .is_err());
+
+        // Replaying z1 MUST fail.
+        let dup_note = net.note(um, b1, &aud);
+        assert!(net
+            .tx(
+                &aud,
+                vec![],
+                vec![dup_note],
+                vec![F::ComputeZodaSlash {
+                    provider_id: pid,
+                    zoda_root: z1,
+                    challenged_layer: 0,
+                    declared_tier: 3,
+                    measured_drift_ppm: 210_000,
+                    max_allowed_ppm: 15_000,
+                    slash_bps: 3_000,
+                    um_asset_id: um,
+                    auditor_bounty_um: b1,
+                    pool_recovery_um: r1,
+                }],
+            )
+            .is_err());
+
+        // 2. Emergency pause (`enable_compute_router = false`) MUST STILL allow consensus-authorized slash!
+        let mut paused = net.pool.gov_registry.config.clone();
+        paused.enable_compute_router = false;
+        net.pool.gov_registry.apply_governance_config(paused).expect("pause router");
+
+        // Unauthorized slash during pause fails closed.
+        let z_unauth = [0x99; 32];
+        let s2 = (rem1 as u128 * 5_000 / 10_000) as u64;
+        let b2 = (s2 as u128 * AUDITOR_BOUNTY_BPS as u128 / 10_000) as u64;
+        let r2 = s2 - b2;
+        let a_unauth = net.note(um, b2, &aud);
+        assert!(net
+            .tx(
+                &aud,
+                vec![],
+                vec![a_unauth],
+                vec![F::ComputeZodaSlash {
+                    provider_id: pid,
+                    zoda_root: z_unauth,
+                    challenged_layer: 1,
+                    declared_tier: 3,
+                    measured_drift_ppm: 250_000,
+                    max_allowed_ppm: 15_000,
+                    slash_bps: 5_000,
+                    um_asset_id: um,
+                    auditor_bounty_um: b2,
+                    pool_recovery_um: r2,
+                }],
+            )
+            .is_err());
+
+        // Second independent fraud z2 (50% of remaining 700 UM = 350 UM) SUCCEEDS even while paused!
+        let z2 = [0x22; 32];
+        net.pool.compute.authorize_zoda_slash(pid, z2, 3, 250_000, 5_000);
+        let a2 = net.note(um, b2, &aud);
+        net.tx(
+            &aud,
+            vec![],
+            vec![a2],
+            vec![F::ComputeZodaSlash {
+                provider_id: pid,
+                zoda_root: z2,
+                challenged_layer: 1,
+                declared_tier: 3,
+                measured_drift_ppm: 250_000,
+                max_allowed_ppm: 15_000,
+                slash_bps: 5_000,
+                um_asset_id: um,
+                auditor_bounty_um: b2,
+                pool_recovery_um: r2,
+            }],
+        )
+        .expect("second independent slash during emergency pause must succeed");
+        assert_eq!(net.pool.compute.providers[&pid].bond_um, rem1 - s2);
+
+        // 3. Zero-copy ComputeMarket::commitment() matches clone-with-height-0 byte-for-byte!
+        net.pool.advance_block_height(42).expect("advance to 42");
+        assert_eq!(net.pool.gov_registry.current_height, 42);
+        assert_eq!(net.pool.compute.height, 42);
+        assert!(matches!(
+            net.pool.advance_block_height(41),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
+        ));
+        let mut cloned = net.pool.compute.clone();
+        cloned.height = 0;
+        let expected_commit = blake3_hash(
+            b"penumbra2-compute-market-v1",
+            &postcard::to_allocvec(&cloned).expect("serialize cloned"),
+        );
+        assert_eq!(net.pool.compute.commitment(), Some(expected_commit));
+
+        // 4. authorized_slot_hashes pruning keeps len <= MAX_SPEED_SLOT_HISTORY,
+        //    and ComputeSpeedAttest rejects end_slot - start_slot > MAX_SPEED_WINDOW_SLOTS.
+        for s in 0..(MAX_SPEED_SLOT_HISTORY as u64 + 100) {
+            net.pool.compute.authorize_slot_hash(s, [s as u8; 32]);
+        }
+        assert_eq!(net.pool.compute.authorized_slot_hashes.len(), MAX_SPEED_SLOT_HISTORY);
+        assert!(!net.pool.compute.authorized_slot_hashes.contains_key(&0));
+
+        let pid2 = provider_id_from_nonce(&[0x72; 32]);
+        let p2_n0_id = provider_nft_asset_id(&pid2, 0);
+        let p2_n1_id = provider_nft_asset_id(&pid2, 1);
+        let p2_bond = net.fund(&prov, um, bond);
+        let p2_n0 = net.note(p2_n0_id, 1, &prov);
+        let (p2_n0_out, p2_n0_pos) = net
+            .tx(
+                &prov,
+                vec![p2_bond],
+                vec![p2_n0],
+                vec![F::ComputeProviderRegister {
+                    provider_id: pid2,
+                    um_asset_id: um,
+                    bond_um: bond,
+                    provider_nft_id: p2_n0_id,
+                }],
+            )
+            .expect("register p2")
+            .pop()
+            .unwrap();
+        let start_slot = 4_000u64;
+        let end_slot = start_slot + MAX_SPEED_WINDOW_SLOTS + 1;
+        let slot_hash = [0xAB; 32];
+        let seed = speed_vrf_prompt_seed(start_slot, &slot_hash, &model_id, 100);
+        net.pool.advance_block_height(end_slot + 10).expect("advance height");
+        net.pool.compute.authorize_slot_hash(start_slot, slot_hash);
+        net.pool.compute.authorize_speed_zoda_root(pid2, [0xCC; 32], seed);
+        let p2_n1 = net.note(p2_n1_id, 1, &prov);
+        assert!(net
+            .tx_devnet(
+                &prov,
+                vec![(p2_n0_out, p2_n0_pos)],
+                vec![p2_n1],
+                vec![F::ComputeSpeedAttest {
+                    provider_id: pid2,
+                    provider_nft_in: p2_n0_id,
+                    provider_nft_out: p2_n1_id,
+                    model_id,
+                    start_slot,
+                    start_block_hash: slot_hash,
+                    end_slot,
+                    tokens_generated: 100,
+                    prompt_seed: seed,
+                    batch_session_id: seed,
+                    zoda_root: [0xCC; 32],
+                }],
+            )
+            .is_err());
+
+        // 5. Full-state restart commitment check: omitting gov_registry MUST mismatch;
+        //    attaching compute + da_pins + gov_registry BEFORE state_commitment() matches!
+        let committed_root = net.pool.state_commitment();
+        let pool_bytes = postcard::to_allocvec(&net.pool).unwrap();
+        let compute_bytes = postcard::to_allocvec(&net.pool.compute).unwrap();
+        let da_bytes = postcard::to_allocvec(&net.pool.da_pins).unwrap();
+        let gov_bytes = postcard::to_allocvec(&net.pool.gov_registry).unwrap();
+
+        let mut incomplete = PqShieldedPool::from_postcard_compat(&pool_bytes).unwrap();
+        incomplete.compute = postcard::from_bytes(&compute_bytes).unwrap();
+        assert_ne!(incomplete.state_commitment(), committed_root);
+
+        incomplete.da_pins = postcard::from_bytes(&da_bytes).unwrap();
+        incomplete.gov_registry = postcard::from_bytes(&gov_bytes).unwrap();
+        assert_eq!(incomplete.state_commitment(), committed_root);
+
+        // 6. Syndicate full-share partial-quote redeem & orphaned-treasury subscribe hijack MUST fail!
+        let tok_hash = [0x88; 32];
+        let share_id = crate::keys::syndicate_share_asset_id(&tok_hash);
+        let q_in = net.fund(&user, um, 1_000);
+        let s_out = net.note(share_id, 1_000, &user);
+        let (sh_note, sh_pos) = net
+            .tx(
+                &user,
+                vec![q_in],
+                vec![s_out],
+                vec![F::SyndicateSubscribe {
+                    token_id_hash: tok_hash,
+                    quote_asset_id: um,
+                    quote_amount: 1_000,
+                    share_asset_id: share_id,
+                    share_amount: 1_000,
+                }],
+            )
+            .expect("initial syndicate subscribe")
+            .pop()
+            .unwrap();
+
+        // Attempt to burn ALL 1,000 shares for only 999 UM (leaving 1 UM orphaned) -> MUST fail!
+        let q_short = net.note(um, 999, &user);
+        assert!(net
+            .tx(
+                &user,
+                vec![(sh_note, sh_pos)],
+                vec![q_short],
+                vec![F::SyndicateRedeem {
+                    token_id_hash: tok_hash,
+                    share_asset_id: share_id,
+                    share_amount: 1_000,
+                    quote_asset_id: um,
+                    quote_amount: 999,
+                }],
+            )
+            .is_err());
+
+        // Attempt to subscribe over a pre-existing orphaned treasury (cur_s == 0, cur_q > 0) -> MUST fail!
+        let orphan_tok = [0x89; 32];
+        let orphan_share = crate::keys::syndicate_share_asset_id(&orphan_tok);
+        net.pool.syndicate_treasuries.insert((orphan_tok, um), 500_000);
+        let hijack_in = net.fund(&user, um, 1);
+        let hijack_out = net.note(orphan_share, 1_000_000, &user);
+        assert!(net
+            .tx(
+                &user,
+                vec![hijack_in],
+                vec![hijack_out],
+                vec![F::SyndicateSubscribe {
+                    token_id_hash: orphan_tok,
+                    quote_asset_id: um,
+                    quote_amount: 1,
+                    share_asset_id: orphan_share,
+                    share_amount: 1_000_000,
+                }],
+            )
+            .is_err());
     }
 }

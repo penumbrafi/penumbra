@@ -345,24 +345,49 @@ All five variants are **gated behind `policy.allow_experimental_defi_flows`**
    curve (`base_price_um`, `slope_bps`, `capacity_tps`, `precision_tier`, SLA
    targets and penalty).
 3. `ComputeZodaSlash` — fail-closed behind ephemeral consensus authorization
-   `authorized_zoda_slashes[(provider_id, zoda_root)]` (consumed atomically on
-   apply); slashes a provider's bond when `measured_drift_ppm > max_allowed_ppm`,
-   minting `20%` (`AUDITOR_BOUNTY_BPS`) to the auditor's shielded note and
-   crediting `80%` to `RouterPool` LP equity (with duplicate-root replay
-   protection via `slashed_zoda_roots`). `ComputeProviderClaimBond` rejects
-   zero-bond claims.
+   `authorized_zoda_slashes[(provider_id, zoda_root)] = (declared_tier, measured_drift_ppm, slash_bps)`
+   (consumed atomically on apply, pinning exact `slash_bps` so offenders cannot
+   self-slash for `1` bps); slashes a provider's bond when
+   `measured_drift_ppm > max_allowed_ppm`, minting `20%` (`AUDITOR_BOUNTY_BPS`)
+   to the auditor's shielded note and crediting `80%` to `RouterPool` LP equity
+   when `total_lp_shares > 0` — or permanently burning it into
+   `total_burned_slash_um` when `total_lp_shares == 0` so zero-LP withdrawals
+   cannot grant slash immunity or let the next depositor steal orphaned recovery
+   (with duplicate-root replay protection via `slashed_zoda_roots`). Independent
+   subsequent frauds continue slashing remaining `bond_um` down to `0`, and
+   consensus-authorized slashes remain executable even during an emergency
+   pause (`enable_compute_router = false`). `ComputeProviderExit` and
+   `ComputeProviderClaimBond` both reject zero-bond providers; claiming sets
+   `bond_um = 0`.
 4. `ComputeSpeedAttest` — fail-closed behind `end_slot <= height`,
-   `start_slot >= last_speed_slot`, finalized `authorized_slot_hashes[start_slot]`,
-   Simplex-slot-anchored VRF `prompt_seed`, `batch_session_id == prompt_seed`,
-   and consensus-verified `authorized_speed_zoda_roots` (consumed atomically).
-5. **Follow-up — `ligerito-vm` proof aggregation:** Fold batches of epoch ZODA
+   `end_slot - start_slot <= MAX_SPEED_WINDOW_SLOTS (1,024)`,
+   `start_slot >= last_speed_slot`, `!slashed_zoda_roots.contains(zoda_root)`,
+   finalized `authorized_slot_hashes[start_slot]` (pruned to O(1)
+   `MAX_SPEED_SLOT_HISTORY = 4,096`), Simplex-slot-anchored VRF
+   `prompt_seed`, `batch_session_id == prompt_seed`, and consensus-verified
+   `authorized_speed_zoda_roots` (consumed atomically, `u128` slot-duration
+   arithmetic with no `u64` saturation artifact). `ComputeMarket::commitment()`
+   uses a zero-copy serialization view, and `set_block_height` keeps
+   `gov_registry.current_height` and `compute.height` synchronized.
+5. **Proxy, ZODA & admin hardening:** `pd compute-provider` reserves
+   prepaid `in_flight_units` atomically with drop-safe release (blocking
+   concurrent free-inference races), verifies PayWord advances incrementally
+   (`delta <= 1,000` steps) in constant time outside the mutex, caps JSON
+   request bodies (`256 KiB`), and persists channel state atomically with `0600`
+   permissions and `sync_all()`. `zoda.rs` enforces `n <= MAX_ZODA_SHARDS
+   (1,024)` and `payload <= MAX_ZODA_PAYLOAD_BYTES (64 MiB)` prior to allocation
+   and zeroizes secret/blinding polynomials before returning. `rpc_security.rs`
+   compares fixed-width BLAKE3 token digests in constant time, requires `>= 8`
+   bytes on non-loopback binds, and rejects extended reverse-proxy headers
+   (`via`, `x-forwarded-host`, `x-forwarded-proto`, `true-client-ip`).
+6. **Follow-up — `ligerito-vm` proof aggregation:** Fold batches of epoch ZODA
    audits and `SpeedCertificate` checks into a single `~149 KB` Ligerito proof
    verified in `~1 ms` on consensus validators (keeping raw customer prompts
    private under `ZkMode::Hvzk`).
 
 ### 6.2 Machine-Checked Lean 4 Theorems (`fv/PenumbraV2/ComputePropAmm.lean`)
 
-**15 theorems**, zero `sorry`s, standard axioms only (checked by
+**32 theorems**, zero `sorry`s, standard axioms only (checked by
 `fv/PenumbraV2/AxiomCheck.lean`):
 
 1. `router_pool_deposit_withdraw_conservation` — LP deposits and withdrawals
@@ -397,6 +422,41 @@ All five variants are **gated behind `policy.allow_experimental_defi_flows`**
     blocks new deposits while preserving withdrawals for existing LPs.
 15. `gov_param_update_preserves_bounds` — validated governance config updates
     preserve all parameter bounds and strict `bf16 < fp8 < q4` tier ordering.
+16. `buggy_self_slash_1bps_saves_9999_bond` (regression counterexample) —
+    caller-chosen `slash_bps = 1` lets an offender reclaim 99.99% of bond.
+17. `fixed_zoda_slash_binds_exact_bps` — rejects any `slash_bps` diverging from
+    consensus authorization.
+18. `buggy_zero_lp_blocks_slash_dos` (regression counterexample) — rejecting
+    slashes at `total_lp_shares = 0` grants slash immunity.
+19. `fixed_zero_lp_slash_burns_recovery_and_preserves_solvency` — burns recovery
+    at `shares = 0`, preserving exact 1:1 deposit/withdraw for the next LP.
+20. `slashed_provider_cannot_settle_and_zero_bond_cannot_exit` — blocks
+    settlement and zero-bond exit tickets while keeping buyer refunds live.
+21. `buggy_single_slash_immunizes_second_fraud` (regression counterexample) —
+    blocking slashes on `p.slashed = true` immunizes repeat offenders.
+22. `fixed_multi_slash_drains_remaining_bond` — drains remaining bond across
+    independent `zoda_root` frauds while rejecting duplicates.
+23. `buggy_pause_blocks_zoda_slash_during_exit` (regression counterexample) —
+    pausing consensus-authorized slashes lets cheaters wait out exit delay.
+24. `fixed_pause_preserves_lp_exit_and_authorized_slash` — keeps both LP exits
+    and consensus-authorized slashes live during emergency pause.
+25. `fixed_slot_history_bounded_by_cap` — keeps `authorized_slot_hashes` size
+    bounded by `MAX_SPEED_SLOT_HISTORY`.
+26. `buggy_proxy_concurrent_race_doubles_free_inference` (regression
+    counterexample) — missing `inFlight` reservation allows concurrent
+    double-spend of 1 prepaid unit.
+27. `fixed_proxy_inflight_reservation_blocks_concurrent_drain` — reserves
+    prepaid units atomically bounded by `paid` and `credits`.
+28. `buggy_zoda_unbounded_k_triggers_oom` (regression counterexample) —
+    unbounded `k = n` admits OOM/CPU bombs.
+29. `fixed_zoda_bounds_shards_and_payload` — enforces `1 <= k <= n <= 1024`,
+    `payload <= 64 MiB`, and `k <= shardsLen`.
+30. `buggy_proxy_unbounded_payword_step_dos` (regression counterexample) —
+    unbounded root hashing allows 100,000-step CPU DoS per HTTP request.
+31. `fixed_proxy_incremental_payword_bounds_work` — bounds incremental PayWord
+    verification strictly to `1 <= delta <= 1000`.
+32. `fixed_admin_digest_eq_no_length_branch` — fixed-width digest comparison
+    eliminates token-length branching.
 
 ---
 

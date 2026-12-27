@@ -62,18 +62,25 @@ When `pd` runs in mainnet mode (`TxApplyPolicy::mainnet()`):
   `allow_unverified_dex_claims` are `false`; public `POST /submit_tx` cannot
   invoke `PoolMigrateIn`, `FrostBridgeMint`, `IbcV1Mint`, or `IbcV2EvmMint`.
 - **Experimental DeFi & governance gated off:**
-  `allow_experimental_defi_flows` is `false`, disabling
-  `StakeUndelegateClaim`, `GovernanceDelegatorVote`, `LqtVote`, `Escrow*`,
-  `LoanOffer*`, `MarginPosition*`, `Syndicate*`, `DexPosition*`, and
-  `DutchAuction*` until their consensus state machines and proposal
-  `snapshot_anchor` checks are finalized.
+  `allow_experimental_defi_flows` is `false`; `PqGovernanceConfig` gates each
+  module independently (`enable_staking_governance`, `enable_dex_auctions`,
+  `enable_escrow`, `enable_lending_margin`, `enable_syndicates`,
+  `enable_compute_router`, `enable_token_factory` — all default to `false` on
+  mainnet). During an emergency pause of `enable_compute_router`, un-hostage LP
+  withdrawals (`total_lp_shares > 0`) and consensus-authorized ZODA fraud
+  slashing remain active so funds cannot be trapped and repeat offenders cannot
+  escape during the exit delay.
 - **Off-consensus testnet routes unmounted:** Faucet, launchpad/VOC token
   factory, margin/chat/tournament, raw Zcash header submission, and background
   Orchard scanning are disabled when `mainnet_mode || is_replicated_p2p`.
 - **Key & RPC isolation:** Admin endpoints bind strictly to loopback (or
-  require bearer auth); validator consensus signing uses external
-  `pd kms-signer`; L1 threshold custody uses isolated `pd custody-node` daemons
-  and a keyless `pd custody-coordinator`; CORS wildcard headers are disabled.
+  require a `>= 8`-char `PENUMBRA_ADMIN_TOKEN` verified via constant-time
+  fixed-width BLAKE3 digest comparison, rejecting reverse-proxy headers
+  including `x-forwarded-for`, `forwarded`, `cf-connecting-ip`, `x-real-ip`,
+  `via`, `x-forwarded-host`, `x-forwarded-proto`, and `true-client-ip`);
+  validator consensus signing uses external `pd kms-signer`; L1 threshold
+  custody uses isolated `pd custody-node` daemons and a keyless
+  `pd custody-coordinator`; CORS wildcard headers are disabled.
 
 ## Throughput, Block Caps & Hardware Sizing
 

@@ -1782,6 +1782,9 @@ pub fn verify_tx_independent_with_min_profile(
         || tx.body.output_commitments.len() > MAX_TX_OUTPUTS
         || tx.body.swaps.len() > MAX_TX_SWAPS
         || tx.body.external_flows.len() > MAX_TX_EXTERNAL_FLOWS
+        || tx.body.visible_balance.len() > MAX_TX_EXTERNAL_FLOWS.saturating_mul(4).max(64)
+        || tx.proof.rounds.len() > 64
+        || tx.proof.grind_nonces.len() > 64
     {
         return Err(PqPoolError::TxCardinalityExceeded);
     }

@@ -39,6 +39,8 @@ pub enum LaunchpadError {
     DerivativeNotFound(u64),
     #[error("insufficient isolated collateral: need >= {needed}, provided {provided}")]
     InsufficientCollateral { needed: u64, provided: u64 },
+    #[error("epoch treasury spend cap exceeded: requested {requested}, remaining {remaining} of cap {cap}")]
+    EpochSpendCapExceeded { requested: u64, remaining: u64, cap: u64 },
 }
 
 /// Launch charter model: classic fair-launch bonding curve OR 1602 VOC Permanent-Capital Joint-Stock Charter.
@@ -112,6 +114,10 @@ pub struct LegalEntityAttestation {
     pub formation_order_id: Option<String>,
 }
 
+fn default_voc_max_epoch_spend_bps() -> u16 {
+    2_500
+}
+
 /// 1602 VOC Joint-Stock Charter state: permanent non-redeemable capital, open uniform-price IPO,
 /// freely transferable shielded shares, and pro-rata dividend distributions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,6 +135,15 @@ pub struct VocCharterState {
     pub subscribers: Vec<VocSubscriberEntry>,
     pub dividends_paid_quote: u64,
     pub dividends: Vec<DividendDeclaration>,
+    /// Hard cumulative per-epoch treasury spend cap (clamped to `<= 2500` bps = 25%).
+    #[serde(default = "default_voc_max_epoch_spend_bps")]
+    pub max_epoch_spend_bps: u16,
+    #[serde(default)]
+    pub spend_epoch: u64,
+    #[serde(default)]
+    pub epoch_treasury_base_quote: u64,
+    #[serde(default)]
+    pub epoch_treasury_spent_quote: u64,
 }
 
 /// Collateralized secondary-market derivative instruments (Amsterdam Exchange 1602-1609:
@@ -386,6 +401,114 @@ pub struct TokenLaunchParams {
     pub permanent_treasury_bps: Option<u16>,
 }
 
+/// Pure-integer Q32.32 natural logarithm `ln(num / den)` for `num >= den > 0`.
+/// Zero floating-point / `libm` dependency — bit-for-bit identical across all CPU architectures.
+fn ln_ratio_q32(num: u128, den: u128) -> u128 {
+    const SCALE: u128 = 1u128 << 32;
+    const LN2_Q32: u128 = 2_977_044_472; // floor(ln(2) * 2^32)
+    if num <= den || den == 0 {
+        return 0;
+    }
+    let n_bits = 128 - num.leading_zeros();
+    let d_bits = 128 - den.leading_zeros();
+    let norm_num = if n_bits > 32 {
+        num >> (n_bits - 32)
+    } else {
+        num << (32 - n_bits)
+    };
+    let norm_den = if d_bits > 32 {
+        den >> (d_bits - 32)
+    } else {
+        den << (32 - d_bits)
+    };
+    let mut k_signed = (n_bits as i64) - (d_bits as i64);
+    let mut r = (norm_num << 32) / norm_den;
+    if r < SCALE {
+        r <<= 1;
+        k_signed -= 1;
+    } else if r >= 2 * SCALE {
+        r >>= 1;
+        k_signed += 1;
+    }
+    let k = k_signed.max(0) as u128;
+    // Hyperbolic identity for r in [1, 2): u = (r - 1) / (r + 1) in [0, 1/3),
+    // ln(r) = 2 * (u + u^3/3 + u^5/5 + ... + u^13/13) — accurate to >30 bits.
+    let u = ((r - SCALE) << 32) / (r + SCALE);
+    let u2 = (u * u) >> 32;
+    let mut p = u;
+    let mut acc = u;
+    for m in [3u128, 5, 7, 9, 11, 13] {
+        p = (p * u2) >> 32;
+        acc += p / m;
+    }
+    k.saturating_mul(LN2_Q32).saturating_add(acc * 2)
+}
+
+/// Pure-integer Q32.32 exponential `round(start * exp(x / 2^32))`, clamped to `[start, end]`.
+fn exp_scaled_q32(start: u64, x_q32: u128, end: u64) -> u64 {
+    const SCALE: u128 = 1u128 << 32;
+    const LN2_Q32: u128 = 2_977_044_472;
+    if end <= start || x_q32 == 0 {
+        return start.max(1);
+    }
+    let q = x_q32 / LN2_Q32;
+    let f = x_q32 % LN2_Q32; // in [0, ln(2))
+    let mut term = SCALE;
+    let mut sum = SCALE;
+    for i in 1u128..=14 {
+        term = ((term * f) >> 32) / i;
+        if term == 0 {
+            break;
+        }
+        sum += term;
+    }
+    let prod = (start as u128).saturating_mul(sum);
+    let val = if q < 32 {
+        let rshift = (32 - q) as u32;
+        let half = 1u128 << (rshift - 1);
+        prod.saturating_add(half) >> rshift
+    } else {
+        let lshift = q - 32;
+        if lshift >= 64 {
+            end as u128
+        } else {
+            prod.checked_shl(lshift as u32).unwrap_or(end as u128)
+        }
+    };
+    val.clamp(start as u128, end as u128) as u64
+}
+
+/// Deterministic integer bonding-curve tranche price (zero `f64` / `libm` calls).
+pub fn deterministic_tranche_price(
+    curve: CurveType,
+    start_price_micro: u64,
+    end_price_micro: u64,
+    idx: u32,
+    num_pos: u32,
+) -> u64 {
+    if num_pos <= 1 || idx == 0 || end_price_micro <= start_price_micro {
+        return start_price_micro.max(1);
+    }
+    if idx >= num_pos - 1 {
+        return end_price_micro.max(1);
+    }
+    let d = (num_pos - 1) as u128;
+    let start = start_price_micro as u128;
+    let end = end_price_micro as u128;
+    match curve {
+        CurveType::Linear => {
+            let span = end - start;
+            let p = start + (span * (idx as u128) + d / 2) / d;
+            p.clamp(start, end).max(1) as u64
+        }
+        CurveType::Exponential => {
+            let ln_ratio = ln_ratio_q32(end, start);
+            let x = (ln_ratio.saturating_mul(idx as u128)) / d;
+            exp_scaled_q32(start_price_micro, x, end_price_micro).max(1)
+        }
+    }
+}
+
 /// In-memory TokenFactory Launchpad & Shielded Governance state machine.
 #[derive(Clone, Debug, Default)]
 pub struct TokenLaunchpad {
@@ -448,23 +571,17 @@ impl TokenLaunchpad {
         let mut remainder = params.total_supply % (num_pos as u64);
         let mut tranches = Vec::with_capacity(num_pos as usize);
 
+        let mut prev_price: u64 = 1;
         for idx in 0..num_pos {
-            let t = if num_pos <= 1 {
-                0.0
-            } else {
-                (idx as f64) / ((num_pos - 1) as f64)
-            };
-            let price = match params.curve {
-                CurveType::Linear => {
-                    let span = (params.end_price_micro - params.start_price_micro) as f64;
-                    (params.start_price_micro as f64 + span * t).round() as u64
-                }
-                CurveType::Exponential => {
-                    let ratio = (params.end_price_micro as f64) / (params.start_price_micro as f64);
-                    ((params.start_price_micro as f64) * ratio.powf(t)).round() as u64
-                }
-            }
-            .max(1);
+            let raw_price = deterministic_tranche_price(
+                params.curve,
+                params.start_price_micro,
+                params.end_price_micro,
+                idx,
+                num_pos,
+            );
+            let price = raw_price.max(prev_price);
+            prev_price = price;
             let extra = if remainder > 0 {
                 remainder -= 1;
                 1
@@ -509,6 +626,10 @@ impl TokenLaunchpad {
                 subscribers: Vec::new(),
                 dividends_paid_quote: 0,
                 dividends: Vec::new(),
+                max_epoch_spend_bps: 2_500,
+                spend_epoch: 0,
+                epoch_treasury_base_quote: 0,
+                epoch_treasury_spent_quote: 0,
             })
         } else {
             None
@@ -931,6 +1052,16 @@ impl TokenLaunchpad {
         if prop.executed {
             return Err(LaunchpadError::ProposalNotExecutable(proposal_id));
         }
+        let next_total = prop
+            .votes_for
+            .checked_add(prop.votes_against)
+            .and_then(|s| s.checked_add(voting_power))
+            .ok_or_else(|| LaunchpadError::InvalidParams("vote tally overflow".into()))?;
+        if next_total > token.circulating_supply {
+            return Err(LaunchpadError::InvalidParams(
+                "total votes exceed circulating supply".into(),
+            ));
+        }
         if !prop.spent_vote_nullifiers.insert(vote_nullifier) {
             return Err(LaunchpadError::DoubleVote(proposal_id));
         }
@@ -940,6 +1071,77 @@ impl TokenLaunchpad {
             prop.votes_against = prop.votes_against.saturating_add(voting_power);
         }
         Ok(prop.clone())
+    }
+
+    /// Advance a Permanent Capital charter to a strictly newer spend epoch, resetting the
+    /// cumulative epoch spend counter and snapshotting the new epoch treasury base.
+    pub fn advance_voc_epoch(
+        &mut self,
+        token_id: &str,
+        new_epoch: u64,
+    ) -> Result<(), LaunchpadError> {
+        let token = self
+            .tokens
+            .get_mut(token_id)
+            .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        let voc = token
+            .voc_charter
+            .as_mut()
+            .ok_or_else(|| LaunchpadError::InvalidParams("token is not a PermanentCapital charter".into()))?;
+        if new_epoch <= voc.spend_epoch {
+            return Err(LaunchpadError::InvalidParams(
+                "new_epoch must be strictly greater than current spend_epoch".into(),
+            ));
+        }
+        voc.spend_epoch = new_epoch;
+        voc.epoch_treasury_spent_quote = 0;
+        voc.epoch_treasury_base_quote = token.treasury_quote_balance;
+        Ok(())
+    }
+
+    /// Check (without mutating `epoch_treasury_spent_quote`) that `spend_quote` fits inside the
+    /// remaining cumulative `<= 25%` per-epoch spend cap for a Permanent Capital charter.
+    fn ensure_voc_epoch_spend_available(
+        token: &mut LaunchedToken,
+        spend_quote: u64,
+    ) -> Result<(), LaunchpadError> {
+        if token.charter_mode != CharterMode::PermanentCapital {
+            return Ok(());
+        }
+        if let Some(ref mut voc) = token.voc_charter {
+            if voc.epoch_treasury_base_quote == 0 && voc.epoch_treasury_spent_quote == 0 {
+                voc.epoch_treasury_base_quote = token.treasury_quote_balance;
+            }
+            let bps = (voc.max_epoch_spend_bps as u128).min(2_500);
+            let cap = ((voc.epoch_treasury_base_quote as u128) * bps / 10_000) as u64;
+            let remaining = cap.saturating_sub(voc.epoch_treasury_spent_quote);
+            if spend_quote > remaining {
+                return Err(LaunchpadError::EpochSpendCapExceeded {
+                    requested: spend_quote,
+                    remaining,
+                    cap,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn record_voc_epoch_spend(token: &mut LaunchedToken, spend_quote: u64) {
+        if token.charter_mode != CharterMode::PermanentCapital {
+            return;
+        }
+        if let Some(ref mut voc) = token.voc_charter {
+            voc.epoch_treasury_spent_quote = voc.epoch_treasury_spent_quote.saturating_add(spend_quote);
+        }
+    }
+
+    fn check_and_record_voc_epoch_spend(
+        token: &mut LaunchedToken,
+        spend_quote: u64,
+    ) -> Result<(), LaunchpadError> {
+        Self::ensure_voc_epoch_spend_available(token, spend_quote)?;
+        Self::record_voc_epoch_spend(token, spend_quote);
+        Ok(())
     }
 
     /// Execute a passed shielded governance proposal directly from the token's keyless treasury!
@@ -984,6 +1186,7 @@ impl TokenLaunchpad {
                         have: token.treasury_quote_balance,
                     });
                 }
+                Self::ensure_voc_epoch_spend_available(token, quote_amount)?;
                 let mut rem = quote_amount as u128;
                 let mut burned: u64 = 0;
                 for tr in &mut token.tranches {
@@ -1006,6 +1209,7 @@ impl TokenLaunchpad {
                     return Err(LaunchpadError::InsufficientLiquidity);
                 }
                 let spent_quote = quote_amount.saturating_sub(rem.min(quote_amount as u128) as u64);
+                Self::record_voc_epoch_spend(token, spent_quote);
                 token.treasury_quote_balance -= spent_quote;
                 token.burned_supply = token.burned_supply.saturating_add(burned);
                 token.spot_price_micro = token
@@ -1024,8 +1228,9 @@ impl TokenLaunchpad {
                         * 100.0)
                         .clamp(0.0, 100.0);
                 }
+                Self::recompute_nav(token);
                 format!(
-                    "ActionBurn executed: bought back & permanently burned {burned} {} using {quote_amount} micro-{} from keyless treasury",
+                    "ActionBurn executed: bought back & permanently burned {burned} {} using {spent_quote} micro-{} from keyless treasury",
                     token.symbol, token.quote_asset
                 )
             }
@@ -1044,7 +1249,9 @@ impl TokenLaunchpad {
                         have: token.treasury_quote_balance,
                     });
                 }
+                Self::check_and_record_voc_epoch_spend(token, quote_amount)?;
                 token.treasury_quote_balance -= quote_amount;
+                Self::recompute_nav(token);
                 format!(
                     "Funded 2-of-3 Nested Escrow milestone for '{recipient_label}' with {quote_amount} micro-{} (Seat 3 = Penumbra validators)",
                     token.quote_asset
@@ -1081,28 +1288,37 @@ impl TokenLaunchpad {
                 }
                 let eligible = token.circulating_supply;
                 let per_share = quote_amount / eligible;
-                token.treasury_quote_balance -= quote_amount;
+                if per_share == 0 {
+                    return Err(LaunchpadError::InvalidParams(
+                        "dividend quote_amount too small for 1 micro-unit per share".into(),
+                    ));
+                }
+                let actual_distributed = per_share.saturating_mul(eligible);
+                Self::check_and_record_voc_epoch_spend(token, actual_distributed)?;
+                token.treasury_quote_balance -= actual_distributed;
                 let div_id = self.next_dividend_id;
                 self.next_dividend_id += 1;
                 if let Some(ref mut voc) = token.voc_charter {
-                    voc.dividends_paid_quote = voc.dividends_paid_quote.saturating_add(quote_amount);
+                    voc.dividends_paid_quote =
+                        voc.dividends_paid_quote.saturating_add(actual_distributed);
                     voc.dividends.insert(
                         0,
                         DividendDeclaration {
                             id: div_id,
-                            total_quote_micro: quote_amount,
+                            total_quote_micro: actual_distributed,
                             per_share_micro: per_share,
                             eligible_shares: eligible,
                             height: 0,
                             note: format!(
-                                "Dividend #{div_id}: {quote_amount} micro-{} distributed ({per_share}/share), principal capital permanently retained",
+                                "Dividend #{div_id}: {actual_distributed} micro-{} distributed ({per_share}/share), principal capital permanently retained",
                                 token.quote_asset
                             ),
                         },
                     );
                 }
+                Self::recompute_nav(token);
                 format!(
-                    "Declared dividend #{div_id}: distributed {quote_amount} micro-{} across {eligible} transferable shares ({per_share} micro-{}/share)",
+                    "Declared dividend #{div_id}: distributed {actual_distributed} micro-{} across {eligible} transferable shares ({per_share} micro-{}/share)",
                     token.quote_asset, token.quote_asset
                 )
             }
@@ -1160,6 +1376,7 @@ impl TokenLaunchpad {
                     ));
                 }
                 let qty_micro = qty_u128 as u64;
+                Self::check_and_record_voc_epoch_spend(token, quote_amount)?;
                 token.treasury_quote_balance -= quote_amount;
                 let added_val = ((qty_micro as u128).saturating_mul(mark_price as u128) / 1_000_000)
                     .min(u64::MAX as u128) as u64;
@@ -1290,6 +1507,7 @@ impl TokenLaunchpad {
         if voc.raised_quote_micro >= voc.target_quote_micro {
             voc.subscription_open = false;
         }
+        Self::recompute_nav(token);
         Ok(entry)
     }
 
@@ -1475,6 +1693,7 @@ impl TokenLaunchpad {
         let token = self.tokens.get_mut(token_id)?;
         token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(net_quote_micro);
         token.storefront_revenue_quote = token.storefront_revenue_quote.saturating_add(net_quote_micro);
+        Self::recompute_nav(token);
         Some((token.symbol.clone(), token.quote_asset.clone()))
     }
 
@@ -1925,5 +2144,184 @@ mod tests {
             Err(LaunchpadError::InsufficientCollateral { .. })
         ));
         assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, treas_before);
+    }
+
+    #[test]
+    fn test_adversarial_voc_epoch_cap_splitting_dividend_dust_and_vote_inflation() {
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "Hardened VOC".into(),
+                    symbol: "HVOC".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 1_000_000,
+                    start_price_micro: 1_000,
+                    end_price_micro: 5_000,
+                    curve: CurveType::Linear,
+                    num_positions: 10,
+                    fee_bps: 50,
+                    charter_mode: CharterMode::PermanentCapital,
+                    subscription_target_quote: Some(100_000_000),
+                    permanent_treasury_bps: Some(8_000), // 80M treasury, 20M LP
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        lp.subscribe_voc_ipo(&tok.token_id, "anchor".into(), 100_000_000, 1)
+            .unwrap();
+        let base_treasury = lp.tokens[&tok.token_id].treasury_quote_balance;
+        assert_eq!(base_treasury, 80_000_000);
+        let cap_25 = base_treasury * 2_500 / 10_000; // 20_000_000
+
+        // 5. Vote inflation above circulating supply (100_000) MUST fail closed!
+        let p_over = lp
+            .create_proposal(
+                &tok.token_id,
+                "Over 25%".into(),
+                "exceeds epoch cap".into(),
+                GovernanceAction::FundNestedEscrowMilestone {
+                    recipient_label: "attacker".into(),
+                    quote_amount: cap_25 + 1,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            lp.cast_shielded_vote(&tok.token_id, p_over.id, [9u8; 32], 100_001, true),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+
+        // 1. Single proposal requesting > 25% MUST fail with EpochSpendCapExceeded.
+        lp.cast_shielded_vote(&tok.token_id, p_over.id, [1u8; 32], 60_000, true)
+            .unwrap();
+        assert!(matches!(
+            lp.execute_proposal(&tok.token_id, p_over.id),
+            Err(LaunchpadError::EpochSpendCapExceeded { .. })
+        ));
+        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, base_treasury);
+
+        // 2. Multi-proposal splitting attack: 15% + 10% = 25% allowed, extra 1 micro-unit BLOCKED!
+        let p15 = lp
+            .create_proposal(
+                &tok.token_id,
+                "Split 15%".into(),
+                "first slice".into(),
+                GovernanceAction::FundNestedEscrowMilestone {
+                    recipient_label: "slice1".into(),
+                    quote_amount: 12_000_000,
+                },
+            )
+            .unwrap();
+        lp.cast_shielded_vote(&tok.token_id, p15.id, [2u8; 32], 60_000, true)
+            .unwrap();
+        lp.execute_proposal(&tok.token_id, p15.id).unwrap();
+
+        let p10 = lp
+            .create_proposal(
+                &tok.token_id,
+                "Split 10%".into(),
+                "second slice".into(),
+                GovernanceAction::FundNestedEscrowMilestone {
+                    recipient_label: "slice2".into(),
+                    quote_amount: 8_000_000,
+                },
+            )
+            .unwrap();
+        lp.cast_shielded_vote(&tok.token_id, p10.id, [3u8; 32], 60_000, true)
+            .unwrap();
+        lp.execute_proposal(&tok.token_id, p10.id).unwrap();
+
+        let p1 = lp
+            .create_proposal(
+                &tok.token_id,
+                "Extra 1".into(),
+                "must fail same epoch".into(),
+                GovernanceAction::FundNestedEscrowMilestone {
+                    recipient_label: "slice3".into(),
+                    quote_amount: 1,
+                },
+            )
+            .unwrap();
+        lp.cast_shielded_vote(&tok.token_id, p1.id, [4u8; 32], 60_000, true)
+            .unwrap();
+        assert!(matches!(
+            lp.execute_proposal(&tok.token_id, p1.id),
+            Err(LaunchpadError::EpochSpendCapExceeded {
+                requested: 1,
+                remaining: 0,
+                cap: 20_000_000,
+            })
+        ));
+        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, 60_000_000); // exact 75% survives!
+
+        // 3. Advancing to epoch 1 opens a fresh 25% cap on the remaining 60M (15M);
+        //    non-monotonic advance_voc_epoch(1) fails closed.
+        lp.advance_voc_epoch(&tok.token_id, 1).unwrap();
+        assert!(matches!(
+            lp.advance_voc_epoch(&tok.token_id, 1),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+
+        // 4. Dividend dust protection: per_share == 0 rejected; non-divisible remainder stays in treasury!
+        let eligible = lp.tokens[&tok.token_id].circulating_supply; // 100_000
+        let p_tiny_div = lp
+            .create_proposal(
+                &tok.token_id,
+                "Tiny div".into(),
+                "per_share == 0".into(),
+                GovernanceAction::DeclareDividend {
+                    quote_amount: eligible - 1,
+                },
+            )
+            .unwrap();
+        lp.cast_shielded_vote(&tok.token_id, p_tiny_div.id, [5u8; 32], 60_000, true)
+            .unwrap();
+        assert!(matches!(
+            lp.execute_proposal(&tok.token_id, p_tiny_div.id),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+
+        let dust = 777u64;
+        let div_req = eligible * 3 + dust; // 300_777 -> distributes exact 300_000, preserves 777!
+        let p_div = lp
+            .create_proposal(
+                &tok.token_id,
+                "Exact div".into(),
+                "no dust loss".into(),
+                GovernanceAction::DeclareDividend {
+                    quote_amount: div_req,
+                },
+            )
+            .unwrap();
+        lp.cast_shielded_vote(&tok.token_id, p_div.id, [6u8; 32], 60_000, true)
+            .unwrap();
+        lp.execute_proposal(&tok.token_id, p_div.id).unwrap();
+        let st = &lp.tokens[&tok.token_id];
+        assert_eq!(st.treasury_quote_balance, 60_000_000 - eligible * 3);
+        assert_eq!(st.voc_charter.as_ref().unwrap().dividends_paid_quote, eligible * 3);
+        assert_eq!(st.voc_charter.as_ref().unwrap().dividends[0].total_quote_micro, eligible * 3);
+    }
+
+    #[test]
+    fn test_deterministic_integer_bonding_curve_monotonic_and_exact_endpoints() {
+        for curve in [CurveType::Linear, CurveType::Exponential] {
+            for (start, end) in [(100u64, 1_000u64), (1_000, 1_000_000_000), (1, 10_000_000)] {
+                for num_pos in [4u32, 20, 64] {
+                    let mut prev = 0u64;
+                    for idx in 0..num_pos {
+                        let p = deterministic_tranche_price(curve, start, end, idx, num_pos);
+                        assert!(p >= prev, "non-monotonic price at idx={idx}: {p} < {prev}");
+                        assert!(p >= start && p <= end, "out of bounds at idx={idx}: {p}");
+                        if idx == 0 {
+                            assert_eq!(p, start);
+                        }
+                        if idx == num_pos - 1 {
+                            assert_eq!(p, end);
+                        }
+                        prev = p;
+                    }
+                }
+            }
+        }
     }
 }

@@ -1190,9 +1190,22 @@ impl PqShieldedPool {
         crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
     }
 
-    /// Update the consensus block height tracked for governance voting windows and spend heights.
+    /// Update the consensus block height tracked for governance voting windows, spend heights,
+    /// and the compute market simultaneously so the two views can never drift apart.
     pub fn set_block_height(&mut self, height: u64) {
         self.gov_registry.current_height = height;
+        self.compute.height = height;
+    }
+
+    /// Monotonically advance the consensus block height, rejecting any regression.
+    pub fn advance_block_height(&mut self, height: u64) -> Result<(), PqPoolError> {
+        if height < self.gov_registry.current_height || height < self.compute.height {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "block height regression".into(),
+            ));
+        }
+        self.set_block_height(height);
+        Ok(())
     }
 
     /// Register a protocol or Permanent Company (VOC) governance proposal anchored at the current
@@ -1204,9 +1217,9 @@ impl PqShieldedPool {
         end_height: u64,
         eligible_asset: Option<AssetId>,
     ) -> Result<GovProposalSnapshot, PqPoolError> {
-        if end_height < start_height {
+        if start_height == 0 || end_height < start_height {
             return Err(PqPoolError::ConstraintUnsatisfied(
-                "proposal end_height < start_height".into(),
+                "proposal start_height must be > 0 and <= end_height".into(),
             ));
         }
         if self.gov_registry.proposals.contains_key(&proposal_id) {
@@ -1690,14 +1703,9 @@ impl PqShieldedPool {
                         return Err(PqPoolError::UnknownAnchor);
                     }
                     if self.spent_canonical_nullifiers.contains(spend_nullifier) {
-                        let spent_h = self
-                            .gov_registry
-                            .spent_nullifier_heights
-                            .get(spend_nullifier)
-                            .copied()
-                            .unwrap_or(0);
-                        if spent_h < prop.start_height {
-                            return Err(PqPoolError::NullifierAlreadySpent);
+                        match self.gov_registry.spent_nullifier_heights.get(spend_nullifier) {
+                            Some(&spent_h) if spent_h > prop.start_height => {}
+                            _ => return Err(PqPoolError::NullifierAlreadySpent),
                         }
                     }
                     if self.used_vote_nullifiers.contains(vote_nullifier)
@@ -1734,14 +1742,9 @@ impl PqShieldedPool {
                         return Err(PqPoolError::UnknownAnchor);
                     }
                     if self.spent_canonical_nullifiers.contains(spend_nullifier) {
-                        let spent_h = self
-                            .gov_registry
-                            .spent_nullifier_heights
-                            .get(spend_nullifier)
-                            .copied()
-                            .unwrap_or(0);
-                        if spent_h < prop.start_height {
-                            return Err(PqPoolError::NullifierAlreadySpent);
+                        match self.gov_registry.spent_nullifier_heights.get(spend_nullifier) {
+                            Some(&spent_h) if spent_h > prop.start_height => {}
+                            _ => return Err(PqPoolError::NullifierAlreadySpent),
                         }
                     }
                     if self.used_vote_nullifiers.contains(vote_nullifier)
@@ -1770,14 +1773,9 @@ impl PqShieldedPool {
                         return Err(PqPoolError::UnknownAnchor);
                     }
                     if self.spent_canonical_nullifiers.contains(spend_nullifier) {
-                        let spent_h = self
-                            .gov_registry
-                            .spent_nullifier_heights
-                            .get(spend_nullifier)
-                            .copied()
-                            .unwrap_or(0);
-                        if spent_h < start_h {
-                            return Err(PqPoolError::NullifierAlreadySpent);
+                        match self.gov_registry.spent_nullifier_heights.get(spend_nullifier) {
+                            Some(&spent_h) if spent_h > start_h => {}
+                            _ => return Err(PqPoolError::NullifierAlreadySpent),
                         }
                     }
                     if self.used_vote_nullifiers.contains(vote_nullifier)
@@ -2099,6 +2097,9 @@ impl PqShieldedPool {
                         if cur_q == 0 || !mul_le_mul_u128(next_s, cur_q, next_q, cur_s) {
                             return Err(PqPoolError::BalanceMismatch);
                         }
+                    } else if cur_q > 0 {
+                        // Refuse re-initializing shares over an orphaned non-zero treasury balance.
+                        return Err(PqPoolError::BalanceMismatch);
                     }
                     *sub_q = next_q;
                     *sub_s = next_s;
@@ -2141,6 +2142,11 @@ impl PqShieldedPool {
                     }
                     // Strict pro-rata NAV bound: `next_q / cur_q <= next_s / cur_s`.
                     if cur_s == 0 || cur_q == 0 || !mul_le_mul_u128(next_q, cur_s, next_s, cur_q) {
+                        return Err(PqPoolError::BalanceMismatch);
+                    }
+                    // Burning 100% of shares must redeem 100% of remaining quote treasury,
+                    // preventing orphaned non-zero treasuries (`cur_s == 0 && cur_q > 0`).
+                    if next_s == cur_s && next_q != cur_q {
                         return Err(PqPoolError::BalanceMismatch);
                     }
                     *req_q = next_q;
@@ -2210,8 +2216,14 @@ impl PqShieldedPool {
                             ));
                         }
                     }
-                    ExternalValueFlow::ComputeZodaSlash { .. } => {
-                        if !router_enabled {
+                    ExternalValueFlow::ComputeZodaSlash { provider_id, zoda_root, .. } => {
+                        // Consensus-authorized fraud slashing remains active even during emergency
+                        // pause so offending providers cannot escape slashing via the 7-day exit delay.
+                        if !router_enabled
+                            && !scratch
+                                .authorized_zoda_slashes
+                                .contains_key(&(*provider_id, *zoda_root))
+                        {
                             return Err(PqPoolError::ComputeRejected(
                                 "ComputeZodaSlash disabled by governance".into(),
                             ));

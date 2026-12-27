@@ -10,10 +10,36 @@ use penumbra_pq_pool::{blake3_hash, Hash32};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Hard upper bound on total ZODA shards (`n <= 1,024`), preventing `next_power_of_two` OOM
+/// and `O(k^3)` Lagrange interpolation DoS bombs from untrusted commitments.
+pub const MAX_ZODA_SHARDS: usize = 1_024;
+/// Hard upper bound on DA block / VSS secret payload size (64 MiB).
+pub const MAX_ZODA_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference to a `u8`.
+        unsafe { core::ptr::write_volatile(b, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        // SAFETY: `w` is a valid, aligned, uniquely borrowed mutable reference to a `u32`.
+        unsafe { core::ptr::write_volatile(w, 0u32) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Debug, Error)]
 pub enum ZodaError {
-    #[error("invalid ZODA parameters k={k}, n={n} (need 1 <= k <= n)")]
+    #[error("invalid ZODA parameters k={k}, n={n} (need 1 <= k <= n <= {MAX_ZODA_SHARDS})")]
     InvalidParams { k: usize, n: usize },
+    #[error("ZODA payload length {len} exceeds maximum {max} bytes")]
+    PayloadTooLarge { len: usize, max: usize },
     #[error("need at least {needed} distinct valid shards to reconstruct, got {got}")]
     InsufficientShards { needed: usize, got: usize },
     #[error("shard length mismatch")]
@@ -40,7 +66,7 @@ impl ZodaConfig {
     }
 
     pub fn validate(&self) -> Result<(), ZodaError> {
-        if self.k == 0 || self.k > self.n || self.n > u32::MAX as usize {
+        if self.k == 0 || self.k > self.n || self.n > MAX_ZODA_SHARDS {
             return Err(ZodaError::InvalidParams {
                 k: self.k,
                 n: self.n,
@@ -113,16 +139,21 @@ fn hash_node(left: &Hash32, right: &Hash32) -> Hash32 {
 }
 
 fn build_shard_merkle(leaves: &[Hash32]) -> (Hash32, Vec<Vec<(Hash32, bool)>>) {
+    let empty = blake3_hash(b"penumbra2-zoda-empty", &[]);
     let n = leaves.len();
+    if n == 0 {
+        return (empty, Vec::new());
+    }
     let padded = n.next_power_of_two();
     let mut layers: Vec<Vec<Hash32>> = Vec::new();
     let mut base = leaves.to_vec();
-    let empty = blake3_hash(b"penumbra2-zoda-empty", &[]);
     base.resize(padded, empty);
     layers.push(base);
 
-    while layers.last().unwrap().len() > 1 {
-        let prev = layers.last().unwrap();
+    while let Some(prev) = layers.last() {
+        if prev.len() <= 1 {
+            break;
+        }
         let mut next = Vec::with_capacity(prev.len() / 2);
         for pair in prev.chunks_exact(2) {
             next.push(hash_node(&pair[0], &pair[1]));
@@ -130,12 +161,16 @@ fn build_shard_merkle(leaves: &[Hash32]) -> (Hash32, Vec<Vec<(Hash32, bool)>>) {
         layers.push(next);
     }
 
-    let root = layers.last().unwrap()[0];
+    let root = layers
+        .last()
+        .and_then(|l| l.first())
+        .copied()
+        .unwrap_or(empty);
     let mut proofs = Vec::with_capacity(n);
     for i in 0..n {
-        let mut proof = Vec::with_capacity(layers.len() - 1);
+        let mut proof = Vec::with_capacity(layers.len().saturating_sub(1));
         let mut idx = i;
-        for layer in &layers[..layers.len() - 1] {
+        for layer in &layers[..layers.len().saturating_sub(1)] {
             let sib_is_right = idx & 1 == 0;
             let sib = layer[idx ^ 1];
             proof.push((sib, sib_is_right));
@@ -149,6 +184,12 @@ fn build_shard_merkle(leaves: &[Hash32]) -> (Hash32, Vec<Vec<(Hash32, bool)>>) {
 /// Systematic MDS Reed-Solomon encode `payload` into `n` ZODA shards over `GF(2^32)` (any `k` reconstruct).
 pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlock, ZodaError> {
     cfg.validate()?;
+    if payload.len() > MAX_ZODA_PAYLOAD_BYTES {
+        return Err(ZodaError::PayloadTooLarge {
+            len: payload.len(),
+            max: MAX_ZODA_PAYLOAD_BYTES,
+        });
+    }
     let original_len = payload.len();
     let total_words = original_len.div_ceil(4).max(cfg.k);
     let shard_words = total_words.div_ceil(cfg.k);
@@ -270,7 +311,12 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
 /// Verify a single validator's ZODA shard against the block header's `zoda_root`
 /// (executed by every validator BEFORE casting a Simplex `NotarizeVote`!).
 pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
-    if shard.k == 0 || shard.k > shard.n || shard.n > u32::MAX as usize || shard.index >= shard.n {
+    if shard.k == 0
+        || shard.k > shard.n
+        || shard.n > MAX_ZODA_SHARDS
+        || shard.index >= shard.n
+        || shard.original_len > MAX_ZODA_PAYLOAD_BYTES
+    {
         return false;
     }
     let expected_words = shard
@@ -509,18 +555,24 @@ pub fn encode_vss(secret: &[u8], cfg: ZodaConfig) -> Result<ZodaVssDeal, ZodaErr
     let mut rng = rand::rngs::OsRng;
     let mut seed = [0u8; 32];
     rng.fill_bytes(&mut seed);
-    encode_vss_with_seed(secret, cfg, seed)
+    let res = encode_vss_with_seed(secret, cfg, seed);
+    zeroize_bytes(&mut seed);
+    res
 }
 
 /// Deterministic-seed variant of `encode_vss` (useful for reproducible testing; production uses `encode_vss`).
 pub fn encode_vss_with_seed(
     secret: &[u8],
     cfg: ZodaConfig,
-    seed: [u8; 32],
+    mut seed: [u8; 32],
 ) -> Result<ZodaVssDeal, ZodaError> {
     cfg.validate()?;
-    if cfg.n >= u32::MAX as usize {
-        return Err(ZodaError::InvalidParams { k: cfg.k, n: cfg.n });
+    if secret.len() > MAX_ZODA_PAYLOAD_BYTES {
+        zeroize_bytes(&mut seed);
+        return Err(ZodaError::PayloadTooLarge {
+            len: secret.len(),
+            max: MAX_ZODA_PAYLOAD_BYTES,
+        });
     }
     let secret_len = secret.len();
     let num_words = secret_len.div_ceil(4).max(1);
@@ -638,6 +690,13 @@ pub fn encode_vss_with_seed(
         })
         .collect();
 
+    // Scrub secret polynomial & blinding material before returning.
+    zeroize_bytes(&mut seed);
+    zeroize_u32s(&mut secret_polys);
+    for bpoly in &mut blind_polys {
+        zeroize_u32s(bpoly);
+    }
+
     Ok(ZodaVssDeal {
         commitment: ZodaVssCommitment {
             k: cfg.k,
@@ -658,8 +717,9 @@ pub fn encode_vss_with_seed(
 pub fn verify_vss_shard(commitment: &ZodaVssCommitment, shard: &ZodaVssShard) -> bool {
     if commitment.k == 0
         || commitment.k > commitment.n
-        || commitment.n >= u32::MAX as usize
+        || commitment.n > MAX_ZODA_SHARDS
         || shard.index >= commitment.n
+        || commitment.secret_len > MAX_ZODA_PAYLOAD_BYTES
         || commitment.check_polys.len() != ZODA_VSS_CHECKS
     {
         return false;
@@ -735,8 +795,20 @@ pub fn reconstruct_vss(
         n: commitment.n,
     };
     cfg.validate()?;
+    if commitment.secret_len > MAX_ZODA_PAYLOAD_BYTES {
+        return Err(ZodaError::PayloadTooLarge {
+            len: commitment.secret_len,
+            max: MAX_ZODA_PAYLOAD_BYTES,
+        });
+    }
+    if shards.len() < cfg.k {
+        return Err(ZodaError::InsufficientShards {
+            needed: cfg.k,
+            got: shards.len(),
+        });
+    }
 
-    let mut valid: Vec<&ZodaVssShard> = Vec::with_capacity(cfg.k);
+    let mut valid: Vec<&ZodaVssShard> = Vec::with_capacity(cfg.k.min(shards.len()));
     for s in shards {
         if verify_vss_shard(commitment, s) && !valid.iter().any(|v| v.index == s.index) {
             valid.push(s);
@@ -755,7 +827,10 @@ pub fn reconstruct_vss(
     let pts: Vec<BinaryElem32> = valid.iter().map(|s| eval_point(s.index + 1)).collect();
     let weights = lagrange_weights(&pts, BinaryElem32::zero());
     let num_words = commitment.secret_len.div_ceil(4).max(1);
-    let mut out = Vec::with_capacity(num_words * 4);
+    let cap = num_words
+        .checked_mul(4)
+        .ok_or(ZodaError::IntegrityCheckFailed)?;
+    let mut out = Vec::with_capacity(cap);
     for c in 0..num_words {
         let mut acc = BinaryElem32::zero();
         for j in 0..cfg.k {
@@ -818,5 +893,68 @@ mod vss_tests {
         let mut bad_comm = deal.commitment.clone();
         bad_comm.check_polys[0][0] ^= 0xDEAD;
         assert!(!verify_vss_shard(&bad_comm, &deal.shards[0]));
+    }
+
+    #[test]
+    fn test_zoda_rejects_oom_k_and_oversized_payload() {
+        let huge_cfg = ZodaConfig {
+            k: 1_000_000_000,
+            n: 1_000_000_000,
+        };
+        assert!(matches!(
+            huge_cfg.validate(),
+            Err(ZodaError::InvalidParams { .. })
+        ));
+
+        let forged_comm = ZodaVssCommitment {
+            k: 1_000_000_000,
+            n: 1_000_000_000,
+            secret_len: 32,
+            vss_root: [0u8; 32],
+            check_polys: vec![],
+        };
+        assert!(matches!(
+            reconstruct_vss(&forged_comm, &[]),
+            Err(ZodaError::InvalidParams { .. })
+        ));
+
+        let bad_shard = ZodaShard {
+            index: 0,
+            original_len: MAX_ZODA_PAYLOAD_BYTES + 1,
+            k: 3,
+            n: 7,
+            words: vec![0u32],
+            merkle_proof: vec![],
+        };
+        assert!(!verify_shard(&[0u8; 32], &bad_shard));
+
+        let over_shard = ZodaShard {
+            index: 0,
+            original_len: 16,
+            k: 1,
+            n: MAX_ZODA_SHARDS + 1,
+            words: vec![0u32; 4],
+            merkle_proof: vec![],
+        };
+        assert!(!verify_shard(&[0u8; 32], &over_shard));
+
+        let over_vss_comm = ZodaVssCommitment {
+            k: 3,
+            n: 7,
+            secret_len: MAX_ZODA_PAYLOAD_BYTES + 1,
+            vss_root: [0u8; 32],
+            check_polys: vec![vec![0; 3]; ZODA_VSS_CHECKS],
+        };
+        let dummy_vss_shard = ZodaVssShard {
+            index: 0,
+            secret_words: vec![],
+            blind_words: [0; ZODA_VSS_CHECKS],
+            merkle_proof: vec![],
+        };
+        assert!(!verify_vss_shard(&over_vss_comm, &dummy_vss_shard));
+        assert!(matches!(
+            reconstruct_vss(&over_vss_comm, &[]),
+            Err(ZodaError::PayloadTooLarge { .. })
+        ));
     }
 }

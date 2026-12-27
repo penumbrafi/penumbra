@@ -12106,11 +12106,36 @@ pub async fn run_simplex_node(
     } else {
         None
     };
+    let loaded_da_pins: Option<penumbra_pq_pool::DaPinRegistry> = match jmt_da_pins_bytes {
+        Some(bytes) => match postcard::from_bytes::<penumbra_pq_pool::DaPinRegistry>(&bytes) {
+            Ok(pins) => Some(pins),
+            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/da_pins_snapshot: {e}"),
+        },
+        None => None,
+    };
+    let loaded_gov_registry: Option<penumbra_pq_pool::GovProposalRegistry> =
+        match jmt_gov_registry_bytes {
+            Some(bytes) => {
+                match postcard::from_bytes::<penumbra_pq_pool::GovProposalRegistry>(&bytes) {
+                    Ok(reg) => Some(reg),
+                    Err(e) => {
+                        anyhow::bail!("cannot decode Cnidarium pq_pool/gov_registry_snapshot: {e}")
+                    }
+                }
+            }
+            None => None,
+        };
     let mut pq_pool = if let Some(bytes) = jmt_pool_bytes {
         let mut restored = PqShieldedPool::from_postcard_compat(&bytes)
             .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot"))?;
         if let Some(ref m) = loaded_compute {
             restored.compute = m.clone();
+        }
+        if let Some(ref pins) = loaded_da_pins {
+            restored.da_pins = pins.clone();
+        }
+        if let Some(ref reg) = loaded_gov_registry {
+            restored.gov_registry = reg.clone();
         }
         if let Some(expected_root) = jmt_root_bytes.as_deref() {
             let actual_root = restored.state_commitment();
@@ -12121,6 +12146,12 @@ pub async fn run_simplex_node(
                     .map(|mut disk| {
                         if let Some(ref m) = loaded_compute {
                             disk.compute = m.clone();
+                        }
+                        if let Some(ref pins) = loaded_da_pins {
+                            disk.da_pins = pins.clone();
+                        }
+                        if let Some(ref reg) = loaded_gov_registry {
+                            disk.gov_registry = reg.clone();
                         }
                         disk
                     })
@@ -12165,6 +12196,12 @@ pub async fn run_simplex_node(
                 if let Some(ref m) = loaded_compute {
                     restored.compute = m.clone();
                 }
+                if let Some(ref pins) = loaded_da_pins {
+                    restored.da_pins = pins.clone();
+                }
+                if let Some(ref reg) = loaded_gov_registry {
+                    restored.gov_registry = reg.clone();
+                }
                 tracing::info!(
                     path = %pq_state_path.display(),
                     notes = restored.state_tree.len(),
@@ -12178,22 +12215,16 @@ pub async fn run_simplex_node(
                 if let Some(ref m) = loaded_compute {
                     fresh.compute = m.clone();
                 }
+                if let Some(ref pins) = loaded_da_pins {
+                    fresh.da_pins = pins.clone();
+                }
+                if let Some(ref reg) = loaded_gov_registry {
+                    fresh.gov_registry = reg.clone();
+                }
                 fresh
             }
         }
     };
-    if let Some(bytes) = jmt_da_pins_bytes {
-        match postcard::from_bytes::<penumbra_pq_pool::DaPinRegistry>(&bytes) {
-            Ok(pins) => pq_pool.da_pins = pins,
-            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/da_pins_snapshot: {e}"),
-        }
-    }
-    if let Some(bytes) = jmt_gov_registry_bytes {
-        match postcard::from_bytes::<penumbra_pq_pool::GovProposalRegistry>(&bytes) {
-            Ok(reg) => pq_pool.gov_registry = reg,
-            Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/gov_registry_snapshot: {e}"),
-        }
-    }
     let da_pins_dir = data_dir.join("da_pins");
     let _ = std::fs::create_dir_all(&da_pins_dir);
     let initial_da_stored_bytes: u64 = std::fs::read_dir(&da_pins_dir)
@@ -14644,7 +14675,7 @@ pub async fn run_simplex_node(
                                         }
                                     }
                                 }
-                                g.pool.compute.height = next_height;
+                                // Height is already synced on both `gov_registry` and `compute` via `set_block_height`.
                                 let commit_res = match reserve_err {
                                     Some(e) => Err(penumbra_pq_pool::PqPoolError::ConstraintUnsatisfied(e)),
                                     None => g.pool.apply_tx_preverified_deferred(&pq_tx, apply_policy, verify_metrics),
