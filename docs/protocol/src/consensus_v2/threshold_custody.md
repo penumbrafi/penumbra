@@ -81,6 +81,28 @@ Before releasing a partial signature for a withdrawal request, each
   (replacing `OP_DROP OP_NOP1`) and uses canonical Orchard §4.2.3 wide
   reduction for `nk`/`rivk`.
 
+## Zcash NU8 Stake-Weighted Bonsai PQ Custody
+
+For Zcash, `pd` replaces classical threshold keys with **`WeightedBonsaiVault`**
+(`zcash_pq_custody.rs`) on **Zakura `v1.9.3` NU8 (`0x42e13092`)**:
+
+- **Consensus-enforced stake quorum:** Each validator's Bonsai public key and
+  stake weight are committed directly inside a Zakura NU8 PQ transparent output
+  (`tu1...` / `tutest1...`). Spending requires a stake-weighted quorum
+  (`>= 2/3`) verified directly by Zcash L1 PQ script consensus — low-stake
+  quorums are rejected by consensus (verified live on `zakurad v1.9.3`: `55%`
+  low-stake quorum rejected, `70%` high-stake quorum accepted and mined).
+- **Zero-FROST upgradeability:** Rotating `custody_epoch` sweeps vault funds
+  from one `WeightedBonsaiVault` into the next epoch's vault — or into a future
+  PQ-shielded Ironwood MPC pool when available — without ever touching
+  classical threshold keys.
+- **Legacy FROST migration:** Outbound shielded payouts and intent settlement
+  support Ironwood `NoteVersion::V3` (`pq → ironwood` with optional PQ change
+  and memo). Legacy FROST DKG is deprecated across `zcli v0.16.2`,
+  `zafu v30.2.0`, and `zigner v0.21.0`; existing FROST wallets remain supported
+  for migrating out to NU8 Bonsai PQ transparent (`zcli multisig migrate-pq`,
+  Zafu, and Zigner).
+
 ## L1 Assumption Boundary
 
 Threshold custody protects bridged deposits against compromise of fewer than

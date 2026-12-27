@@ -82,9 +82,18 @@ For UTXO/shielded L1 chains without native light-client support on Penumbra:
   records a finalized withdrawal order. Each signer persists an atomic
   `fsync`ed withdrawal ledger and returns `HTTP 409` on any conflicting payload
   reusing a `withdrawal_id`.
-- **PQ custody roadmap:** Production deployments begin with external
-  multi-operator HSM-backed Zcash Orchard / Bitcoin Taproot FROST ceremonies,
-  transitioning to native Zcash PQ Bonsai custody as upstream support matures.
+- **Zcash NU8 Stake-Weighted Bonsai PQ Custody (`WeightedBonsaiVault`):**
+  Zcash custody (`zcash_pq_custody.rs`) uses **Zakura `v1.9.3` NU8 (`0x42e13092`)**
+  native Bonsai PQ transparent script consensus (`tu1...` / `tutest1...`),
+  enforcing a stake-weighted `>= 2/3` validator quorum verified directly by
+  Zcash L1 consensus — with no classical FROST key for Zcash vault custody.
+  Outbound shielded payouts and fast-bridge intent settlement support Ironwood
+  `NoteVersion::V3` (`pq → ironwood` with optional PQ change + memo), while
+  `zcli v0.16.2`, `zafu v30.2.0`, and `zigner v0.21.0` deprecate legacy FROST
+  DKG and provide direct `FROST → PQ` and `PQ ↔ Ironwood` migration.
+- **Bitcoin L1 custody:** Continues to use external multi-operator HSM-backed
+  Taproot FROST with the PQ TapLeaf commitment until Bitcoin adds native PQ
+  scripts.
 
 See [67-of-100 Threshold Custody](./threshold_custody.md) for manifest pinning
 and reshare mechanics.
