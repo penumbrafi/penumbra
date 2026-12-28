@@ -130,7 +130,7 @@ zcash_note_encryption = "0.4"
 zcash_protocol = { version = "0.10", default-features = false }
 zeroize = "1.8"
 url = { workspace = true }
-zip = "0.6"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 penumbra-pq-bridge-contract = { workspace = true }
