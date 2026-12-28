@@ -903,7 +903,7 @@ impl MlDsa65KeyPair {
         let rnd = Zeroizing::new(blake3_hash(b"penumbra2-mldsa65-transport-v1", seed));
         let seed_arr = ml_dsa::Seed::from(*rnd);
         let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed_arr);
-        let vk = sk.verifying_key();
+        let vk = sk.expanded_key().verifying_key();
         Self { sk, vk }
     }
 
@@ -919,6 +919,7 @@ impl MlDsa65KeyPair {
     pub fn sign(&self, msg: &[u8]) -> [u8; ML_DSA_65_SIG_BYTES] {
         let sig = self
             .sk
+            .expanded_key()
             .sign_deterministic(msg, PQ5_CTX)
             .expect("ML-DSA-65 sign_deterministic");
         let enc = sig.encode();
