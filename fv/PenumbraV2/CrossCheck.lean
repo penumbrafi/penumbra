@@ -5,7 +5,7 @@ import PenumbraV2.PoolTurnstile
 namespace PenumbraV2.CrossCheck
 
 /-- Deployed `tx_circuit.rs` & `replicated.rs` protocol constants. -/
-def TREE_DEPTH : Nat := 24
+def TREE_DEPTH : Nat := 32
 def SUM_BITS : Nat := 72
 def MAX_BLOCK_PQ_TXS : Nat := 64
 def MAX_BLOCK_PQ_BYTES : Nat := 8 * 1024 * 1024
@@ -14,8 +14,8 @@ def MAX_BLOCK_PQ_BYTES : Nat := 8 * 1024 * 1024
 theorem sum_bits_no_overflow_255_items : 255 * (2 ^ 64 - 1) < 2 ^ SUM_BITS := by
   decide
 
-/-- Concrete check: `TREE_DEPTH = 24` holds `16,777,216` leaves. -/
-theorem tree_depth_24_leaves : 2 ^ TREE_DEPTH = 16777216 := by
+/-- Concrete check: `TREE_DEPTH = 32` holds `4,294,967,296` leaves. -/
+theorem tree_depth_32_leaves : 2 ^ TREE_DEPTH = 4294967296 := by
   decide
 
 /-- Concrete check: `MAX_BLOCK_PQ_BYTES = 8 MiB`. -/
@@ -36,10 +36,12 @@ def D_CM : Nat := 0x7032_636d_0000_0000_0000_0000_0000_0006
 def D_NF : Nat := 0x7032_6e66_0000_0000_0000_0000_0000_0007
 def D_EMPTY : Nat := 0x7032_656d_7074_7900_0000_0000_0000_0008
 def D_VOTE : Nat := 0x7032_766f_7465_0000_0000_0000_0000_0009
+def D_AUTH_COMM : Nat := 0x7032_6175_7468_0000_0000_0000_0000_000a
+def D_NF_IMT : Nat := 0x7032_6e66_696d_0000_0000_0000_0000_000b
 
-/-- All 9 domain tags are pairwise distinct. -/
+/-- All 11 domain tags are pairwise distinct. -/
 theorem domain_tags_pairwise_distinct :
-    [D_ASK, D_NK, D_AK, D_IVK, D_PKD, D_CM, D_NF, D_EMPTY, D_VOTE].Nodup := by
+    [D_ASK, D_NK, D_AK, D_IVK, D_PKD, D_CM, D_NF, D_EMPTY, D_VOTE, D_AUTH_COMM, D_NF_IMT].Nodup := by
   decide
 
 /-- Concrete `GF(2^128)` bit-packing check matching `gadgets::alloc_bits`. -/

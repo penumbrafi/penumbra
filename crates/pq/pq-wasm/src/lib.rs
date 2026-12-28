@@ -751,8 +751,13 @@ pub fn pq_prove_gov_vote(
     let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
     let vote_nullifier = sk.derive_gov_vote_nullifier(proposal_id, &del_note.commitment());
-    let spend_nullifier = sk.derive_nullifier(epoch, &del_note.commitment());
     let voting_power = del_note.amount;
+    let empty_imt = penumbra_pq_pool::IndexedNullifierTree::new();
+    let snapshot_nf_root = empty_imt.root();
+    let spend_nf = sk.derive_nullifier(epoch, &del_note.commitment());
+    let nm_witness = empty_imt
+        .non_membership_witness(&spend_nf)
+        .ok_or_else(|| err_js("nullifier in empty snapshot tree"))?;
 
     let gv = GovVoteWitness {
         proposal_id,
@@ -760,6 +765,7 @@ pub fn pq_prove_gov_vote(
         validator_id,
         delegation_note: del_note,
         path,
+        nm_witness,
     };
     let plan = PqTransactionPlan {
         epoch,
@@ -772,7 +778,7 @@ pub fn pq_prove_gov_vote(
             validator_id,
             voting_power,
             snapshot_anchor: anchor,
-            spend_nullifier,
+            snapshot_nf_root,
             vote_nullifier,
         }],
     };
@@ -820,9 +826,14 @@ pub fn pq_prove_lqt_vote(
     let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
     let lqt_scope_id = 0x4C51_5400_0000_0000u64 ^ epoch_index;
     let vote_nullifier = sk.derive_gov_vote_nullifier(lqt_scope_id, &del_note.commitment());
-    let spend_nullifier = sk.derive_nullifier(epoch, &del_note.commitment());
     let voting_power = del_note.amount;
     let incentivized_asset = asset_id_from_denom(incentivized_asset_symbol.trim());
+    let empty_imt = penumbra_pq_pool::IndexedNullifierTree::new();
+    let snapshot_nf_root = empty_imt.root();
+    let spend_nf = sk.derive_nullifier(epoch, &del_note.commitment());
+    let nm_witness = empty_imt
+        .non_membership_witness(&spend_nf)
+        .ok_or_else(|| err_js("nullifier in empty snapshot tree"))?;
 
     let gv = GovVoteWitness {
         proposal_id: lqt_scope_id,
@@ -830,6 +841,7 @@ pub fn pq_prove_lqt_vote(
         validator_id,
         delegation_note: del_note,
         path,
+        nm_witness,
     };
     let plan = PqTransactionPlan {
         epoch,
@@ -842,7 +854,7 @@ pub fn pq_prove_lqt_vote(
             validator_id,
             voting_power,
             snapshot_anchor: anchor,
-            spend_nullifier,
+            snapshot_nf_root,
             vote_nullifier,
         }],
     };
@@ -894,8 +906,13 @@ pub fn pq_prove_company_vote(
     let share_asset_id = share_note.asset_id;
     let scope = penumbra_pq_pool::COMPANY_VOTE_SCOPE_BASE ^ proposal_id;
     let vote_nullifier = sk.derive_gov_vote_nullifier(scope, &share_note.commitment());
-    let spend_nullifier = sk.derive_nullifier(epoch, &share_note.commitment());
     let voting_power = share_note.amount;
+    let empty_imt = penumbra_pq_pool::IndexedNullifierTree::new();
+    let snapshot_nf_root = empty_imt.root();
+    let spend_nf = sk.derive_nullifier(epoch, &share_note.commitment());
+    let nm_witness = empty_imt
+        .non_membership_witness(&spend_nf)
+        .ok_or_else(|| err_js("nullifier in empty snapshot tree"))?;
 
     let gv = GovVoteWitness {
         proposal_id: scope,
@@ -903,6 +920,7 @@ pub fn pq_prove_company_vote(
         validator_id: company_id,
         delegation_note: share_note,
         path,
+        nm_witness,
     };
     let plan = PqTransactionPlan {
         epoch,
@@ -916,7 +934,7 @@ pub fn pq_prove_company_vote(
             vote_choice,
             voting_power,
             snapshot_anchor,
-            spend_nullifier,
+            snapshot_nf_root,
             vote_nullifier,
         }],
     };
@@ -935,7 +953,7 @@ pub fn pq_prove_company_vote(
         "profile": profile,
         "voting_power": voting_power,
         "vote_nullifier": hex::encode(vote_nullifier),
-        "spend_nullifier": hex::encode(spend_nullifier),
+        "snapshot_nf_root": hex::encode(snapshot_nf_root),
     }))
     .map_err(err_js)
 }

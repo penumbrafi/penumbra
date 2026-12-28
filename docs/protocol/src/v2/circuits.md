@@ -6,10 +6,9 @@ liquidity-tournament voting, and programmable shielded escrow.
 
 Constants:
 
-- `TREE_DEPTH = 24` — depth of the Vision-4 note commitment Merkle tree
-  (**testnet-only parameter**: $2^{24} = 16.7\text{M}$ leaves fills in ~23 h at
-  100 TPS or ~3 days at 32 TPS. Raising to depth `32` or rolling epoch trees is
-  a **mandatory `v2.0` mainnet launch blocker**).
+- `TREE_DEPTH = 32` — depth of the Vision-4 note commitment Merkle tree
+  ($2^{32} = 4.29\text{B}$ leaves) and depth-32 `IndexedNullifierTree` (IMT)
+  backing unlinkable snapshot voting.
 - `SUM_BITS = 72` — bit width of per-asset integer balance accumulators (prevents
   overflow when summing up to 255 64-bit values).
 - Domain separators `D_ASK..D_VOTE` are defined in
@@ -68,10 +67,12 @@ public external value items, and the asset-slot count `n_slots`.
 5. Public vote descriptors `votes: Vec<VotePublic>`, each containing:
    - `scope: u64` — proposal or gauge epoch scope (`COMPANY_VOTE_SCOPE_BASE ^ proposal_id` for company votes).
    - `anchor: Digest` — proposal/epoch-specific `snapshot_anchor` Merkle root.
+   - `snapshot_nf_root: Digest` — depth-32 `IndexedNullifierTree` root at
+     snapshot creation (proves unspent-before-start in zero knowledge without
+     publishing `spend_nullifier`).
    - `allowed_assets: Vec<Digest>` — non-empty eligible asset ID set.
    - `power: u64` — note amount / voting weight.
    - `nullifier: Digest` — proposal-scoped vote nullifier (`nf_vote`).
-   - `spend_nullifier: Digest` — canonical spend nullifier `H(D_NF, nk, cm)`.
 6. `n_slots: usize` — upper bound on distinct asset types balanced in the
    transaction.
 
@@ -89,45 +90,38 @@ public external value items, and the asset-slot count `n_slots`.
 
 ### R1CS Statements
 
-#### Owned Note Sub-Circuit (`owned_note`)
+#### Owned Note Sub-Circuit (`owned_note`, Hot Prover — Zero `ask`)
 
-Given a note witness and public `anchor`:
+Given a viewing-only note witness (`ak`, `nk`, **zero `ask`**) and public
+`anchor`:
 
-1. $\mathsf{ak} = \mathsf{Vision}_4(D_{\text{AK}},\; \mathsf{ask}_0, \mathsf{ask}_1)$
-2. $\mathsf{ivk} = \mathsf{Vision}_4(D_{\text{IVK}},\; \mathsf{ak}_0, \mathsf{ak}_1, \mathsf{nk}_0, \mathsf{nk}_1)$
-3. $\mathsf{pk}_d = \mathsf{Vision}_4(D_{\text{PKD}},\; \mathsf{ivk}_0, \mathsf{ivk}_1, d)$
-4. $\mathsf{cm} = \mathsf{Vision}_4(D_{\text{CM}},\; \mathsf{asset}_0, \mathsf{asset}_1, \mathsf{amount}, d, \mathsf{pk}_{d,0}, \mathsf{pk}_{d,1}, \mathsf{rseed}_0, \mathsf{rseed}_1)$
-5. Enforce $a_j \in \{0, 1\}$ for all 64 bits of $\mathsf{amount}$.
-6. Starting from $\text{cur}_0 = \mathsf{cm}$, for each level $\ell = 0, \dots, 23$:
+1. $\mathsf{ivk} = \mathsf{Vision}_4(D_{\text{IVK}},\; \mathsf{ak}_0, \mathsf{ak}_1, \mathsf{nk}_0, \mathsf{nk}_1)$
+2. $\mathsf{pk}_d = \mathsf{Vision}_4(D_{\text{PKD}},\; \mathsf{ivk}_0, \mathsf{ivk}_1, d)$
+3. $\mathsf{cm} = \mathsf{Vision}_4(D_{\text{CM}},\; \mathsf{asset}_0, \mathsf{asset}_1, \mathsf{amount}, d, \mathsf{pk}_{d,0}, \mathsf{pk}_{d,1}, \mathsf{rseed}_0, \mathsf{rseed}_1)$
+4. Enforce $a_j \in \{0, 1\}$ for all 64 bits of $\mathsf{amount}$.
+5. Starting from $\text{cur}_0 = \mathsf{cm}$, for each level $\ell = 0, \dots, 31$:
    - Enforce $p_\ell \in \{0, 1\}$.
    - $L_\ell = \text{cur}_\ell + p_\ell \cdot (\text{cur}_\ell + \text{sib}_\ell)$
    - $R_\ell = \text{cur}_\ell + \text{sib}_\ell + L_\ell$
    - $\text{cur}_{\ell+1} = \mathsf{Compress}(L_\ell, R_\ell)$
-7. Enforce $\text{cur}_{24} = \mathsf{anchor}$.
+6. Enforce $\text{cur}_{32} = \mathsf{anchor}$.
 
-#### Spend Check
+#### Spend Check & Decoupled Cold-Wallet Spend Authorization (`SpendAuthProof`)
 
-For each spend $i$: execute `owned_note` and enforce
-
+For each spend $i$: execute `owned_note` (using only `ak`, `nk`), enforce
 $$\mathsf{Vision}_4(D_{\text{NF}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{cm}_0, \mathsf{cm}_1) = \mathsf{nf}_i$$
+and bind `ak` to a blinded public commitment `spend_auth_comms[i]`:
+$$\mathsf{Vision}_4(D_{\text{AUTH\_COMM}},\; \mathsf{ak}_0, \mathsf{ak}_1, r_{\text{auth},i,0}, r_{\text{auth},i,1}) = \mathsf{auth\_comm}_i$$
 
-#### Output Check
-
-For each output $i$: enforce 64-bit range check on $\mathsf{amount}$ and
-
-$$\mathsf{Vision}_4(D_{\text{CM}},\; \mathsf{asset}_0, \mathsf{asset}_1, \mathsf{amount}, d, \mathsf{pk}_{d,0}, \mathsf{pk}_{d,1}, \mathsf{rseed}_0, \mathsf{rseed}_1) = \mathsf{cm}_i$$
-
-#### Spend Authorization (`WOTS+C`) & Cold-Signing Limitation
-
-Outside R1CS, each spent note carries a per-note 272-byte BLAKE3 **WOTS+C**
-one-time signature (`NoteWotsAuth`, verified via `ligerito_wots::verify_one`
-against `tx_effect_hash`).
-
-> **Cold-Signing Limitation (v2.0):** Because `owned_note` currently witnesses
-> `ask` directly inside R1CS to compute $\mathsf{ak} = \mathsf{Vision}_4(D_{\text{AK}}, \mathsf{ask})$,
-> the hot prover must hold `ask`. True cold hardware-wallet signing separation
-> (keeping `ask` strictly offline) requires migrating `owned_note` to witness
-> `ak` and bind spend authorization externally in a future circuit revision.
+A separate cold signer holding `ask` proves `synthesize_spend_auth`
+(`STATEMENT = b"penumbra2-spend-auth-v1"`), bound via Ligerito HVZK to
+`body.effect_hash()`, demonstrating knowledge of `ask` such that
+$\mathsf{ak} = \mathsf{Vision}_4(D_{\text{AK}}, \mathsf{ask})$ matches every
+`auth_comm_i`. The hot prover (`prove_tx_hot_unsigned`) accepts only
+`&PqFullViewingKey` and never touches `ask`. Outside R1CS, each spent note
+also carries a per-note 272-byte BLAKE3 **WOTS+C** one-time signature
+(`NoteWotsAuth`, verified via `ligerito_wots::verify_one` against
+`tx_effect_hash`).
 
 #### Multi-Asset Value Balance
 
@@ -165,36 +159,32 @@ in domain `scope` without spending the underlying note, achieving Penumbra v1
    $$\sum_k \text{sel}_k = 1, \qquad \mathsf{asset}_e = \sum_k \text{sel}_k \cdot \text{allowed}_{k,e} \quad (e \in \{0, 1\})$$
 4. Enforce equality with the public vote nullifier:
    $$\mathsf{Vision}_4(D_{\text{VOTE}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{fe}(\mathsf{scope}), \mathsf{cm}_0, \mathsf{cm}_1) = \mathsf{nf\_vote}$$
-5. Enforce equality with the canonical spend nullifier:
-   $$\mathsf{Vision}_4(D_{\text{NF}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{cm}_0, \mathsf{cm}_1) = \mathsf{spend\_nullifier}$$
+5. **Unlinkable snapshot non-membership (zero `spend_nullifier` leaked):**
+   Compute `spend_nf = Vision4(D_NF, nk, cm)` **privately**, witness an interval
+   leaf `(low_val, next_val)` from the depth-32 `IndexedNullifierTree` rooted at
+   public `v.snapshot_nf_root`, verify its Vision-4 Merkle inclusion path, and
+   enforce strict unsigned 256-bit ordering in-circuit:
+   $$\mathsf{low\_val} < \mathsf{spend\_nf} < \mathsf{next\_val}$$
+   via 256-bit ripple-carry subtraction (`a + diff + 1 = b`, carry-out $= 0$).
 
 ### Consensus Enforcement (`GovProposalRegistry`)
 
-`PqShieldedPool` maintains a consensus-backed `GovProposalRegistry` (persisted
-atomically under `pq_pool/gov_registry_snapshot`, with `commitment()` returning
-`Option<Hash32>` — `None` when empty — for backward compatibility with live
-state roots) together with `spent_nullifier_heights`:
+`PqShieldedPool` maintains `GovProposalRegistry` (persisted atomically under
+`pq_pool/gov_registry_snapshot`) plus a depth-32 `IndexedNullifierTree`
+(`spent_nf_tree`):
 
 - **Voting window:** Verifies the current `block_height` falls within the
   proposal's active `[start_height, end_height]` window.
-- **Snapshot binding:** Requires `snapshot_anchor == prop.snapshot_anchor`,
-  blocking post-start transfer-and-revote attacks.
-- **Unspent-before-start soundness:** Checks `spend_nullifier` was **not**
-  spent at or before `prop.start_height` (a note spent *after* the snapshot may
-  still cast one vote; a note spent *before* the snapshot is rejected).
+- **Snapshot binding:** Requires `snapshot_anchor == prop.snapshot_anchor` and
+  `snapshot_nf_root == prop.snapshot_nf_root`, blocking post-start
+  transfer-and-revote and pre-spent note voting **without** exposing
+  `spend_nullifier` on-chain.
 - **Eligibility & uniqueness:** Enforces `eligible_asset` match (when
   restricted) and unique `vote_nullifier`.
 
-Because the vote nullifier uses `D_VOTE` and binds `scope`, voting never
-prevents spending the note later, and the same note cannot vote twice in the
-same proposal or gauge epoch.
-
-> **Privacy Tradeoff (v2.0):** Because `VotePublic` publishes the canonical
-> `spend_nullifier` and plaintext note amount (`power`) so consensus can check
-> unspent-before-start against `spent_nullifier_heights`, voting links a note's
-> plaintext balance to its eventual spend transaction and links multiple votes
-> cast by the same note. Full unlinkable voting requires snapshot
-> spent-nullifier non-membership proofs (tracked for `v2.1`).
+Because `nf_vote` uses `D_VOTE` and binds `scope`, and `spend_nf` never leaves
+the witness, voting never links a note's plaintext voting balance (`power`) to
+its eventual spend transaction or links multiple votes cast by the same note.
 
 ### Permanent Company (VOC) Governance (`CompanyProposalVote`)
 

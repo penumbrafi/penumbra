@@ -205,11 +205,8 @@ subsequent blocks instead of view nullification.
 - **State growth & remaining mainnet roadmap items:**
   - **ZODA DA & proofs:** Prunable after DA retention (`~864 GB/day` raw at
     100 TPS sustained; never kept in live consensus RAM).
-  - **State tree depth (hard `v2.0` mainnet launch blocker):** `PqStateTree`
-    currently uses `TREE_DEPTH = 24` (`16.7M` leaves). At 100 TPS × 2 outputs/tx,
-    a depth-24 tree fills in ~23 hours (~3 days at 32 TPS); mainnet **must**
-    raise depth (e.g. `32` = `4.29B` leaves) or adopt rolling epoch trees before
-    launch.
+  - **State tree depth:** `PqStateTree` uses **`TREE_DEPTH = 32`**
+    (`4.29B` leaves, upgraded from the earlier depth-24 testnet tree).
   - **Nullifier set:** `spent_canonical_nullifiers` currently grows linearly
     with spent notes until `v2.1` introduces disk-backed **NOMT** storage and
     recursive cross-epoch Tachyon non-membership proofs (`O(1 epoch)` active

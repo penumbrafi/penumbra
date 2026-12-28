@@ -63,12 +63,9 @@ transparent, post-quantum constructions.
 
 Before enabling real-value mainnet activation, five gates remain:
 
-1. **Commitment tree depth (`TREE_DEPTH = 24 → 32` or rolling epoch trees):**
-   **Mandatory `v2.0` mainnet blocker.** `v2.0`'s current `TREE_DEPTH = 24`
-   (`16,777,216` leaves) fills in roughly **23 hours** at sustained 100 TPS
-   × 2 outputs/tx (or ~3 days at the default 32 TPS cap), making it a trivial
-   DoS exhaustion target. Mainnet **must** ship depth `32` (`4.29B` leaves) or
-   rolling per-epoch subtrees anchored into a QMDB epoch-root accumulator.
+1. **Commitment tree depth (`TREE_DEPTH = 32`):** **Completed** —
+   `PqStateTree` and `IndexedNullifierTree` now use `TREE_DEPTH = 32`
+   (`4,294,967,296` leaves).
 2. **Registry releases:** **Completed for standalone `pd` builds** —
    `ligerito` / `ligerito-binary-fields` / `ligerito-wots` (`0.10.0`) and
    `frostito` (`0.9.0`) are published on crates.io, `penumbra-ibc-client-bnb`
@@ -191,10 +188,9 @@ flowchart LR
   (`custody_epoch` bump) to native post-quantum Zcash custody as upstream
   support matures.
 - **Client proving & scanning:** Ship WASM `simd128` / WebGPU Ligerito client
-  proving (`< 150–300 ms`), decouple `ask` from the R1CS `owned_note` witness
-  to enable true cold/hot hardware signing separation (`~58 µs` per-note WOTS+C
-  signing), and PIR / oblivious scanning over ZODA shards to replace classical
-  `decaf377` S-FMD.
+  proving (`< 150–300 ms`), hardware wallet UI integration for the decoupled
+  `prove_tx_hot_unsigned` + `sign_spend_auth_cold` flow, and PIR / oblivious
+  scanning over ZODA shards to replace classical `decaf377` S-FMD.
 
 ---
 

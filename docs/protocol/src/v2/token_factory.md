@@ -101,10 +101,10 @@ Holders govern the treasury using `ExternalValueFlow::CompanyProposalVote`:
    ~4 hours under the 1-hour testnet epoch (`1,800` blocks). Meaningful
    protection on mainnet requires multi-day or weekly governance epochs.
 
-> **Voting Privacy Tradeoff (v2.0):** `CompanyProposalVote` reuses
-> `VotePublic`, which publishes the note's canonical `spend_nullifier` and
-> plaintext balance (`power`) until `v2.1` adds snapshot spent-nullifier
-> non-membership proofs. See
+> **Unlinkable Snapshot Voting:** `CompanyProposalVote` reuses `VotePublic`,
+> proving non-membership of the private `spend_nf` inside the proposal's
+> depth-32 `IndexedNullifierTree` root (`snapshot_nf_root`) without publishing
+> `spend_nullifier`. See
 > [R1CS Circuits & Shielded Escrow](./circuits.md#private-governance--lqt-voting).
 
 ---

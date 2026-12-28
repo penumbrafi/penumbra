@@ -251,6 +251,9 @@ impl DaPinRegistry {
 pub struct GovProposalSnapshot {
     pub proposal_id: u64,
     pub snapshot_anchor: Hash32,
+    /// Snapshot root of `IndexedNullifierTree` at proposal creation (proves unspent-before-start in ZK).
+    #[serde(default)]
+    pub snapshot_nf_root: Hash32,
     pub start_height: u64,
     pub end_height: u64,
     /// `None` for protocol governance (delegation tokens); `Some(share_asset_id)` for company votes.
@@ -345,14 +348,18 @@ impl PqGovernanceConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GovProposalRegistry {
     pub proposals: BTreeMap<u64, GovProposalSnapshot>,
-    /// `epoch_index -> (snapshot_anchor, start_height)`.
-    pub lqt_epoch_anchors: BTreeMap<u64, (Hash32, u64)>,
+    /// `epoch_index -> (snapshot_anchor, snapshot_nf_root, start_height)`.
+    pub lqt_epoch_anchors: BTreeMap<u64, (Hash32, Hash32, u64)>,
     /// Canonical spend nullifier -> block height at which it was spent.
     pub spent_nullifier_heights: BTreeMap<Nullifier, u64>,
     pub current_height: u64,
     /// Per-module governance activation flags and bounded compute risk parameters.
     #[serde(default)]
     pub config: PqGovernanceConfig,
+    /// Snapshot `IndexedNullifierTree` states keyed by `proposal_id` (or `LQT_SCOPE_BASE ^ epoch`)
+    /// so wallets can obtain unlinkable non-membership witnesses.
+    #[serde(skip)]
+    pub snapshot_nf_trees: BTreeMap<u64, crate::tree::IndexedNullifierTree>,
 }
 
 impl GovProposalRegistry {
@@ -392,9 +399,10 @@ impl GovProposalRegistry {
             }
         }
         buf.extend_from_slice(&(self.lqt_epoch_anchors.len() as u64).to_le_bytes());
-        for (ep, (anchor, h)) in &self.lqt_epoch_anchors {
+        for (ep, (anchor, nf_root, h)) in &self.lqt_epoch_anchors {
             buf.extend_from_slice(&ep.to_le_bytes());
             buf.extend_from_slice(anchor);
+            buf.extend_from_slice(nf_root);
             buf.extend_from_slice(&h.to_le_bytes());
         }
         buf.extend_from_slice(&(self.spent_nullifier_heights.len() as u64).to_le_bytes());
@@ -537,6 +545,9 @@ pub struct PqShieldedPool {
     /// Governance & LQT proposal snapshot registry for v1-parity shielded voting soundness.
     #[serde(skip)]
     pub gov_registry: GovProposalRegistry,
+    /// Depth-32 Vision-4 indexed nullifier Merkle tree backing unlinkable snapshot voting.
+    #[serde(skip)]
+    pub spent_nf_tree: crate::tree::IndexedNullifierTree,
 }
 
 impl Default for PqShieldedPool {
@@ -731,7 +742,31 @@ impl PqShieldedPool {
             da_pins: Default::default(),
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
+            spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
         }
+    }
+
+    /// Ensure `spent_nf_tree` matches `spent_canonical_nullifiers` (e.g. after postcard restore).
+    pub fn ensure_spent_nf_tree_synced(&mut self) {
+        if !self.spent_canonical_nullifiers.is_empty()
+            && self.spent_nf_tree.root() == crate::tree::IndexedNullifierTree::new().root()
+        {
+            self.spent_nf_tree =
+                crate::tree::IndexedNullifierTree::from_spent_set(&self.spent_canonical_nullifiers);
+        }
+    }
+
+    /// Obtain the snapshot non-membership witness for `spend_nf` at `scope`
+    /// (`proposal_id`, `COMPANY_VOTE_SCOPE_BASE ^ proposal_id`, or `LQT_SCOPE_BASE ^ epoch`).
+    pub fn snapshot_nf_witness(
+        &self,
+        scope: u64,
+        spend_nf: &Nullifier,
+    ) -> Option<crate::tree::NullifierNonMembershipWitness> {
+        self.gov_registry
+            .snapshot_nf_trees
+            .get(&scope)
+            .and_then(|t| t.non_membership_witness(spend_nf))
     }
 
     /// Authorize a consensus-verified relayer bounty proof so the next `apply_tx_with_policy`
@@ -866,6 +901,7 @@ impl PqShieldedPool {
             da_pins: Default::default(),
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
+            spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             });
         }
         #[derive(Deserialize)]
@@ -948,6 +984,7 @@ impl PqShieldedPool {
             da_pins: Default::default(),
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
+            spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1024,6 +1061,7 @@ impl PqShieldedPool {
             da_pins: Default::default(),
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
+            spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1095,6 +1133,7 @@ impl PqShieldedPool {
             da_pins: Default::default(),
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
+            spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1159,6 +1198,7 @@ impl PqShieldedPool {
             da_pins: Default::default(),
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
+            spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             })
     }
 
@@ -1225,25 +1265,38 @@ impl PqShieldedPool {
         if self.gov_registry.proposals.contains_key(&proposal_id) {
             return Err(PqPoolError::NullifierAlreadySpent);
         }
+        self.ensure_spent_nf_tree_synced();
         let snap = GovProposalSnapshot {
             proposal_id,
             snapshot_anchor: self.state_tree.root(),
+            snapshot_nf_root: self.spent_nf_tree.root(),
             start_height,
             end_height,
             eligible_asset,
         };
         self.gov_registry.proposals.insert(proposal_id, snap.clone());
+        self.gov_registry
+            .snapshot_nf_trees
+            .insert(proposal_id, self.spent_nf_tree.clone());
         Ok(snap)
     }
 
-    /// Register an LQT epoch snapshot anchor at `start_height`.
+    /// Register an LQT epoch snapshot anchor and indexed nullifier root at `start_height`.
     pub fn register_lqt_epoch_snapshot(&mut self, epoch_index: u64, start_height: u64) -> Hash32 {
+        self.ensure_spent_nf_tree_synced();
         let anchor = self.state_tree.root();
-        self.gov_registry
+        let nf_root = self.spent_nf_tree.root();
+        let scope = crate::tx::LQT_SCOPE_BASE ^ epoch_index;
+        let entry = self
+            .gov_registry
             .lqt_epoch_anchors
             .entry(epoch_index)
-            .or_insert((anchor, start_height))
-            .0
+            .or_insert((anchor, nf_root, start_height));
+        self.gov_registry
+            .snapshot_nf_trees
+            .entry(scope)
+            .or_insert_with(|| self.spent_nf_tree.clone());
+        entry.0
     }
 
     /// Verify and apply a `penumbra-2` transaction atomically under default devnet policy.
@@ -1679,7 +1732,7 @@ impl PqShieldedPool {
                 ExternalValueFlow::GovernanceDelegatorVote {
                     proposal_id,
                     snapshot_anchor,
-                    spend_nullifier,
+                    snapshot_nf_root,
                     vote_nullifier,
                     ..
                 } => {
@@ -1702,11 +1755,10 @@ impl PqShieldedPool {
                     if *snapshot_anchor != prop.snapshot_anchor {
                         return Err(PqPoolError::UnknownAnchor);
                     }
-                    if self.spent_canonical_nullifiers.contains(spend_nullifier) {
-                        match self.gov_registry.spent_nullifier_heights.get(spend_nullifier) {
-                            Some(&spent_h) if spent_h > prop.start_height => {}
-                            _ => return Err(PqPoolError::NullifierAlreadySpent),
-                        }
+                    if *snapshot_nf_root != prop.snapshot_nf_root {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "snapshot_nf_root mismatch for governance proposal".into(),
+                        ));
                     }
                     if self.used_vote_nullifiers.contains(vote_nullifier)
                         || !seen_vote_nfs.insert(*vote_nullifier)
@@ -1718,7 +1770,7 @@ impl PqShieldedPool {
                     proposal_id,
                     share_asset_id,
                     snapshot_anchor,
-                    spend_nullifier,
+                    snapshot_nf_root,
                     vote_nullifier,
                     ..
                 } => {
@@ -1741,11 +1793,10 @@ impl PqShieldedPool {
                     if *snapshot_anchor != prop.snapshot_anchor {
                         return Err(PqPoolError::UnknownAnchor);
                     }
-                    if self.spent_canonical_nullifiers.contains(spend_nullifier) {
-                        match self.gov_registry.spent_nullifier_heights.get(spend_nullifier) {
-                            Some(&spent_h) if spent_h > prop.start_height => {}
-                            _ => return Err(PqPoolError::NullifierAlreadySpent),
-                        }
+                    if *snapshot_nf_root != prop.snapshot_nf_root {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "snapshot_nf_root mismatch for company proposal".into(),
+                        ));
                     }
                     if self.used_vote_nullifiers.contains(vote_nullifier)
                         || !seen_vote_nfs.insert(*vote_nullifier)
@@ -1756,11 +1807,11 @@ impl PqShieldedPool {
                 ExternalValueFlow::LqtVote {
                     epoch_index,
                     snapshot_anchor,
-                    spend_nullifier,
+                    snapshot_nf_root,
                     vote_nullifier,
                     ..
                 } => {
-                    let &(expected_anchor, start_h) = self
+                    let &(expected_anchor, expected_nf_root, _start_h) = self
                         .gov_registry
                         .lqt_epoch_anchors
                         .get(epoch_index)
@@ -1772,11 +1823,10 @@ impl PqShieldedPool {
                     if *snapshot_anchor != expected_anchor {
                         return Err(PqPoolError::UnknownAnchor);
                     }
-                    if self.spent_canonical_nullifiers.contains(spend_nullifier) {
-                        match self.gov_registry.spent_nullifier_heights.get(spend_nullifier) {
-                            Some(&spent_h) if spent_h > start_h => {}
-                            _ => return Err(PqPoolError::NullifierAlreadySpent),
-                        }
+                    if *snapshot_nf_root != expected_nf_root {
+                        return Err(PqPoolError::ConstraintUnsatisfied(
+                            "snapshot_nf_root mismatch for LQT epoch".into(),
+                        ));
                     }
                     if self.used_vote_nullifiers.contains(vote_nullifier)
                         || !seen_vote_nfs.insert(*vote_nullifier)
@@ -2260,9 +2310,11 @@ impl PqShieldedPool {
         if let Some(next) = compute_next {
             self.compute = next;
         }
+        self.ensure_spent_nf_tree_synced();
         for &nf in &tx.body.nullifiers {
             self.nullifiers.insert(nf);
             self.spent_canonical_nullifiers.insert(nf);
+            let _ = self.spent_nf_tree.insert(nf);
             self.gov_registry
                 .spent_nullifier_heights
                 .insert(nf, self.gov_registry.current_height);

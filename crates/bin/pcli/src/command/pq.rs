@@ -883,12 +883,19 @@ impl PqCmd {
                 let val_id = blake3_hash(b"penumbra2-validator-id", validator.as_bytes());
                 let voting_power = sp.note.amount;
                 let vote_nf = sk.derive_gov_vote_nullifier(*proposal_id, &sp.note.commitment());
+                let empty_imt = penumbra_pq_pool::IndexedNullifierTree::new();
+                let snapshot_nf_root = empty_imt.root();
+                let spend_nf = sk.derive_nullifier(epoch, &sp.note.commitment());
+                let nm_witness = empty_imt
+                    .non_membership_witness(&spend_nf)
+                    .ok_or_else(|| anyhow!("nullifier in empty snapshot tree"))?;
                 let gv = GovVoteWitness {
                     proposal_id: *proposal_id,
                     vote_choice,
                     validator_id: val_id,
                     delegation_note: sp.note,
                     path,
+                    nm_witness,
                 };
                 let plan = PqTransactionPlan {
                     epoch,
@@ -900,6 +907,8 @@ impl PqCmd {
                         vote_choice,
                         validator_id: val_id,
                         voting_power,
+                        snapshot_anchor: anchor,
+                        snapshot_nf_root,
                         vote_nullifier: vote_nf,
                     }],
                 };

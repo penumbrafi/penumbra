@@ -16,6 +16,8 @@ domain tag in state lane `s[2]` of `Vision-4` `hash_elems`:
 | `D_NF` | `0x7032_6e66_0000_0000_0000_0000_0000_0007` | Spend nullifier `nf` |
 | `D_EMPTY` | `0x7032_656d_7074_7900_0000_0000_0000_0008` | Empty leaf hash in commitment tree |
 | `D_VOTE` | `0x7032_766f_7465_0000_0000_0000_0000_0009` | Scoped governance/LQT vote nullifier |
+| `D_AUTH_COMM` | `0x7032_6175_7468_0000_0000_0000_0000_000a` | Blinded hot/cold spend-authorization commitment |
+| `D_NF_IMT` | `0x7032_6e66_696d_0000_0000_0000_0000_000b` | Indexed nullifier tree interval leaf |
 
 The leading ASCII bytes encode `"p2"` followed by the tag name (`ask`, `nk`,
 `ak`, `ivk`, `pkd`, `cm`, `nf`, `empty`, `vote`) and a unique trailing byte.
@@ -66,7 +68,8 @@ digest under `D_EMPTY`.
 ## Commitment Tree & Anchor Window
 
 Note commitments are appended to a binary Merkle tree of fixed depth
-`TREE_DEPTH = 24` using Vision-4 2-to-1 MMO compression.
+`TREE_DEPTH = 32` ($4.29\text{B}$ leaves) using Vision-4 2-to-1 MMO
+compression.
 
 To allow concurrent transaction proving without unbounded memory growth,
 consensus maintains a bounded FIFO sliding window `anchor_history` of at most

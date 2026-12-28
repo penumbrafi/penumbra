@@ -18,8 +18,9 @@ use penumbra_pq_pool::compute::{
 };
 use penumbra_pq_pool::r1cs::Cs;
 use penumbra_pq_pool::tx_circuit::{
-    empty_leaf, merkle_root, nullifier, synthesize, vote_nullifier, NoteV2, PublicItem,
-    SpendSecrets, SpendWitness, TxPublic, TxWitness, VotePublic, TREE_DEPTH,
+    auth_commitment, empty_leaf, merkle_root, nullifier, synthesize, vote_nullifier, NoteV2,
+    PublicItem, SpendSecrets, SpendWitness, TxPublic, TxWitness, VotePublic, VoteWitness,
+    TREE_DEPTH,
 };
 use penumbra_pq_pool::vision::fe;
 use penumbra_pq_pool::{
@@ -107,9 +108,12 @@ fn fv_r1cs_zero_free_wires_across_shapes_and_slots() {
         pk_d: alice.pk_d(da),
         rseed: d(9, 10),
     };
+    let r_auth = d(0xC01D, 0xA078);
+    let auth_comm = auth_commitment(&alice.ak(), &r_auth);
     let p1 = TxPublic {
         anchor,
         nullifiers: vec![nullifier(&alice.nk, &in_um.commitment())],
+        auth_comms: vec![auth_comm],
         outputs: vec![out1.commitment(), out2.commitment()],
         items: vec![],
         n_slots: 1,
@@ -118,7 +122,8 @@ fn fv_r1cs_zero_free_wires_across_shapes_and_slots() {
     let w1 = TxWitness {
         spends: vec![SpendWitness {
             note: in_um,
-            secrets: alice,
+            viewing: alice.viewing(),
+            auth_randomizer: r_auth,
             position: 5,
             siblings: sibs.clone(),
         }],
@@ -151,6 +156,7 @@ fn fv_r1cs_zero_free_wires_across_shapes_and_slots() {
     let p2 = TxPublic {
         anchor,
         nullifiers: vec![nullifier(&alice.nk, &in_um.commitment())],
+        auth_comms: vec![auth_comm],
         outputs: vec![out1.commitment(), o_usdc.commitment(), o_taz.commitment()],
         items: vec![
             PublicItem {
@@ -175,7 +181,8 @@ fn fv_r1cs_zero_free_wires_across_shapes_and_slots() {
     let w2 = TxWitness {
         spends: vec![SpendWitness {
             note: in_um,
-            secrets: alice,
+            viewing: alice.viewing(),
+            auth_randomizer: r_auth,
             position: 5,
             siblings: sibs.clone(),
         }],
@@ -200,28 +207,43 @@ fn fv_r1cs_zero_free_wires_across_shapes_and_slots() {
         rseed: d(21, 22),
     };
     let vote_anchor = merkle_root(vote_note.commitment(), 3, &sibs);
+    let imt = penumbra_pq_pool::IndexedNullifierTree::new();
+    let v_nf = penumbra_pq_pool::vision::digest_to_bytes(nullifier(&alice.nk, &vote_note.commitment()));
+    let nm = imt.non_membership_witness(&v_nf).expect("unspent");
     let p3 = TxPublic {
         anchor: vote_anchor,
         nullifiers: vec![],
+        auth_comms: vec![],
         outputs: vec![],
         items: vec![],
         n_slots: 0,
         votes: vec![VotePublic {
             scope: 7,
             anchor: vote_anchor,
+            snapshot_nf_root: penumbra_pq_pool::vision::digest_from_bytes(&imt.root()),
             allowed_assets: vec![um, usdc, del],
             power: 500,
             nullifier: vote_nullifier(&alice.nk, 7, &vote_note.commitment()),
-            spend_nullifier: nullifier(&alice.nk, &vote_note.commitment()),
         }],
     };
     let w3 = TxWitness {
         spends: vec![],
-        votes: vec![SpendWitness {
-            note: vote_note,
-            secrets: alice,
-            position: 3,
-            siblings: sibs,
+        votes: vec![VoteWitness {
+            spend: SpendWitness {
+                note: vote_note,
+                viewing: alice.viewing(),
+                auth_randomizer: d(0, 0),
+                position: 3,
+                siblings: sibs,
+            },
+            nm_low_val: penumbra_pq_pool::vision::digest_from_bytes(&nm.low_val),
+            nm_next_val: penumbra_pq_pool::vision::digest_from_bytes(&nm.next_val),
+            nm_position: nm.position,
+            nm_siblings: nm
+                .siblings
+                .iter()
+                .map(penumbra_pq_pool::vision::digest_from_bytes)
+                .collect(),
         }],
         outputs: vec![],
         slot_assets: vec![],
@@ -1217,42 +1239,17 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
     let p_n1_at_snap = pool.state_tree.witness(pos1).expect("w n1");
     let p_n3_at_snap = pool.state_tree.witness(pos3).expect("w n3");
 
-    // 1. Pre-snapshot already-spent note N0 -> MUST be rejected (NullifierAlreadySpent)!
-    let (vote_n0, _) = prover
-        .prove_tx_with_votes(
-            &PqTransactionPlan {
-                epoch: 0,
-                spends: vec![],
-                outputs: vec![],
-                swaps: vec![],
-                external_flows: vec![ExternalValueFlow::GovernanceDelegatorVote {
-                    proposal_id: 42,
-                    vote_choice: 1,
-                    validator_id: val_id,
-                    voting_power: 100,
-                    snapshot_anchor: snap_anchor,
-                    spend_nullifier: alice.derive_nullifier(0, &n0.commitment()),
-                    vote_nullifier: alice.derive_gov_vote_nullifier(42, &n0.commitment()),
-                }],
-            },
-            pool.state_tree.root(),
-            &[],
-            &[GovVoteWitness {
-                proposal_id: 42,
-                vote_choice: 1,
-                validator_id: val_id,
-                delegation_note: n0,
-                path: p_n0_at_snap,
-            }],
-            &alice,
-        )
-        .expect("prove vote n0");
-    assert!(matches!(
-        pool.apply_tx_with_policy(&vote_n0, policy),
-        Err(PqPoolError::NullifierAlreadySpent)
-    ));
+    // 1. Pre-snapshot already-spent note N0 -> MUST be unable to construct non-membership witness!
+    let nf_n0 = alice.derive_nullifier(0, &n0.commitment());
+    assert!(
+        pool.snapshot_nf_witness(42, &nf_n0).is_none(),
+        "pre-snapshot spent note must not have a snapshot non-membership witness"
+    );
+    let _ = p_n0_at_snap;
 
-    // 2. Honest pre-snapshot unspent note N1 -> accepted & tallied!
+    // 2. Honest pre-snapshot unspent note N1 -> accepted & tallied (zero spend_nullifier exposed)!
+    let nf_n1 = alice.derive_nullifier(0, &n1.commitment());
+    let nm_n1 = pool.snapshot_nf_witness(42, &nf_n1).expect("n1 unspent at snap");
     let (vote_n1, _) = prover
         .prove_tx_with_votes(
             &PqTransactionPlan {
@@ -1266,7 +1263,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                     validator_id: val_id,
                     voting_power: 200,
                     snapshot_anchor: snap_anchor,
-                    spend_nullifier: alice.derive_nullifier(0, &n1.commitment()),
+                    snapshot_nf_root: snap.snapshot_nf_root,
                     vote_nullifier: alice.derive_gov_vote_nullifier(42, &n1.commitment()),
                 }],
             },
@@ -1278,6 +1275,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                 validator_id: val_id,
                 delegation_note: n1.clone(),
                 path: p_n1_at_snap,
+                nm_witness: nm_n1,
             }],
             &alice,
         )
@@ -1316,6 +1314,8 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
     pool.apply_tx_with_policy(&xfer_n1, policy).expect("apply xfer n1->n2");
     let post_transfer_anchor = pool.state_tree.root();
     let p_n2_new = pool.state_tree.witness(pos_n2).expect("w n2");
+    let nf_n2 = bob.derive_nullifier(0, &n2.commitment());
+    let nm_n2 = pool.snapshot_nf_witness(42, &nf_n2).expect("n2 unspent at snap");
 
     assert!(prover
         .prove_tx_with_votes(
@@ -1330,7 +1330,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                     validator_id: val_id,
                     voting_power: 200,
                     snapshot_anchor: snap_anchor,
-                    spend_nullifier: bob.derive_nullifier(0, &n2.commitment()),
+                    snapshot_nf_root: snap.snapshot_nf_root,
                     vote_nullifier: bob.derive_gov_vote_nullifier(42, &n2.commitment()),
                 }],
             },
@@ -1342,6 +1342,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                 validator_id: val_id,
                 delegation_note: n2.clone(),
                 path: p_n2_new.clone(),
+                nm_witness: nm_n2.clone(),
             }],
             &bob,
         )
@@ -1360,7 +1361,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                     validator_id: val_id,
                     voting_power: 200,
                     snapshot_anchor: post_transfer_anchor,
-                    spend_nullifier: bob.derive_nullifier(0, &n2.commitment()),
+                    snapshot_nf_root: snap.snapshot_nf_root,
                     vote_nullifier: bob.derive_gov_vote_nullifier(42, &n2.commitment()),
                 }],
             },
@@ -1372,6 +1373,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                 validator_id: val_id,
                 delegation_note: n2,
                 path: p_n2_new,
+                nm_witness: nm_n2,
             }],
             &bob,
         )
@@ -1382,6 +1384,8 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
     ));
 
     // 5. Post-snapshot spend-then-vote: N3 existed at height 10, spent at height 11, votes at 12 -> ALLOWED ONCE!
+    let nf_n3 = alice.derive_nullifier(0, &n3.commitment());
+    let nm_n3 = pool.snapshot_nf_witness(42, &nf_n3).expect("n3 unspent at snap");
     let n3_out = PqNote::new(del_asset, 300, bob.address(0), [0x23; 32]);
     let (spend_n3, _) = prover
         .prove_tx(
@@ -1414,7 +1418,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                     validator_id: val_id,
                     voting_power: 300,
                     snapshot_anchor: snap_anchor,
-                    spend_nullifier: alice.derive_nullifier(0, &n3.commitment()),
+                    snapshot_nf_root: snap.snapshot_nf_root,
                     vote_nullifier: alice.derive_gov_vote_nullifier(42, &n3.commitment()),
                 }],
             },
@@ -1426,6 +1430,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                 validator_id: val_id,
                 delegation_note: n3,
                 path: p_n3_at_snap,
+                nm_witness: nm_n3,
             }],
             &alice,
         )
@@ -1440,6 +1445,8 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
         .register_gov_proposal(comp_scope, 12, 25, Some(share_asset))
         .expect("register company proposal");
     let p_s0 = pool.state_tree.witness(pos_s0).expect("w s0");
+    let nf_s0 = alice.derive_nullifier(0, &s0.commitment());
+    let nm_s0 = pool.snapshot_nf_witness(comp_scope, &nf_s0).expect("s0 unspent at comp snap");
     let (comp_vote_ok, _) = prover
         .prove_tx_with_votes(
             &PqTransactionPlan {
@@ -1454,7 +1461,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                     vote_choice: 1,
                     voting_power: 500,
                     snapshot_anchor: comp_snap.snapshot_anchor,
-                    spend_nullifier: alice.derive_nullifier(0, &s0.commitment()),
+                    snapshot_nf_root: comp_snap.snapshot_nf_root,
                     vote_nullifier: alice.derive_gov_vote_nullifier(comp_scope, &s0.commitment()),
                 }],
             },
@@ -1466,6 +1473,7 @@ fn fv_shielded_voting_v1_parity_blocks_transfer_revote_and_prespent_notes() {
                 validator_id: company_id,
                 delegation_note: s0.clone(),
                 path: p_s0.clone(),
+                nm_witness: nm_s0,
             }],
             &alice,
         )

@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::{blake3_hash, AssetId, Hash32, NoteCommitment, Nullifier};
 
-/// Fixed depth of the `penumbra-2` state commitment tree (2^24 = 16.7M notes per tree).
-pub const TREE_DEPTH: usize = 24;
+/// Fixed depth of the `penumbra-2` state commitment tree (`2^32` = 4.29B notes per tree).
+pub const TREE_DEPTH: usize = 32;
+
+/// Domain tag for Vision-4 indexed nullifier Merkle tree (IMT) interval leaves.
+pub const D_NF_IMT: u128 = 0x7032_6e66_696d_0000_0000_0000_0000_000b;
 
 /// Maximum leaf capacity of `PqStateTree` (`2^TREE_DEPTH`).
 pub const MAX_TREE_LEAVES: u64 = 1u64 << TREE_DEPTH;
@@ -19,8 +22,8 @@ fn hash_pair(left: &Hash32, right: &Hash32) -> Hash32 {
     crate::vision::compress_bytes(left, right)
 }
 
-fn empty_hashes() -> [Hash32; TREE_DEPTH + 1] {
-    let mut h = [[0u8; 32]; TREE_DEPTH + 1];
+fn empty_hashes() -> Vec<Hash32> {
+    let mut h = vec![[0u8; 32]; TREE_DEPTH + 1];
     h[0] = crate::vision::digest_to_bytes(crate::tx_circuit::empty_leaf());
     for lvl in 1..=TREE_DEPTH {
         h[lvl] = hash_pair(&h[lvl - 1], &h[lvl - 1]);
@@ -55,10 +58,10 @@ impl MerklePath {
 }
 
 /// Sparse append-only 24-level BLAKE3 Merkle tree (`pq-tct`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PqStateTree {
     leaves: Vec<NoteCommitment>,
-    zeros: [Hash32; TREE_DEPTH + 1],
+    zeros: Vec<Hash32>,
     /// Level -> (node_index -> hash) sparse cache for O(depth) inserts & witnesses.
     nodes: Vec<BTreeMap<u64, Hash32>>,
 }
@@ -120,7 +123,7 @@ impl PqStateTree {
     }
 
     pub fn insert(&mut self, cm: NoteCommitment) -> u64 {
-        self.try_insert(cm).expect("PqStateTree capacity (2^24) exceeded")
+        self.try_insert(cm).expect("PqStateTree capacity (2^32) exceeded")
     }
 
     /// Append a leaf to `self.leaves` and `self.nodes[0]` without recomputing upper levels.
@@ -561,9 +564,199 @@ pub fn verify_epoch_non_membership(
     }
 }
 
+/// Unsigned 256-bit key matching `Digest = [lo, hi]` (little-endian 16-byte limbs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct U256Key(u128, u128);
+
+impl U256Key {
+    #[inline]
+    fn from_bytes(h: &Hash32) -> Self {
+        let lo = u128::from_le_bytes(h[..16].try_into().expect("16 bytes"));
+        let hi = u128::from_le_bytes(h[16..].try_into().expect("16 bytes"));
+        Self(hi, lo)
+    }
+}
+
+/// Canonical unsigned 256-bit comparison matching `Digest = [lo, hi]` inside `tx_circuit`.
+pub fn digest_u256_cmp(a: &Hash32, b: &Hash32) -> std::cmp::Ordering {
+    U256Key::from_bytes(a).cmp(&U256Key::from_bytes(b))
+}
+
+/// Vision-4 hash of an indexed nullifier Merkle tree interval leaf `(val, next_val)`.
+pub fn imt_leaf_hash(val: &Hash32, next_val: &Hash32) -> Hash32 {
+    let v = crate::vision::digest_from_bytes(val);
+    let n = crate::vision::digest_from_bytes(next_val);
+    crate::vision::digest_to_bytes(crate::vision::hash_elems(
+        D_NF_IMT,
+        &[v[0], v[1], n[0], n[1]],
+    ))
+}
+
+/// Non-membership witness proving `low_val < nf < next_val` inside an `IndexedNullifierTree`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NullifierNonMembershipWitness {
+    pub low_val: Hash32,
+    pub next_val: Hash32,
+    pub position: u64,
+    pub siblings: Vec<Hash32>,
+}
+
+impl NullifierNonMembershipWitness {
+    pub fn verify(&self, nf: &Nullifier, root: &Hash32) -> bool {
+        if self.siblings.len() != TREE_DEPTH || self.position >= MAX_TREE_LEAVES {
+            return false;
+        }
+        if digest_u256_cmp(&self.low_val, nf) != std::cmp::Ordering::Less
+            || digest_u256_cmp(nf, &self.next_val) != std::cmp::Ordering::Less
+        {
+            return false;
+        }
+        let leaf = imt_leaf_hash(&self.low_val, &self.next_val);
+        let path = MerklePath {
+            position: self.position,
+            siblings: self.siblings.clone(),
+        };
+        path.verify(&leaf, root)
+    }
+}
+
+/// Depth-32 Vision-4 indexed nullifier Merkle tree (sorted linked-list interval leaves)
+/// enabling unlinkable ZK non-membership proofs for governance/LQT/company voting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedNullifierTree {
+    tree: PqStateTree,
+    /// `U256Key(val) -> (leaf_position, next_val)`.
+    entries: BTreeMap<U256Key, (u64, Hash32)>,
+}
+
+impl Default for IndexedNullifierTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IndexedNullifierTree {
+    pub fn new() -> Self {
+        let mut tree = PqStateTree::new();
+        let min_val = [0x00u8; 32];
+        let max_val = [0xFFu8; 32];
+        let leaf0 = imt_leaf_hash(&min_val, &max_val);
+        let pos = tree.insert(leaf0);
+        debug_assert_eq!(pos, 0);
+        let mut entries = BTreeMap::new();
+        entries.insert(U256Key::from_bytes(&min_val), (0, max_val));
+        Self { tree, entries }
+    }
+
+    pub fn root(&self) -> Hash32 {
+        self.tree.root()
+    }
+
+    fn update_leaf(&mut self, pos: u64, new_hash: Hash32) {
+        let mut idx = pos;
+        let mut cur = new_hash;
+        self.tree.nodes[0].insert(idx, cur);
+        for lvl in 0..TREE_DEPTH {
+            let sib_idx = idx ^ 1;
+            let sib = self.tree.nodes[lvl]
+                .get(&sib_idx)
+                .copied()
+                .unwrap_or(self.tree.zeros[lvl]);
+            cur = if idx & 1 == 0 {
+                hash_pair(&cur, &sib)
+            } else {
+                hash_pair(&sib, &cur)
+            };
+            idx >>= 1;
+            self.tree.nodes[lvl + 1].insert(idx, cur);
+        }
+    }
+
+    /// Insert a spent nullifier into the indexed tree. Returns `false` if already present
+    /// or equal to sentinel endpoints (`0x00..00` or `0xFF..FF`).
+    pub fn insert(&mut self, nf: Nullifier) -> bool {
+        if nf == [0x00u8; 32] || nf == [0xFFu8; 32] {
+            return false;
+        }
+        let key = U256Key::from_bytes(&nf);
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        let Some((&low_key, &(low_pos, old_next))) = self.entries.range(..key).next_back() else {
+            return false;
+        };
+        let low_val_bytes = {
+            let mut b = [0u8; 32];
+            b[..16].copy_from_slice(&low_key.1.to_le_bytes());
+            b[16..].copy_from_slice(&low_key.0.to_le_bytes());
+            b
+        };
+        let new_pos = match self.tree.try_insert(imt_leaf_hash(&nf, &old_next)) {
+            Some(p) => p,
+            None => return false,
+        };
+        // Rewrite predecessor leaf: (low_val, old_next) -> (low_val, nf)
+        self.update_leaf(low_pos, imt_leaf_hash(&low_val_bytes, &nf));
+        self.entries.insert(low_key, (low_pos, nf));
+        self.entries.insert(key, (new_pos, old_next));
+        true
+    }
+
+    /// Construct a non-membership witness proving `nf` is NOT in this tree snapshot.
+    pub fn non_membership_witness(&self, nf: &Nullifier) -> Option<NullifierNonMembershipWitness> {
+        if *nf == [0x00u8; 32] || *nf == [0xFFu8; 32] {
+            return None;
+        }
+        let key = U256Key::from_bytes(nf);
+        if self.entries.contains_key(&key) {
+            return None;
+        }
+        let (&low_key, &(low_pos, next_val)) = self.entries.range(..key).next_back()?;
+        let mut low_val = [0u8; 32];
+        low_val[..16].copy_from_slice(&low_key.1.to_le_bytes());
+        low_val[16..].copy_from_slice(&low_key.0.to_le_bytes());
+        let path = self.tree.witness(low_pos)?;
+        Some(NullifierNonMembershipWitness {
+            low_val,
+            next_val,
+            position: path.position,
+            siblings: path.siblings,
+        })
+    }
+
+    /// Rebuild an indexed tree deterministically from a spent-nullifier set.
+    pub fn from_spent_set(set: &BTreeSet<Nullifier>) -> Self {
+        let mut imt = Self::new();
+        for &nf in set {
+            let _ = imt.insert(nf);
+        }
+        imt
+    }
+}
+
 #[cfg(test)]
 mod non_membership_tests {
     use super::*;
+
+    #[test]
+    fn test_indexed_nullifier_tree_non_membership_roundtrip() {
+        let mut imt = IndexedNullifierTree::new();
+        let nf_a = [0x10u8; 32];
+        let nf_b = [0x50u8; 32];
+        assert!(imt.insert(nf_b));
+        assert!(imt.insert(nf_a));
+        assert!(!imt.insert(nf_a));
+        let root = imt.root();
+
+        for unspent in [[0x01u8; 32], [0x30u8; 32], [0x90u8; 32]] {
+            let w = imt.non_membership_witness(&unspent).expect("unspent");
+            assert!(w.verify(&unspent, &root));
+        }
+        assert!(imt.non_membership_witness(&nf_a).is_none());
+        assert!(imt.non_membership_witness(&nf_b).is_none());
+        assert!(imt.non_membership_witness(&[0x00u8; 32]).is_none());
+        assert!(imt.non_membership_witness(&[0xFFu8; 32]).is_none());
+    }
 
     #[test]
     fn test_tachyon_cross_epoch_non_membership_rejects_spent_accepts_unspent() {

@@ -42,9 +42,13 @@ use thiserror::Error;
 
 use crate::r1cs::Cs;
 use crate::r1cs_proof::{self, R1csProof};
-use crate::tx_circuit::{synthesize, PublicItem, SpendWitness, TxPublic, TxWitness, VotePublic, STATEMENT};
+use crate::tx_circuit::{
+    auth_commitment, synthesize, synthesize_spend_auth, PublicItem, SpendAuthWitness, SpendWitness,
+    TxPublic, TxWitness, VotePublic, VoteWitness, SPEND_AUTH_STATEMENT, STATEMENT,
+};
 use crate::keys::{
-    blake3_hash, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqNote, PqSpendKey,
+    blake3_hash, AssetId, Hash32, NoteCommitment, NoteWotsAuth, Nullifier, PqFullViewingKey,
+    PqNote, PqSpendKey,
 };
 use crate::tree::{MerklePath, PqStateTree};
 
@@ -270,30 +274,30 @@ pub enum ExternalValueFlow {
         claimed_um: u64,
     },
     /// Zero-knowledge shielded governance vote (`0=Abstain, 1=Yes, 2=No`) proving ownership of a
-    /// staked delegation note at the proposal's `snapshot_anchor` WITHOUT spending it
-    /// (proposal-scoped nullifier + canonical `spend_nullifier` checked unspent before start!).
+    /// staked delegation note at `snapshot_anchor` and non-membership of its private spend nullifier
+    /// in `snapshot_nf_root` WITHOUT spending it or exposing `spend_nullifier`.
     GovernanceDelegatorVote {
         proposal_id: u64,
         vote_choice: u8,
         validator_id: Hash32,
         voting_power: u64,
         snapshot_anchor: Hash32,
-        spend_nullifier: Hash32,
+        snapshot_nf_root: Hash32,
         vote_nullifier: Hash32,
     },
     /// Zero-knowledge non-spending Liquidity Tournament v2 vote proving ownership of a staked
-    /// delegation note at the epoch's `snapshot_anchor` with an epoch-scoped nullifier.
+    /// delegation note at `snapshot_anchor` and private non-membership in `snapshot_nf_root`.
     LqtVote {
         epoch_index: u64,
         incentivized_asset: AssetId,
         validator_id: Hash32,
         voting_power: u64,
         snapshot_anchor: Hash32,
-        spend_nullifier: Hash32,
+        snapshot_nf_root: Hash32,
         vote_nullifier: Hash32,
     },
     /// Zero-knowledge shielded Permanent Company (VOC) shareholder vote proving ownership of a
-    /// `share_asset_id` note at the company proposal's `snapshot_anchor` (v1 parity!).
+    /// `share_asset_id` note at `snapshot_anchor` and private non-membership in `snapshot_nf_root`.
     CompanyProposalVote {
         company_id: Hash32,
         proposal_id: u64,
@@ -301,7 +305,7 @@ pub enum ExternalValueFlow {
         vote_choice: u8,
         voting_power: u64,
         snapshot_anchor: Hash32,
-        spend_nullifier: Hash32,
+        snapshot_nf_root: Hash32,
         vote_nullifier: Hash32,
     },
     /// Schedule a private Dutch auction locking `input_amount` behind a shielded `auctionnft` UTXO.
@@ -611,7 +615,8 @@ impl DaPinBucket {
     }
 }
 
-/// Private witness for a non-spending zero-knowledge `GovernanceDelegatorVote` action.
+/// Private witness for a non-spending unlinkable `GovernanceDelegatorVote` / `LqtVote` /
+/// `CompanyProposalVote` action.
 #[derive(Clone, Debug)]
 pub struct GovVoteWitness {
     pub proposal_id: u64,
@@ -619,6 +624,7 @@ pub struct GovVoteWitness {
     pub validator_id: Hash32,
     pub delegation_note: PqNote,
     pub path: MerklePath,
+    pub nm_witness: crate::tree::NullifierNonMembershipWitness,
 }
 
 /// Private spend input in a `PqTransactionPlan`.
@@ -731,10 +737,14 @@ pub struct PqTransactionBody {
     pub visible_balance: Vec<(AssetId, i128)>,
     /// Number of asset slots in the in-circuit balance check (distinct assets moved).
     pub balance_slots: u32,
+    /// Blinded spend-authorization commitments `Vision4(D_AUTH_COMM, ak, r_auth)` binding each
+    /// hot-prover spend to the decoupled cold-signer `spend_auth_proof`.
+    #[serde(default)]
+    pub spend_auth_comms: Vec<Hash32>,
 }
 
 impl PqTransactionBody {
-    /// Canonical 32-byte BLAKE3 effect hash bound into BOTH the Ligerito HVZK proof AND every
+    /// Canonical 32-byte BLAKE3 effect hash bound into the Ligerito HVZK proofs AND every
     /// per-note 272 B WOTS+C signature (prevents mempool redirection).
     pub fn effect_hash(&self) -> Hash32 {
         let bytes = postcard::to_allocvec(self).expect("serialize tx body");
@@ -742,15 +752,24 @@ impl PqTransactionBody {
     }
 }
 
-/// Complete `penumbra-2` transaction (body + per-note WOTS+C spend auth + binary-field R1CS
-/// `GF(2^128)` Zero-Check Sumcheck + Ligerito HVZK PCS proof).
+/// Unsigned transaction produced by a hot prover holding only `PqFullViewingKey` (zero `ask`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnsignedPqTransaction {
+    pub body: PqTransactionBody,
+    pub proof: R1csProof,
+}
+
+/// Complete `penumbra-2` transaction (body + per-note WOTS+C spend auth + main viewing-key R1CS
+/// proof + decoupled cold-signer `spend_auth_proof`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqTransaction {
     pub body: PqTransactionBody,
     pub spend_auths: Vec<NoteWotsAuth>,
-    /// v2 transaction proof: R1CS over GF(2^128) for the statement in `tx_circuit`, with the
-    /// witness committed by Ligerito. Bound to `body.effect_hash()`.
+    /// Main transaction proof: R1CS over GF(2^128) generated with only `(ak, nk)` (zero `ask`).
     pub proof: R1csProof,
+    /// Cold-wallet spend authorization proof proving knowledge of `ask` for `body.spend_auth_comms`.
+    #[serde(default)]
+    pub spend_auth_proof: Option<R1csProof>,
 }
 
 #[derive(Clone, Debug)]
@@ -1081,14 +1100,14 @@ fn compute_and_check_balance(
                 vote_choice,
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
                 if *vote_choice > 2
                     || *voting_power == 0
                     || *snapshot_anchor == [0u8; 32]
-                    || *spend_nullifier == [0u8; 32]
+                    || *snapshot_nf_root == [0u8; 32]
                     || *vote_nullifier == [0u8; 32]
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
@@ -1099,13 +1118,13 @@ fn compute_and_check_balance(
             ExternalValueFlow::LqtVote {
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
                 if *voting_power == 0
                     || *snapshot_anchor == [0u8; 32]
-                    || *spend_nullifier == [0u8; 32]
+                    || *snapshot_nf_root == [0u8; 32]
                     || *vote_nullifier == [0u8; 32]
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
@@ -1119,7 +1138,7 @@ fn compute_and_check_balance(
                 vote_choice,
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
@@ -1128,7 +1147,7 @@ fn compute_and_check_balance(
                     || *company_id == [0u8; 32]
                     || *share_asset_id == [0u8; 32]
                     || *snapshot_anchor == [0u8; 32]
-                    || *spend_nullifier == [0u8; 32]
+                    || *snapshot_nf_root == [0u8; 32]
                     || *vote_nullifier == [0u8; 32]
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
@@ -1603,8 +1622,8 @@ impl PqTxProver {
         self.prove_tx_with_votes(plan, anchor_root, witnesses, &[], spend_key)
     }
 
-    /// Prove a complete multi-action `penumbra-2` transaction including optional non-spending
-    /// zero-knowledge `GovernanceDelegatorVote` witnesses (matching Penumbra v1 `DelegatorVoteProof`!).
+    /// Prove a complete multi-action `penumbra-2` transaction using the split hot/cold pipeline:
+    /// hot prover (`PqFullViewingKey`, zero `ask`) followed by cold spend authorization (`PqSpendKey`).
     pub fn prove_tx_with_votes(
         &self,
         plan: &PqTransactionPlan,
@@ -1613,6 +1632,29 @@ impl PqTxProver {
         gov_votes: &[GovVoteWitness],
         spend_key: &PqSpendKey,
     ) -> Result<(PqTransaction, TxProveMetrics), PqPoolError> {
+        let fvk = spend_key.full_viewing_key();
+        let (unsigned, auth_randomizers, mut metrics) =
+            self.prove_tx_hot_unsigned(plan, anchor_root, witnesses, gov_votes, &fvk)?;
+        let (tx, wots_ms, wots_bytes) =
+            self.sign_spend_auth_cold(unsigned, plan, &auth_randomizers, spend_key)?;
+        metrics.wots_ms = wots_ms;
+        metrics.wots_bytes = wots_bytes;
+        metrics.proof_bytes =
+            tx.proof.byte_size() + tx.spend_auth_proof.as_ref().map_or(0, |p| p.byte_size());
+        Ok((tx, metrics))
+    }
+
+    /// **Hot prover step (ZERO `ask` spend secret required!):** generates the main transaction
+    /// R1CS Ligerito HVZK proof using only `fvk` (`ak`, `nk`), returning the unsigned transaction
+    /// and fresh blinding `auth_randomizers` to pass to [`Self::sign_spend_auth_cold`].
+    pub fn prove_tx_hot_unsigned(
+        &self,
+        plan: &PqTransactionPlan,
+        anchor_root: Hash32,
+        witnesses: &[MerklePath],
+        gov_votes: &[GovVoteWitness],
+        fvk: &PqFullViewingKey,
+    ) -> Result<(UnsignedPqTransaction, Vec<Hash32>, TxProveMetrics), PqPoolError> {
         if witnesses.len() != plan.spends.len() {
             return Err(PqPoolError::InvalidMerkleWitness(0));
         }
@@ -1625,25 +1667,28 @@ impl PqTxProver {
             &plan.external_flows,
         )?;
 
-        // 2. Verify Merkle membership & diversified key ownership for every spend
+        // 2. Verify Merkle membership, viewing-key ownership, and sample fresh auth randomizers
+        let viewing = fvk.viewing_secrets();
         let mut nullifiers = Vec::with_capacity(plan.spends.len());
-        let mut spend_kps = Vec::with_capacity(plan.spends.len());
+        let mut auth_randomizers = Vec::with_capacity(plan.spends.len());
+        let mut spend_auth_comms = Vec::with_capacity(plan.spends.len());
         let mut rng = rand::thread_rng();
 
         for (i, (sp, path)) in plan.spends.iter().zip(witnesses.iter()).enumerate() {
-            if !spend_key.owns_address(&sp.note.address) {
+            if !fvk.owns_address(&sp.note.address) {
                 return Err(PqPoolError::WrongSpendKey);
             }
             let cm = sp.note.commitment();
             if !path.verify(&cm, &anchor_root) {
                 return Err(PqPoolError::InvalidMerkleWitness(i));
             }
-            let nf = spend_key.derive_nullifier(plan.epoch, &cm);
-            nullifiers.push(nf);
-            // Fresh per-attempt CSPRNG nonce eliminates same-epoch WOTS+C key reuse on tx retries!
-            let mut auth_nonce = [0u8; 16];
-            rng.fill_bytes(&mut auth_nonce);
-            spend_kps.push(spend_key.derive_note_wots_with_nonce(&cm, plan.epoch, &auth_nonce));
+            nullifiers.push(fvk.derive_nullifier(&cm));
+            let mut r_bytes = [0u8; 32];
+            rng.fill_bytes(&mut r_bytes);
+            let r_dig = crate::vision::digest_from_bytes(&r_bytes);
+            let comm = crate::vision::digest_to_bytes(auth_commitment(&viewing.ak, &r_dig));
+            auth_randomizers.push(r_bytes);
+            spend_auth_comms.push(comm);
         }
 
         let output_commitments: Vec<NoteCommitment> =
@@ -1654,14 +1699,18 @@ impl PqTxProver {
             return Err(PqPoolError::DuplicateNullifier);
         }
 
-        // asset slots for the balance check: every distinct asset moved by the transaction
         let mut slot_assets: Vec<AssetId> = Vec::new();
         for a in plan
             .spends
             .iter()
             .map(|s| s.note.asset_id)
             .chain(plan.outputs.iter().map(|n| n.asset_id))
-            .chain(public_flow_items(&plan.swaps, &plan.external_flows).into_iter().filter(|it| it.1 > 0).map(|it| it.0))
+            .chain(
+                public_flow_items(&plan.swaps, &plan.external_flows)
+                    .into_iter()
+                    .filter(|it| it.1 > 0)
+                    .map(|it| it.0),
+            )
         {
             if !slot_assets.contains(&a) {
                 slot_assets.push(a);
@@ -1678,12 +1727,11 @@ impl PqTxProver {
             swaps: plan.swaps.clone(),
             external_flows: plan.external_flows.clone(),
             visible_balance,
+            spend_auth_comms,
         };
         let effect_hash = body.effect_hash();
 
-        // 2b. Prove the v2 statement (tx_circuit): spends, votes, outputs, value balance.
         let tx_public = tx_statement(&body)?;
-        let secrets = spend_key.v2_secrets();
         let to_path = |p: &MerklePath| -> Vec<crate::vision::Digest> {
             p.siblings.iter().map(crate::vision::digest_from_bytes).collect()
         };
@@ -1692,59 +1740,147 @@ impl PqTxProver {
                 .spends
                 .iter()
                 .zip(witnesses.iter())
-                .map(|(sp, path)| SpendWitness {
+                .zip(auth_randomizers.iter())
+                .map(|((sp, path), r)| SpendWitness {
                     note: sp.note.to_v2(),
-                    secrets,
+                    viewing,
+                    auth_randomizer: crate::vision::digest_from_bytes(r),
                     position: path.position,
                     siblings: to_path(path),
                 })
                 .collect(),
             votes: gov_votes
                 .iter()
-                .map(|gv| SpendWitness {
-                    note: gv.delegation_note.to_v2(),
-                    secrets,
-                    position: gv.path.position,
-                    siblings: to_path(&gv.path),
+                .map(|gv| VoteWitness {
+                    spend: SpendWitness {
+                        note: gv.delegation_note.to_v2(),
+                        viewing,
+                        auth_randomizer: [crate::vision::fe(0), crate::vision::fe(0)],
+                        position: gv.path.position,
+                        siblings: to_path(&gv.path),
+                    },
+                    nm_low_val: crate::vision::digest_from_bytes(&gv.nm_witness.low_val),
+                    nm_next_val: crate::vision::digest_from_bytes(&gv.nm_witness.next_val),
+                    nm_position: gv.nm_witness.position,
+                    nm_siblings: gv
+                        .nm_witness
+                        .siblings
+                        .iter()
+                        .map(crate::vision::digest_from_bytes)
+                        .collect(),
                 })
                 .collect(),
             outputs: plan.outputs.iter().map(|n| n.to_v2()).collect(),
-            slot_assets: slot_assets.iter().map(crate::vision::digest_from_bytes).collect(),
+            slot_assets: slot_assets
+                .iter()
+                .map(crate::vision::digest_from_bytes)
+                .collect(),
         };
         if tx_witness.votes.len() != tx_public.votes.len() {
-            return Err(PqPoolError::ConstraintUnsatisfied("vote witnesses do not match vote flows".into()));
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "vote witnesses do not match vote flows".into(),
+            ));
         }
         let mut cs = Cs::new_prover();
         synthesize(&mut cs, &tx_public, Some(&tx_witness));
         let r1cs_constraints = cs.constraints.len() as u32;
         let t_prove = PerfTimer::start();
         let q = self.profile.num_queries_with_grind(self.grind_bits);
-        let proof = r1cs_proof::prove_grinded(&cs, STATEMENT, &effect_hash, q, self.grind_bits).map_err(|e| match e {
-            r1cs_proof::R1csError::Unsatisfied(i) => {
-                PqPoolError::ConstraintUnsatisfied(format!("transaction statement not satisfied (constraint {i})"))
-            }
-            other => PqPoolError::LigeritoError(format!("{other:?}")),
-        })?;
+        let proof =
+            r1cs_proof::prove_grinded(&cs, STATEMENT, &effect_hash, q, self.grind_bits).map_err(
+                |e| match e {
+                    r1cs_proof::R1csError::Unsatisfied(i) => PqPoolError::ConstraintUnsatisfied(
+                        format!("transaction statement not satisfied (constraint {i})"),
+                    ),
+                    other => PqPoolError::LigeritoError(format!("{other:?}")),
+                },
+            )?;
         let prove_ms = t_prove.elapsed_ms();
-
-        // 4. Sign effect_hash with each spent note's unique 272 B WOTS+C keypair
-        let t_wots = PerfTimer::start();
-        let spend_auths: Vec<NoteWotsAuth> = spend_kps
-            .iter()
-            .map(|kp| NoteWotsAuth::sign(kp, &effect_hash))
-            .collect();
-        let wots_ms = t_wots.elapsed_ms();
-        let wots_bytes: usize = spend_auths.iter().map(|a| a.sig_bytes.len() + 16 + 24).sum();
-
-        let tx = PqTransaction { body, spend_auths, proof };
         let metrics = TxProveMetrics {
             prove_ms,
-            wots_ms,
-            proof_bytes: tx.proof.byte_size(),
-            wots_bytes,
+            wots_ms: 0.0,
+            proof_bytes: proof.byte_size(),
+            wots_bytes: 0,
             r1cs_constraints,
         };
-        Ok((tx, metrics))
+        Ok((UnsignedPqTransaction { body, proof }, auth_randomizers, metrics))
+    }
+
+    /// **Cold-wallet authorization step:** proves knowledge of `ask` matching `body.spend_auth_comms`
+    /// and signs each spent note's unique 272 B WOTS+C authorization key over `effect_hash`.
+    pub fn sign_spend_auth_cold(
+        &self,
+        unsigned: UnsignedPqTransaction,
+        plan: &PqTransactionPlan,
+        auth_randomizers: &[Hash32],
+        spend_key: &PqSpendKey,
+    ) -> Result<(PqTransaction, f64, usize), PqPoolError> {
+        let UnsignedPqTransaction { body, proof } = unsigned;
+        if plan.spends.len() != body.nullifiers.len()
+            || auth_randomizers.len() != body.nullifiers.len()
+            || body.spend_auth_comms.len() != body.nullifiers.len()
+        {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "spend auth inputs length mismatch".into(),
+            ));
+        }
+        let effect_hash = body.effect_hash();
+        let t_auth = PerfTimer::start();
+        let spend_auth_proof = if body.nullifiers.is_empty() {
+            None
+        } else {
+            let ask = spend_key.v2_secrets().ask;
+            let comms: Vec<crate::vision::Digest> = body
+                .spend_auth_comms
+                .iter()
+                .map(crate::vision::digest_from_bytes)
+                .collect();
+            let auth_wits: Vec<SpendAuthWitness> = auth_randomizers
+                .iter()
+                .map(|r| SpendAuthWitness {
+                    ask,
+                    auth_randomizer: crate::vision::digest_from_bytes(r),
+                })
+                .collect();
+            let mut auth_cs = Cs::new_prover();
+            synthesize_spend_auth(&mut auth_cs, &comms, Some(&auth_wits));
+            let q = self.profile.num_queries_with_grind(self.grind_bits);
+            let ap = r1cs_proof::prove_grinded(
+                &auth_cs,
+                SPEND_AUTH_STATEMENT,
+                &effect_hash,
+                q,
+                self.grind_bits,
+            )
+            .map_err(|e| match e {
+                r1cs_proof::R1csError::Unsatisfied(i) => PqPoolError::ConstraintUnsatisfied(
+                    format!("spend auth statement not satisfied (constraint {i})"),
+                ),
+                other => PqPoolError::LigeritoError(format!("{other:?}")),
+            })?;
+            Some(ap)
+        };
+        let mut rng = rand::thread_rng();
+        let mut spend_auths = Vec::with_capacity(plan.spends.len());
+        for sp in &plan.spends {
+            let cm = sp.note.commitment();
+            let mut auth_nonce = [0u8; 16];
+            rng.fill_bytes(&mut auth_nonce);
+            let kp = spend_key.derive_note_wots_with_nonce(&cm, body.epoch, &auth_nonce);
+            spend_auths.push(NoteWotsAuth::sign(&kp, &effect_hash));
+        }
+        let wots_ms = t_auth.elapsed_ms();
+        let wots_bytes: usize = spend_auths.iter().map(|a| a.sig_bytes.len() + 16 + 24).sum();
+        Ok((
+            PqTransaction {
+                body,
+                spend_auths,
+                proof,
+                spend_auth_proof,
+            },
+            wots_ms,
+            wots_bytes,
+        ))
     }
 
     pub fn verifier_config(&self) -> &VerifierConfig {
@@ -2099,14 +2235,14 @@ pub fn verify_tx_independent_with_min_profile(
                 vote_choice,
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
                 if *vote_choice > 2
                     || *voting_power == 0
                     || *snapshot_anchor == [0u8; 32]
-                    || *spend_nullifier == [0u8; 32]
+                    || *snapshot_nf_root == [0u8; 32]
                     || *vote_nullifier == [0u8; 32]
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
@@ -2117,13 +2253,13 @@ pub fn verify_tx_independent_with_min_profile(
             ExternalValueFlow::LqtVote {
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
                 if *voting_power == 0
                     || *snapshot_anchor == [0u8; 32]
-                    || *spend_nullifier == [0u8; 32]
+                    || *snapshot_nf_root == [0u8; 32]
                     || *vote_nullifier == [0u8; 32]
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
@@ -2137,7 +2273,7 @@ pub fn verify_tx_independent_with_min_profile(
                 vote_choice,
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
@@ -2146,7 +2282,7 @@ pub fn verify_tx_independent_with_min_profile(
                     || *company_id == [0u8; 32]
                     || *share_asset_id == [0u8; 32]
                     || *snapshot_anchor == [0u8; 32]
-                    || *spend_nullifier == [0u8; 32]
+                    || *snapshot_nf_root == [0u8; 32]
                     || *vote_nullifier == [0u8; 32]
                 {
                     return Err(PqPoolError::ConstraintUnsatisfied(
@@ -2557,12 +2693,58 @@ pub fn verify_tx_independent_with_min_profile(
         }
     }
 
+    // Verify decoupled cold-wallet spend authorization proof whenever spends exist.
+    let policy = tx.body.profile.admission_policy();
+    if tx.body.nullifiers.is_empty() {
+        if !tx.body.spend_auth_comms.is_empty() {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "unexpected spend_auth_comms with zero spends".into(),
+            ));
+        }
+    } else {
+        if tx.body.spend_auth_comms.len() != tx.body.nullifiers.len() {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "spend_auth_comms count mismatch".into(),
+            ));
+        }
+        let Some(ref auth_proof) = tx.spend_auth_proof else {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "missing cold spend_auth_proof".into(),
+            ));
+        };
+        if auth_proof.pcs.len() > MAX_LIGERITO_PROOF_BYTES {
+            return Err(PqPoolError::ProofTooLarge {
+                got: auth_proof.pcs.len(),
+                max: MAX_LIGERITO_PROOF_BYTES,
+            });
+        }
+        let comms: Vec<crate::vision::Digest> = tx
+            .body
+            .spend_auth_comms
+            .iter()
+            .map(crate::vision::digest_from_bytes)
+            .collect();
+        let mut auth_cs = Cs::new_verifier();
+        synthesize_spend_auth(&mut auth_cs, &comms, None);
+        if !r1cs_proof::verify_with_policy(
+            &auth_cs,
+            SPEND_AUTH_STATEMENT,
+            &effect_hash,
+            auth_proof,
+            policy,
+        ) {
+            return Err(PqPoolError::ConstraintUnsatisfied(
+                "cold spend authorization proof does not verify".into(),
+            ));
+        }
+    }
+
     // v2 statement: the verifier rebuilds the circuit from the public body alone and checks
     // the proof against it, bound to the effect hash, with at least the profile's query count.
     let tx_public = tx_statement(&tx.body)?;
     let mut cs = Cs::new_verifier();
     synthesize(&mut cs, &tx_public, None);
-    if !r1cs_proof::verify_with_policy(&cs, STATEMENT, &effect_hash, &tx.proof, tx.body.profile.admission_policy()) {
+    if !r1cs_proof::verify_with_policy(&cs, STATEMENT, &effect_hash, &tx.proof, policy) {
         return Err(PqPoolError::ConstraintUnsatisfied("transaction proof does not verify".into()));
     }
 
@@ -2597,17 +2779,17 @@ pub fn tx_statement(body: &PqTransactionBody) -> Result<TxPublic, PqPoolError> {
                 validator_id,
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
                 votes.push(VotePublic {
                     scope: *proposal_id,
                     anchor: digest_from_bytes(snapshot_anchor),
+                    snapshot_nf_root: digest_from_bytes(snapshot_nf_root),
                     allowed_assets: vec![digest_from_bytes(&crate::keys::delegation_asset_id(validator_id))],
                     power: *voting_power,
                     nullifier: digest_from_bytes(vote_nullifier),
-                    spend_nullifier: digest_from_bytes(spend_nullifier),
                 });
             }
             ExternalValueFlow::LqtVote {
@@ -2615,20 +2797,20 @@ pub fn tx_statement(body: &PqTransactionBody) -> Result<TxPublic, PqPoolError> {
                 validator_id,
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
                 votes.push(VotePublic {
                     scope: LQT_SCOPE_BASE ^ *epoch_index,
                     anchor: digest_from_bytes(snapshot_anchor),
+                    snapshot_nf_root: digest_from_bytes(snapshot_nf_root),
                     allowed_assets: vec![
                         digest_from_bytes(&um),
                         digest_from_bytes(&crate::keys::delegation_asset_id(validator_id)),
                     ],
                     power: *voting_power,
                     nullifier: digest_from_bytes(vote_nullifier),
-                    spend_nullifier: digest_from_bytes(spend_nullifier),
                 });
             }
             ExternalValueFlow::CompanyProposalVote {
@@ -2636,25 +2818,31 @@ pub fn tx_statement(body: &PqTransactionBody) -> Result<TxPublic, PqPoolError> {
                 share_asset_id,
                 voting_power,
                 snapshot_anchor,
-                spend_nullifier,
+                snapshot_nf_root,
                 vote_nullifier,
                 ..
             } => {
                 votes.push(VotePublic {
                     scope: COMPANY_VOTE_SCOPE_BASE ^ *proposal_id,
                     anchor: digest_from_bytes(snapshot_anchor),
+                    snapshot_nf_root: digest_from_bytes(snapshot_nf_root),
                     allowed_assets: vec![digest_from_bytes(share_asset_id)],
                     power: *voting_power,
                     nullifier: digest_from_bytes(vote_nullifier),
-                    spend_nullifier: digest_from_bytes(spend_nullifier),
                 });
             }
             _ => {}
         }
     }
+    if body.spend_auth_comms.len() != body.nullifiers.len() {
+        return Err(PqPoolError::ConstraintUnsatisfied(
+            "spend_auth_comms length mismatch".into(),
+        ));
+    }
     Ok(TxPublic {
         anchor: digest_from_bytes(&body.anchor_root),
         nullifiers: body.nullifiers.iter().map(digest_from_bytes).collect(),
+        auth_comms: body.spend_auth_comms.iter().map(digest_from_bytes).collect(),
         outputs: body.output_commitments.iter().map(digest_from_bytes).collect(),
         items,
         n_slots,
@@ -2953,7 +3141,7 @@ mod forgery_tests {
         let mut cs = Cs::new_prover();
         synthesize(&mut cs, &public, Some(w));
         let proof = r1cs_proof::prove_core(&cs, STATEMENT, &body.effect_hash(), queries).expect("prove_core");
-        PqTransaction { body, spend_auths: vec![], proof }
+        PqTransaction { body, spend_auths: vec![], proof, spend_auth_proof: None }
     }
 
     /// ATTACK: mint a shielded note of any amount out of nothing (no spends, no inflow).
@@ -2974,6 +3162,7 @@ mod forgery_tests {
             external_flows: vec![],
             visible_balance: vec![],
             balance_slots: 1,
+            spend_auth_comms: vec![],
         };
         let w = TxWitness {
             spends: vec![],
@@ -3155,6 +3344,55 @@ mod forgery_tests {
         let applied = pool.apply_tx(&tx);
         eprintln!("pool accepts migration backed by a made-up v1 nullifier: {}", applied.is_ok());
         assert!(applied.is_err(), "VULNERABLE: migrated {amount} with no penumbra-1 funds");
+    }
+
+    #[test]
+    fn hot_cold_spend_auth_separation_and_forgery_rejection() {
+        let um = crate::keys::asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x41u8; 32]);
+        let mallory = PqSpendKey::from_seed([0x42u8; 32]);
+        let bob = PqSpendKey::from_seed([0x43u8; 32]);
+        let fvk = alice.full_viewing_key(); // contains ZERO ask!
+
+        let mut tree = PqStateTree::new();
+        let in_note = PqNote::new(um, 100, alice.address(0), [0x11u8; 32]);
+        let pos = tree.insert(in_note.commitment());
+        let anchor = tree.root();
+        let path = tree.witness(pos).expect("path");
+        let mut anchors = BTreeSet::new();
+        anchors.insert(anchor);
+
+        let out_note = PqNote::new(um, 100, bob.address(0), [0x22u8; 32]);
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan { note: in_note, position: pos }],
+            outputs: vec![out_note],
+            swaps: vec![],
+            external_flows: vec![],
+        };
+        let prover = PqTxProver::with_profile(SecurityProfile::Classical100);
+
+        // 1. Hot prover builds unsigned tx using ONLY PqFullViewingKey (zero ask)
+        let (unsigned, r_auths, _) = prover
+            .prove_tx_hot_unsigned(&plan, anchor, &[path], &[], &fvk)
+            .expect("hot unsigned prove");
+        assert_eq!(unsigned.body.spend_auth_comms.len(), 1);
+
+        // 2. Cold signer proves spend auth with ask & signs WOTS+C
+        let (signed_tx, _, _) = prover
+            .sign_spend_auth_cold(unsigned.clone(), &plan, &r_auths, &alice)
+            .expect("cold sign");
+        assert!(verify_tx_independent(&signed_tx, &anchors, |_| false).is_ok());
+
+        // 3. Stripping spend_auth_proof fails verification
+        let mut missing_auth = signed_tx.clone();
+        missing_auth.spend_auth_proof = None;
+        assert!(verify_tx_independent(&missing_auth, &anchors, |_| false).is_err());
+
+        // 4. Cold signer with wrong spend key (Mallory) cannot satisfy spend auth
+        assert!(prover
+            .sign_spend_auth_cold(unsigned, &plan, &r_auths, &mallory)
+            .is_err());
     }
 
     #[test]

@@ -94,6 +94,9 @@ pub use replicated::{
 pub use perps::{
     PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,
 };
+pub use pq_transport::{
+    verify_mldsa65, MlDsa65KeyPair, ML_DSA_65_PK_BYTES, ML_DSA_65_SIG_BYTES,
+};
 pub use proxy::{
     derive_keyless_vault_id, derive_operator_nft_asset_id, EscrowOperatorNft, EscrowProxyRegistry,
     EscrowProxyScope, EscrowSecurityBudget, EscrowSlashFault, KeylessEscrowVault,

@@ -15,11 +15,14 @@ expiration so key rollover proceeds without stalling consensus views.
 
 Peer public keys are pinned per validator index in `peer_bonsai_pks`.
 
-> **Security Level Note:** A 160-bit hash-based identity digest provides
-> ~`2^80` classical collision resistance and reduced quantum multi-target
-> security compared to 256-bit `Vision-4` and `ML-KEM-768`. Upgrading validator
-> transport identities to 256-bit Bonsai/SLH-DSA is tracked ahead of high-value
-> mainnet deployment.
+> **Security Level Note & `PQ5` (`ML-DSA-65`) Upgrade:** A 160-bit Bonsai
+> identity digest provides ~`2^80` classical collision resistance and reduced
+> quantum multi-target security compared to 256-bit `Vision-4` and `ML-KEM-768`.
+> `pq_transport.rs` now implements **`PQ5` (`PQ5S` / `PQ5C`)** using NIST
+> FIPS 204 **`ML-DSA-65`** (pure-Rust RustCrypto `ml-dsa`, `1,952 B` pubkey /
+> `3,309 B` sig) with the exact same 2-RTT server-authenticates-first flow
+> (`connect_client_mldsa65` / `accept_server_mldsa65`, `PQ_FRAME_PAD_BUCKET = 256`)
+> to replace Bonsai-160 transport identities cleanly.
 
 ## Wire Handshake (`PQ4S` / `PQ4C`, 2-RTT Server-Authenticates-First)
 

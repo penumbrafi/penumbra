@@ -30,6 +30,13 @@ const MAGIC_SERVER_HELLO: [u8; 4] = *b"PQ2T";
 const MAGIC_CLIENT_FINISH: [u8; 4] = *b"PQ2C";
 const MAGIC_AUTH_SERVER_HELLO: [u8; 4] = *b"PQ4S";
 const MAGIC_AUTH_CLIENT_FINISH: [u8; 4] = *b"PQ4C";
+const MAGIC_PQ5_SERVER_HELLO: [u8; 4] = *b"PQ5S";
+const MAGIC_PQ5_CLIENT_FINISH: [u8; 4] = *b"PQ5C";
+/// NIST FIPS 204 ML-DSA-65 public key size (bytes).
+pub const ML_DSA_65_PK_BYTES: usize = 1952;
+/// NIST FIPS 204 ML-DSA-65 signature size (bytes).
+pub const ML_DSA_65_SIG_BYTES: usize = 3309;
+const PQ5_CTX: &[u8] = b"penumbra2-pq-p2p-v5-mldsa65";
 const ML_KEM_768_EK_LEN: usize = 1184;
 const ML_KEM_768_CT_LEN: usize = 1088;
 const X25519_PK_LEN: usize = 32;
@@ -883,6 +890,488 @@ impl PqAuthSession {
     }
 }
 
+/// NIST FIPS 204 `ML-DSA-65` validator transport identity keypair (pure-Rust RustCrypto `ml-dsa`).
+#[derive(Clone)]
+pub struct MlDsa65KeyPair {
+    sk: ml_dsa::SigningKey<ml_dsa::MlDsa65>,
+    vk: ml_dsa::VerifyingKey<ml_dsa::MlDsa65>,
+}
+
+impl MlDsa65KeyPair {
+    /// Deterministically derive an `ML-DSA-65` transport identity keypair from a 32-byte seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let rnd = Zeroizing::new(blake3_hash(b"penumbra2-mldsa65-transport-v1", seed));
+        let seed_arr = ml_dsa::Seed::from(*rnd);
+        let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed_arr);
+        let vk = sk.verifying_key();
+        Self { sk, vk }
+    }
+
+    /// Return the 1,952-byte FIPS 204 `ML-DSA-65` public verification key.
+    pub fn public_key_bytes(&self) -> [u8; ML_DSA_65_PK_BYTES] {
+        let enc = self.vk.encode();
+        let mut out = [0u8; ML_DSA_65_PK_BYTES];
+        out.copy_from_slice(enc.as_slice());
+        out
+    }
+
+    /// Produce a deterministic FIPS 204 `ML-DSA-65` signature (3,309 bytes) bound to `PQ5_CTX`.
+    pub fn sign(&self, msg: &[u8]) -> [u8; ML_DSA_65_SIG_BYTES] {
+        let sig = self
+            .sk
+            .sign_deterministic(msg, PQ5_CTX)
+            .expect("ML-DSA-65 sign_deterministic");
+        let enc = sig.encode();
+        let mut out = [0u8; ML_DSA_65_SIG_BYTES];
+        out.copy_from_slice(enc.as_slice());
+        out
+    }
+}
+
+/// Verify a FIPS 204 `ML-DSA-65` validator transport signature bound to `PQ5_CTX`.
+pub fn verify_mldsa65(
+    pk: &[u8; ML_DSA_65_PK_BYTES],
+    msg: &[u8],
+    sig: &[u8; ML_DSA_65_SIG_BYTES],
+) -> bool {
+    let Ok(vk_enc) = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(pk.as_slice()) else {
+        return false;
+    };
+    let Ok(sig_enc) = ml_dsa::EncodedSignature::<ml_dsa::MlDsa65>::try_from(sig.as_slice()) else {
+        return false;
+    };
+    let Some(parsed_sig) = ml_dsa::Signature::<ml_dsa::MlDsa65>::decode(&sig_enc) else {
+        return false;
+    };
+    let vk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&vk_enc);
+    vk.verify_with_context(msg, PQ5_CTX, &parsed_sig)
+}
+
+fn derive_pq5_session_keys(
+    server_index: u32,
+    client_index: u32,
+    server_mldsa_pk: &[u8; ML_DSA_65_PK_BYTES],
+    client_mldsa_pk: &[u8; ML_DSA_65_PK_BYTES],
+    ss_pq: &[u8],
+    ss_x25519: &[u8],
+    server_ek: &[u8],
+    server_x25519: &[u8],
+    client_ct: &[u8],
+    client_x25519: &[u8],
+) -> (Hash32, Hash32, Hash32) {
+    let mut t_in = Vec::with_capacity(
+        8 + 8
+            + 2 * ML_DSA_65_PK_BYTES
+            + server_ek.len()
+            + server_x25519.len()
+            + client_ct.len()
+            + client_x25519.len(),
+    );
+    t_in.extend_from_slice(&MAGIC_PQ5_SERVER_HELLO);
+    t_in.extend_from_slice(&MAGIC_PQ5_CLIENT_FINISH);
+    t_in.extend_from_slice(&server_index.to_le_bytes());
+    t_in.extend_from_slice(&client_index.to_le_bytes());
+    t_in.extend_from_slice(server_mldsa_pk);
+    t_in.extend_from_slice(client_mldsa_pk);
+    t_in.extend_from_slice(server_ek);
+    t_in.extend_from_slice(server_x25519);
+    t_in.extend_from_slice(client_ct);
+    t_in.extend_from_slice(client_x25519);
+    let transcript = blake3_hash(b"penumbra2-pq-p2p-v5-transcript", &t_in);
+
+    let mut ikm = Zeroizing::new(Vec::with_capacity(ss_pq.len() + ss_x25519.len() + 32));
+    ikm.extend_from_slice(ss_pq);
+    ikm.extend_from_slice(ss_x25519);
+    ikm.extend_from_slice(&transcript);
+
+    let key_c2s = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v5-c2s", &ikm));
+    let key_s2c = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v5-s2c", &ikm));
+    (transcript, *key_c2s, *key_s2c)
+}
+
+impl PqAuthSession {
+    /// Client-side **PQ5** 2-RTT server-authenticates-first handshake using NIST FIPS 204
+    /// `ML-DSA-65` static validator identities (upgraded from 160-bit Bonsai).
+    pub async fn connect_client_mldsa65(
+        mut stream: TcpStream,
+        my_index: usize,
+        expected_peer_index: usize,
+        my_kp: &MlDsa65KeyPair,
+        peer_pks: &[[u8; ML_DSA_65_PK_BYTES]],
+    ) -> Result<Self, String> {
+        let _ = stream.set_nodelay(true);
+        if my_index >= peer_pks.len()
+            || expected_peer_index >= peer_pks.len()
+            || my_index == expected_peer_index
+        {
+            return Err(format!(
+                "invalid PQ5 peer indices: my_index={my_index}, expected={expected_peer_index}, len={}",
+                peer_pks.len()
+            ));
+        }
+        let my_index_u32 =
+            u32::try_from(my_index).map_err(|_| "PQ5 my_index exceeds u32".to_string())?;
+        let expected_peer_u32 = u32::try_from(expected_peer_index)
+            .map_err(|_| "PQ5 expected_peer_index exceeds u32".to_string())?;
+
+        tokio::time::timeout(PQ_HANDSHAKE_TIMEOUT, async move {
+            let mut hello = vec![0u8; AUTH_SERVER_HELLO_LEN];
+            stream
+                .read_exact(&mut hello)
+                .await
+                .map_err(|e| format!("read PQ5 ServerHello: {e}"))?;
+            if hello[..4] != MAGIC_PQ5_SERVER_HELLO {
+                return Err("invalid PQ5 ServerHello magic".to_string());
+            }
+            let server_ek = &hello[4..4 + ML_KEM_768_EK_LEN];
+            let server_x25519 = &hello[4 + ML_KEM_768_EK_LEN..];
+
+            let ek = EncapsulationKey::new(&ML_KEM_768, server_ek)
+                .map_err(|_| "invalid peer ML-KEM-768 ek".to_string())?;
+            let (ct, ss_pq) = ek
+                .encapsulate()
+                .map_err(|_| "ML-KEM-768 encapsulate failed".to_string())?;
+            let ct_bytes = ct.as_ref();
+            let rng = SystemRandom::new();
+            let client_x_priv = EphemeralPrivateKey::generate(&X25519, &rng)
+                .map_err(|_| "X25519 keygen failed".to_string())?;
+            let client_x_pub = client_x_priv
+                .compute_public_key()
+                .map_err(|_| "X25519 pubkey failed".to_string())?;
+            let client_x_bytes = client_x_pub.as_ref().to_vec();
+            let ss_x25519: Zeroizing<Vec<u8>> = agree_ephemeral(
+                client_x_priv,
+                &UnparsedPublicKey::new(&X25519, server_x25519),
+                "X25519 agreement failed".to_string(),
+                |km| Ok(Zeroizing::new(km.to_vec())),
+            )?;
+
+            let mut out = Vec::with_capacity(AUTH_CLIENT_FINISH_HDR_LEN);
+            out.extend_from_slice(&MAGIC_PQ5_CLIENT_FINISH);
+            out.extend_from_slice(ct_bytes);
+            out.extend_from_slice(&client_x_bytes);
+            stream
+                .write_all(&out)
+                .await
+                .map_err(|e| format!("write PQ5 ClientFinish: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("flush PQ5 ClientFinish: {e}"))?;
+
+            let (hdr_aad, k_hdr) = derive_hdr_key(
+                ss_pq.as_ref(),
+                &ss_x25519,
+                server_ek,
+                server_x25519,
+                ct_bytes,
+                &client_x_bytes,
+            );
+            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+
+            // Verify ServerAuth BEFORE signing!
+            let mut slen_buf = [0u8; 4];
+            stream
+                .read_exact(&mut slen_buf)
+                .await
+                .map_err(|e| format!("read PQ5 ServerAuth len: {e}"))?;
+            let slen = u32::from_le_bytes(slen_buf) as usize;
+            if slen != 4 + ML_DSA_65_SIG_BYTES + 16 {
+                return Err(format!("unexpected PQ5 ServerAuth len: {slen}"));
+            }
+            let mut s_enc = vec![0u8; slen];
+            stream
+                .read_exact(&mut s_enc)
+                .await
+                .map_err(|e| format!("read PQ5 ServerAuth body: {e}"))?;
+            let server_plain = hdr_cipher
+                .decrypt(
+                    Nonce::from_slice(&seq_nonce(0)),
+                    Payload {
+                        msg: &s_enc,
+                        aad: &hdr_aad,
+                    },
+                )
+                .map_err(|_| "decrypt PQ5 ServerAuth failed".to_string())?;
+            let server_index = u32::from_le_bytes([
+                server_plain[0],
+                server_plain[1],
+                server_plain[2],
+                server_plain[3],
+            ]) as usize;
+            if server_index != expected_peer_index {
+                return Err("PQ5 server index mismatch".to_string());
+            }
+            let server_sig: [u8; ML_DSA_65_SIG_BYTES] = server_plain[4..]
+                .try_into()
+                .map_err(|_| "invalid PQ5 server sig len".to_string())?;
+            let mut srv_auth_in = Vec::with_capacity(32 + 4 + ML_DSA_65_PK_BYTES);
+            srv_auth_in.extend_from_slice(&hdr_aad);
+            srv_auth_in.extend_from_slice(&expected_peer_u32.to_le_bytes());
+            srv_auth_in.extend_from_slice(&peer_pks[server_index]);
+            let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v5-server-auth", &srv_auth_in);
+            if !verify_mldsa65(&peer_pks[server_index], &server_auth_msg, &server_sig) {
+                return Err("PQ5 server failed ML-DSA-65 identity verification".to_string());
+            }
+
+            let my_pk = my_kp.public_key_bytes();
+            let (transcript, key_c2s, key_s2c) = derive_pq5_session_keys(
+                expected_peer_u32,
+                my_index_u32,
+                &peer_pks[expected_peer_index],
+                &my_pk,
+                ss_pq.as_ref(),
+                &ss_x25519,
+                server_ek,
+                server_x25519,
+                ct_bytes,
+                &client_x_bytes,
+            );
+            let client_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v5-client-auth", &transcript);
+            let kp_clone = my_kp.clone();
+            let client_sig = tokio::task::spawn_blocking(move || kp_clone.sign(&client_auth_msg))
+                .await
+                .map_err(|_| "client ML-DSA-65 sign panicked".to_string())?;
+            let mut client_payload = Vec::with_capacity(4 + ML_DSA_65_SIG_BYTES);
+            client_payload.extend_from_slice(&my_index_u32.to_le_bytes());
+            client_payload.extend_from_slice(&client_sig);
+            let enc_client = hdr_cipher
+                .encrypt(
+                    Nonce::from_slice(&seq_nonce(1)),
+                    Payload {
+                        msg: &client_payload,
+                        aad: &hdr_aad,
+                    },
+                )
+                .map_err(|_| "encrypt PQ5 client auth failed".to_string())?;
+            let enc_len = u32::try_from(enc_client.len())
+                .map_err(|_| "PQ5 client auth len overflow".to_string())?;
+            stream
+                .write_all(&enc_len.to_le_bytes())
+                .await
+                .map_err(|e| format!("write PQ5 ClientAuth len: {e}"))?;
+            stream
+                .write_all(&enc_client)
+                .await
+                .map_err(|e| format!("write PQ5 ClientAuth body: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("flush PQ5 ClientAuth: {e}"))?;
+
+            let (r_half, w_half) = stream.into_split();
+            Ok(Self {
+                peer_index: server_index,
+                writer: PqAuthWriter {
+                    peer_index: server_index,
+                    writer: w_half,
+                    transcript,
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_c2s)),
+                    seq: 1,
+                },
+                reader: PqAuthReader {
+                    peer_index: server_index,
+                    reader: r_half,
+                    transcript,
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_s2c)),
+                    seq: 1,
+                },
+            })
+        })
+        .await
+        .map_err(|_| "PQ5 client handshake timed out".to_string())?
+    }
+
+    /// Server-side **PQ5** 2-RTT server-authenticates-first handshake using NIST FIPS 204
+    /// `ML-DSA-65` static validator identities.
+    pub async fn accept_server_mldsa65(
+        mut stream: TcpStream,
+        my_index: usize,
+        my_kp: &MlDsa65KeyPair,
+        peer_pks: &[[u8; ML_DSA_65_PK_BYTES]],
+    ) -> Result<Self, String> {
+        let _ = stream.set_nodelay(true);
+        if my_index >= peer_pks.len() {
+            return Err(format!("PQ5 server my_index {my_index} out of range"));
+        }
+        let my_index_u32 =
+            u32::try_from(my_index).map_err(|_| "PQ5 my_index exceeds u32".to_string())?;
+
+        tokio::time::timeout(PQ_HANDSHAKE_TIMEOUT, async move {
+            let dk = DecapsulationKey::generate(&ML_KEM_768)
+                .map_err(|_| "ML-KEM-768 keygen failed".to_string())?;
+            let ek = dk
+                .encapsulation_key()
+                .map_err(|_| "ML-KEM-768 ek failed".to_string())?;
+            let ek_bytes = ek
+                .key_bytes()
+                .map_err(|_| "ML-KEM-768 ek_bytes failed".to_string())?;
+            let rng = SystemRandom::new();
+            let server_x_priv = EphemeralPrivateKey::generate(&X25519, &rng)
+                .map_err(|_| "X25519 keygen failed".to_string())?;
+            let server_x_pub = server_x_priv
+                .compute_public_key()
+                .map_err(|_| "X25519 pubkey failed".to_string())?;
+            let server_x_bytes = server_x_pub.as_ref().to_vec();
+
+            let mut hello = Vec::with_capacity(AUTH_SERVER_HELLO_LEN);
+            hello.extend_from_slice(&MAGIC_PQ5_SERVER_HELLO);
+            hello.extend_from_slice(ek_bytes.as_ref());
+            hello.extend_from_slice(&server_x_bytes);
+            stream
+                .write_all(&hello)
+                .await
+                .map_err(|e| format!("write PQ5 ServerHello: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("flush PQ5 ServerHello: {e}"))?;
+
+            let mut hdr = vec![0u8; AUTH_CLIENT_FINISH_HDR_LEN];
+            stream
+                .read_exact(&mut hdr)
+                .await
+                .map_err(|e| format!("read PQ5 ClientFinish: {e}"))?;
+            if hdr[..4] != MAGIC_PQ5_CLIENT_FINISH {
+                return Err("invalid PQ5 ClientFinish magic".to_string());
+            }
+            let client_ct = &hdr[4..4 + ML_KEM_768_CT_LEN];
+            let client_x25519 = &hdr[4 + ML_KEM_768_CT_LEN..];
+
+            let ss_pq = dk
+                .decapsulate(Ciphertext::from(client_ct))
+                .map_err(|_| "ML-KEM-768 decapsulate failed".to_string())?;
+            let ss_x25519: Zeroizing<Vec<u8>> = agree_ephemeral(
+                server_x_priv,
+                &UnparsedPublicKey::new(&X25519, client_x25519),
+                "X25519 agreement failed".to_string(),
+                |km| Ok(Zeroizing::new(km.to_vec())),
+            )?;
+
+            let (hdr_aad, k_hdr) = derive_hdr_key(
+                ss_pq.as_ref(),
+                &ss_x25519,
+                ek_bytes.as_ref(),
+                &server_x_bytes,
+                client_ct,
+                client_x25519,
+            );
+            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+
+            // Server authenticates FIRST
+            let my_pk = my_kp.public_key_bytes();
+            let mut srv_auth_in = Vec::with_capacity(32 + 4 + ML_DSA_65_PK_BYTES);
+            srv_auth_in.extend_from_slice(&hdr_aad);
+            srv_auth_in.extend_from_slice(&my_index_u32.to_le_bytes());
+            srv_auth_in.extend_from_slice(&my_pk);
+            let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v5-server-auth", &srv_auth_in);
+            let kp_clone = my_kp.clone();
+            let server_sig = tokio::task::spawn_blocking(move || kp_clone.sign(&server_auth_msg))
+                .await
+                .map_err(|_| "server ML-DSA-65 sign panicked".to_string())?;
+            let mut server_payload = Vec::with_capacity(4 + ML_DSA_65_SIG_BYTES);
+            server_payload.extend_from_slice(&my_index_u32.to_le_bytes());
+            server_payload.extend_from_slice(&server_sig);
+            let enc_srv = hdr_cipher
+                .encrypt(
+                    Nonce::from_slice(&seq_nonce(0)),
+                    Payload {
+                        msg: &server_payload,
+                        aad: &hdr_aad,
+                    },
+                )
+                .map_err(|_| "encrypt PQ5 server auth failed".to_string())?;
+            let slen = u32::try_from(enc_srv.len())
+                .map_err(|_| "PQ5 server auth len overflow".to_string())?;
+            stream
+                .write_all(&slen.to_le_bytes())
+                .await
+                .map_err(|e| format!("write PQ5 ServerAuth len: {e}"))?;
+            stream
+                .write_all(&enc_srv)
+                .await
+                .map_err(|e| format!("write PQ5 ServerAuth body: {e}"))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| format!("flush PQ5 ServerAuth: {e}"))?;
+
+            let mut clen_buf = [0u8; 4];
+            stream
+                .read_exact(&mut clen_buf)
+                .await
+                .map_err(|e| format!("read PQ5 ClientAuth len: {e}"))?;
+            let clen = u32::from_le_bytes(clen_buf) as usize;
+            if clen != 4 + ML_DSA_65_SIG_BYTES + 16 {
+                return Err(format!("unexpected PQ5 ClientAuth len: {clen}"));
+            }
+            let mut c_enc = vec![0u8; clen];
+            stream
+                .read_exact(&mut c_enc)
+                .await
+                .map_err(|e| format!("read PQ5 ClientAuth body: {e}"))?;
+            let client_plain = hdr_cipher
+                .decrypt(
+                    Nonce::from_slice(&seq_nonce(1)),
+                    Payload {
+                        msg: &c_enc,
+                        aad: &hdr_aad,
+                    },
+                )
+                .map_err(|_| "decrypt PQ5 ClientAuth failed".to_string())?;
+            let client_index = u32::from_le_bytes([
+                client_plain[0],
+                client_plain[1],
+                client_plain[2],
+                client_plain[3],
+            ]) as usize;
+            if client_index >= peer_pks.len() || client_index == my_index {
+                return Err(format!("invalid PQ5 client_index {client_index}"));
+            }
+            let (transcript, key_c2s, key_s2c) = derive_pq5_session_keys(
+                my_index_u32,
+                client_index as u32,
+                &my_pk,
+                &peer_pks[client_index],
+                ss_pq.as_ref(),
+                &ss_x25519,
+                ek_bytes.as_ref(),
+                &server_x_bytes,
+                client_ct,
+                client_x25519,
+            );
+            let client_sig: [u8; ML_DSA_65_SIG_BYTES] = client_plain[4..]
+                .try_into()
+                .map_err(|_| "invalid PQ5 client sig len".to_string())?;
+            let client_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v5-client-auth", &transcript);
+            if !verify_mldsa65(&peer_pks[client_index], &client_auth_msg, &client_sig) {
+                return Err("PQ5 client failed ML-DSA-65 identity verification".to_string());
+            }
+
+            let (r_half, w_half) = stream.into_split();
+            Ok(Self {
+                peer_index: client_index,
+                writer: PqAuthWriter {
+                    peer_index: client_index,
+                    writer: w_half,
+                    transcript,
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_s2c)),
+                    seq: 1,
+                },
+                reader: PqAuthReader {
+                    peer_index: client_index,
+                    reader: r_half,
+                    transcript,
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_c2s)),
+                    seq: 1,
+                },
+            })
+        })
+        .await
+        .map_err(|_| "PQ5 server handshake timed out".to_string())?
+    }
+}
+
 /// Simple per-peer 1-second window frame & byte rate limiter (DoS guard on persistent streams).
 pub struct PeerRateLimiter {
     window_start: Instant,
@@ -1176,5 +1665,66 @@ mod tests {
             .await
             .expect("send 200");
         srv_task.await.expect("join");
+    }
+
+    #[tokio::test]
+    async fn test_pq5_mldsa65_authenticated_stream_and_imposter_rejection() {
+        let kp0 = MlDsa65KeyPair::from_seed(&[0x61u8; 32]);
+        let kp1 = MlDsa65KeyPair::from_seed(&[0x62u8; 32]);
+        let imposter = MlDsa65KeyPair::from_seed(&[0x99u8; 32]);
+        let pks = vec![kp0.public_key_bytes(), kp1.public_key_bytes()];
+
+        // 1. Valid mutually ML-DSA-65 authenticated stream
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_kp = kp0.clone();
+        let srv_pks = pks.clone();
+        let srv_task = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.expect("accept");
+            let mut sess = PqAuthSession::accept_server_mldsa65(s, 0, &srv_kp, &srv_pks)
+                .await
+                .expect("accept pq5");
+            let msg = sess.reader.recv_frame(1024).await.expect("recv");
+            assert_eq!(msg, b"hello-pq5-mldsa65");
+            sess.writer.send_frame(b"ack-pq5").await.expect("send ack");
+        });
+        let c_stream = TcpStream::connect(addr).await.expect("connect");
+        let mut c_sess = PqAuthSession::connect_client_mldsa65(c_stream, 1, 0, &kp1, &pks)
+            .await
+            .expect("connect pq5");
+        c_sess.writer.send_frame(b"hello-pq5-mldsa65").await.expect("send");
+        assert_eq!(c_sess.reader.recv_frame(1024).await.expect("ack"), b"ack-pq5");
+        srv_task.await.expect("join");
+
+        // 2. Imposter server rejected BEFORE client signs
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let imp_srv = imposter.clone();
+        let srv_pks2 = pks.clone();
+        let srv_task2 = tokio::spawn(async move {
+            let (s, _) = listener2.accept().await.expect("accept2");
+            PqAuthSession::accept_server_mldsa65(s, 0, &imp_srv, &srv_pks2).await
+        });
+        let c_stream2 = TcpStream::connect(addr2).await.expect("connect2");
+        assert!(PqAuthSession::connect_client_mldsa65(c_stream2, 1, 0, &kp1, &pks)
+            .await
+            .is_err());
+        assert!(srv_task2.await.expect("join2").is_err());
+
+        // 3. Imposter client rejected by server
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.expect("bind3");
+        let addr3 = listener3.local_addr().expect("addr3");
+        let srv_kp3 = kp0.clone();
+        let srv_pks3 = pks.clone();
+        let srv_task3 = tokio::spawn(async move {
+            let (s, _) = listener3.accept().await.expect("accept3");
+            PqAuthSession::accept_server_mldsa65(s, 0, &srv_kp3, &srv_pks3).await
+        });
+        let imp_stream = TcpStream::connect(addr3).await.expect("connect3");
+        let imp_res = PqAuthSession::connect_client_mldsa65(imp_stream, 1, 0, &imposter, &pks).await;
+        assert!(srv_task3.await.expect("join3").is_err());
+        if let Ok(mut imp_sess) = imp_res {
+            assert!(imp_sess.reader.recv_frame(1024).await.is_err());
+        }
     }
 }

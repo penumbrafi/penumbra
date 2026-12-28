@@ -40,17 +40,19 @@ pub use pool::{
     ShieldedLoanOfferRecord, ShieldedMarginPositionRecord, TxApplyPolicy, VerifiedZkVmVerdict,
 };
 pub use tree::{
-    merkle_root_slice, prove_epoch_non_membership, prove_sorted_inclusion,
-    verify_epoch_non_membership, verify_sorted_inclusion, BatchSwapOutputAccumulator,
-    BatchSwapOutputData, MerklePath, PqStateTree, SortedEpochInclusionProof,
-    SortedEpochNonMembershipProof, TachyonNullifierAccumulator, MAX_TREE_LEAVES, TREE_DEPTH,
+    digest_u256_cmp, imt_leaf_hash, merkle_root_slice, prove_epoch_non_membership,
+    prove_sorted_inclusion, verify_epoch_non_membership, verify_sorted_inclusion,
+    BatchSwapOutputAccumulator, BatchSwapOutputData, IndexedNullifierTree, MerklePath,
+    NullifierNonMembershipWitness, PqStateTree, SortedEpochInclusionProof,
+    SortedEpochNonMembershipProof, TachyonNullifierAccumulator, D_NF_IMT, MAX_TREE_LEAVES,
+    TREE_DEPTH,
 };
 pub use tx::{
     verify_tx_independent, verify_tx_independent_with_min_profile, DaPinBucket, ExternalValueFlow,
     GovVoteWitness, PqPoolError, PqSwapBody, PqTransaction, PqTransactionBody, PqTransactionPlan,
     PqTxProver, SecurityProfile, SpendPlan, TxProveMetrics, TxVerifyMetrics,
-    COMPANY_VOTE_SCOPE_BASE, LQT_SCOPE_BASE, MAX_LIGERITO_PROOF_BYTES, MAX_TX_EXTERNAL_FLOWS,
-    MAX_TX_OUTPUTS, MAX_TX_SPENDS, MAX_TX_SWAPS,
+    UnsignedPqTransaction, COMPANY_VOTE_SCOPE_BASE, LQT_SCOPE_BASE, MAX_LIGERITO_PROOF_BYTES,
+    MAX_TX_EXTERNAL_FLOWS, MAX_TX_OUTPUTS, MAX_TX_SPENDS, MAX_TX_SWAPS,
 };
 pub use wallet::{hex_decode_32, PqWalletFile, TrackedNote};
 
@@ -450,19 +452,22 @@ mod tests {
         pool.apply_tx_with_policy(&del_tx, crate::pool::TxApplyPolicy::test_fixtures()).unwrap();
         assert_eq!(pool.delegated_by_validator.get(&validator).copied(), Some(4_000));
 
-        // 3. GovernanceDelegatorVote: register snapshot at height 10 and vote YES on proposal #7 WITHOUT spending del_note!
+        // 3. GovernanceDelegatorVote: register snapshot at height 10 and vote YES on proposal #7
+        //    WITHOUT spending del_note or publishing del_spend_nf!
         pool.set_block_height(10);
         let prop7_snap = pool.register_gov_proposal(7, 10, 100, None).unwrap();
         let del_pos = 1u64;
         let del_path = pool.state_tree.witness(del_pos).unwrap();
         let vote_nf = alice.derive_gov_vote_nullifier(7, &del_note.commitment());
         let del_spend_nf = alice.derive_nullifier(0, &del_note.commitment());
+        let nm_witness = pool.snapshot_nf_witness(7, &del_spend_nf).expect("unspent at snapshot");
         let gv_witness = GovVoteWitness {
             proposal_id: 7,
             vote_choice: 1, // Yes
             validator_id: validator,
             delegation_note: del_note.clone(),
             path: del_path,
+            nm_witness,
         };
         let (vote_tx, _) = prover
             .prove_tx_with_votes(
@@ -477,7 +482,7 @@ mod tests {
                         validator_id: validator,
                         voting_power: 4_000,
                         snapshot_anchor: prop7_snap.snapshot_anchor,
-                        spend_nullifier: del_spend_nf,
+                        snapshot_nf_root: prop7_snap.snapshot_nf_root,
                         vote_nullifier: vote_nf,
                     }],
                 },

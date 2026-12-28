@@ -10,7 +10,7 @@ use crate::gadgets::{self, add_bits, alloc_bits, const_bits, enforce_bits_eq, ex
 use crate::r1cs::{Cs, Lc, Var};
 use crate::vision::{self, fe, Digest};
 
-pub const TREE_DEPTH: usize = 24;
+pub const TREE_DEPTH: usize = crate::tree::TREE_DEPTH;
 /// Width of per-asset sums: 64-bit amounts, up to 255 items per side without overflow.
 pub const SUM_BITS: usize = 72;
 
@@ -24,11 +24,41 @@ pub const D_CM: u128 = 0x7032_636d_0000_0000_0000_0000_0000_0006;
 pub const D_NF: u128 = 0x7032_6e66_0000_0000_0000_0000_0000_0007;
 pub const D_EMPTY: u128 = 0x7032_656d_7074_7900_0000_0000_0000_0008;
 pub const D_VOTE: u128 = 0x7032_766f_7465_0000_0000_0000_0000_0009;
+pub const D_AUTH_COMM: u128 = 0x7032_6175_7468_0000_0000_0000_0000_000a;
+pub const D_NF_IMT: u128 = crate::tree::D_NF_IMT;
 
-/// Statement domain for the transcript.
+/// Statement domain for the main transaction transcript (hot prover, zero `ask`).
 pub const STATEMENT: &[u8] = b"penumbra2-tx-v2";
+/// Statement domain for the decoupled cold spend-authorization proof (`ask` -> `ak` -> `auth_comm`).
+pub const SPEND_AUTH_STATEMENT: &[u8] = b"penumbra2-spend-auth-v1";
 
 // ---------------------------------------------------------------- native
+
+/// Viewing-only secrets `(ak, nk)` held by the hot prover — contains NO spend secret `ask`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewingSecrets {
+    pub ak: Digest,
+    pub nk: Digest,
+}
+
+impl ViewingSecrets {
+    pub fn ivk(&self) -> Digest {
+        vision::hash_elems(D_IVK, &[self.ak[0], self.ak[1], self.nk[0], self.nk[1]])
+    }
+    pub fn pk_d(&self, d: F) -> Digest {
+        let ivk = self.ivk();
+        vision::hash_elems(D_PKD, &[ivk[0], ivk[1], d])
+    }
+}
+
+/// Blinding commitment linking a hot-prover spend to a cold-signer `SpendAuthProof`:
+/// `auth_comm = Vision4(D_AUTH_COMM, ak, auth_randomizer)`.
+pub fn auth_commitment(ak: &Digest, randomizer: &Digest) -> Digest {
+    vision::hash_elems(
+        D_AUTH_COMM,
+        &[ak[0], ak[1], randomizer[0], randomizer[1]],
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpendSecrets {
@@ -43,6 +73,9 @@ impl SpendSecrets {
     }
     pub fn ak(&self) -> Digest {
         vision::hash_elems(D_AK, &self.ask)
+    }
+    pub fn viewing(&self) -> ViewingSecrets {
+        ViewingSecrets { ak: self.ak(), nk: self.nk }
     }
     pub fn ivk(&self) -> Digest {
         let ak = self.ak();
@@ -112,43 +145,61 @@ pub struct PublicItem {
 pub struct TxPublic {
     pub anchor: Digest,
     pub nullifiers: Vec<Digest>,
+    /// Blinded spend-authorization commitments `H(D_AUTH_COMM, ak, r_auth)` verified by `SpendAuthProof`.
+    pub auth_comms: Vec<Digest>,
     pub outputs: Vec<Digest>,
     pub items: Vec<PublicItem>,
     /// Number of asset slots for the balance check (number of distinct assets).
     pub n_slots: usize,
-    /// Non-spending votes (governance, LQT).
+    /// Non-spending votes (governance, LQT, company) using unlinkable snapshot IMT non-membership.
     pub votes: Vec<VotePublic>,
 }
 
-/// A non-spending vote: proves an owned note in the tree at the proposal's `snapshot_anchor`
-/// with `amount == power` and an asset in `allowed_assets`, publishing both the scope-bound
-/// vote nullifier and canonical spend nullifier (so consensus verifies unspent-before-start,
-/// matching Penumbra v1 `DelegatorVoteProof`!).
+/// A non-spending unlinkable vote: proves an owned note in the tree at `anchor` with
+/// `amount == power`, asset in `allowed_assets`, scope-bound `nullifier`, and private
+/// non-membership of `spend_nf` inside the snapshot's indexed nullifier tree `snapshot_nf_root`
+/// (zero canonical `spend_nullifier` published on-chain!).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VotePublic {
     pub scope: u64,
     /// Proposal / epoch snapshot Merkle root (prevents transfer-and-revote after voting starts!).
     pub anchor: Digest,
+    /// Snapshot indexed nullifier Merkle tree root (proves unspent-before-start in zero knowledge).
+    pub snapshot_nf_root: Digest,
     pub allowed_assets: Vec<Digest>,
     pub power: u64,
     pub nullifier: Digest,
-    /// Canonical spend nullifier `H(D_NF, nk, cm)` checked unspent before `start_height`.
-    pub spend_nullifier: Digest,
 }
 
 #[derive(Clone, Debug)]
 pub struct SpendWitness {
     pub note: NoteV2,
-    pub secrets: SpendSecrets,
+    pub viewing: ViewingSecrets,
+    pub auth_randomizer: Digest,
     pub position: u64,
     pub siblings: Vec<Digest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VoteWitness {
+    pub spend: SpendWitness,
+    pub nm_low_val: Digest,
+    pub nm_next_val: Digest,
+    pub nm_position: u64,
+    pub nm_siblings: Vec<Digest>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpendAuthWitness {
+    pub ask: Digest,
+    pub auth_randomizer: Digest,
 }
 
 #[derive(Clone, Debug)]
 pub struct TxWitness {
     pub spends: Vec<SpendWitness>,
     /// Owned notes proven for `TxPublic::votes` (same shape as a spend, not spent).
-    pub votes: Vec<SpendWitness>,
+    pub votes: Vec<VoteWitness>,
     pub outputs: Vec<NoteV2>,
     pub slot_assets: Vec<Digest>,
 }
@@ -189,19 +240,103 @@ struct ValueItem {
 }
 
 struct OwnedNote {
+    ak: DigestLc,
     nk: DigestLc,
     asset: DigestLc,
     bits: Vec<Lc>,
     cm: DigestLc,
 }
 
-/// A note owned by the prover's spend key and present in the tree at `anchor`:
-/// keys `ak = H(ask)`, `ivk = H(ak ‖ nk)`, the note's `pk_d = H(ivk ‖ d)` (so the address belongs
-/// to the key by construction), `cm = H(note)`, and a 24-level path from `cm` to the anchor.
+/// Decompose a 256-bit `DigestLc` (`[lo, hi]`) into 256 boolean witness bits (LSB-first per limb).
+fn alloc_digest_bits(cs: &mut Cs, d: &DigestLc, val_opt: Option<Digest>) -> Vec<Lc> {
+    let lo_v = val_opt.map_or(0u128, |x| vision::val(x[0]));
+    let hi_v = val_opt.map_or(0u128, |x| vision::val(x[1]));
+    let (lo_bits, lo_acc) = alloc_bits(cs, lo_v, 128);
+    let (hi_bits, hi_acc) = alloc_bits(cs, hi_v, 128);
+    cs.enforce_eq(lo_acc, d[0].clone());
+    cs.enforce_eq(hi_acc, d[1].clone());
+    let mut all = Vec::with_capacity(256);
+    all.extend(lo_bits);
+    all.extend(hi_bits);
+    all
+}
+
+/// Enforce strict unsigned 256-bit inequality `a < b` via `a + diff + 1 = b` with `diff ∈ [0, 2^256)`.
+fn enforce_digest_lt(
+    cs: &mut Cs,
+    a_bits: &[Lc],
+    b_bits: &[Lc],
+    a_val: Option<Digest>,
+    b_val: Option<Digest>,
+) {
+    debug_assert_eq!(a_bits.len(), 256);
+    debug_assert_eq!(b_bits.len(), 256);
+    let (d_lo, d_hi) = match (a_val, b_val) {
+        (Some(a), Some(b)) => {
+            let (a0, a1) = (vision::val(a[0]), vision::val(a[1]));
+            let (b0, b1) = (vision::val(b[0]), vision::val(b[1]));
+            let (lo, br0) = b0.overflowing_sub(a0);
+            let (lo, br1) = lo.overflowing_sub(1);
+            let hi = b1.wrapping_sub(a1).wrapping_sub((br0 || br1) as u128);
+            (lo, hi)
+        }
+        _ => (0u128, 0u128),
+    };
+    let (diff_lo, _) = alloc_bits(cs, d_lo, 128);
+    let (diff_hi, _) = alloc_bits(cs, d_hi, 128);
+    let mut carry = Lc::constant(F::one());
+    for i in 0..256 {
+        let di = if i < 128 { &diff_lo[i] } else { &diff_hi[i - 128] };
+        let ai = &a_bits[i];
+        let bi = &b_bits[i];
+        let sum = ai.clone().add(di).add(&carry);
+        cs.enforce_eq(sum, bi.clone());
+        if i + 1 < 256 {
+            let p1 = cs.mul(ai, di);
+            let p2 = cs.mul(&carry, &ai.clone().add(di));
+            carry = Lc::var(p1).add_term(p2, F::one());
+        } else {
+            let p1 = cs.mul(ai, di);
+            let p2 = cs.mul(&carry, &ai.clone().add(di));
+            let c_out = Lc::var(p1).add_term(p2, F::one());
+            cs.enforce_eq(c_out, Lc::zero());
+        }
+    }
+}
+
+/// Verify a depth-`TREE_DEPTH` Vision-4 Merkle authentication path in-circuit.
+fn verify_merkle_path_in_circuit(
+    cs: &mut Cs,
+    leaf: &DigestLc,
+    position: Option<u64>,
+    siblings: Option<&[Digest]>,
+    expected_root: &DigestLc,
+) {
+    let mut cur = leaf.clone();
+    for lvl in 0..TREE_DEPTH {
+        let p = cs.witness(|| {
+            position.map_or(F::zero(), |pos| if (pos >> lvl) & 1 == 1 { F::one() } else { F::zero() })
+        });
+        cs.enforce_bit(p);
+        let sib = witness_digest(cs, siblings.map(|s| s[lvl]));
+        let mut l: DigestLc = Default::default();
+        let mut r: DigestLc = Default::default();
+        for e in 0..2 {
+            let diff = cur[e].clone().add(&sib[e]);
+            let pd = cs.mul(&Lc::var(p), &diff);
+            l[e] = cur[e].clone().add_term(pd, F::one());
+            r[e] = diff.add(&l[e]);
+        }
+        cur = gadgets::compress(cs, &l, &r);
+    }
+    enforce_digest_eq_lc(cs, &cur, expected_root);
+}
+
+/// A note owned by the viewing key `(ak, nk)` and present in the tree at `anchor`.
+/// Contains **zero** `ask` secret material so proving runs cleanly on a hot machine!
 fn owned_note(cs: &mut Cs, sw: Option<&SpendWitness>, anchor: &DigestLc) -> OwnedNote {
-    let ask = witness_digest(cs, sw.map(|s| s.secrets.ask));
-    let nk = witness_digest(cs, sw.map(|s| s.secrets.nk));
-    let ak = gadgets::hash_elems(cs, D_AK, &ask);
+    let ak = witness_digest(cs, sw.map(|s| s.viewing.ak));
+    let nk = witness_digest(cs, sw.map(|s| s.viewing.nk));
     let ivk = gadgets::hash_elems(cs, D_IVK, &[ak[0].clone(), ak[1].clone(), nk[0].clone(), nk[1].clone()]);
     let asset = witness_digest(cs, sw.map(|s| s.note.asset));
     let (bits, amount) = alloc_bits(cs, sw.map_or(0, |s| s.note.amount as u128), 64);
@@ -213,24 +348,36 @@ fn owned_note(cs: &mut Cs, sw: Option<&SpendWitness>, anchor: &DigestLc) -> Owne
         D_CM,
         &[asset[0].clone(), asset[1].clone(), amount, d, pk_d[0].clone(), pk_d[1].clone(), rseed[0].clone(), rseed[1].clone()],
     );
-    let mut cur = cm.clone();
-    for lvl in 0..TREE_DEPTH {
-        let p = cs.witness(|| sw.map_or(F::zero(), |s| if (s.position >> lvl) & 1 == 1 { F::one() } else { F::zero() }));
-        cs.enforce_bit(p);
-        let sib = witness_digest(cs, sw.map(|s| s.siblings[lvl]));
-        // L = cur + p·(cur + sib), R = cur + sib + L
-        let mut l: DigestLc = Default::default();
-        let mut r: DigestLc = Default::default();
-        for e in 0..2 {
-            let diff = cur[e].clone().add(&sib[e]);
-            let pd = cs.mul(&Lc::var(p), &diff);
-            l[e] = cur[e].clone().add_term(pd, F::one());
-            r[e] = diff.add(&l[e]);
-        }
-        cur = gadgets::compress(cs, &l, &r);
+    verify_merkle_path_in_circuit(
+        cs,
+        &cm,
+        sw.map(|s| s.position),
+        sw.map(|s| s.siblings.as_slice()),
+        anchor,
+    );
+    OwnedNote { ak, nk, asset, bits, cm }
+}
+
+/// Cold-wallet spend authorization circuit: proves knowledge of `ask` matching each public
+/// blinded commitment `auth_comms[i] = Vision4(D_AUTH_COMM, Vision4(D_AK, ask), r_auth_i)`.
+pub fn synthesize_spend_auth(
+    cs: &mut Cs,
+    auth_comms: &[Digest],
+    witnesses: Option<&[SpendAuthWitness]>,
+) {
+    // Allocate ALL public inputs before any witness variables (R1CS invariant).
+    let comm_pubs: Vec<[Var; 2]> = auth_comms.iter().map(|c| public_digest(cs, *c)).collect();
+    for (i, comm_pub) in comm_pubs.into_iter().enumerate() {
+        let ask = witness_digest(cs, witnesses.map(|ws| ws[i].ask));
+        let r_auth = witness_digest(cs, witnesses.map(|ws| ws[i].auth_randomizer));
+        let ak = gadgets::hash_elems(cs, D_AK, &ask);
+        let comm = gadgets::hash_elems(
+            cs,
+            D_AUTH_COMM,
+            &[ak[0].clone(), ak[1].clone(), r_auth[0].clone(), r_auth[1].clone()],
+        );
+        enforce_digest_eq(cs, &comm, comm_pub);
     }
-    enforce_digest_eq_lc(cs, &cur, anchor);
-    OwnedNote { nk, asset, bits, cm }
 }
 
 /// Public digests that are only known after the spends were synthesized (vote nullifiers) are
@@ -249,11 +396,21 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
     let mut items: Vec<ValueItem> = Vec::new();
 
     let anchor_lc = [Lc::var(anchor[0]), Lc::var(anchor[1])];
+    assert_eq!(public.auth_comms.len(), nfs.len(), "auth_comms must match spends");
     for (i, nf_pub) in nfs.iter().enumerate() {
         let sw = w.map(|w| &w.spends[i]);
         let owned = owned_note(cs, sw, &anchor_lc);
         let nf = gadgets::hash_elems(cs, D_NF, &[owned.nk[0].clone(), owned.nk[1].clone(), owned.cm[0].clone(), owned.cm[1].clone()]);
         enforce_digest_eq(cs, &nf, *nf_pub);
+        // Bind viewing key `ak` to blinded `auth_comms[i]` proven separately on the cold signer!
+        let r_auth = witness_digest(cs, sw.map(|s| s.auth_randomizer));
+        let auth_comm = gadgets::hash_elems(
+            cs,
+            D_AUTH_COMM,
+            &[owned.ak[0].clone(), owned.ak[1].clone(), r_auth[0].clone(), r_auth[1].clone()],
+        );
+        let auth_comm_pub = public_digest_late(cs, public.auth_comms[i]);
+        enforce_digest_eq_lc(cs, &auth_comm, &auth_comm_pub);
         let slot = w.map_or(0, |w| w.slot_of(&w.spends[i].note.asset));
         items.push(ValueItem { asset: owned.asset, bits: owned.bits, inflow: true, slot });
     }
@@ -261,7 +418,7 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
     for (i, v) in public.votes.iter().enumerate() {
         let vw = w.map(|w| &w.votes[i]);
         let vote_anchor = public_digest_late(cs, v.anchor);
-        let owned = owned_note(cs, vw, &vote_anchor);
+        let owned = owned_note(cs, vw.map(|x| &x.spend), &vote_anchor);
         // amount == public voting power
         enforce_bits_eq(cs, &owned.bits, &const_bits(v.power as u128, 64));
         // asset ∈ allowed_assets: asset = Σ sel_k·allowed_k with strict one-hot selectors
@@ -270,7 +427,7 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
         let mut sels = Vec::with_capacity(v.allowed_assets.len());
         let mut picked: DigestLc = [Lc::zero(), Lc::zero()];
         for a in &v.allowed_assets {
-            let sel = cs.witness(|| if vw.map_or(false, |x| x.note.asset == *a) { F::one() } else { F::zero() });
+            let sel = cs.witness(|| if vw.map_or(false, |x| x.spend.note.asset == *a) { F::one() } else { F::zero() });
             cs.enforce_bit(sel);
             sels.push(sel);
             for e in 0..2 {
@@ -288,14 +445,36 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
         );
         let nf_pub = public_digest_late(cs, v.nullifier);
         enforce_digest_eq_lc(cs, &nf, &nf_pub);
-        // Bind canonical spend nullifier so consensus verifies note was unspent before snapshot.
+        // Unlinkable snapshot non-membership proof: keep `spend_nf` PRIVATE and prove
+        // `low_val < spend_nf < next_val` for a leaf `(low_val, next_val)` inside `snapshot_nf_root`!
         let spend_nf = gadgets::hash_elems(
             cs,
             D_NF,
             &[owned.nk[0].clone(), owned.nk[1].clone(), owned.cm[0].clone(), owned.cm[1].clone()],
         );
-        let spend_nf_pub = public_digest_late(cs, v.spend_nullifier);
-        enforce_digest_eq_lc(cs, &spend_nf, &spend_nf_pub);
+        let low_val_opt = vw.map(|x| x.nm_low_val);
+        let next_val_opt = vw.map(|x| x.nm_next_val);
+        let spend_nf_opt = vw.map(|x| nullifier(&x.spend.viewing.nk, &x.spend.note.commitment()));
+        let low_val = witness_digest(cs, low_val_opt);
+        let next_val = witness_digest(cs, next_val_opt);
+        let imt_leaf = gadgets::hash_elems(
+            cs,
+            D_NF_IMT,
+            &[low_val[0].clone(), low_val[1].clone(), next_val[0].clone(), next_val[1].clone()],
+        );
+        let snap_nf_root = public_digest_late(cs, v.snapshot_nf_root);
+        verify_merkle_path_in_circuit(
+            cs,
+            &imt_leaf,
+            vw.map(|x| x.nm_position),
+            vw.map(|x| x.nm_siblings.as_slice()),
+            &snap_nf_root,
+        );
+        let low_bits = alloc_digest_bits(cs, &low_val, low_val_opt);
+        let nf_bits = alloc_digest_bits(cs, &spend_nf, spend_nf_opt);
+        let next_bits = alloc_digest_bits(cs, &next_val, next_val_opt);
+        enforce_digest_lt(cs, &low_bits, &nf_bits, low_val_opt, spend_nf_opt);
+        enforce_digest_lt(cs, &nf_bits, &next_bits, spend_nf_opt, next_val_opt);
     }
 
     for (i, cm_pub) in cms.iter().enumerate() {
@@ -394,17 +573,26 @@ mod tests {
         let anchor = merkle_root(input.commitment(), position, &siblings);
         let out_bob = NoteV2 { asset: um, amount: 70, d: db, pk_d: bob.pk_d(db), rseed: d(7, 8) };
         let out_change = NoteV2 { asset: um, amount: 30, d: da, pk_d: alice.pk_d(da), rseed: d(9, 10) };
+        let r_auth = d(0xC01D, 0xA078);
+        let auth_comm = auth_commitment(&alice.ak(), &r_auth);
         Fixture {
             public: TxPublic {
                 anchor,
                 nullifiers: vec![nullifier(&alice.nk, &input.commitment())],
+                auth_comms: vec![auth_comm],
                 outputs: vec![out_bob.commitment(), out_change.commitment()],
                 items: vec![],
                 n_slots: 1,
                 votes: vec![],
             },
             witness: TxWitness {
-                spends: vec![SpendWitness { note: input, secrets: alice, position, siblings }],
+                spends: vec![SpendWitness {
+                    note: input,
+                    viewing: alice.viewing(),
+                    auth_randomizer: r_auth,
+                    position,
+                    siblings,
+                }],
                 votes: vec![],
                 outputs: vec![out_bob, out_change],
                 slot_assets: vec![um],
@@ -476,25 +664,42 @@ mod tests {
         let position = 9u64;
         let siblings = empty_path();
         let anchor = merkle_root(note.commitment(), position, &siblings);
+        let imt = crate::tree::IndexedNullifierTree::new();
+        let spend_nf_bytes = vision::digest_to_bytes(nullifier(&alice.nk, &note.commitment()));
+        let nm = imt.non_membership_witness(&spend_nf_bytes).expect("unspent at snapshot");
+        let snap_nf_root = vision::digest_from_bytes(&imt.root());
         Fixture {
             public: TxPublic {
                 anchor,
                 nullifiers: vec![],
+                auth_comms: vec![],
                 outputs: vec![],
                 items: vec![],
                 n_slots: 0,
                 votes: vec![VotePublic {
                     scope: 42,
                     anchor,
+                    snapshot_nf_root: snap_nf_root,
                     allowed_assets: vec![um, del],
                     power: 100,
                     nullifier: vote_nullifier(&alice.nk, 42, &note.commitment()),
-                    spend_nullifier: nullifier(&alice.nk, &note.commitment()),
                 }],
             },
             witness: TxWitness {
                 spends: vec![],
-                votes: vec![SpendWitness { note, secrets: alice, position, siblings }],
+                votes: vec![VoteWitness {
+                    spend: SpendWitness {
+                        note,
+                        viewing: alice.viewing(),
+                        auth_randomizer: d(0, 0),
+                        position,
+                        siblings,
+                    },
+                    nm_low_val: vision::digest_from_bytes(&nm.low_val),
+                    nm_next_val: vision::digest_from_bytes(&nm.next_val),
+                    nm_position: nm.position,
+                    nm_siblings: nm.siblings.iter().map(vision::digest_from_bytes).collect(),
+                }],
                 outputs: vec![],
                 slot_assets: vec![],
             },
@@ -526,18 +731,39 @@ mod tests {
         let mut p = f.public.clone();
         p.votes[0].anchor = d(0xDEAD, 0xBEEF);
         assert_forgery_rejected("wrong snapshot anchor", &p, &f.witness);
-        // tampered spend nullifier (bypass unspent-before-start check)
+        // tampered snapshot nullifier IMT root (attempt to vote with already-spent note!)
         let mut p = f.public.clone();
-        p.votes[0].spend_nullifier = d(0x1337, 0x1337);
-        assert_forgery_rejected("tampered spend nullifier", &p, &f.witness);
+        p.votes[0].snapshot_nf_root = d(0x1337, 0x1337);
+        assert_forgery_rejected("wrong snapshot_nf_root", &p, &f.witness);
         // someone else's note
         let mut w = f.witness.clone();
         let mallory = SpendSecrets::from_seed(&[9u8; 32]);
-        w.votes[0].secrets = mallory;
+        w.votes[0].spend.viewing = mallory.viewing();
         let mut p = f.public.clone();
-        p.votes[0].nullifier = vote_nullifier(&mallory.nk, 42, &w.votes[0].note.commitment());
-        p.votes[0].spend_nullifier = nullifier(&mallory.nk, &w.votes[0].note.commitment());
+        p.votes[0].nullifier = vote_nullifier(&mallory.nk, 42, &w.votes[0].spend.note.commitment());
         assert_forgery_rejected("foreign vote", &p, &w);
+    }
+
+    #[test]
+    fn cold_spend_auth_proves_and_rejects_wrong_ask() {
+        let alice = SpendSecrets::from_seed(&[1u8; 32]);
+        let mallory = SpendSecrets::from_seed(&[9u8; 32]);
+        let r_auth = d(0xC01D, 0xA078);
+        let comm = auth_commitment(&alice.ak(), &r_auth);
+
+        let mut p_cs = Cs::new_prover();
+        synthesize_spend_auth(&mut p_cs, &[comm], Some(&[SpendAuthWitness { ask: alice.ask, auth_randomizer: r_auth }]));
+        assert!(p_cs.is_satisfied());
+        assert!(free_witness_vars(&p_cs).is_empty());
+        let proof = r1cs_proof::prove(&p_cs, SPEND_AUTH_STATEMENT, b"effect", 121).unwrap();
+        let mut v_cs = Cs::new_verifier();
+        synthesize_spend_auth(&mut v_cs, &[comm], None);
+        assert!(r1cs_proof::verify(&v_cs, SPEND_AUTH_STATEMENT, b"effect", &proof, 121));
+        assert!(!r1cs_proof::verify(&v_cs, SPEND_AUTH_STATEMENT, b"other", &proof, 121));
+
+        let mut bad_cs = Cs::new_prover();
+        synthesize_spend_auth(&mut bad_cs, &[comm], Some(&[SpendAuthWitness { ask: mallory.ask, auth_randomizer: r_auth }]));
+        assert!(!bad_cs.is_satisfied());
     }
 
     #[test]
@@ -564,9 +790,10 @@ mod tests {
         // 4. someone else's note: Mallory spends Alice's note with her own keys
         let mut w = base.witness.clone();
         let mallory = SpendSecrets::from_seed(&[9u8; 32]);
-        w.spends[0].secrets = mallory;
+        w.spends[0].viewing = mallory.viewing();
         let mut p = base.public.clone();
         p.nullifiers[0] = nullifier(&mallory.nk, &w.spends[0].note.commitment());
+        p.auth_comms[0] = auth_commitment(&mallory.ak(), &w.spends[0].auth_randomizer);
         assert_forgery_rejected("foreign note", &p, &w);
 
         // 5. asset swap: spend UM, output a different asset of equal amount
@@ -623,6 +850,7 @@ mod tests {
         let p = TxPublic {
             anchor: base.public.anchor,
             nullifiers: base.public.nullifiers.clone(),
+            auth_comms: base.public.auth_comms.clone(),
             outputs: outs.iter().map(NoteV2::commitment).collect(),
             items: vec![],
             n_slots: 3,

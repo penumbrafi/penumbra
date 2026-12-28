@@ -39,9 +39,12 @@ pub struct PqSpendKey {
 }
 
 /// Full viewing key for `penumbra-2`: can detect incoming notes to ANY diversified address
-/// of this wallet and compute their nullifiers, WITHOUT being able to spend!
+/// of this wallet, prove main tx R1CS statements (hot prover), and compute nullifiers,
+/// WITHOUT holding `ask` spend authority!
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PqFullViewingKey {
+    #[serde(default)]
+    pub ak: [u8; 32],
     pub ivk: [u8; 32],
     pub nk: [u8; 32],
 }
@@ -63,6 +66,14 @@ impl PqFullViewingKey {
 
     pub fn derive_nullifier(&self, note_cm: &NoteCommitment) -> Nullifier {
         derive_canonical_nullifier(&self.nk, note_cm)
+    }
+
+    /// Export viewing-only circuit secrets `(ak, nk)` — contains zero spend secret `ask`.
+    pub fn viewing_secrets(&self) -> crate::tx_circuit::ViewingSecrets {
+        crate::tx_circuit::ViewingSecrets {
+            ak: crate::vision::digest_from_bytes(&self.ak),
+            nk: crate::vision::digest_from_bytes(&self.nk),
+        }
     }
 
     /// Public 1184-byte FIPS 203 ML-KEM-768 encapsulation key for third-party shielded memos.
@@ -312,9 +323,10 @@ impl PqSpendKey {
         }
     }
 
-    /// Export read-only `PqFullViewingKey` (for background note scanning without spend authority).
+    /// Export read-only `PqFullViewingKey` (for background note scanning and hot proving without `ask`).
     pub fn full_viewing_key(&self) -> PqFullViewingKey {
         PqFullViewingKey {
+            ak: crate::vision::digest_to_bytes(self.v2_secrets().ak()),
             ivk: self.ivk,
             nk: self.nk,
         }

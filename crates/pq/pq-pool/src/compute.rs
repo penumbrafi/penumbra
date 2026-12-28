@@ -2343,10 +2343,18 @@ mod tests {
         let w_missing = net.pool.state_tree.witness(pos_missing).unwrap();
         let w_equal = net.pool.state_tree.witness(pos_equal).unwrap();
 
-        // (b) nullifier in spent_canonical_nullifiers with NO height entry -> fail closed!
+        // (b) tampered/mismatched snapshot_nf_root -> fail closed!
         let nf_missing = lp.derive_nullifier(0, &dn_missing.commitment());
-        net.pool.spent_canonical_nullifiers.insert(nf_missing);
-        let (vote_missing, _) = net
+        let nm_missing = net
+            .pool
+            .snapshot_nf_witness(901, &nf_missing)
+            .expect("unspent at prop 901");
+        let mut fake_imt = crate::tree::IndexedNullifierTree::new();
+        fake_imt.insert([0x44u8; 32]);
+        let fake_nm = fake_imt
+            .non_membership_witness(&nf_missing)
+            .expect("unspent in fake imt");
+        let (vote_wrong_root, _) = net
             .prover
             .prove_tx_with_votes(
                 &PqTransactionPlan {
@@ -2360,7 +2368,7 @@ mod tests {
                         validator_id: val_id,
                         voting_power: 100,
                         snapshot_anchor: snap.snapshot_anchor,
-                        spend_nullifier: nf_missing,
+                        snapshot_nf_root: fake_imt.root(),
                         vote_nullifier: lp.derive_gov_vote_nullifier(901, &dn_missing.commitment()),
                     }],
                 },
@@ -2372,53 +2380,27 @@ mod tests {
                     validator_id: val_id,
                     delegation_note: dn_missing,
                     path: w_missing,
+                    nm_witness: fake_nm,
                 }],
                 &lp,
             )
-            .expect("prove missing-height vote");
+            .expect("prove wrong-root vote");
         assert!(matches!(
-            net.pool.apply_tx_with_policy(&vote_missing, TxApplyPolicy::devnet()),
-            Err(PqPoolError::NullifierAlreadySpent)
+            net.pool.apply_tx_with_policy(&vote_wrong_root, TxApplyPolicy::devnet()),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
         ));
 
-        // (c) nullifier spent AT exact start_height (spent_h == 110 == start_height) -> fail closed!
+        // (c) nullifier inserted into snapshot IMT at exact start_height -> cannot produce witness!
         let nf_equal = lp.derive_nullifier(0, &dn_equal.commitment());
+        let _ = nm_missing;
         net.pool.spent_canonical_nullifiers.insert(nf_equal);
-        net.pool.gov_registry.spent_nullifier_heights.insert(nf_equal, 110);
-        let (vote_equal, _) = net
-            .prover
-            .prove_tx_with_votes(
-                &PqTransactionPlan {
-                    epoch: 0,
-                    spends: vec![],
-                    outputs: vec![],
-                    swaps: vec![],
-                    external_flows: vec![F::GovernanceDelegatorVote {
-                        proposal_id: 901,
-                        vote_choice: 1,
-                        validator_id: val_id,
-                        voting_power: 200,
-                        snapshot_anchor: snap.snapshot_anchor,
-                        spend_nullifier: nf_equal,
-                        vote_nullifier: lp.derive_gov_vote_nullifier(901, &dn_equal.commitment()),
-                    }],
-                },
-                net.pool.state_tree.root(),
-                &[],
-                &[GovVoteWitness {
-                    proposal_id: 901,
-                    vote_choice: 1,
-                    validator_id: val_id,
-                    delegation_note: dn_equal,
-                    path: w_equal,
-                }],
-                &lp,
-            )
-            .expect("prove equal-height vote");
-        assert!(matches!(
-            net.pool.apply_tx_with_policy(&vote_equal, TxApplyPolicy::devnet()),
-            Err(PqPoolError::NullifierAlreadySpent)
-        ));
+        net.pool.spent_nf_tree.insert(nf_equal);
+        let snap902 = net
+            .pool
+            .register_gov_proposal(902, 110, 120, None)
+            .expect("register prop 902");
+        assert!(net.pool.snapshot_nf_witness(902, &nf_equal).is_none());
+        let _ = (snap902, w_equal);
     }
 
     #[test]

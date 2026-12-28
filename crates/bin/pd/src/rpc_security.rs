@@ -204,6 +204,7 @@ mod tests {
             external_flows,
             visible_balance: vec![],
             balance_slots: 0,
+            spend_auth_comms: vec![],
         };
         let proof = penumbra_pq_pool::r1cs_proof::R1csProof {
             log_size: 16,
@@ -221,6 +222,7 @@ mod tests {
             body,
             spend_auths: vec![],
             proof,
+            spend_auth_proof: None,
         }
     }
 
