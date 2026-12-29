@@ -1599,8 +1599,10 @@ pub async fn spawn_replicated_simplex_driver(
         seen_fault_keys: HashSet::new(),
         pending_block_faults: Vec::new(),
         v1_mempool: Vec::new(),
+        v1_mempool_bytes: 0,
         v1_seen: HashSet::new(),
         pq_mempool: Vec::new(),
+        pq_mempool_bytes: 0,
         pq_seen: HashSet::new(),
         proposals: BTreeMap::new(),
         buffered_proposals: BTreeMap::new(),
@@ -1729,8 +1731,10 @@ struct ReplicatedSimplexActor {
     seen_fault_keys: HashSet<(u64, usize, u8)>,
     pending_block_faults: Vec<ConsensusFaultEvidence>,
     v1_mempool: Vec<(Hash32, Vec<u8>)>,
+    v1_mempool_bytes: usize,
     v1_seen: HashSet<Hash32>,
     pq_mempool: Vec<(Hash32, Vec<u8>)>,
+    pq_mempool_bytes: usize,
     pq_seen: HashSet<Hash32>,
     proposals: BTreeMap<u64, StagedReplicatedProposal>,
     /// Early proposals arriving 1..=4 views ahead of our local view (e.g. while our 3rd Nullify
@@ -2743,24 +2747,35 @@ impl ReplicatedSimplexActor {
         let key = tx_dedup_key(kind, &tx_bytes);
         match kind {
             1 => {
-                let cur_bytes: usize = self.v1_mempool.iter().map(|(_, b)| b.len()).sum();
                 if self.v1_mempool.len() >= MAX_MEMPOOL_TXS_PER_KIND
-                    || cur_bytes.saturating_add(tx_bytes.len()) > MAX_MEMPOOL_BYTES_PER_KIND
+                    || self.v1_mempool_bytes.saturating_add(tx_bytes.len()) > MAX_MEMPOOL_BYTES_PER_KIND
                     || !self.v1_seen.insert(key)
                 {
                     return false;
                 }
+                self.v1_mempool_bytes = self.v1_mempool_bytes.saturating_add(tx_bytes.len());
                 self.v1_mempool.push((key, tx_bytes));
                 true
             }
             2 => {
-                let cur_bytes: usize = self.pq_mempool.iter().map(|(_, b)| b.len()).sum();
+                // Cheap structural decode gate so garbage gossip never fills the PQ mempool.
+                let structurally_valid = if let Some(res) =
+                    crate::syndicate_rollup::decode_rollup_consensus_tx(&tx_bytes)
+                {
+                    res.is_ok()
+                } else {
+                    postcard::from_bytes::<penumbra_pq_pool::PqTransaction>(&tx_bytes).is_ok()
+                };
+                if !structurally_valid {
+                    return false;
+                }
                 if self.pq_mempool.len() >= MAX_MEMPOOL_TXS_PER_KIND
-                    || cur_bytes.saturating_add(tx_bytes.len()) > MAX_MEMPOOL_BYTES_PER_KIND
+                    || self.pq_mempool_bytes.saturating_add(tx_bytes.len()) > MAX_MEMPOOL_BYTES_PER_KIND
                     || !self.pq_seen.insert(key)
                 {
                     return false;
                 }
+                self.pq_mempool_bytes = self.pq_mempool_bytes.saturating_add(tx_bytes.len());
                 self.pq_mempool.push((key, tx_bytes));
                 true
             }
@@ -3294,6 +3309,12 @@ impl ReplicatedSimplexActor {
             return;
         };
         if re_encoded.zoda_root != header.zoda_root {
+            return;
+        }
+        if !crate::zoda::verify_shard_for_config(&header.zoda_root, &shard, self.zoda_cfg)
+            || shard.index != self.my_index
+        {
+            tracing::warn!(validator = self.my_index, "rejecting proposal: invalid ZODA shard before HWM");
             return;
         }
 
@@ -3830,6 +3851,7 @@ impl ReplicatedSimplexActor {
                     .map(|b| tx_dedup_key(1, b))
                     .collect();
                 self.v1_mempool.retain(|(k, _)| !committed_v1.contains(k));
+                self.v1_mempool_bytes = self.v1_mempool.iter().map(|(_, b)| b.len()).sum();
                 for k in &committed_v1 {
                     self.v1_seen.remove(k);
                 }
@@ -3839,6 +3861,7 @@ impl ReplicatedSimplexActor {
                     .map(|b| tx_dedup_key(2, b))
                     .collect();
                 self.pq_mempool.retain(|(k, _)| !committed_pq.contains(k));
+                self.pq_mempool_bytes = self.pq_mempool.iter().map(|(_, b)| b.len()).sum();
                 for k in &committed_pq {
                     self.pq_seen.remove(k);
                 }
@@ -4034,8 +4057,17 @@ mod tests {
             receivers.push(rx);
         }
 
+        let valid_pq_tx = crate::syndicate_rollup::encode_rollup_consensus_tx(
+            &crate::syndicate_rollup::RollupConsensusTx::ClaimUnbond {
+                rollup_id: "test-rollup".into(),
+                collator_id: "col-0".into(),
+            },
+        )
+        .expect("encode framed pq tx");
         handles[0].gossip_v1_tx(b"penumbra-v1-dex-swap-tx".to_vec());
+        // Unframed garbage PQ bytes must be dropped by enqueue_tx framing gate.
         handles[2].gossip_pq_tx(b"penumbra-v2-ligerito-pq-tx".to_vec());
+        handles[2].gossip_pq_tx(valid_pq_tx.clone());
 
         let mut committed_hashes = Vec::new();
         for rx in &mut receivers {
@@ -4048,7 +4080,8 @@ mod tests {
             assert_eq!(blk.nullified_slots, 1);
             assert_eq!(blk.prev_app_hash, initial_root);
             assert!(blk.v1_txs.iter().any(|b| b == b"penumbra-v1-dex-swap-tx"));
-            assert!(blk.pq_txs.iter().any(|b| b == b"penumbra-v2-ligerito-pq-tx"));
+            assert!(!blk.pq_txs.iter().any(|b| b == b"penumbra-v2-ligerito-pq-tx"));
+            assert!(blk.pq_txs.iter().any(|b| b == &valid_pq_tx));
             let new_root = deterministic_next_root(blk.prev_app_hash, blk.height, blk.slot_time_ms);
             committed_hashes.push((blk.header_digest, new_root));
             let _ = blk.commit_ack.send(new_root);

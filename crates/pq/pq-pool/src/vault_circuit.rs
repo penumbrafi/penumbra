@@ -200,6 +200,10 @@ fn mul_bits_const(cs: &mut Cs, a: &[Lc], c: u128, out_bits: usize) -> Vec<Lc> {
 /// Multiply private bit vector `a` by private bit vector `b` using shift-and-add.
 /// `b` should be the narrower operand (e.g. 16-bit `apr_bps` or `maint_bps`) for compact R1CS.
 fn mul_bits_var(cs: &mut Cs, a: &[Lc], b: &[Lc], out_bits: usize) -> Vec<Lc> {
+    assert!(
+        out_bits >= a.len() + b.len(),
+        "mul_bits_var output width too narrow"
+    );
     let mut acc = vec![Lc::zero(); out_bits];
     for (shift, b_bit) in b.iter().enumerate() {
         if shift >= out_bits {

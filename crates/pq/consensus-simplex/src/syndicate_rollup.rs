@@ -504,9 +504,57 @@ pub fn compute_rollup_header_hash(
     )
 }
 
+/// Complete header preimage covered by `compute_rollup_header_hash_v2`.
+/// Required in `SubmitEquivocation` so L1 proves both signed payloads are genuine rollup block
+/// headers for the same `(chain_id, rollup_id, rollup_height, collator_id)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollupSignedHeaderPreimage {
+    pub rollup_height: u64,
+    pub l1_height: u64,
+    pub prev_state_root_hex: String,
+    pub new_state_root_hex: String,
+    pub da_blob_hash_hex: String,
+    pub program_id_hex: String,
+    pub collator_id: String,
+    #[serde(default)]
+    pub settlement_deltas: Vec<SettlementDelta>,
+    #[serde(default)]
+    pub next_program_id_hex: Option<String>,
+    #[serde(default)]
+    pub next_collators: Option<Vec<CollatorEntry>>,
+    #[serde(default)]
+    pub consumed_inbox_seq: u64,
+}
+
+impl RollupSignedHeaderPreimage {
+    pub fn hash_v2(&self, chain_id: &str, rollup_id: &str) -> [u8; 32] {
+        compute_rollup_header_hash_v2(
+            chain_id,
+            rollup_id,
+            self.rollup_height,
+            self.l1_height,
+            &self.prev_state_root_hex,
+            &self.new_state_root_hex,
+            &self.da_blob_hash_hex,
+            &self.program_id_hex,
+            &self.collator_id,
+            &self.settlement_deltas,
+            self.next_program_id_hex.as_deref(),
+            self.next_collators.as_deref(),
+            self.consumed_inbox_seq,
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCollatorUnbond {
     pub collator_id: String,
+    #[serde(default)]
+    pub entity_id: u32,
+    #[serde(default)]
+    pub wots_epoch: u64,
+    #[serde(default)]
+    pub wots_root_hex: String,
     pub pq_payout_addr: String,
     pub bond_micro: u64,
     #[serde(default)]
@@ -525,7 +573,7 @@ pub struct CollatorEntry {
     pub active: bool,
     pub slashed: bool,
     pub blocks_authored: u64,
-    #[serde(default, skip_serializing)]
+    #[serde(skip)]
     pub bond_note_hex: Option<String>,
     #[serde(default)]
     pub bond_position: Option<u64>,
@@ -951,9 +999,9 @@ pub enum RollupConsensusTx {
         rollup_id: String,
         rollup_height: u64,
         collator_id: String,
-        header_a_hash_hex: String,
+        header_a: RollupSignedHeaderPreimage,
         sig_a: CollatorBlockSig,
-        header_b_hash_hex: String,
+        header_b: RollupSignedHeaderPreimage,
         sig_b: CollatorBlockSig,
     },
 }
@@ -1072,6 +1120,9 @@ fn apply_sovereign_governance_outputs(
             {
                 rec.pending_unbonds.push(PendingCollatorUnbond {
                     collator_id: old_col.collator_id.clone(),
+                    entity_id: old_col.entity_id,
+                    wots_epoch: old_col.wots_epoch,
+                    wots_root_hex: old_col.wots_root_hex.clone(),
                     pq_payout_addr: old_col.pq_payout_addr.clone(),
                     bond_micro: old_col.bond_micro,
                     bond_locked_on_l1: old_col.bond_locked_on_l1,
@@ -1513,25 +1564,11 @@ impl SyndicateRollupStore {
 
             if let Some(prev_hash) = rec.authored_headers_by_height.get(&hk).cloned() {
                 if prev_hash != header_hash_hex {
-                    let slashed_bond = rec.collators[col_idx].bond_micro;
-                    let wots_root = rec.collators[col_idx].wots_root_hex.clone();
-                    rec.collators[col_idx].slashed = true;
-                    rec.collators[col_idx].active = false;
-                    rec.collators[col_idx].bond_micro = 0;
-                    rec.slashed_collators.insert(input.collator_id.clone(), wots_root);
-                    rec.equivocation_slashes.push(EquivocationSlashRecord {
-                        rollup_height: input.rollup_height,
-                        collator_id: input.collator_id.clone(),
-                        first_header_hash_hex: prev_hash,
-                        second_header_hash_hex: header_hash_hex,
-                        slashed_bond_micro: slashed_bond,
-                        l1_height: authoritative_l1_height,
-                        slash_tx_hash: None,
-                    });
+                    // Keep `Err` side-effect-free so L1 executes bond slashing atomically via `SubmitEquivocation`.
                     return Err(SyndicateRollupError::EquivocationSlashed {
                         collator_id: input.collator_id,
                         rollup_height: input.rollup_height,
-                        slashed_bond_micro: slashed_bond,
+                        slashed_bond_micro: rec.collators[col_idx].bond_micro,
                     });
                 }
             }
@@ -2109,6 +2146,9 @@ impl SyndicateRollupStore {
             current_l1_height.saturating_add(rec.effective_escape_hatch_delay_blocks());
         let pending = PendingCollatorUnbond {
             collator_id: cid.to_string(),
+            entity_id: rec.collators[idx].entity_id,
+            wots_epoch: rec.collators[idx].wots_epoch,
+            wots_root_hex: rec.collators[idx].wots_root_hex.clone(),
             pq_payout_addr: rec.collators[idx].pq_payout_addr.clone(),
             bond_micro: rec.collators[idx].bond_micro,
             bond_locked_on_l1: rec.collators[idx].bond_locked_on_l1,
@@ -2150,6 +2190,10 @@ impl SyndicateRollupStore {
     }
 
     /// Process standalone objective equivocation evidence (no ZK proof or height==tip+1 required).
+    /// Requires both full signed header preimages to bind the exact same `(chain_id, rollup_id,
+    /// rollup_height, collator_id)` with distinct `compute_rollup_header_hash_v2` digests.
+    /// Searches both active `collators` and retired `pending_unbonds` so rotated-out collators
+    /// cannot escape slashing.
     /// Returns `(share_token_id, treasury_pq_addr, slashed_bond_micro, bond_locked_on_l1)`.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_equivocation(
@@ -2158,55 +2202,82 @@ impl SyndicateRollupStore {
         rollup_id: &str,
         rollup_height: u64,
         collator_id: &str,
-        header_a_hash_hex: &str,
+        header_a: &RollupSignedHeaderPreimage,
         sig_a: &CollatorBlockSig,
-        header_b_hash_hex: &str,
+        header_b: &RollupSignedHeaderPreimage,
         sig_b: &CollatorBlockSig,
         current_l1_height: u64,
     ) -> Result<(String, String, u64, bool), SyndicateRollupError> {
-        let ha_norm = header_a_hash_hex.trim().to_ascii_lowercase();
-        let hb_norm = header_b_hash_hex.trim().to_ascii_lowercase();
-        if !is_hex32(&ha_norm) || !is_hex32(&hb_norm) || ha_norm == hb_norm {
+        let cid = collator_id.trim();
+        if header_a.rollup_height != rollup_height
+            || header_b.rollup_height != rollup_height
+            || header_a.collator_id.trim() != cid
+            || header_b.collator_id.trim() != cid
+        {
             return Err(SyndicateRollupError::Invalid(
-                "equivocation evidence requires two distinct 32-byte header hashes",
+                "equivocation headers must match rollup_height and collator_id",
             ));
         }
-        let ha_arr: [u8; 32] = hex::decode(&ha_norm).unwrap().try_into().unwrap();
-        let hb_arr: [u8; 32] = hex::decode(&hb_norm).unwrap().try_into().unwrap();
-
         let rec = self
             .rollups
             .get_mut(rollup_id.trim())
             .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
-        let cid = collator_id.trim();
-        let idx = rec
-            .collators
-            .iter()
-            .position(|c| c.collator_id == cid)
-            .ok_or_else(|| SyndicateRollupError::UnknownCollator(cid.to_string()))?;
-        if rec.collators[idx].slashed {
-            return Err(SyndicateRollupError::AlreadySlashed(cid.to_string()));
+        let ha_arr = header_a.hash_v2(chain_id, &rec.rollup_id);
+        let hb_arr = header_b.hash_v2(chain_id, &rec.rollup_id);
+        if ha_arr == hb_arr {
+            return Err(SyndicateRollupError::Invalid(
+                "equivocation evidence requires two distinct header preimages",
+            ));
         }
-        let ent = rec.collators[idx].entity_id;
-        let ep = rec.collators[idx].wots_epoch;
-        let root = rec.collators[idx].wots_root_hex.clone();
+        let ha_norm = hex::encode(ha_arr);
+        let hb_norm = hex::encode(hb_arr);
+
+        let col_idx = rec.collators.iter().position(|c| c.collator_id == cid);
+        let unbond_idx = rec.pending_unbonds.iter().position(|u| u.collator_id == cid);
+        if let Some(ci) = col_idx {
+            if rec.collators[ci].slashed {
+                return Err(SyndicateRollupError::AlreadySlashed(cid.to_string()));
+            }
+        } else if unbond_idx.is_none() {
+            return Err(SyndicateRollupError::UnknownCollator(cid.to_string()));
+        }
+
+        let (ent, ep, root) = if let Some(ci) = col_idx {
+            (
+                rec.collators[ci].entity_id,
+                rec.collators[ci].wots_epoch,
+                rec.collators[ci].wots_root_hex.clone(),
+            )
+        } else {
+            let u = &rec.pending_unbonds[unbond_idx.unwrap()];
+            if u.wots_root_hex.trim().is_empty() {
+                return Err(SyndicateRollupError::UnknownCollator(cid.to_string()));
+            }
+            (u.entity_id, u.wots_epoch, u.wots_root_hex.clone())
+        };
+
         let ok_a = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, &root, &ha_arr, sig_a);
         let ok_b = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, &root, &hb_arr, sig_b);
         if !ok_a || !ok_b {
             return Err(SyndicateRollupError::InvalidSignature);
         }
+
         // Slash collator and cancel any pending unbond so equivocators cannot escape slashing.
-        let mut slashed_bond = rec.collators[idx].bond_micro;
-        let mut locked = rec.collators[idx].bond_locked_on_l1;
-        if let Some(u_pos) = rec.pending_unbonds.iter().position(|u| u.collator_id == cid) {
-            let u = rec.pending_unbonds.remove(u_pos);
+        let mut slashed_bond = 0u64;
+        let mut locked = false;
+        if let Some(ci) = col_idx {
+            slashed_bond = rec.collators[ci].bond_micro;
+            locked = rec.collators[ci].bond_locked_on_l1;
+            rec.collators[ci].slashed = true;
+            rec.collators[ci].active = false;
+            rec.collators[ci].bond_micro = 0;
+            rec.collators[ci].clear_private_bond_fields();
+        }
+        if let Some(ui) = unbond_idx {
+            let u = rec.pending_unbonds.remove(ui);
             slashed_bond = slashed_bond.saturating_add(u.bond_micro);
             locked = locked || u.bond_locked_on_l1;
         }
-        rec.collators[idx].slashed = true;
-        rec.collators[idx].active = false;
-        rec.collators[idx].bond_micro = 0;
-        rec.collators[idx].clear_private_bond_fields();
         rec.slashed_collators.insert(cid.to_string(), root);
         rec.equivocation_slashes.push(EquivocationSlashRecord {
             rollup_height,
@@ -2414,8 +2485,42 @@ mod tests {
 
     #[test]
     fn equivocation_slashes_collator_and_blast_radius_caps_treasury() {
-        let (c0, kp0) = mk_collator("col-0", 0x20, 10, 10_000_000);
-        let (c1, kp1) = mk_collator("col-1", 0x21, 11, 10_000_000);
+        let chain = "penumbra2-testnet";
+        let rid = "compute-dao";
+        let kp0 = CollatorWotsKeypair::derive_for_rollup(&[0x20; 32], chain, rid, 10, 0);
+        let kp1 = CollatorWotsKeypair::derive_for_rollup(&[0x21; 32], chain, rid, 11, 0);
+        let c0 = CollatorEntry {
+            collator_id: "col-0".into(),
+            entity_id: 10,
+            wots_epoch: 0,
+            wots_root_hex: kp0.root_hex(),
+            pq_payout_addr: "penumbra2_col-0".into(),
+            bond_micro: 10_000_000,
+            active: true,
+            slashed: false,
+            blocks_authored: 0,
+            bond_note_hex: None,
+            bond_position: None,
+            bond_tx_hash: None,
+            bond_locked_on_l1: false,
+            used_wots_slots: [0u64; 4],
+        };
+        let c1 = CollatorEntry {
+            collator_id: "col-1".into(),
+            entity_id: 11,
+            wots_epoch: 0,
+            wots_root_hex: kp1.root_hex(),
+            pq_payout_addr: "penumbra2_col-1".into(),
+            bond_micro: 10_000_000,
+            active: true,
+            slashed: false,
+            blocks_authored: 0,
+            bond_note_hex: None,
+            bond_position: None,
+            bond_tx_hash: None,
+            bond_locked_on_l1: false,
+            used_wots_slots: [0u64; 4],
+        };
         let prog = hex::encode([0xBBu8; 32]);
         let gen = hex::encode([0x00u8; 32]);
         let s1 = hex::encode([0x01u8; 32]);
@@ -2425,7 +2530,7 @@ mod tests {
         let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
-                rollup_id: "compute-dao".into(),
+                rollup_id: rid.into(),
                 slug: "compute".into(),
                 share_token_id: "CMP".into(),
                 program_id_hex: prog.clone(),
@@ -2442,35 +2547,81 @@ mod tests {
             })
             .unwrap();
 
+        let mk_v2 = |h: u64, l1_h: u64, prev: &str, next: &str, col_id: &str, deltas: Vec<SettlementDelta>, kp: &CollatorWotsKeypair, slot: u32| {
+            let hh = compute_rollup_header_hash_v2(chain, rid, h, l1_h, prev, next, &da, &prog, col_id, &deltas, None, None, 0);
+            SubmitRollupBlockInput {
+                rollup_id: rid.into(),
+                rollup_height: h,
+                l1_height: l1_h,
+                prev_state_root_hex: prev.to_string(),
+                new_state_root_hex: next.to_string(),
+                da_blob_hash_hex: da.clone(),
+                program_id_hex: prog.clone(),
+                collator_id: col_id.into(),
+                settlement_deltas: deltas,
+                sig: kp.sign_header(slot, &hh).unwrap(),
+                zk_proof_verified: true,
+                zk_proof_mode: Some("ligerito-rv32i-hvzk".into()),
+                zk_proof_bytes: Some(250_000),
+                next_program_id_hex: None,
+                next_collators: None,
+                consumed_inbox_seq: 0,
+                permissionless_fallback: false,
+            }
+        };
+
         // Blast-radius exceeded (60M > 50M cap) rejected before committing
         let too_big = vec![SettlementDelta {
-            recipient_pq_addr: "penumbra2_user".into(),
+            recipient_pq_addr: rollup_vault_address(chain, "test-user").to_penumbra2_string(),
             denom: "USDC".into(),
             amount_micro: 60_000_000,
             memo: "drain".into(),
             recipient_ek_hex: None,
         }];
-        let bad_cap = sign_input("compute-dao", 1, 100, &gen, &s1, &da, &prog, "col-0", too_big, &kp0, 0, true);
+        let bad_cap = mk_v2(1, 100, &gen, &s1, "col-0", too_big, &kp0, 0);
         assert!(matches!(
-            store.submit_block(bad_cap),
+            store.submit_block_with_context(chain, 100, bad_cap),
             Err(SyndicateRollupError::BlastRadiusExceeded { .. } | SyndicateRollupError::VaultBalanceInsufficient { .. })
         ));
 
         // Submit valid ZK block 1 by col-0
-        let ok = sign_input("compute-dao", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
-        assert!(store.submit_block(ok).unwrap().finalized);
+        let ok = mk_v2(1, 100, &gen, &s1, "col-0", vec![], &kp0, 0);
+        assert!(store.submit_block_with_context(chain, 100, ok).unwrap().finalized);
 
-        // Double-sign height 1 with different state root -> objective equivocation slash!
+        // Double-sign height 1 with different state root -> submit_block_with_context returns
+        // side-effect-free Err(EquivocationSlashed), then explicit submit_equivocation slashes!
         // Bond is NOT added to treasury_escrow_cap_micro (share-coin bond vs vault asset cap).
-        let eqv = sign_input("compute-dao", 1, 100, &gen, &s1_alt, &da, &prog, "col-0", vec![], &kp0, 1, true);
-        assert!(matches!(store.submit_block(eqv), Err(SyndicateRollupError::EquivocationSlashed { .. })));
-        assert!(store.rollups["compute-dao"].collators[0].slashed);
-        assert_eq!(store.rollups["compute-dao"].treasury_escrow_cap_micro, 50_000_000);
+        let eqv = mk_v2(1, 100, &gen, &s1_alt, "col-0", vec![], &kp0, 1);
+        assert!(matches!(store.submit_block_with_context(chain, 100, eqv), Err(SyndicateRollupError::EquivocationSlashed { .. })));
+        assert!(!store.rollups[rid].collators[0].slashed);
+        let hdr_a = RollupSignedHeaderPreimage {
+            rollup_height: 1,
+            l1_height: 100,
+            prev_state_root_hex: gen.clone(),
+            new_state_root_hex: s1.clone(),
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
+            collator_id: "col-0".into(),
+            settlement_deltas: vec![],
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 0,
+        };
+        let mut hdr_b = hdr_a.clone();
+        hdr_b.new_state_root_hex = s1_alt.clone();
+        let sig_a = kp0.sign_header(0, &hdr_a.hash_v2(chain, rid)).unwrap();
+        let sig_b = kp0.sign_header(1, &hdr_b.hash_v2(chain, rid)).unwrap();
+        let (_, _, slashed_amt, _) = store
+            .submit_equivocation(chain, rid, 1, "col-0", &hdr_a, &sig_a, &hdr_b, &sig_b, 100)
+            .unwrap();
+        assert_eq!(slashed_amt, 10_000_000);
+        assert!(store.rollups[rid].collators[0].slashed);
+        assert_eq!(store.rollups[rid].treasury_escrow_cap_micro, 50_000_000);
 
         // Remaining active collator col-1 advances cleanly with instant finality.
-        let ok2 = sign_input("compute-dao", 2, 101, &s1, &s1_alt, &da, &prog, "col-1", vec![], &kp1, 0, true);
-        assert!(store.submit_block(ok2).unwrap().finalized);
-        assert_eq!(store.rollups["compute-dao"].finalized_height, 2);
+        let ok2 = mk_v2(2, 101, &s1, &s1_alt, "col-1", vec![], &kp1, 0);
+        assert!(store.submit_block_with_context(chain, 101, ok2).unwrap().finalized);
+        assert_eq!(store.rollups[rid].finalized_height, 2);
     }
 
     #[test]
@@ -2868,8 +3019,8 @@ mod tests {
             l1_height: 102,
             prev_state_root_hex: gen,
             new_state_root_hex: s1,
-            da_blob_hash_hex: da,
-            program_id_hex: prog,
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
             collator_id: "col-0".into(),
             settlement_deltas: ok_deltas,
             sig: kp0.sign_header(0, &hh_ok).unwrap(),
@@ -3101,8 +3252,8 @@ mod tests {
             l1_height: 102,
             prev_state_root_hex: s1,
             new_state_root_hex: s2,
-            da_blob_hash_hex: da,
-            program_id_hex: prog,
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
             collator_id: "col-0".into(),
             settlement_deltas: vec![],
             sig: kp0.sign_header(0, &hh2).unwrap(),
@@ -3134,16 +3285,112 @@ mod tests {
             Err(SyndicateRollupError::UnbondNotReady { .. })
         ));
 
-        // Standalone equivocation evidence cancels pending unbond and slashes col-0!
-        let ha = hex::encode([0x11u8; 32]);
-        let hb = hex::encode([0x22u8; 32]);
-        let sa = kp0.sign_header(6, &[0x11u8; 32]).unwrap();
-        let sb = kp0.sign_header(7, &[0x22u8; 32]).unwrap();
+        // Two headers at different heights MUST NOT slash an honest collator.
+        let hdr_h1 = RollupSignedHeaderPreimage {
+            rollup_height: 1,
+            l1_height: 101,
+            prev_state_root_hex: hex::encode([0x01u8; 32]),
+            new_state_root_hex: hex::encode([0x02u8; 32]),
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
+            collator_id: "col-0".into(),
+            settlement_deltas: vec![],
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 0,
+        };
+        let mut hdr_h2 = hdr_h1.clone();
+        hdr_h2.rollup_height = 2;
+        let sa_h1 = kp0.sign_header(6, &hdr_h1.hash_v2(chain, rid)).unwrap();
+        let sb_h2 = kp0.sign_header(7, &hdr_h2.hash_v2(chain, rid)).unwrap();
+        assert!(store
+            .submit_equivocation(chain, rid, 1, "col-0", &hdr_h1, &sa_h1, &hdr_h2, &sb_h2, 105)
+            .is_err());
+
+        // Standalone same-height equivocation evidence cancels pending unbond and slashes col-0!
+        let mut hdr_b = hdr_h1.clone();
+        hdr_b.new_state_root_hex = hex::encode([0x03u8; 32]);
+        let sb_h1 = kp0.sign_header(8, &hdr_b.hash_v2(chain, rid)).unwrap();
         let (_, _, slashed, _) = store
-            .submit_equivocation(chain, rid, 1, "col-0", &ha, &sa, &hb, &sb, 105)
+            .submit_equivocation(chain, rid, 1, "col-0", &hdr_h1, &sa_h1, &hdr_b, &sb_h1, 105)
             .unwrap();
         assert_eq!(slashed, 100);
         assert!(store.rollups[rid].pending_unbonds.is_empty());
         assert!(store.rollups[rid].collators[0].slashed);
+
+        // Postcard round-trip test for RollupConsensusTx (ensures no positional field shift).
+        let rtx = RollupConsensusTx::SubmitEquivocation {
+            rollup_id: rid.to_string(),
+            rollup_height: 1,
+            collator_id: "col-0".into(),
+            header_a: hdr_h1.clone(),
+            sig_a: sa_h1.clone(),
+            header_b: hdr_b.clone(),
+            sig_b: sb_h1.clone(),
+        };
+        let wire = encode_rollup_consensus_tx(&rtx).unwrap();
+        assert!(matches!(
+            decode_rollup_consensus_tx(&wire),
+            Some(Ok(RollupConsensusTx::SubmitEquivocation { .. }))
+        ));
+
+        // Verify AddCollator preserves bond_locked_on_l1 and used_wots_slots through postcard!
+        let col_test = CollatorEntry {
+            collator_id: "col-x".into(),
+            entity_id: 9,
+            wots_epoch: 2,
+            wots_root_hex: hex::encode([0x44u8; 32]),
+            pq_payout_addr: "penumbra21x".into(),
+            bond_micro: 555,
+            active: true,
+            slashed: false,
+            blocks_authored: 3,
+            bond_note_hex: None,
+            bond_position: Some(42),
+            bond_tx_hash: Some("0xdead".into()),
+            bond_locked_on_l1: true,
+            used_wots_slots: [0b1011, 0, 0, 0],
+        };
+        let add_wire = encode_rollup_consensus_tx(&RollupConsensusTx::AddCollator {
+            rollup_id: rid.to_string(),
+            collator: col_test.clone(),
+            bond_pq_tx_bytes: None,
+            bond_note_bytes: None,
+            bond_output_index: 0,
+        })
+        .unwrap();
+        match decode_rollup_consensus_tx(&add_wire).unwrap().unwrap() {
+            RollupConsensusTx::AddCollator { collator, .. } => {
+                assert_eq!(collator.bond_position, Some(42));
+                assert_eq!(collator.bond_tx_hash.as_deref(), Some("0xdead"));
+                assert!(collator.bond_locked_on_l1);
+                assert_eq!(collator.used_wots_slots, [0b1011, 0, 0, 0]);
+            }
+            _ => panic!("expected AddCollator"),
+        }
+
+        // Rotated-out collator in pending_unbonds (dropped from rec.collators) CAN still be slashed.
+        let kp_rot = CollatorWotsKeypair::derive_for_rollup(&[0x77u8; 32], chain, rid, 77, 0);
+        store.rollups.get_mut(rid).unwrap().pending_unbonds.push(PendingCollatorUnbond {
+            collator_id: "col-rot".into(),
+            entity_id: 77,
+            wots_epoch: 0,
+            wots_root_hex: kp_rot.root_hex(),
+            pq_payout_addr: "penumbra21rot".into(),
+            bond_micro: 777,
+            bond_locked_on_l1: true,
+            ready_l1_height: 200,
+        });
+        let mut r_a = hdr_h1.clone();
+        r_a.collator_id = "col-rot".into();
+        let mut r_b = hdr_b.clone();
+        r_b.collator_id = "col-rot".into();
+        let rs_a = kp_rot.sign_header(0, &r_a.hash_v2(chain, rid)).unwrap();
+        let rs_b = kp_rot.sign_header(1, &r_b.hash_v2(chain, rid)).unwrap();
+        let (_, _, slashed_rot, locked_rot) = store
+            .submit_equivocation(chain, rid, 1, "col-rot", &r_a, &rs_a, &r_b, &rs_b, 150)
+            .unwrap();
+        assert_eq!(slashed_rot, 777);
+        assert!(locked_rot);
     }
 }

@@ -666,9 +666,7 @@ pub fn verify_receipt_deposit_proof(
         return Err(EthMptError::ReceiptReverted);
     }
     let logs = fields[3].as_list()?;
-    let want_v1 = shielded_deposit_topic0();
     let want_v2 = shielded_deposit_v2_topic0();
-    let mut legacy_fallback: Option<VerifiedShieldedDepositLog> = None;
 
     for log_item in logs {
         let log_fields = log_item.as_list()?;
@@ -683,9 +681,8 @@ pub fn verify_receipt_deposit_proof(
         if topics.len() != 4 {
             continue;
         }
-        let topic0 = topics[0].as_bytes()?;
-        let is_v2 = topic0 == want_v2;
-        if !is_v2 && topic0 != want_v1 {
+        // Strictly require ShieldedDepositV2 (explicit uint8 token_decimals); reject legacy V1 logs.
+        if topics[0].as_bytes()? != want_v2 {
             continue;
         }
         let t1 = topics[1].as_bytes()?;
@@ -709,70 +706,37 @@ pub fn verify_receipt_deposit_proof(
         sender.copy_from_slice(&t3[12..32]);
 
         let data = log_fields[2].as_bytes()?;
-        if is_v2 {
-            // (uint256 amount, uint8 decimals, bytes32 recipientPqAddr, uint64 nonce) = 4 * 32 = 128 bytes
-            if data.len() != 128 {
-                continue;
-            }
-            if data[..16].iter().any(|&b| b != 0)
-                || data[32..63].iter().any(|&b| b != 0)
-                || data[96..120].iter().any(|&b| b != 0)
-            {
-                continue;
-            }
-            let mut amt_buf = [0u8; 16];
-            amt_buf.copy_from_slice(&data[16..32]);
-            let amount_raw = u128::from_be_bytes(amt_buf);
-            let token_decimals = data[63];
-            if amount_raw == 0 || token_decimals > 18 {
-                continue;
-            }
-            let mut recipient_sha256 = [0u8; 32];
-            recipient_sha256.copy_from_slice(&data[64..96]);
-            let mut nonce_buf = [0u8; 8];
-            nonce_buf.copy_from_slice(&data[120..128]);
-            let nonce = u64::from_be_bytes(nonce_buf);
-            return Ok(VerifiedShieldedDepositLog {
-                chain_id,
-                token,
-                sender,
-                amount_raw,
-                token_decimals,
-                recipient_sha256,
-                nonce,
-            });
-        } else {
-            if data.len() != 96 {
-                continue;
-            }
-            if data[..16].iter().any(|&b| b != 0) || data[64..88].iter().any(|&b| b != 0) {
-                continue;
-            }
-            let mut amt_buf = [0u8; 16];
-            amt_buf.copy_from_slice(&data[16..32]);
-            let amount_raw = u128::from_be_bytes(amt_buf);
-            if amount_raw == 0 {
-                continue;
-            }
-            let mut recipient_sha256 = [0u8; 32];
-            recipient_sha256.copy_from_slice(&data[32..64]);
-            let mut nonce_buf = [0u8; 8];
-            nonce_buf.copy_from_slice(&data[88..96]);
-            let nonce = u64::from_be_bytes(nonce_buf);
-            legacy_fallback = Some(VerifiedShieldedDepositLog {
-                chain_id,
-                token,
-                sender,
-                amount_raw,
-                token_decimals: if token == [0u8; 20] { 18 } else { 6 },
-                recipient_sha256,
-                nonce,
-            });
+        // (uint256 amount, uint8 decimals, bytes32 recipientPqAddr, uint64 nonce) = 4 * 32 = 128 bytes
+        if data.len() != 128 {
+            continue;
         }
-    }
-
-    if let Some(log) = legacy_fallback {
-        return Ok(log);
+        if data[..16].iter().any(|&b| b != 0)
+            || data[32..63].iter().any(|&b| b != 0)
+            || data[96..120].iter().any(|&b| b != 0)
+        {
+            continue;
+        }
+        let mut amt_buf = [0u8; 16];
+        amt_buf.copy_from_slice(&data[16..32]);
+        let amount_raw = u128::from_be_bytes(amt_buf);
+        let token_decimals = data[63];
+        if amount_raw == 0 || token_decimals > 18 {
+            continue;
+        }
+        let mut recipient_sha256 = [0u8; 32];
+        recipient_sha256.copy_from_slice(&data[64..96]);
+        let mut nonce_buf = [0u8; 8];
+        nonce_buf.copy_from_slice(&data[120..128]);
+        let nonce = u64::from_be_bytes(nonce_buf);
+        return Ok(VerifiedShieldedDepositLog {
+            chain_id,
+            token,
+            sender,
+            amount_raw,
+            token_decimals,
+            recipient_sha256,
+            nonce,
+        });
     }
 
     Err(EthMptError::MissingDepositLog(format!(
@@ -999,7 +963,7 @@ pub fn encode_receipt_from_rpc_json(
 mod tests {
     use super::*;
 
-    fn mk_receipt(status: u8, vault: [u8; 20], chain_id: u64, amount_raw: u128, recip: [u8; 32], nonce: u64, typed: Option<u8>) -> Vec<u8> {
+    fn mk_receipt_v1(status: u8, vault: [u8; 20], chain_id: u64, amount_raw: u128, recip: [u8; 32], nonce: u64, typed: Option<u8>) -> Vec<u8> {
         let mut t1 = [0u8; 32];
         t1[24..32].copy_from_slice(&chain_id.to_be_bytes());
         let mut t2 = [0u8; 32];
@@ -1037,23 +1001,71 @@ mod tests {
         }
     }
 
+    fn mk_receipt(status: u8, vault: [u8; 20], chain_id: u64, amount_raw: u128, decimals: u8, recip: [u8; 32], nonce: u64, typed: Option<u8>) -> Vec<u8> {
+        let mut t1 = [0u8; 32];
+        t1[24..32].copy_from_slice(&chain_id.to_be_bytes());
+        let mut t2 = [0u8; 32];
+        t2[12..32].copy_from_slice(&[0x11; 20]);
+        let mut t3 = [0u8; 32];
+        t3[12..32].copy_from_slice(&[0x22; 20]);
+        let topics = encode_rlp_list(&[
+            encode_rlp_bytes(&shielded_deposit_v2_topic0()),
+            encode_rlp_bytes(&t1),
+            encode_rlp_bytes(&t2),
+            encode_rlp_bytes(&t3),
+        ]);
+        let mut data = [0u8; 128];
+        data[16..32].copy_from_slice(&amount_raw.to_be_bytes());
+        data[63] = decimals;
+        data[64..96].copy_from_slice(&recip);
+        data[120..128].copy_from_slice(&nonce.to_be_bytes());
+        let log = encode_rlp_list(&[
+            encode_rlp_bytes(&vault),
+            topics,
+            encode_rlp_bytes(&data),
+        ]);
+        let receipt_rlp = encode_rlp_list(&[
+            encode_rlp_u64(status as u64),
+            encode_rlp_u64(21_000),
+            encode_rlp_bytes(&[0u8; 256]),
+            encode_rlp_list(&[log]),
+        ]);
+        if let Some(t) = typed {
+            let mut out = Vec::with_capacity(1 + receipt_rlp.len());
+            out.push(t);
+            out.extend_from_slice(&receipt_rlp);
+            out
+        } else {
+            receipt_rlp
+        }
+    }
+
     #[test]
     fn eth_mpt_receipt_deposit_proof_verifies_and_rejects_forgeries() {
         let vault = [0xAB; 20];
         let recip = [0xCD; 32];
         let chain_id = 11_155_111u64;
         let entries = vec![
-            (encode_rlp_u64(0), mk_receipt(1, [0x01; 20], chain_id, 10, recip, 1, None)),
-            (encode_rlp_u64(1), mk_receipt(1, vault, chain_id, 50_000_000_000_000_000, recip, 42, Some(0x02))),
-            (encode_rlp_u64(2), mk_receipt(0, vault, chain_id, 99, recip, 43, Some(0x02))),
+            (encode_rlp_u64(0), mk_receipt(1, [0x01; 20], chain_id, 10, 18, recip, 1, None)),
+            (encode_rlp_u64(1), mk_receipt(1, vault, chain_id, 50_000_000_000_000_000, 18, recip, 42, Some(0x02))),
+            (encode_rlp_u64(2), mk_receipt(0, vault, chain_id, 99, 18, recip, 43, Some(0x02))),
+            (encode_rlp_u64(3), mk_receipt_v1(1, vault, chain_id, 50_000_000_000_000_000, recip, 44, Some(0x02))),
         ];
 
         let (root, proof1) = build_mpt_proof(&entries, &encode_rlp_u64(1)).expect("build proof");
         let log = verify_receipt_deposit_proof(root, 1, &proof1, vault, chain_id).expect("verify ok");
         assert_eq!(log.chain_id, chain_id);
         assert_eq!(log.amount_raw, 50_000_000_000_000_000);
+        assert_eq!(log.token_decimals, 18);
         assert_eq!(log.recipient_sha256, recip);
         assert_eq!(log.nonce, 42);
+
+        // Legacy V1 ShieldedDeposit logs MUST be rejected.
+        let (_, proof3) = build_mpt_proof(&entries, &encode_rlp_u64(3)).expect("build proof 3");
+        assert!(matches!(
+            verify_receipt_deposit_proof(root, 3, &proof3, vault, chain_id),
+            Err(EthMptError::MissingDepositLog(_))
+        ));
 
         // Wrong vault rejected
         assert!(verify_receipt_deposit_proof(root, 1, &proof1, [0x99; 20], chain_id).is_err());
@@ -1151,10 +1163,11 @@ mod tests {
         t2[12..32].copy_from_slice(&token);
         let mut t3 = [0u8; 32];
         t3[12..32].copy_from_slice(&sender);
-        let mut data = [0u8; 96];
+        let mut data = [0u8; 128];
         data[16..32].copy_from_slice(&amount_raw.to_be_bytes());
-        data[32..64].copy_from_slice(&recip);
-        data[88..96].copy_from_slice(&nonce.to_be_bytes());
+        data[63] = 18;
+        data[64..96].copy_from_slice(&recip);
+        data[120..128].copy_from_slice(&nonce.to_be_bytes());
 
         let bloom_hex = format!("0x{}", "00".repeat(256));
         let receipt_ok = encode_receipt_from_rpc_json(
@@ -1162,7 +1175,7 @@ mod tests {
             None,
             "0x5208",
             &bloom_hex,
-            &[(vault.to_vec(), vec![shielded_deposit_topic0(), t1, t2, t3], data.to_vec())],
+            &[(vault.to_vec(), vec![shielded_deposit_v2_topic0(), t1, t2, t3], data.to_vec())],
             Some("0x2"),
         )
         .expect("encode typed 0x2 receipt");

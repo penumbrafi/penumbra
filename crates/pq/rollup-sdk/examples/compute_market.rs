@@ -19,7 +19,6 @@ use penumbra_pq_pool::{blake3_hash, PqSpendKey};
 use penumbra_rollup_sdk::mpp::{format_www_authenticate, MppPaywordClient, MppServer};
 use penumbra_rollup_sdk::zk::{
     compute_market_zk_program, prepare_zk_rollup_block, submit_zk_rollup_block_raw,
-    DEFAULT_SYNDICATE_VM_CYCLES,
 };
 
 #[tokio::main]
@@ -81,6 +80,7 @@ async fn main() {
         0, 0, 0, 15_000, // max_drift_ppm = 15,000
         host_h[0], host_h[1], host_h[2], host_h[3],
         host_h[4], host_h[5], host_h[6], host_h[7],
+        45, // max_unit_price_micro
     ];
     let genesis_root = zk_state_root_hex(&genesis_state);
 
@@ -145,7 +145,7 @@ async fn main() {
         l1_h,
         250_000_000,
         prog.clone(),
-        DEFAULT_SYNDICATE_VM_CYCLES,
+        256,
         &genesis_state,
         &[100_000, 4_500_000, 12_000],
         &[],
@@ -178,7 +178,7 @@ async fn main() {
         r1["l1_block_height"].as_u64().unwrap_or(l1_h) + 1,
         250_000_000 - 4_500_000,
         prog,
-        DEFAULT_SYNDICATE_VM_CYCLES,
+        256,
         &blk1.new_state_words,
         &[100_000, 4_500_000, 20_000],
         &[],

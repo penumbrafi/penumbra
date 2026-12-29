@@ -643,11 +643,26 @@ impl BscLightClientStore {
         serde_json::from_slice(&bytes).unwrap_or_else(|_| Self::new(mainnet_mode))
     }
 
+    pub fn load_strict(path: &Path, mainnet_mode: bool) -> Result<Self, BscLcError> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| BscLcError::Io(format!("corrupt bsc_light_client at {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new(mainnet_mode)),
+            Err(e) => Err(BscLcError::Io(format!("read bsc_light_client at {}: {e}", path.display()))),
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), BscLcError> {
+        use std::io::Write as _;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| BscLcError::Io(format!("serialize: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| BscLcError::Io(format!("write tmp: {e}")))?;
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        let mut f = std::fs::File::create(&tmp).map_err(|e| BscLcError::Io(format!("create tmp: {e}")))?;
+        f.write_all(&json).map_err(|e| BscLcError::Io(format!("write tmp: {e}")))?;
+        f.sync_all().map_err(|e| BscLcError::Io(format!("sync tmp: {e}")))?;
+        drop(f);
         std::fs::rename(&tmp, path).map_err(|e| BscLcError::Io(format!("rename: {e}")))?;
         Ok(())
     }

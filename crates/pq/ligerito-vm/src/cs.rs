@@ -235,6 +235,29 @@ impl Cs {
         self.constrain(sel, a.add(&b), Lin::zero());
     }
 
+    /// Enforce that a slice of boolean variables (`alloc_bit` already applied to each) is strictly
+    /// one-hot (exact Hamming weight 1). Over characteristic-2 `GF(2^128)`, checking `Σ b_i = 1`
+    /// alone only enforces odd parity, allowing multi-bit XOR forgery for `len >= 3`.
+    pub fn enforce_one_hot(&mut self, bits: &[Var]) {
+        if bits.is_empty() {
+            self.enforce_eq(Lin::zero(), Lin::constant(F::one()));
+            return;
+        }
+        if bits.len() <= 2 {
+            let sum = bits
+                .iter()
+                .fold(Lin::zero(), |acc, &v| acc.add_var(v));
+            self.enforce_eq(sum, Lin::constant(F::one()));
+            return;
+        }
+        let mut prefix = Lin::var(bits[0]);
+        for &b in &bits[1..] {
+            self.constrain(prefix.clone(), Lin::var(b), Lin::zero());
+            prefix = prefix.add_var(b);
+        }
+        self.enforce_eq(prefix, Lin::constant(F::one()));
+    }
+
     /// Check that all constraints are satisfied by `self.values`.
     pub fn check_satisfied(&self) -> Result<(), usize> {
         for (i, c) in self.constraints.iter().enumerate() {

@@ -697,7 +697,10 @@ impl QmdbStore {
         File::open(path)?.read_to_end(&mut raw)?;
         let shard: ZodaShard = match postcard::from_bytes(&raw) {
             Ok(s) => s,
-            Err(_) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(height, error = ?e, "ignoring undecodable or legacy ZODA shard");
+                return Ok(None);
+            }
         };
         Ok(Some(shard))
     }

@@ -248,15 +248,16 @@ pub fn embroidery_rsi_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
 
 /// Sovereign RV32I program for the **Compute Market** ZK rollup.
 ///
-/// State (`STATE_BASE`, 12 words):
-/// `[settled_sessions, total_units, total_payout, max_drift_ppm, host_hash[0..8]]`
+/// State (`STATE_BASE`, 13 words):
+/// `[settled_sessions, total_units, total_payout, max_drift_ppm, host_hash[0..8], max_unit_price_micro]`
 ///
 /// Batch (`BATCH_BASE`, 3 words):
 /// `[units_served, gross_payout_micro, measured_drift_ppm]`
 ///
-/// Enforces strict SLA drift slashing:
+/// Enforces strict SLA drift slashing AND unit-price cap:
 /// - If `measured_drift_ppm > max_drift_ppm`: `payout = 0` and `deltas.len() == 0`.
-/// - Otherwise: `payout = gross_payout_micro`, `deltas.len() == 1`, locked to host & denom.
+/// - Otherwise: `gross_payout_micro <= units_served * max_unit_price_micro` (exact u32/u64-safe
+///   shift-and-add loop), `payout = gross_payout_micro`, `deltas.len() == 1`, locked to host & denom.
 pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String> {
     let mut a = Asm::new();
 
@@ -267,6 +268,28 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
 
     // Branch to SLA slash path if measured_drift_ppm > max_drift_ppm.
     a.bltu(8, 7, "slashed");
+
+    // Verify gross_payout_micro <= units_served * max_unit_price_micro (state[12]).
+    a.emit(Instr::Lw { rd: 19, rs1: 2, offset: 0x30 }); // x19 = max_unit_price_micro
+    a.emit(Instr::Add { rd: 17, rs1: 0, rs2: 0 }); // x17 = acc (product lo)
+    a.emit(Instr::Add { rd: 18, rs1: 5, rs2: 0 }); // x18 = shifted units_served
+    a.label("mul_loop");
+    a.beq(19, 0, "mul_done");
+    a.emit(Instr::Andi { rd: 20, rs1: 19, imm: 1 });
+    a.beq(20, 0, "mul_skip_add");
+    a.emit(Instr::Add { rd: 21, rs1: 17, rs2: 18 });
+    a.bltu(21, 17, "mul_ok"); // product >= 2^32 > u32::MAX >= gross_payout_micro
+    a.emit(Instr::Add { rd: 17, rs1: 21, rs2: 0 });
+    a.label("mul_skip_add");
+    a.emit(Instr::Srli { rd: 19, rs1: 19, shamt: 1 });
+    a.beq(19, 0, "mul_done");
+    a.emit(Instr::Slli { rd: 21, rs1: 18, shamt: 1 });
+    a.bltu(21, 18, "mul_ok"); // remaining shifted term * x19 >= 2^32 > gross_payout_micro
+    a.emit(Instr::Add { rd: 18, rs1: 21, rs2: 0 });
+    a.jal(0, "mul_loop");
+    a.label("mul_done");
+    a.bltu(17, 6, "fail");
+    a.label("mul_ok");
 
     // SLA passed: require delta == (0, gross_payout), deltas_len == 1, cap >= gross_payout.
     a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DELTA_HI });
@@ -360,7 +383,7 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
 /// - Locks governance (`HDR_OFF_GOV_HASH == empty_gov`)
 /// - Emits `x14 = new_inbox_seq_lo, x15 = 0`.
 ///
-/// State (`STATE_BASE`, 2 words): `[last_inbox_seq, total_credited_micro]`
+/// State (`STATE_BASE`, 3 words): `[last_inbox_seq, total_credited_lo, total_credited_hi]`
 /// Batch (`BATCH_BASE`, 1 word): `[payout_amount_micro]` (or `[ignored, payout_amount_micro]` if 2 words)
 pub fn inbox_vault_zk_program(denom_hash: [u32; 8]) -> Result<Program, String> {
     let mut a = Asm::new();
@@ -434,12 +457,16 @@ pub fn inbox_vault_zk_program(denom_hash: [u32; 8]) -> Result<Program, String> {
         a.bne(13, 14, "fail");
     }
 
-    // Update state[0] = new_inbox_seq, state[1] += eff_amount_lo.
+    // Update state[0] = new_inbox_seq, (state[1], state[2]) += eff_amount_lo (64-bit checked).
     a.emit(Instr::Sw { rs1: 2, rs2: 6, offset: 0 });
     a.emit(Instr::Lw { rd: 13, rs1: 2, offset: 4 });
     a.emit(Instr::Add { rd: 14, rs1: 13, rs2: 8 });
-    a.bltu(14, 13, "fail");
+    a.emit(Instr::Sltu { rd: 15, rs1: 14, rs2: 13 }); // carry bit
     a.emit(Instr::Sw { rs1: 2, rs2: 14, offset: 4 });
+    a.emit(Instr::Lw { rd: 13, rs1: 2, offset: 8 });
+    a.emit(Instr::Add { rd: 14, rs1: 13, rs2: 15 });
+    a.bltu(14, 13, "fail");
+    a.emit(Instr::Sw { rs1: 2, rs2: 14, offset: 8 });
 
     // Accept ABI: x10=1, x11=payout, x12=0, x13=0, x14=new_inbox_seq_lo, x15=0.
     a.emit(Instr::Addi { rd: 10, rs1: 0, imm: 1 });
@@ -1061,12 +1088,13 @@ mod tests {
         let host = "penumbra21gpu_host_0";
         let host_h = zk_recipient_hash_words(host);
         let prog = compute_market_zk_program(usdc).unwrap();
-        assert!(prog.instrs.len() <= DEFAULT_SYNDICATE_VM_CYCLES);
+        assert!(prog.instrs.len() <= 256);
 
         let prev_state = vec![
             0, 0, 0, 15_000,
             host_h[0], host_h[1], host_h[2], host_h[3],
             host_h[4], host_h[5], host_h[6], host_h[7],
+            45, // max_unit_price_micro (100_000 * 45 == 4_500_000)
         ];
         // 1. Honest SLA pass (drift 12_000 <= 15_000) -> pays gross_payout = 4_500_000.
         let batch_ok = vec![100_000u32, 4_500_000u32, 12_000u32];
@@ -1081,7 +1109,7 @@ mod tests {
             "",
             "",
             &prog,
-            DEFAULT_SYNDICATE_VM_CYCLES,
+            256,
             1,
             250_000_000,
             &deltas_ok,
@@ -1100,6 +1128,28 @@ mod tests {
         assert_eq!(ns_ok[0], 1);
         assert_eq!(ns_ok[1], 100_000);
         assert_eq!(ns_ok[2], 4_500_000);
+
+        // Over-billed payout (1 unit claiming 4_500_000 > 1 * 45) MUST be rejected in-guest!
+        let batch_overbill = vec![1u32, 4_500_000u32, 0u32];
+        let (_, fr_overbill) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
+            &prog,
+            256,
+            1,
+            250_000_000,
+            &deltas_ok,
+            None,
+            None,
+            0,
+            0,
+            &[],
+            &prev_state,
+            &batch_overbill,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fr_overbill[10], 0);
 
         let prog_hex = hex::encode(prog.program_digest());
         let pr = zk_state_root_hex(&prev_state);
@@ -1124,7 +1174,7 @@ mod tests {
         let (_, proof_bytes) = prove_rollup_zk_block(
             &ctx_ok,
             prog.clone(),
-            DEFAULT_SYNDICATE_VM_CYCLES,
+            256,
             prev_state.clone(),
             ns_ok,
             batch_ok,
@@ -1143,7 +1193,7 @@ mod tests {
             "",
             "",
             &prog,
-            DEFAULT_SYNDICATE_VM_CYCLES,
+            256,
             1,
             250_000_000,
             &[],
@@ -1166,7 +1216,7 @@ mod tests {
             "",
             "",
             &prog,
-            DEFAULT_SYNDICATE_VM_CYCLES,
+            256,
             1,
             250_000_000,
             &deltas_ok,
@@ -1198,7 +1248,7 @@ mod tests {
             force_exited: false,
             sender_ek_hex: None,
         }];
-        let prev_state = vec![0u32, 0u32];
+        let prev_state = vec![0u32, 0u32, 0u32];
         let batch = vec![600_000u32];
         let deltas = vec![SettlementDelta {
             recipient_pq_addr: "penumbra21alice".into(),
@@ -1228,7 +1278,7 @@ mod tests {
         assert_eq!(final_regs[10], 1);
         assert_eq!(final_regs[14], 1);
         assert_eq!(final_regs[15], 0);
-        assert_eq!(new_state, vec![1, 1_000_000]);
+        assert_eq!(new_state, vec![1, 1_000_000, 0]);
 
         let prog_hex = hex::encode(prog.program_digest());
         let pr = zk_state_root_hex(&prev_state);

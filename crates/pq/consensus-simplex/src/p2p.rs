@@ -1285,8 +1285,14 @@ impl SimplexP2pActor {
             return;
         }
 
-        // 4. Sign 368 B PQ WOTS+C NotarizeVote (persist vote WAL first)!
+        // 4. Verify DA shard strictly BEFORE persisting vote WAL & signing NotarizeVote!
         if self.notarized_views.contains_key(&header.view) {
+            return;
+        }
+        if !crate::zoda::verify_shard_for_config(&header.zoda_root, &shard, self.zoda_cfg)
+            || shard.index != self.my_index
+        {
+            tracing::warn!(validator = self.my_index, "rejecting proposal: invalid ZODA shard before WAL");
             return;
         }
         self.notarized_views.insert(header.view, true);
@@ -1297,6 +1303,8 @@ impl SimplexP2pActor {
         let vote = match self.node.verify_da_and_notarize(&header, &shard, self.zoda_cfg) {
             Ok(v) => v,
             Err(e) => {
+                self.notarized_views.remove(&header.view);
+                let _ = self.persist_vote_wal();
                 tracing::warn!(validator = self.my_index, "notarize failed: {e}");
                 return;
             }

@@ -240,23 +240,34 @@ fn eval_mask_groups(vcfg: &VerifierConfig, layout: &ZkLayout) -> usize {
     ((needed + dc - 1) / dc).max(2)
 }
 
+/// Apply Grover's quadratic speedup to Fiat-Shamir query grinding under `Release128`:
+/// `grind_bits` classical bits of PoW contribute `grind_bits / 2` quantum query-soundness bits.
+#[inline]
+fn effective_grind_bits(policy: AdmissionPolicy, grind_bits: u32) -> u32 {
+    match policy {
+        AdmissionPolicy::Release128 => grind_bits / 2,
+        AdmissionPolicy::Release100 | AdmissionPolicy::Experimental => grind_bits,
+    }
+}
+
 fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, VmError> {
     if grind_bits > MAX_GRIND_BITS {
         return Err(VmError::PcsError(format!(
             "grind_bits {grind_bits} exceeds MAX_GRIND_BITS ({MAX_GRIND_BITS})"
         )));
     }
+    let eff_grind = effective_grind_bits(policy, grind_bits);
     let target = match policy {
         AdmissionPolicy::Release128 => 128.0,
         AdmissionPolicy::Release100 => 101.0,
         AdmissionPolicy::Experimental => 80.0,
     };
-    let mut q = queries_for_bits_udr_grinded(LOG_INV_RATE, target, grind_bits)
+    let mut q = queries_for_bits_udr_grinded(LOG_INV_RATE, target, eff_grind)
         .ok_or_else(|| VmError::PcsError("invalid query parameters".into()))?;
     // Ensure admission holds at MIN_LOG (and bump by 1 if boundary rounding misses).
     for _ in 0..8 {
         let vcfg = vm_verifier_config(MIN_LOG, q);
-        if admit(&vcfg, grind_bits, policy).is_ok() {
+        if admit(&vcfg, eff_grind, policy).is_ok() {
             return Ok(q);
         }
         q += 1;
@@ -677,11 +688,12 @@ where
     let rows = 1usize << m;
     let queries = select_queries(policy, grind_bits)?;
     let mask_polys = if mode == ZkMode::Hvzk { m } else { 0 };
-    let cm1 = select_cm_layout(n1_shape, mask_polys, queries, mode, grind_bits)?;
-    let cm2 = select_cm_layout(n2_shape, 0, queries, mode, grind_bits)?;
-    admit(&cm1.vcfg, grind_bits, policy)
+    let eff_grind = effective_grind_bits(policy, grind_bits);
+    let cm1 = select_cm_layout(n1_shape, mask_polys, queries, mode, eff_grind)?;
+    let cm2 = select_cm_layout(n2_shape, 0, queries, mode, eff_grind)?;
+    admit(&cm1.vcfg, eff_grind, policy)
         .map_err(|e| VmError::PcsError(format!("cm1 rejected by admission policy: {e:?}")))?;
-    admit(&cm2.vcfg, grind_bits, policy)
+    admit(&cm2.vcfg, eff_grind, policy)
         .map_err(|e| VmError::PcsError(format!("cm2 rejected by admission policy: {e:?}")))?;
     let hvzk = mode == ZkMode::Hvzk;
 
@@ -973,18 +985,19 @@ pub fn verify_vm(
     }
     let hvzk = proof.mode == ZkMode::Hvzk;
     let mask_polys = if hvzk { m } else { 0 };
-    let Ok(cm1) = select_cm_layout(n1_shape, mask_polys, queries, proof.mode, proof.grind_bits)
+    let eff_grind = effective_grind_bits(policy, proof.grind_bits);
+    let Ok(cm1) = select_cm_layout(n1_shape, mask_polys, queries, proof.mode, eff_grind)
     else {
         return Ok(false);
     };
-    let Ok(cm2) = select_cm_layout(n2_shape, 0, queries, proof.mode, proof.grind_bits) else {
+    let Ok(cm2) = select_cm_layout(n2_shape, 0, queries, proof.mode, eff_grind) else {
         return Ok(false);
     };
     if cm1.log != proof.log1 || cm2.log != proof.log2 {
         return Ok(false);
     }
-    if admit(&cm1.vcfg, proof.grind_bits, policy).is_err()
-        || admit(&cm2.vcfg, proof.grind_bits, policy).is_err()
+    if admit(&cm1.vcfg, eff_grind, policy).is_err()
+        || admit(&cm2.vcfg, eff_grind, policy).is_err()
     {
         return Ok(false);
     }
@@ -1132,15 +1145,17 @@ mod tests {
     #[test]
     fn release128_admission_and_zk_layout_all_logs() {
         let q = select_queries(AdmissionPolicy::Release128, 12).unwrap();
+        let eff_grind = effective_grind_bits(AdmissionPolicy::Release128, 12);
+        assert_eq!(eff_grind, 6);
         for log in MIN_LOG..=MAX_LOG {
             let vcfg = vm_verifier_config(log, q);
             assert!(vcfg.is_shape_valid(), "shape invalid for log={log}");
             assert!(
-                admit(&vcfg, 12, AdmissionPolicy::Release128).is_ok(),
-                "Release128 admission failed for log={log}"
+                admit(&vcfg, eff_grind, AdmissionPolicy::Release128).is_ok(),
+                "Release128 Grover-halved admission failed for log={log}"
             );
             assert!(
-                ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, 12).is_ok(),
+                ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, eff_grind).is_ok(),
                 "ZkLayout failed for log={log}"
             );
         }

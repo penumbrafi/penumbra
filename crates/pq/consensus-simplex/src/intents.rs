@@ -45,6 +45,8 @@ pub struct DexIntent {
     pub escrow_note_hex: String,
     pub escrow_position: u64,
     pub escrow_tx_hash: String,
+    #[serde(default)]
+    pub cancel_auth_hash_hex: Option<String>,
     pub status: DexIntentStatus,
     #[serde(default)]
     pub filled_by: Option<String>,
@@ -119,6 +121,7 @@ pub struct RegisterDexIntentInput {
     pub escrow_note_hex: String,
     pub escrow_position: u64,
     pub escrow_tx_hash: String,
+    pub cancel_auth_hash_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -171,13 +174,19 @@ impl DexIntentStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), DexIntentError> {
+        use std::io::Write as _;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|e| DexIntentError::Io(e.to_string()))?;
-        std::fs::write(&tmp, bytes).map_err(|e| DexIntentError::Io(e.to_string()))?;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| DexIntentError::Io(e.to_string()))?;
+        f.write_all(&bytes).map_err(|e| DexIntentError::Io(e.to_string()))?;
+        f.sync_all().map_err(|e| DexIntentError::Io(e.to_string()))?;
+        drop(f);
         std::fs::rename(&tmp, path).map_err(|e| DexIntentError::Io(e.to_string()))?;
         Ok(())
     }
@@ -249,6 +258,7 @@ impl DexIntentStore {
             escrow_note_hex: input.escrow_note_hex,
             escrow_position: input.escrow_position,
             escrow_tx_hash: input.escrow_tx_hash,
+            cancel_auth_hash_hex: input.cancel_auth_hash_hex.map(|s| s.trim().to_ascii_lowercase()),
             status: DexIntentStatus::Open,
             filled_by: None,
             solver_label: None,
@@ -361,6 +371,20 @@ impl DexIntentStore {
         caller_pq_addr: &str,
         current_height: u64,
     ) -> Result<(DexIntent, bool), DexIntentError> {
+        self.validate_and_reserve_cancel_auth(intent_id, caller_pq_addr, None, false, current_height)
+    }
+
+    /// Reserve an intent for cancellation. Strictly after `expiry_height`, anyone may trigger
+    /// refund back to maker. Before expiry, require either privileged caller authority OR a
+    /// preimage matching `intent.cancel_auth_hash_hex` (BLAKE3 keyed `"penumbra2-dex-intent-cancel-v1"`).
+    pub fn validate_and_reserve_cancel_auth(
+        &mut self,
+        intent_id: &str,
+        _caller_pq_addr: &str,
+        cancel_preimage_hex: Option<&str>,
+        caller_is_privileged: bool,
+        current_height: u64,
+    ) -> Result<(DexIntent, bool), DexIntentError> {
         let id = intent_id.trim();
         if self.in_flight.contains(id) {
             return Err(DexIntentError::InFlight(id.to_string()));
@@ -372,9 +396,36 @@ impl DexIntentStore {
         if intent.status != DexIntentStatus::Open && intent.status != DexIntentStatus::Expired {
             return Err(DexIntentError::NotOpen(id.to_string(), intent.status));
         }
-        let expired = current_height > intent.expiry_height || intent.status == DexIntentStatus::Expired;
-        if !expired && caller_pq_addr.trim() != intent.maker_pq_addr {
-            return Err(DexIntentError::UnauthorizedCancel);
+        let expired =
+            current_height > intent.expiry_height || intent.status == DexIntentStatus::Expired;
+        if !expired && !caller_is_privileged {
+            let authorized = match (
+                intent.cancel_auth_hash_hex.as_deref(),
+                cancel_preimage_hex.map(str::trim),
+            ) {
+                (Some(expected_hex), Some(pre_hex)) if !expected_hex.is_empty() && !pre_hex.is_empty() => {
+                    if let (Ok(exp_bytes), Ok(pre_bytes)) =
+                        (hex::decode(expected_hex), hex::decode(pre_hex))
+                    {
+                        if exp_bytes.len() == 32 && pre_bytes.len() <= 128 {
+                            let got = blake3_hash(b"penumbra2-dex-intent-cancel-v1", &pre_bytes);
+                            let mut diff = 0u8;
+                            for (a, b) in got.iter().zip(exp_bytes.iter()) {
+                                diff |= a ^ b;
+                            }
+                            diff == 0
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !authorized {
+                return Err(DexIntentError::UnauthorizedCancel);
+            }
         }
         let cloned = intent.clone();
         self.in_flight.insert(id.to_string());
@@ -409,10 +460,14 @@ impl DexIntentStore {
         for intent in self.intents.values() {
             match intent.status {
                 DexIntentStatus::Open if current_height <= intent.expiry_height => {
-                    open_intents.push(intent.clone());
+                    let mut redacted = intent.clone();
+                    redacted.escrow_note_hex.clear();
+                    open_intents.push(redacted);
                 }
                 DexIntentStatus::Filled => {
-                    recent_fills.push(intent.clone());
+                    let mut redacted = intent.clone();
+                    redacted.escrow_note_hex.clear();
+                    recent_fills.push(redacted);
                     let label = intent
                         .solver_label
                         .clone()
@@ -489,6 +544,7 @@ mod tests {
             escrow_note_hex: "aa".to_string(),
             escrow_position: 7,
             escrow_tx_hash: "bb".to_string(),
+            cancel_auth_hash_hex: None,
         }
     }
 
@@ -561,10 +617,23 @@ mod tests {
         assert_eq!(done.status, DexIntentStatus::Expired);
         assert_eq!(store.total_cancelled, 1);
 
-        // Maker can cancel before expiry
-        let i2 = store.register_intent(mk_input("n3", 50_000_000, 100, 10)).unwrap();
+        // Maker can cancel before expiry only with valid cancel preimage (or privileged auth).
+        let pre = [0x42u8; 32];
+        let mut inp2 = mk_input("n3", 50_000_000, 100, 10);
+        inp2.cancel_auth_hash_hex = Some(hex::encode(blake3_hash(b"penumbra2-dex-intent-cancel-v1", &pre)));
+        let i2 = store.register_intent(inp2).unwrap();
+        assert!(matches!(
+            store.validate_and_reserve_cancel_auth(&i2.intent_id, "penumbra2_maker", None, false, 101),
+            Err(DexIntentError::UnauthorizedCancel)
+        ));
         let (_it2, exp2) = store
-            .validate_and_reserve_cancel(&i2.intent_id, "penumbra2_maker", 101)
+            .validate_and_reserve_cancel_auth(
+                &i2.intent_id,
+                "penumbra2_maker",
+                Some(&hex::encode(pre)),
+                false,
+                101,
+            )
             .unwrap();
         assert!(!exp2);
         let done2 = store.complete_cancel(&i2.intent_id, exp2).unwrap();

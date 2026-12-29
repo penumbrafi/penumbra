@@ -314,14 +314,29 @@ impl CometBftLightClientStore {
             .unwrap_or_default()
     }
 
+    pub fn load_strict(path: &Path) -> Result<Self, CometBftLcError> {
+        match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s)
+                .map_err(|e| CometBftLcError::Io(format!("corrupt cometbft_light_client at {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(CometBftLcError::Io(format!("read cometbft_light_client at {}: {e}", path.display()))),
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), CometBftLcError> {
+        use std::io::Write as _;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| CometBftLcError::Io(e.to_string()))?;
         }
         let json =
             serde_json::to_vec_pretty(self).map_err(|e| CometBftLcError::Io(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &json).map_err(|e| CometBftLcError::Io(e.to_string()))?;
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        let mut f = std::fs::File::create(&tmp).map_err(|e| CometBftLcError::Io(e.to_string()))?;
+        f.write_all(&json).map_err(|e| CometBftLcError::Io(e.to_string()))?;
+        f.sync_all().map_err(|e| CometBftLcError::Io(e.to_string()))?;
+        drop(f);
         std::fs::rename(&tmp, path).map_err(|e| CometBftLcError::Io(e.to_string()))?;
         Ok(())
     }

@@ -476,13 +476,28 @@ impl TempoLightClientStore {
         serde_json::from_str(&raw).unwrap_or_else(|_| Self::default_moderato())
     }
 
+    pub fn load_strict_moderato(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map_err(|e| format!("corrupt tempo_light_client state at {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default_moderato()),
+            Err(e) => Err(format!("read tempo_light_client state at {}: {e}", path.display())),
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write as _;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = path.with_extension("json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
         std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
         Ok(())
     }

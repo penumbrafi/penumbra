@@ -306,18 +306,16 @@ pub fn synthesize_phase1(
         // Exact one-hot ROM selector tied to `pc_bits`.
         let pc_idx = (pc_val / 4) as usize;
         let mut sel_pc = Vec::with_capacity(num_prog);
-        let mut sel_pc_sum = Lin::zero();
         let mut rom_pc_lin = Lin::zero();
         let mut rom_word_lin = Lin::zero();
         for i in 0..num_prog {
             let active = rec.is_some() && pc_idx == i;
             let s = cs.alloc_bit(active);
             sel_pc.push(s);
-            sel_pc_sum = sel_pc_sum.add_var(s);
             rom_pc_lin = rom_pc_lin.add_scaled(s, rom_pcs[i]);
             rom_word_lin = rom_word_lin.add_scaled(s, rom_words[i]);
         }
-        cs.enforce_eq(sel_pc_sum, Lin::constant(F::one()));
+        cs.enforce_one_hot(&sel_pc);
         cs.enforce_eq(Lin::var(pc_var), rom_pc_lin);
         let instr_word = cs.alloc(rec.map_or(F::zero(), |r| fe(r.instr.encode_u128())));
         cs.enforce_eq(Lin::var(instr_word), rom_word_lin);
@@ -331,15 +329,13 @@ pub fn synthesize_phase1(
         let imm_u32 = decoded.map_or(0, |d| d.imm);
 
         let mut sel_op = [0usize; NUM_OPCODES];
-        let mut sel_op_sum = Lin::zero();
         let mut op_enc_lin = Lin::zero();
         for k in 0..NUM_OPCODES {
             let s = cs.alloc_bit(rec.is_some() && op_idx == k);
             sel_op[k] = s;
-            sel_op_sum = sel_op_sum.add_var(s);
             op_enc_lin = op_enc_lin.add_scaled(s, fe(k as u128));
         }
-        cs.enforce_eq(sel_op_sum, Lin::constant(F::one()));
+        cs.enforce_one_hot(&sel_op);
 
         let rd_bits_v = alloc_bits_n(cs, rd_u8 as u32, 5);
         let rs1_bits_v = alloc_bits_n(cs, rs1_u8 as u32, 5);

@@ -401,15 +401,27 @@ fn compute_challenge_id(
     hex::encode(blake3_hash(CHALLENGE_MAC_DOMAIN, &buf))
 }
 
+fn escape_auth_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Format a single `WWW-Authenticate` header value for an MPP challenge.
 pub fn format_www_authenticate(ch: &MppChallenge) -> String {
     let mut s = format!(
         "{MPP_SCHEME} id=\"{}\", realm=\"{}\", method=\"{}\", intent=\"{}\", request=\"{}\"",
-        ch.id,
-        ch.realm,
-        ch.method,
-        ch.intent.as_str(),
-        ch.request
+        escape_auth_value(&ch.id),
+        escape_auth_value(&ch.realm),
+        escape_auth_value(&ch.method),
+        escape_auth_value(ch.intent.as_str()),
+        escape_auth_value(&ch.request)
     );
     if let Some(exp) = ch.expires {
         s.push_str(&format!(", expires=\"{exp}\""));
@@ -432,7 +444,18 @@ pub fn parse_www_authenticate(header: &str) -> Result<Vec<MppChallenge>, MppErro
     let prefix = b"payment ";
     let mut i = 0;
     let mut in_quotes = false;
+    let mut escaped = false;
     while i < bytes.len() {
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_quotes && bytes[i] == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'"' {
             in_quotes = !in_quotes;
         }
@@ -471,7 +494,9 @@ pub fn parse_www_authenticate(header: &str) -> Result<Vec<MppChallenge>, MppErro
             };
             let key = k.trim().to_ascii_lowercase();
             let val = unquote_auth_value(v.trim())?;
-            kv.insert(key, val);
+            if kv.insert(key, val).is_some() {
+                return Err(MppError::MalformedHeader("duplicate parameter key"));
+            }
         }
         let id = kv.remove("id").ok_or(MppError::MalformedHeader("missing id"))?;
         let realm = kv
@@ -739,10 +764,11 @@ impl MppServer {
         self.channels.retain(|_, st| st.expiry_unix >= now_unix);
     }
 
-    fn persist_replay_state(&self) {
+    fn persist_replay_state(&self) -> Result<(), MppError> {
         use std::io::Write;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let Some(ref path) = self.replay_path else {
-            return;
+            return Ok(());
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -753,22 +779,25 @@ impl MppServer {
             spent_tempo_txs: self.spent_tempo_txs.clone(),
             channels: self.channels.clone(),
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
-            let tmp = path.with_extension("json.tmp");
-            let write_ok = std::fs::File::create(&tmp).and_then(|mut f| {
-                f.write_all(&bytes)?;
-                f.sync_all()
-            });
-            if write_ok.is_ok() {
-                if std::fs::rename(&tmp, path).is_ok() {
-                    if let Some(parent) = path.parent() {
-                        if let Ok(dir) = std::fs::File::open(parent) {
-                            let _ = dir.sync_all();
-                        }
-                    }
-                }
+        let bytes = serde_json::to_vec_pretty(&snap)
+            .map_err(|e| MppError::Rpc(format!("serialize replay state: {e}")))?;
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| MppError::Rpc(format!("create replay tmp: {e}")))?;
+        f.write_all(&bytes)
+            .map_err(|e| MppError::Rpc(format!("write replay tmp: {e}")))?;
+        f.sync_all()
+            .map_err(|e| MppError::Rpc(format!("sync replay tmp: {e}")))?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+            .map_err(|e| MppError::Rpc(format!("rename replay state: {e}")))?;
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
             }
         }
+        Ok(())
     }
 
     /// Register a funded, L1-verified PayWord channel before accepting session vouchers.
@@ -811,8 +840,23 @@ impl MppServer {
             return Err(MppError::InvalidPaywordChain("max_units must be > 0"));
         }
         let asset_id_hex = currency.map(|c| hex::encode(asset_id_from_denom(c.trim())));
+        if let Some(existing) = self.channels.get(&cid) {
+            if existing.root == root
+                && existing.max_units == max_units
+                && existing.expiry_unix == expiry_unix
+                && existing.currency.as_deref() == currency.map(str::trim)
+                && existing.unit_price == unit_price
+                && existing.recipient.as_deref() == recipient.map(str::trim)
+            {
+                // Idempotent retry: preserve `last_units_paid` and `last_preimage`.
+                return Ok(());
+            }
+            return Err(MppError::InvalidPaywordChain(
+                "channel_id already registered with different parameters",
+            ));
+        }
         self.channels.insert(
-            cid,
+            cid.clone(),
             MppSessionState {
                 root,
                 max_units,
@@ -828,7 +872,10 @@ impl MppServer {
                 max_delta_per_voucher: max_delta_per_voucher.max(1),
             },
         );
-        self.persist_replay_state();
+        if let Err(e) = self.persist_replay_state() {
+            self.channels.remove(&cid);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -883,13 +930,32 @@ impl MppServer {
         let credits = ch["credits"]
             .as_u64()
             .ok_or_else(|| MppError::Rpc("missing credits on L1 channel".into()))?;
+        let sku_id = ch["sku_id"].as_u64();
+        let sku_obj = sku_id.and_then(|sid| {
+            resp["skus"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|s| s["sku_id"].as_u64() == Some(sid)))
+        });
+        let price_um = ch["price_um"]
+            .as_u64()
+            .or_else(|| sku_obj.and_then(|s| s["price_um"].as_u64()))
+            .filter(|&p| p > 0)
+            .ok_or_else(|| MppError::Rpc("missing or zero price_um on L1 channel".into()))?;
+        if let Some(ch_provider) = ch["provider_id"]
+            .as_str()
+            .or_else(|| sku_obj.and_then(|s| s["provider_id"].as_str()))
+        {
+            if !ch_provider.trim().eq_ignore_ascii_case(expected_recipient.trim()) {
+                return Err(MppError::BadRecipient);
+            }
+        }
         self.register_verified_channel_bound(
             &cid,
             root_hex,
             credits,
             expiry_unix,
             Some("UM"),
-            ch["price_um"].as_u64(),
+            Some(price_um),
             Some(expected_recipient),
             DEFAULT_MAX_DELTA_PER_VOUCHER,
         )
@@ -1167,8 +1233,12 @@ impl MppServer {
         }
         self.spent_challenge_ids
             .insert(cred.challenge.id.clone(), cred.challenge.expires.unwrap_or(u64::MAX));
-        self.spent_note_commitments.insert(replay_key);
-        self.persist_replay_state();
+        self.spent_note_commitments.insert(replay_key.clone());
+        if let Err(e) = self.persist_replay_state() {
+            self.spent_challenge_ids.remove(&cred.challenge.id);
+            self.spent_note_commitments.remove(&replay_key);
+            return Err(e);
+        }
 
         Ok(MppReceipt {
             method: MPP_METHOD_PENUMBRA.to_string(),
@@ -1323,8 +1393,12 @@ impl MppServer {
 
         self.spent_challenge_ids
             .insert(cred.challenge.id.clone(), cred.challenge.expires.unwrap_or(u64::MAX));
-        self.spent_tempo_txs.insert(replay_key);
-        self.persist_replay_state();
+        self.spent_tempo_txs.insert(replay_key.clone());
+        if let Err(e) = self.persist_replay_state() {
+            self.spent_challenge_ids.remove(&cred.challenge.id);
+            self.spent_tempo_txs.remove(&replay_key);
+            return Err(e);
+        }
         Ok(MppReceipt {
             method: MPP_METHOD_TEMPO.to_string(),
             intent: MppIntent::Charge,
@@ -1507,9 +1581,17 @@ impl MppServer {
                 "incremental preimage does not chain to prior voucher",
             ));
         }
+        let prev_units = state.last_units_paid;
+        let prev_preimage = state.last_preimage;
         state.last_units_paid = units_paid;
         state.last_preimage = preimage;
-        self.persist_replay_state();
+        if let Err(e) = self.persist_replay_state() {
+            if let Some(st_rb) = self.channels.get_mut(&channel_id_hex) {
+                st_rb.last_units_paid = prev_units;
+                st_rb.last_preimage = prev_preimage;
+            }
+            return Err(e);
+        }
 
         let receipt = MppReceipt {
             method: MPP_METHOD_PENUMBRA.to_string(),

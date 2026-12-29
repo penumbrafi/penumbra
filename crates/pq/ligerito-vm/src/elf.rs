@@ -471,9 +471,9 @@ impl Program {
         for (i, chunk) in seg_bytes.chunks_exact(4).enumerate() {
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let opcode = word & 0x7f;
-            if opcode == 0x67 && p_vaddr != 0 {
+            if opcode == 0x67 && (p_vaddr != 0 || need_trampoline) {
                 return Err(VmError::InvalidProgram(
-                    "JALR in executable segment linked at non-zero p_vaddr is unsupported".into(),
+                    "JALR in executable segment linked at non-zero p_vaddr or with entry trampoline is unsupported".into(),
                 ));
             }
             let linked_vaddr = p_vaddr.wrapping_add((i as u32).wrapping_mul(4));

@@ -2339,6 +2339,17 @@ impl PqShieldedPool {
             compute_next = Some(scratch);
         }
 
+        // Fail closed before mutating nullifiers or state if note tree cannot fit outputs.
+        let out_count = tx.body.output_commitments.len() as u64;
+        if self
+            .state_tree
+            .len()
+            .checked_add(out_count)
+            .map_or(true, |end| end > crate::tree::MAX_TREE_LEAVES)
+        {
+            return Err(PqPoolError::TreeFull);
+        }
+
         // Commit nullifiers (both active epoch accumulator AND permanent canonical set), notes, etc.
         let effect_hash = tx.body.effect_hash();
         if let Some(next) = compute_next {
@@ -2356,10 +2367,13 @@ impl PqShieldedPool {
                 .insert(nf, self.gov_registry.current_height);
         }
         for &cm in &tx.body.output_commitments {
-            if defer_tree {
-                let _ = self.state_tree.push_leaf_deferred(cm);
+            let inserted = if defer_tree {
+                self.state_tree.push_leaf_deferred(cm)
             } else {
-                let _ = self.state_tree.try_insert(cm);
+                self.state_tree.try_insert(cm)
+            };
+            if inserted.is_none() {
+                return Err(PqPoolError::TreeFull);
             }
         }
         for flow in &tx.body.external_flows {

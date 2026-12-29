@@ -2287,21 +2287,24 @@ pub fn pq_encrypt_note_memo(
     let key = if self_note {
         *sk.ivk()
     } else {
-        address_memo_key(&note.address)
+        return Err(err_js(
+            "third-party memo encryption requires ML-KEM-768 via pq_encrypt_note_memo_mlkem768",
+        ));
     };
     encrypt_note_for_inbox(&key, denom, &note)
 }
 
-/// Trial-decrypt an encrypted PQ memo from `GET /pq/notes?since=<pos>` using the wallet's `ivk`
-/// and diversified addresses `0..8`. Verifies `note.commitment() == expected_commitment` AND
-/// `sk.owns_address(&note.address)` before accepting!
+/// Trial-decrypt an encrypted PQ memo across diversifier indices `0..max_diversifier_index`
+/// (capped to `1024`). Verifies `note.commitment() == expected_commitment` AND `sk.owns_address(&note.address)`.
 #[wasm_bindgen]
-pub fn pq_try_decrypt_note_memo(
+pub fn pq_try_decrypt_note_memo_range(
     seed_hex: &str,
     memo_hex: &str,
     expected_commitment_hex: &str,
     position: u64,
+    max_diversifier_index: u32,
 ) -> Result<String, JsValue> {
+    let scan_limit = max_diversifier_index.clamp(1, 1024);
     let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
     let sk = PqSpendKey::from_seed(seed);
     let expected_cm = hex_decode_32(expected_commitment_hex.trim()).map_err(err_js)?;
@@ -2310,7 +2313,7 @@ pub fn pq_try_decrypt_note_memo(
     if let Some(kem_res) = penumbra_pq_pool::PqKemEncryptedMemo::from_v2_envelope_bytes(&memo_bytes)
     {
         let kem_memo = kem_res.map_err(err_js)?;
-        for idx in 0..8u32 {
+        for idx in 0..scan_limit {
             let div = sk.address(idx).diversifier;
             if let Ok(plain) = kem_memo.decrypt_with_ivk_diversified(sk.ivk(), &div, &expected_cm) {
                 if let Ok(payload) = serde_json::from_slice::<EncryptedNotePayload>(&plain) {
@@ -2339,13 +2342,13 @@ pub fn pq_try_decrypt_note_memo(
         return serde_json::to_string(&serde_json::json!({ "matched": false })).map_err(err_js);
     }
 
-    // 2. Fallback: symmetric self-send / legacy testnet memo.
+    // 2. Fallback: symmetric self-send / historical memo scanning.
     let memo: PqEncryptedMemo =
         postcard::from_bytes(&memo_bytes).map_err(|e| err_js(format!("memo decode: {e:?}")))?;
 
-    let mut candidate_keys: Vec<[u8; 32]> = Vec::with_capacity(9);
+    let mut candidate_keys: Vec<[u8; 32]> = Vec::with_capacity(1 + scan_limit as usize);
     candidate_keys.push(*sk.ivk());
-    for idx in 0..8u32 {
+    for idx in 0..scan_limit {
         candidate_keys.push(address_memo_key(&sk.address(idx)));
     }
 
@@ -2355,8 +2358,6 @@ pub fn pq_try_decrypt_note_memo(
                 if let Ok(note_raw) = hex::decode(&payload.note_hex) {
                     if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
                         if note.commitment() == expected_cm && sk.owns_address(&note.address) {
-                            // Cross-asset spoofing protection: only trust payload.denom if it hashes
-                            // to the note's real on-chain asset_id!
                             let safe_denom = if asset_id_from_denom(&payload.denom) == note.asset_id {
                                 payload.denom
                             } else {
@@ -2377,6 +2378,19 @@ pub fn pq_try_decrypt_note_memo(
     serde_json::to_string(&serde_json::json!({ "matched": false })).map_err(err_js)
 }
 
+/// Trial-decrypt an encrypted PQ memo from `GET /pq/notes?since=<pos>` using the wallet's `ivk`
+/// and diversified addresses `0..8`. Verifies `note.commitment() == expected_commitment` AND
+/// `sk.owns_address(&note.address)` before accepting!
+#[wasm_bindgen]
+pub fn pq_try_decrypt_note_memo(
+    seed_hex: &str,
+    memo_hex: &str,
+    expected_commitment_hex: &str,
+    position: u64,
+) -> Result<String, JsValue> {
+    pq_try_decrypt_note_memo_range(seed_hex, memo_hex, expected_commitment_hex, position, 8)
+}
+
 /// Multi-input shielded send with optional FIPS 203 **ML-KEM-768** recipient memo encryption
 /// (pass `""` for self-sends or when recipient memo EK is unavailable).
 #[wasm_bindgen]
@@ -2393,6 +2407,17 @@ pub fn pq_prove_multi_send_mlkem(
     epoch: u64,
     qrom: bool,
 ) -> Result<String, JsValue> {
+    let ek_trim = recipient_memo_ek_hex.trim();
+    if ek_trim.is_empty() {
+        let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+        let sk = PqSpendKey::from_seed(seed);
+        let recipient = decode_address(recipient_addr)?;
+        if !sk.owns_address(&recipient) {
+            return Err(err_js(
+                "recipient_memo_ek_hex (ML-KEM-768 P2K2) is required for third-party sends",
+            ));
+        }
+    }
     let raw = pq_prove_multi_send(
         seed_hex,
         notes_json_array,
@@ -2404,7 +2429,6 @@ pub fn pq_prove_multi_send_mlkem(
         epoch,
         qrom,
     )?;
-    let ek_trim = recipient_memo_ek_hex.trim();
     if ek_trim.is_empty() {
         return Ok(raw);
     }
@@ -2502,16 +2526,12 @@ pub fn pq_prove_multi_send(
     let change_amt = total_in - total_needed;
     let out_note = PqNote::new(asset_id, amount, recipient, random_32());
     let mut outputs = vec![out_note.clone()];
-    let recip_memo_key = if sk.owns_address(&recipient) {
-        *sk.ivk()
+    let mut encrypted_memos = if sk.owns_address(&recipient) {
+        vec![encrypt_note_for_inbox(sk.ivk(), &denom, &out_note)?]
     } else {
-        address_memo_key(&recipient)
+        // Never encrypt third-party memos under a publicly derivable address key.
+        vec![String::new()]
     };
-    let mut encrypted_memos = vec![encrypt_note_for_inbox(
-        &recip_memo_key,
-        &denom,
-        &out_note,
-    )?];
 
     let change_note = if change_amt > 0 {
         let cn = PqNote::new(asset_id, change_amt, sk.address(0), random_32());

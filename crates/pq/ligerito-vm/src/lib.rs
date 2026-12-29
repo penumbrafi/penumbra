@@ -629,4 +629,65 @@ mod tests {
         .unwrap();
         assert!(!verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
     }
+
+    #[test]
+    fn attack_forged_sel_pc_odd_parity() {
+        let mut cs = Cs::new(true);
+        let b0 = cs.alloc_bit(true);
+        let b1 = cs.alloc_bit(true);
+        let b2 = cs.alloc_bit(true);
+        let b3 = cs.alloc_bit(false);
+        cs.enforce_one_hot(&[b0, b1, b2, b3]);
+        assert!(cs.check_satisfied().is_err(), "odd-parity [1,1,1,0] must fail one-hot check");
+
+        let prog = fib_program();
+        let (stmt, tr) = build_stmt_from_exec(&prog, 32, vec![], 0x2000, &[]);
+        // Cycle 0 has pc=0 (var pc_bits=32, pc_var=1, sel_pc starts right after pc_var).
+        let sel_pc_base = 1 + 32 + 1;
+        let proof = prove_vm_with_tamper(
+            &prog,
+            &stmt,
+            &tr,
+            ZkMode::Fast,
+            AdmissionPolicy::Release128,
+            12,
+            false,
+            |cs| {
+                // Flip sel_pc[0..3] from [1,0,0,0] to [0,1,1,1] (odd parity sum=1, XOR=0).
+                cs.values[sel_pc_base] = fe(0);
+                cs.values[sel_pc_base + 1] = fe(1);
+                cs.values[sel_pc_base + 2] = fe(1);
+                cs.values[sel_pc_base + 3] = fe(1);
+            },
+        )
+        .unwrap();
+        assert!(!verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
+    }
+
+    #[test]
+    fn attack_forged_sel_op_odd_parity() {
+        let prog = fib_program();
+        let (stmt, tr) = build_stmt_from_exec(&prog, 32, vec![], 0x2000, &[]);
+        let num_prog = prog.instrs.len();
+        // Cycle 0: pc_bits(32) + pc_var(1) + sel_pc(num_prog) + instr_word(1) -> sel_op[0..31].
+        let sel_op_base = 1 + 32 + 1 + num_prog + 1;
+        let proof = prove_vm_with_tamper(
+            &prog,
+            &stmt,
+            &tr,
+            ZkMode::Fast,
+            AdmissionPolicy::Release128,
+            12,
+            false,
+            |cs| {
+                // Flip opcodes {0, 1, 28} -> odd parity sum=1.
+                for idx in [0usize, 1, 28] {
+                    let cur = cs.values[sel_op_base + idx];
+                    cs.values[sel_op_base + idx] = cur.add(&fe(1));
+                }
+            },
+        )
+        .unwrap();
+        assert!(!verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
+    }
 }
