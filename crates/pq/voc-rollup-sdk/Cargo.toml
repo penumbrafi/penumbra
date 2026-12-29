@@ -11,6 +11,7 @@ description = "Reusable SDK for building Polkadot-style multi-sequencer sovereig
 [dependencies]
 base64 = { workspace = true }
 hex = { workspace = true }
+ligerito-vm = { workspace = true }
 penumbra-consensus-simplex = { workspace = true }
 penumbra-pq-pool = { workspace = true }
 postcard = { workspace = true }

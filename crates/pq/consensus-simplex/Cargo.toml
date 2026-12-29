@@ -23,6 +23,7 @@ ics23 = { workspace = true }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["zeroize"] }
 ligerito = { workspace = true }
 ligerito-binary-fields = { workspace = true }
+ligerito-vm = { workspace = true }
 ligerito-wots = { workspace = true }
 penumbra-pq-pool = { workspace = true, features = ["parallel"] }
 postcard = { workspace = true }

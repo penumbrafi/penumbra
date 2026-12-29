@@ -226,6 +226,60 @@ impl PqStateTree {
         Some(first_pos)
     }
 
+    pub fn snapshot_edge_hashes(&self) -> (u64, Vec<Hash32>) {
+        let len = self.leaves.len() as u64;
+        let mut edge = Vec::with_capacity(TREE_DEPTH);
+        for lvl in 0..TREE_DEPTH {
+            if len == 0 {
+                edge.push(self.zeros[lvl]);
+            } else {
+                let idx = (len - 1) >> lvl;
+                edge.push(
+                    self.nodes[lvl]
+                        .get(&idx)
+                        .copied()
+                        .unwrap_or(self.zeros[lvl]),
+                );
+            }
+        }
+        (len, edge)
+    }
+
+    pub fn witness_at_snapshot(
+        &self,
+        pos: u64,
+        snap_len: u64,
+        edge_hashes: &[Hash32],
+    ) -> Option<MerklePath> {
+        if snap_len == 0
+            || pos >= snap_len
+            || snap_len > self.leaves.len() as u64
+            || edge_hashes.len() != TREE_DEPTH
+        {
+            return None;
+        }
+        let mut siblings = Vec::with_capacity(TREE_DEPTH);
+        for lvl in 0..TREE_DEPTH {
+            let sib_idx = (pos >> lvl) ^ 1;
+            let edge_idx = (snap_len - 1) >> lvl;
+            let sib = if sib_idx < edge_idx {
+                self.nodes[lvl]
+                    .get(&sib_idx)
+                    .copied()
+                    .unwrap_or(self.zeros[lvl])
+            } else if sib_idx > edge_idx {
+                self.zeros[lvl]
+            } else {
+                edge_hashes[lvl]
+            };
+            siblings.push(sib);
+        }
+        Some(MerklePath {
+            position: pos,
+            siblings,
+        })
+    }
+
     pub fn witness(&self, pos: u64) -> Option<MerklePath> {
         if pos >= self.leaves.len() as u64 {
             return None;
@@ -820,6 +874,65 @@ impl IndexedNullifierTree {
         let _ = tree.try_insert_batch(&leaves);
         Self { tree, entries }
     }
+
+    /// Return all inserted non-sentinel nullifiers sorted by their exact leaf insertion position.
+    pub fn ordered_nullifiers(&self) -> Vec<Nullifier> {
+        let mut items: Vec<(u64, Nullifier)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, &(pos, _))| {
+                if pos == 0 {
+                    return None;
+                }
+                let mut nf = [0u8; 32];
+                nf[..16].copy_from_slice(&k.1.to_le_bytes());
+                nf[16..].copy_from_slice(&k.0.to_le_bytes());
+                Some((pos, nf))
+            })
+            .collect();
+        items.sort_by_key(|&(pos, _)| pos);
+        items.into_iter().map(|(_, nf)| nf).collect()
+    }
+
+    /// Rebuild an `IndexedNullifierTree` preserving exact insertion positions (reproducing
+    /// a bit-for-bit identical Merkle root even for arbitrary insertion orders).
+    pub fn from_ordered_nullifiers(nfs: &[Nullifier]) -> Self {
+        let min_val = [0x00u8; 32];
+        let max_val = [0xFFu8; 32];
+        let mut by_key: BTreeMap<U256Key, (u64, Hash32)> = BTreeMap::new();
+        by_key.insert(U256Key::from_bytes(&min_val), (0, min_val));
+        let mut next_pos = 1u64;
+        for &nf in nfs {
+            if nf == min_val || nf == max_val {
+                continue;
+            }
+            let key = U256Key::from_bytes(&nf);
+            if !by_key.contains_key(&key) {
+                by_key.insert(key, (next_pos, nf));
+                next_pos += 1;
+            }
+        }
+        let sorted: Vec<(U256Key, u64, Hash32)> = by_key
+            .into_iter()
+            .map(|(k, (pos, val))| (k, pos, val))
+            .collect();
+        let n_leaves = sorted.len();
+        let mut entries: BTreeMap<U256Key, (u64, Hash32)> = BTreeMap::new();
+        let mut leaves = vec![[0u8; 32]; n_leaves];
+        for i in 0..n_leaves {
+            let (key, pos, val) = sorted[i];
+            let next_val = if i + 1 < n_leaves {
+                sorted[i + 1].2
+            } else {
+                max_val
+            };
+            entries.insert(key, (pos, next_val));
+            leaves[pos as usize] = imt_leaf_hash(&val, &next_val);
+        }
+        let mut tree = PqStateTree::new();
+        let _ = tree.try_insert_batch(&leaves);
+        Self { tree, entries }
+    }
 }
 
 #[cfg(test)]
@@ -900,5 +1013,45 @@ mod non_membership_tests {
                 seq.non_membership_witness(&unspent),
             );
         }
+    }
+
+    #[test]
+    fn test_witness_at_snapshot_and_ordered_nullifiers_roundtrip() {
+        let mut tree = PqStateTree::new();
+        let mut leaves = Vec::new();
+        for i in 0u64..17 {
+            let cm = blake3_hash(b"snap-leaf", &i.to_le_bytes());
+            leaves.push(cm);
+            tree.insert(cm);
+        }
+        let snap_root = tree.root();
+        let (snap_len, edge_hashes) = tree.snapshot_edge_hashes();
+        assert_eq!(snap_len, 17);
+
+        // Append 50 more leaves after the snapshot.
+        for i in 17u64..67 {
+            tree.insert(blake3_hash(b"snap-leaf", &i.to_le_bytes()));
+        }
+        assert_ne!(tree.root(), snap_root);
+
+        for pos in 0..snap_len {
+            let path = tree
+                .witness_at_snapshot(pos, snap_len, &edge_hashes)
+                .expect("historical witness must exist");
+            assert!(path.verify(&leaves[pos as usize], &snap_root));
+        }
+        assert!(tree.witness_at_snapshot(snap_len, snap_len, &edge_hashes).is_none());
+        assert!(tree.witness_at_snapshot(66, snap_len, &edge_hashes).is_none());
+
+        // Non-sorted insertion order round-trips identically via ordered_nullifiers.
+        let mut imt = IndexedNullifierTree::new();
+        for i in [55u64, 3, 99, 12, 40, 1, 77] {
+            let nf = blake3_hash(b"ordered-nf", &i.to_le_bytes());
+            assert!(imt.insert(nf));
+        }
+        let ordered = imt.ordered_nullifiers();
+        let rebuilt = IndexedNullifierTree::from_ordered_nullifiers(&ordered);
+        assert_eq!(rebuilt.root(), imt.root());
+        assert_eq!(rebuilt.entries, imt.entries);
     }
 }

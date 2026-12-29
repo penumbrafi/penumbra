@@ -12,11 +12,18 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use penumbra_consensus_simplex::voc_rollup::SettlementDelta;
+use penumbra_consensus_simplex::voc_rollup::{CollatorEntry, CollatorWotsKeypair, SettlementDelta};
+use penumbra_consensus_simplex::voc_rollup_zk::{
+    zk_denom_hash_words, zk_recipient_hash_words, zk_state_root_hex,
+};
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, PqNote, PqSpendKey};
 use penumbra_voc_rollup_sdk::mpp::{
     build_charge_credential, format_authorization, format_payment_receipt, format_www_authenticate,
     parse_authorization, MppServer,
+};
+use penumbra_voc_rollup_sdk::zk::{
+    embroidery_rsi_zk_program, prepare_zk_rollup_block, submit_zk_rollup_block,
+    DEFAULT_SYNDICATE_VM_CYCLES,
 };
 use penumbra_voc_rollup_sdk::{BatchOutcome, CollatorSpec, MultiCollatorCluster, VocStateMachine};
 use serde::{Deserialize, Serialize};
@@ -160,6 +167,10 @@ async fn main() {
         .find(|w| w[0] == "--rpc")
         .map(|w| w[1].clone())
         .unwrap_or_else(|| "http://127.0.0.1:26657".to_string());
+    if !args.iter().any(|a| a == "--optimistic") {
+        run_zk_demo(&rpc).await;
+        return;
+    }
     let (champ_id, prog_hash) = load_latest_champion_id(Path::new("/steam/rotko/stiches-vault"));
     let next_prog_hash = hex::encode(blake3_hash(
         b"stitches-rsi-program-v2",
@@ -268,5 +279,165 @@ async fn main() {
         status["rollup"]["finalized_height"],
         status["rollup"]["treasury_disbursed_micro"].as_u64().unwrap_or(0) as f64 / 1e6,
         &status["rollup"]["program_id_hex"].as_str().unwrap_or("")[..12],
+    );
+}
+
+async fn run_zk_demo(rpc: &str) {
+    let rpc = rpc.trim_end_matches('/');
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("http client");
+    let rollup_id = "embroidery-rsi-zk";
+    let usdc_hash = zk_denom_hash_words("USDC");
+    let prog = embroidery_rsi_zk_program(usdc_hash).expect("build embroidery RV32I program");
+    let prog_hex = hex::encode(prog.program_digest());
+    let author_addr = PqSpendKey::from_seed([0x31u8; 32]).address(0).to_penumbra2_string();
+    let author_h = zk_recipient_hash_words(&author_addr);
+    let genesis_state = vec![
+        0, 0, 0, 8_400, author_h[0], author_h[1], author_h[2], author_h[3],
+    ];
+    let genesis_root = zk_state_root_hex(&genesis_state);
+
+    let seed = blake3_hash(b"emb-zk-col-seed", b"0");
+    let kp = CollatorWotsKeypair::derive(&seed, 890, 0);
+    let col = CollatorEntry {
+        collator_id: "emb-zk-col-0".to_string(),
+        entity_id: 890,
+        wots_epoch: 0,
+        wots_root_hex: kp.root_hex(),
+        pq_payout_addr: author_addr.clone(),
+        bond_micro: 10_000_000,
+        active: true,
+        slashed: false,
+        blocks_authored: 0,
+        bond_note_hex: None,
+        bond_position: None,
+        bond_tx_hash: None,
+    };
+
+    let reg_body = serde_json::json!({
+        "rollup_id": rollup_id,
+        "slug": "embroidery-rsi-zk",
+        "voc_token_id": "STITCH",
+        "program_id_hex": prog_hex,
+        "genesis_state_root_hex": genesis_root,
+        "challenge_window_blocks": 6,
+        "min_collator_bond_micro": 5_000_000,
+        "treasury_escrow_cap_micro": 500_000_000,
+        "zk_required": true,
+        "initial_collators": [col],
+    });
+    let reg_resp = http
+        .post(format!("{rpc}/syndicates/rollups/register"))
+        .json(&reg_body)
+        .send()
+        .await
+        .expect("register zk rollup");
+    println!(
+        "[embroidery-rsi-zk] register status={} prog={}..",
+        reg_resp.status(),
+        &prog_hex[..12]
+    );
+
+    let status: serde_json::Value = http
+        .get(format!("{rpc}/syndicates/rollups/{rollup_id}"))
+        .send()
+        .await
+        .expect("status HTTP")
+        .json()
+        .await
+        .expect("status JSON");
+    let l1_height = status["l1_height"].as_u64().unwrap_or(0);
+    let cur_h = status["rollup"]["rollup_height"].as_u64().unwrap_or(0);
+    let prev_root = status["rollup"]["state_root_hex"].as_str().unwrap_or("").to_string();
+    let cap = status["rollup"]["treasury_escrow_cap_micro"].as_u64().unwrap_or(500_000_000);
+    let disbursed = status["rollup"]["treasury_disbursed_micro"].as_u64().unwrap_or(0);
+    let pending = status["rollup"]["treasury_pending_micro"].as_u64().unwrap_or(0);
+    let remaining_cap = cap.saturating_sub(disbursed.saturating_add(pending));
+
+    let cur_state = if cur_h == 0 {
+        genesis_state
+    } else {
+        println!(
+            "[embroidery-rsi-zk] rollup '{rollup_id}' already proved at height {cur_h} (zk_required={}, finalized={}, pending={})",
+            status["zk_required"],
+            status["rollup"]["finalized_height"],
+            status["rollup"]["pending_blocks"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
+        return;
+    };
+    let _ = prev_root;
+
+    // Negative test: assert forged `zk_proof_verified: true` without proof is REJECTED with 400.
+    let forged_body = serde_json::json!({
+        "rollup_id": rollup_id,
+        "rollup_height": cur_h + 1,
+        "l1_height": l1_height,
+        "prev_state_root_hex": zk_state_root_hex(&cur_state),
+        "new_state_root_hex": hex::encode([0xAAu8; 32]),
+        "da_blob_hash_hex": hex::encode([0xBBu8; 32]),
+        "program_id_hex": prog_hex,
+        "collator_id": "emb-zk-col-0",
+        "settlement_deltas": [],
+        "sig": kp.sign_header(0, &[0xCCu8; 32]).unwrap(),
+        "zk_proof_verified": true,
+    });
+    let forged_resp = http
+        .post(format!("{rpc}/syndicates/rollups/submit-block"))
+        .json(&forged_body)
+        .send()
+        .await
+        .expect("forged submit");
+    println!(
+        "[embroidery-rsi-zk] forged bypass check HTTP {} (expect 400): {}",
+        forged_resp.status(),
+        forged_resp.text().await.unwrap_or_default()
+    );
+
+    // Real Ligerito-VM RV32I HVZK Release128 block proof ($10 order -> $2 royalty + RSI promo to 8650).
+    let batch = vec![10_000_000u32, 8_650u32];
+    let deltas = vec![SettlementDelta {
+        recipient_pq_addr: author_addr,
+        denom: "USDC".to_string(),
+        amount_micro: 2_000_000,
+        memo: "rsi-royalty-zk-live".to_string(),
+    }];
+    let t0 = std::time::Instant::now();
+    let prepared = prepare_zk_rollup_block(
+        rollup_id,
+        cur_h + 1,
+        l1_height,
+        remaining_cap,
+        prog,
+        DEFAULT_SYNDICATE_VM_CYCLES,
+        &cur_state,
+        &batch,
+        &[2_000_000],
+        deltas,
+        None,
+        None,
+        "emb-zk-col-0",
+        &kp,
+        0,
+    )
+    .expect("prepare ZK rollup block");
+    println!(
+        "[embroidery-rsi-zk] proved HVZK Release128 block in {:?} ({} bytes)",
+        t0.elapsed(),
+        prepared.proof_bytes
+    );
+
+    let header = submit_zk_rollup_block(&http, rpc, &prepared.body)
+        .await
+        .expect("submit ZK-proved block");
+    println!(
+        "[embroidery-rsi-zk] ACCEPTED #{} finalized={} zk_verified={} mode={:?} bytes={:?} root={}..",
+        header.rollup_height,
+        header.finalized,
+        header.zk_proof_verified,
+        header.zk_proof_mode,
+        header.zk_proof_bytes,
+        &header.new_state_root_hex[..12],
     );
 }

@@ -46,6 +46,7 @@ members = [
   "crates/custody-ledger-usb",
   "crates/misc/measure",
   "crates/pq/consensus-simplex",
+  "crates/pq/ligerito-vm",
   "crates/pq/p2-arena",
   "crates/pq/pq-bench",
   "crates/pq/pq-bridge-contract",
@@ -177,6 +178,7 @@ ledger-lib = { git = "https://github.com/ledger-community/rust-ledger", rev = "5
 ledger-proto = { git = "https://github.com/ledger-community/rust-ledger", rev = "510bb3ca30639af4bdb12a918b6bbbdb75fa5f52" }
 ligerito                         = { version = "0.10.0", default-features = false, features = ["std", "prover", "hardware-accel", "postcard-serde"] }
 ligerito-binary-fields           = { version = "0.10.0" }
+ligerito-vm                      = { path = "crates/pq/ligerito-vm" }
 ligerito-wots                    = { version = "0.10.0" }
 ml-kem                           = { version = "0.3.2", default-features = false, features = ["alloc", "zeroize"] }
 metrics                          = { version = "0.24.1" }

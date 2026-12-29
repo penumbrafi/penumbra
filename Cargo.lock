@@ -4596,6 +4596,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ligerito-vm"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ligerito",
+ "ligerito-binary-fields",
+ "rand 0.8.8",
+ "serde",
+ "sha2 0.10.8",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ligerito-wots"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5716,6 +5729,7 @@ dependencies = [
  "ics23",
  "ligerito",
  "ligerito-binary-fields",
+ "ligerito-vm",
  "ligerito-wots",
  "ml-dsa",
  "penumbra-pq-bridge-verifier",
@@ -7235,6 +7249,7 @@ version = "2.1.1"
 dependencies = [
  "base64 0.21.7",
  "hex",
+ "ligerito-vm",
  "penumbra-consensus-simplex",
  "penumbra-pq-pool",
  "postcard",

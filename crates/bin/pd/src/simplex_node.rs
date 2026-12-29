@@ -830,6 +830,7 @@ struct PqBridgeState {
     pow_faucet_dripped_um_micro: u128,
     gov_proposals_path: PathBuf,
     gov_proposals: BTreeMap<u64, GovProposalRecord>,
+    gov_vote_snapshots_path: PathBuf,
     eth_lc_path: PathBuf,
     eth_lc: penumbra_consensus_simplex::eth_light_client::EthLightClientStore,
     bsc_lc_path: PathBuf,
@@ -5395,6 +5396,132 @@ fn save_gov_proposals(
     Ok(())
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedGovVoteSnapshot {
+    leaf_count: u64,
+    edge_hashes: Vec<[u8; 32]>,
+    ordered_nfs: Vec<[u8; 32]>,
+}
+
+fn load_gov_vote_snapshots(path: &std::path::Path) -> BTreeMap<u64, PersistedGovVoteSnapshot> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return BTreeMap::new();
+    };
+    postcard::from_bytes(&bytes).unwrap_or_default()
+}
+
+fn save_gov_vote_snapshots(g: &PqBridgeState) {
+    let mut map: BTreeMap<u64, PersistedGovVoteSnapshot> = BTreeMap::new();
+    for (&scope, (leaf_count, edge_hashes)) in &g.pool.gov_registry.snapshot_tree_meta {
+        let ordered_nfs = g
+            .pool
+            .gov_registry
+            .snapshot_nf_trees
+            .get(&scope)
+            .map(|t| t.ordered_nullifiers())
+            .unwrap_or_default();
+        map.insert(
+            scope,
+            PersistedGovVoteSnapshot {
+                leaf_count: *leaf_count,
+                edge_hashes: edge_hashes.clone(),
+                ordered_nfs,
+            },
+        );
+    }
+    if let Ok(bytes) = postcard::to_allocvec(&map) {
+        let tmp = g.gov_vote_snapshots_path.with_extension("postcard.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(tmp, &g.gov_vote_snapshots_path);
+        }
+    }
+}
+
+fn rehydrate_and_ensure_gov_vote_snapshots(g: &mut PqBridgeState, mainnet_mode: bool) {
+    let persisted = load_gov_vote_snapshots(&g.gov_vote_snapshots_path);
+    for (scope, snap) in persisted {
+        let expected_nf_root = g
+            .pool
+            .gov_registry
+            .proposals
+            .get(&scope)
+            .map(|p| p.snapshot_nf_root)
+            .or_else(|| {
+                let ep = scope ^ penumbra_pq_pool::tx::LQT_SCOPE_BASE;
+                g.pool
+                    .gov_registry
+                    .lqt_epoch_anchors
+                    .get(&ep)
+                    .map(|(_, nr, _)| *nr)
+            });
+        if let Some(exp_nf) = expected_nf_root {
+            let imt =
+                penumbra_pq_pool::IndexedNullifierTree::from_ordered_nullifiers(&snap.ordered_nfs);
+            if imt.root() == exp_nf {
+                g.pool.gov_registry.snapshot_nf_trees.insert(scope, imt);
+                g.pool
+                    .gov_registry
+                    .snapshot_tree_meta
+                    .insert(scope, (snap.leaf_count, snap.edge_hashes));
+            }
+        }
+    }
+
+    let start_h = g.height.max(1);
+    g.pool.set_block_height(start_h);
+    let mut dirty = false;
+
+    let prop_ids: Vec<u64> = g.gov_proposals.keys().copied().collect();
+    for prop_id in prop_ids {
+        let has_meta = g.pool.gov_registry.snapshot_tree_meta.contains_key(&prop_id)
+            && g.pool.gov_registry.snapshot_nf_trees.contains_key(&prop_id);
+        let registered = g.pool.gov_registry.proposals.contains_key(&prop_id);
+        if !registered || (!mainnet_mode && !has_meta) {
+            g.pool.gov_registry.proposals.remove(&prop_id);
+            match g
+                .pool
+                .register_gov_proposal(prop_id, start_h, start_h.saturating_add(1_000_000), None)
+            {
+                Ok(s) => {
+                    dirty = true;
+                    tracing::info!(
+                        proposal_id = prop_id,
+                        start_height = s.start_height,
+                        anchor = %hex::encode(&s.snapshot_anchor[..6]),
+                        "registered governance proposal snapshot for shielded voting"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(proposal_id = prop_id, error = %e, "failed to register gov proposal snapshot");
+                }
+            }
+        }
+    }
+
+    let lqt_epoch = g.tournament.current_epoch;
+    let lqt_scope = penumbra_pq_pool::tx::LQT_SCOPE_BASE ^ lqt_epoch;
+    let lqt_has_meta = g.pool.gov_registry.snapshot_tree_meta.contains_key(&lqt_scope)
+        && g.pool.gov_registry.snapshot_nf_trees.contains_key(&lqt_scope);
+    let lqt_registered = g.pool.gov_registry.lqt_epoch_anchors.contains_key(&lqt_epoch);
+    if !lqt_registered || (!mainnet_mode && !lqt_has_meta) {
+        g.pool.gov_registry.lqt_epoch_anchors.remove(&lqt_epoch);
+        g.pool.gov_registry.snapshot_nf_trees.remove(&lqt_scope);
+        g.pool.gov_registry.snapshot_tree_meta.remove(&lqt_scope);
+        let anchor = g.pool.register_lqt_epoch_snapshot(lqt_epoch, start_h);
+        dirty = true;
+        tracing::info!(
+            lqt_epoch,
+            start_height = start_h,
+            anchor = %hex::encode(&anchor[..6]),
+            "registered LQT epoch snapshot for shielded voting"
+        );
+    }
+
+    if dirty {
+        save_gov_vote_snapshots(g);
+    }
+}
+
 fn build_gov_payload(g: &PqBridgeState) -> serde_json::Value {
     let mut merged = g.gov_proposals.clone();
     let tallies: Vec<serde_json::Value> = g
@@ -5420,7 +5547,34 @@ fn build_gov_payload(g: &PqBridgeState) -> serde_json::Value {
             })
         })
         .collect();
-    let proposals: Vec<GovProposalRecord> = merged.into_values().collect();
+    let proposals: Vec<serde_json::Value> = merged
+        .into_values()
+        .map(|p| {
+            let mut v = serde_json::to_value(&p).unwrap_or_default();
+            if let (Some(obj), Some(snap)) = (
+                v.as_object_mut(),
+                g.pool.gov_registry.proposals.get(&p.id),
+            ) {
+                obj.insert(
+                    "snapshot_anchor".to_string(),
+                    serde_json::json!(hex::encode(snap.snapshot_anchor)),
+                );
+                obj.insert(
+                    "snapshot_nf_root".to_string(),
+                    serde_json::json!(hex::encode(snap.snapshot_nf_root)),
+                );
+                obj.insert("start_height".to_string(), serde_json::json!(snap.start_height));
+                obj.insert("end_height".to_string(), serde_json::json!(snap.end_height));
+                if let Some((leaf_count, _)) = g.pool.gov_registry.snapshot_tree_meta.get(&p.id) {
+                    obj.insert(
+                        "snapshot_leaf_count".to_string(),
+                        serde_json::json!(leaf_count),
+                    );
+                }
+            }
+            v
+        })
+        .collect();
     serde_json::json!({
         "community_pool_spend_enabled": g.eth_lc.policy.community_pool_spend_enabled,
         "community_pool_balance_uum": g.eth_lc.policy.community_pool_balance_uum,
@@ -5428,6 +5582,179 @@ fn build_gov_payload(g: &PqBridgeState) -> serde_json::Value {
         "tallies": tallies,
         "total_vote_nullifiers": g.pool.used_vote_nullifiers.len(),
     })
+}
+
+#[derive(serde::Deserialize)]
+struct GovVoteWitnessQuery {
+    proposal_id: u64,
+    position: u64,
+    spend_nf: String,
+}
+
+async fn handle_gov_vote_witness(
+    State(st): State<PqHttpState>,
+    axum::extract::Query(q): axum::extract::Query<GovVoteWitnessQuery>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let nf_vec = hex::decode(q.spend_nf.trim())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid spend_nf hex".to_string()))?;
+    let spend_nf: [u8; 32] = nf_vec
+        .try_into()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "spend_nf must be 32 bytes".to_string()))?;
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let prop = g
+        .pool
+        .gov_registry
+        .proposals
+        .get(&q.proposal_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("unregistered governance proposal #{}", q.proposal_id),
+            )
+        })?;
+    let snap_len = g
+        .pool
+        .gov_registry
+        .snapshot_tree_meta
+        .get(&q.proposal_id)
+        .map(|(n, _)| *n)
+        .unwrap_or(0);
+    let path = g
+        .pool
+        .snapshot_note_witness(q.proposal_id, q.position)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                format!(
+                    "Note at position {} was created after proposal #{} snapshot (leaf_count={snap_len}); only notes delegated before proposal start can vote",
+                    q.position, q.proposal_id
+                ),
+            )
+        })?;
+    let nm = g
+        .pool
+        .snapshot_nf_witness(q.proposal_id, &spend_nf)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                format!(
+                    "Note was already spent before proposal #{} snapshot",
+                    q.proposal_id
+                ),
+            )
+        })?;
+    let path_hex = hex::encode(
+        postcard::to_allocvec(&path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode path: {e:?}")))?,
+    );
+    let nm_witness_hex = hex::encode(
+        postcard::to_allocvec(&nm)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode nm: {e:?}")))?,
+    );
+    Ok(Json(serde_json::json!({
+        "proposal_id": q.proposal_id,
+        "snapshot_anchor": hex::encode(prop.snapshot_anchor),
+        "snapshot_nf_root": hex::encode(prop.snapshot_nf_root),
+        "path_hex": path_hex,
+        "nm_witness_hex": nm_witness_hex,
+        "start_height": prop.start_height,
+        "end_height": prop.end_height,
+        "epoch": g.pool.nullifiers.current_epoch,
+        "height": g.height,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct LqtVoteWitnessQuery {
+    epoch: u64,
+    position: u64,
+    spend_nf: String,
+}
+
+async fn handle_lqt_vote_witness(
+    State(st): State<PqHttpState>,
+    axum::extract::Query(q): axum::extract::Query<LqtVoteWitnessQuery>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let nf_vec = hex::decode(q.spend_nf.trim())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid spend_nf hex".to_string()))?;
+    let spend_nf: [u8; 32] = nf_vec
+        .try_into()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "spend_nf must be 32 bytes".to_string()))?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let scope = penumbra_pq_pool::tx::LQT_SCOPE_BASE ^ q.epoch;
+    if q.epoch == g.tournament.current_epoch
+        && !g.pool.gov_registry.lqt_epoch_anchors.contains_key(&q.epoch)
+    {
+        let start_h = g.height.max(1);
+        g.pool.register_lqt_epoch_snapshot(q.epoch, start_h);
+        save_gov_vote_snapshots(&g);
+    }
+    let &(snapshot_anchor, snapshot_nf_root, start_height) = g
+        .pool
+        .gov_registry
+        .lqt_epoch_anchors
+        .get(&q.epoch)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("unregistered LQT epoch snapshot #{}", q.epoch),
+            )
+        })?;
+    let snap_len = g
+        .pool
+        .gov_registry
+        .snapshot_tree_meta
+        .get(&scope)
+        .map(|(n, _)| *n)
+        .unwrap_or(0);
+    let path = g
+        .pool
+        .snapshot_note_witness(scope, q.position)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                format!(
+                    "Note at position {} was created after LQT epoch #{} snapshot (leaf_count={snap_len})",
+                    q.position, q.epoch
+                ),
+            )
+        })?;
+    let nm = g
+        .pool
+        .snapshot_nf_witness(scope, &spend_nf)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                format!(
+                    "Note was already spent before LQT epoch #{} snapshot",
+                    q.epoch
+                ),
+            )
+        })?;
+    let path_hex = hex::encode(
+        postcard::to_allocvec(&path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode path: {e:?}")))?,
+    );
+    let nm_witness_hex = hex::encode(
+        postcard::to_allocvec(&nm)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode nm: {e:?}")))?,
+    );
+    Ok(Json(serde_json::json!({
+        "epoch_index": q.epoch,
+        "snapshot_anchor": hex::encode(snapshot_anchor),
+        "snapshot_nf_root": hex::encode(snapshot_nf_root),
+        "path_hex": path_hex,
+        "nm_witness_hex": nm_witness_hex,
+        "start_height": start_height,
+        "epoch": g.pool.nullifiers.current_epoch,
+        "height": g.height,
+    })))
 }
 
 async fn handle_gov_tallies(
@@ -5562,13 +5889,14 @@ async fn handle_gov_create_proposal(
     };
     g.gov_proposals.insert(next_id, rec.clone());
     // Register consensus snapshot anchor (v1-parity shielded voting window) for the new proposal.
-    let start_height = g.height;
+    let start_height = g.height.max(1);
     let _ = g.pool.register_gov_proposal(
         next_id,
         start_height,
         start_height.saturating_add(100_000),
         None,
     );
+    save_gov_vote_snapshots(&g);
     if let Err(e) = save_gov_proposals(&g.gov_proposals_path, &g.gov_proposals) {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -10127,7 +10455,13 @@ struct VocRollupRegisterRequest {
     treasury_escrow_cap_micro: u64,
     #[serde(default)]
     treasury_pq_addr: String,
+    #[serde(default = "default_zk_required")]
+    zk_required: bool,
     initial_collators: Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>,
+}
+
+fn default_zk_required() -> bool {
+    true
 }
 
 fn default_challenge_window() -> u64 {
@@ -10167,6 +10501,8 @@ struct VocRollupSubmitBlockRequest {
     sig: penumbra_consensus_simplex::voc_rollup::CollatorBlockSig,
     #[serde(default)]
     zk_proof_verified: bool,
+    #[serde(default)]
+    zk_proof_b64: Option<String>,
     #[serde(default)]
     next_program_id_hex: Option<String>,
     #[serde(default)]
@@ -10241,6 +10577,8 @@ async fn handle_voc_rollup_get(
         "bond_asset_id_hex": hex::encode(bond_asset_id),
         "aura_primary_collator": primary,
         "aura_fallback_collator": fallback,
+        "zk_required": rec.zk_required,
+        "zk_policy": "ligerito-rv32i-release128",
         "rollup": rec,
     })))
 }
@@ -10266,6 +10604,7 @@ async fn handle_voc_rollup_register(
             min_collator_bond_micro: req.min_collator_bond_micro,
             treasury_escrow_cap_micro: req.treasury_escrow_cap_micro,
             treasury_pq_addr: req.treasury_pq_addr,
+            zk_required: req.zk_required,
             initial_collators: req.initial_collators,
             l1_height,
         })
@@ -10427,6 +10766,98 @@ async fn handle_voc_rollup_submit_block(
     State(st): State<PqHttpState>,
     Json(req): Json<VocRollupSubmitBlockRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use base64::Engine as _;
+    use penumbra_consensus_simplex::voc_rollup_zk::{
+        verify_rollup_zk_proof, RollupZkVerifyContext, MAX_ROLLUP_ZK_PROOF_BYTES,
+    };
+
+    let (verified_zk, expected_snap): (Option<(String, usize)>, Option<(String, String, u64, u64)>) =
+        if let Some(ref b64) = req.zk_proof_b64 {
+            let trimmed = b64.trim();
+            if trimmed.len() > MAX_ROLLUP_ZK_PROOF_BYTES * 4 / 3 + 16 {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("zk_proof_b64 exceeds max allowed size ({MAX_ROLLUP_ZK_PROOF_BYTES} B raw)"),
+                ));
+            }
+            let raw_proof = base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zk_proof_b64: {e}")))?;
+
+            let snap = {
+                let mut g = st
+                    .bridge
+                    .lock()
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+                let l1_h = g.height;
+                let _ = g.voc_rollups.finalize_due_blocks(l1_h);
+                let rec = g
+                    .voc_rollups
+                    .rollups
+                    .get(req.rollup_id.trim())
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::NOT_FOUND,
+                            format!("rollup '{}' not found", req.rollup_id),
+                        )
+                    })?;
+                (
+                    rec.program_id_hex.clone(),
+                    rec.state_root_hex.clone(),
+                    rec.rollup_height,
+                    rec.remaining_cap_micro(),
+                )
+            };
+
+            let exp_prog = snap.0.clone();
+            let exp_prev = snap.1.clone();
+            let rem_cap = snap.3;
+            let new_root = req.new_state_root_hex.clone();
+            let da_hash = req.da_blob_hash_hex.clone();
+            let rollup_height = req.rollup_height;
+            let deltas = req.settlement_deltas.clone();
+            let next_prog = req.next_program_id_hex.clone();
+            let next_cols = req.next_collators.clone();
+
+            let verified = tokio::task::spawn_blocking(move || {
+                let ctx = RollupZkVerifyContext {
+                    expected_program_id_hex: &exp_prog,
+                    expected_prev_state_root_hex: &exp_prev,
+                    new_state_root_hex: &new_root,
+                    da_blob_hash_hex: &da_hash,
+                    rollup_height,
+                    remaining_cap_micro: rem_cap,
+                    settlement_deltas: &deltas,
+                    next_program_id_hex: next_prog.as_deref(),
+                    next_collators: next_cols.as_deref(),
+                };
+                verify_rollup_zk_proof(
+                    &ctx,
+                    &raw_proof,
+                    penumbra_consensus_simplex::voc_rollup_zk::AdmissionPolicy::Release128,
+                )
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("zk verify task panic: {e}")))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("ZK proof rejected: {e}")))?;
+
+            (Some((verified.mode, verified.proof_bytes)), Some(snap))
+        } else {
+            if req.zk_proof_verified {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "zk_proof_verified cannot be asserted by caller; attach a valid Ligerito-VM zk_proof_b64".to_string(),
+                ));
+            }
+            (None, None)
+        };
+
+    let (zk_ok, zk_mode, zk_bytes) = match verified_zk {
+        Some((mode, bytes)) => (true, Some(mode), Some(bytes)),
+        None => (false, None, None),
+    };
+
     let outcome = {
         let mut g = st
             .bridge
@@ -10434,6 +10865,28 @@ async fn handle_voc_rollup_submit_block(
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
         let l1_h = g.height;
         let _ = g.voc_rollups.finalize_due_blocks(l1_h);
+        if let Some((exp_prog, exp_prev, exp_h, exp_cap)) = expected_snap {
+            let rec = g
+                .voc_rollups
+                .rollups
+                .get(req.rollup_id.trim())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("rollup '{}' not found", req.rollup_id),
+                    )
+                })?;
+            if rec.program_id_hex != exp_prog
+                || rec.state_root_hex != exp_prev
+                || rec.rollup_height != exp_h
+                || rec.remaining_cap_micro() != exp_cap
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "rollup state changed concurrently during ZK proof verification; retry".to_string(),
+                ));
+            }
+        }
         let res = g
             .voc_rollups
             .submit_block(penumbra_consensus_simplex::voc_rollup::SubmitRollupBlockInput {
@@ -10447,7 +10900,9 @@ async fn handle_voc_rollup_submit_block(
                 collator_id: req.collator_id,
                 settlement_deltas: req.settlement_deltas,
                 sig: req.sig,
-                zk_proof_verified: req.zk_proof_verified,
+                zk_proof_verified: zk_ok,
+                zk_proof_mode: zk_mode,
+                zk_proof_bytes: zk_bytes,
                 next_program_id_hex: req.next_program_id_hex,
                 next_collators: req.next_collators,
             });
@@ -15452,6 +15907,7 @@ pub async fn run_simplex_node(
         pow_faucet_dripped_um_micro: 0,
         gov_proposals_path: data_dir.join("gov_proposals.json"),
         gov_proposals: load_gov_proposals(&data_dir.join("gov_proposals.json")),
+        gov_vote_snapshots_path: data_dir.join("gov_vote_snapshots.postcard"),
         eth_lc_path: data_dir.join("eth_light_client.json"),
         eth_lc: {
             let mut s = penumbra_consensus_simplex::eth_light_client::EthLightClientStore::load_or_init(
@@ -15535,6 +15991,10 @@ pub async fn run_simplex_node(
             &data_dir.join("voc_rollups.json"),
         ),
     }));
+
+    if let Ok(mut g) = pq_bridge.lock() {
+        rehydrate_and_ensure_gov_vote_snapshots(&mut g, mainnet_mode);
+    }
 
     // Load persisted multi-timeframe DEX candle rollup archive and catch up from Cnidarium in background.
     let dex_candles_path = data_dir.join("dex_candles.postcard");
@@ -18611,6 +19071,8 @@ pub async fn run_simplex_node(
         .route("/syndicates/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/gov/proposals", get(handle_gov_proposals))
+        .route("/gov/vote-witness", get(handle_gov_vote_witness))
+        .route("/lqt/vote-witness", get(handle_lqt_vote_witness))
         .route("/stake/delegations", get(handle_stake_delegations))
         .route("/auctions", get(handle_active_auctions))
         .route("/ibc/v1/status", get(handle_ibc_v1_status))

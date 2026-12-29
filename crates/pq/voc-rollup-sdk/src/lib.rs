@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub mod mpp;
+pub mod zk;
 
 pub use penumbra_consensus_simplex::voc_rollup::{
     RollupChallengeRecord, VocRollupError, VocRollupRecord, VocRollupStore,
@@ -463,6 +464,7 @@ mod tests {
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: false,
                 initial_collators: kps.iter().map(|(e, _)| e.clone()).collect(),
                 l1_height: 99,
             })
@@ -509,6 +511,8 @@ mod tests {
                 settlement_deltas: outcome.settlement_deltas,
                 sig,
                 zk_proof_verified: false,
+                zk_proof_mode: None,
+                zk_proof_bytes: None,
                 next_program_id_hex: outcome.next_program_id_hex,
                 next_collators: None,
             })

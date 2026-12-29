@@ -1,0 +1,805 @@
+//! L1 Rollup ZK Validity Proof Verifier (`PENUMBRA_ROLLUP_VM_ABI_V1`).
+//!
+//! Binds a Syndicate Rollup block header's `(program_id_hex, prev_state_root_hex,
+//! new_state_root_hex, da_blob_hash_hex, rollup_height, remaining_cap_micro,
+//! settlement_deltas, next_program_id_hex, next_collators)` into a deterministic
+//! `ligerito-vm` RV32I `Statement` verified on L1 under `AdmissionPolicy::Release128`.
+//!
+//! Memory map (`PENUMBRA_ROLLUP_VM_ABI_V1`):
+//! - `HEADER_BASE = 0x1000` (42 read-only `u32` words = `0x1000..0x10a8`)
+//! - `STATE_BASE  = 0x1100` (`prev_state_words` -> `new_state_words`, same length)
+//! - `BATCH_BASE  = 0x1200` (`batch_words`, read-only)
+//! - `ADVICE_BASE = 0x2000` (`advice_words`, private witness hidden under `ZkMode::Hvzk`)
+//!
+//! Register ABI:
+//! - Initial: `x1 = HEADER_BASE`, `x2 = STATE_BASE`, `x3 = BATCH_BASE`, `x4 = ADVICE_BASE`, all others `0`.
+//! - Final (enforced by L1): `x0 == 0`, `x10 == 1` (accept flag),
+//!   `x11 == total_delta_micro as u32`, `x12 == (total_delta_micro >> 32) as u32`.
+
+pub use ligerito_vm::AdmissionPolicy;
+use ligerito_vm::{prove_vm, verify_vm, Instr, Program, Statement, VmProof, ZkMode};
+use penumbra_pq_pool::blake3_hash;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use crate::voc_rollup::{CollatorEntry, SettlementDelta, MAX_SETTLEMENT_DELTAS_PER_BLOCK};
+
+/// Maximum serialized ZK proof payload accepted by L1 (1 MiB DoS cap).
+pub const MAX_ROLLUP_ZK_PROOF_BYTES: usize = 1_048_576;
+/// Maximum number of instructions in a registered RV32I rollup STF program.
+pub const MAX_ROLLUP_PROGRAM_INSTRS: usize = 256;
+/// Maximum power-of-two execution cycles allowed per rollup block proof.
+pub const MAX_ROLLUP_VM_CYCLES: usize = 1024;
+/// Maximum number of 32-bit state words in a rollup block proof.
+pub const MAX_ROLLUP_STATE_WORDS: usize = 64;
+/// Maximum number of 32-bit DA batch words in a rollup block proof.
+pub const MAX_ROLLUP_BATCH_WORDS: usize = 64;
+/// Maximum number of private 32-bit advice words in a rollup block proof.
+pub const MAX_ROLLUP_ADVICE_WORDS: usize = 256;
+
+/// Base address of read-only L1-constructed block header (`42` `u32` words).
+pub const HEADER_BASE: u32 = 0x1000;
+/// Number of `u32` words in the ABI header.
+pub const HEADER_WORDS: usize = 42;
+/// Base address of mutable rollup state words (`prev_state_words` -> `new_state_words`).
+pub const STATE_BASE: u32 = 0x1100;
+/// Base address of read-only DA batch words (`batch_words`).
+pub const BATCH_BASE: u32 = 0x1200;
+/// Base address of private advice RAM region (`advice_words`).
+pub const ADVICE_BASE: u32 = 0x2000;
+
+// Header word offsets (in bytes from `HEADER_BASE`).
+pub const HDR_OFF_HEIGHT_LO: i32 = 0x00;
+pub const HDR_OFF_HEIGHT_HI: i32 = 0x04;
+pub const HDR_OFF_DELTA_LO: i32 = 0x08;
+pub const HDR_OFF_DELTA_HI: i32 = 0x0c;
+pub const HDR_OFF_CAP_LO: i32 = 0x10;
+pub const HDR_OFF_CAP_HI: i32 = 0x14;
+pub const HDR_OFF_STATE_LEN: i32 = 0x18;
+pub const HDR_OFF_BATCH_LEN: i32 = 0x1c;
+pub const HDR_OFF_DELTAS_LEN: i32 = 0x20;
+pub const HDR_OFF_RESERVED: i32 = 0x24;
+pub const HDR_OFF_DELTAS_HASH: i32 = 0x28; // 8 words (0x28..0x48)
+pub const HDR_OFF_GOV_HASH: i32 = 0x48; // 8 words (0x48..0x68)
+pub const HDR_OFF_RECIP_HASH: i32 = 0x68; // 8 words (0x68..0x88)
+pub const HDR_OFF_DENOM_HASH: i32 = 0x88; // 8 words (0x88..0xa8)
+
+fn bytes32_to_le_words(b: &[u8; 32]) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    for i in 0..8 {
+        out[i] = u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+    }
+    out
+}
+
+fn encode_words_with_len(words: &[u32]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + words.len() * 4);
+    buf.extend_from_slice(&(words.len() as u32).to_le_bytes());
+    for &w in words {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    buf
+}
+
+/// Canonical 32-byte state commitment over `u32` state words.
+pub fn zk_state_root(words: &[u32]) -> [u8; 32] {
+    let buf = encode_words_with_len(words);
+    blake3_hash(b"penumbra2-voc-zk-state-v1", &buf)
+}
+
+pub fn zk_state_root_hex(words: &[u32]) -> String {
+    hex::encode(zk_state_root(words))
+}
+
+/// Canonical 32-byte DA blob commitment over `u32` batch words.
+pub fn zk_da_blob_hash(words: &[u32]) -> [u8; 32] {
+    let buf = encode_words_with_len(words);
+    blake3_hash(b"penumbra2-voc-zk-da-v1", &buf)
+}
+
+pub fn zk_da_blob_hash_hex(words: &[u32]) -> String {
+    hex::encode(zk_da_blob_hash(words))
+}
+
+/// Canonical 32-byte hash of a settlement recipient address as 8 LE `u32` words.
+pub fn zk_recipient_hash_words(addr: &str) -> [u32; 8] {
+    bytes32_to_le_words(&blake3_hash(
+        b"penumbra2-voc-recipient-v1",
+        addr.trim().as_bytes(),
+    ))
+}
+
+/// Canonical 32-byte hash of a settlement asset denom as 8 LE `u32` words.
+pub fn zk_denom_hash_words(denom: &str) -> [u32; 8] {
+    bytes32_to_le_words(&blake3_hash(
+        b"penumbra2-voc-denom-v1",
+        denom.trim().as_bytes(),
+    ))
+}
+
+/// Canonical length-prefixed hash of all settlement deltas as 8 LE `u32` words.
+pub fn zk_deltas_hash_words(deltas: &[SettlementDelta]) -> [u32; 8] {
+    let mut pre = Vec::with_capacity(8 + deltas.len() * 96);
+    pre.extend_from_slice(&(deltas.len() as u64).to_le_bytes());
+    for d in deltas {
+        let r = d.recipient_pq_addr.trim().as_bytes();
+        pre.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        pre.extend_from_slice(r);
+        let dm = d.denom.trim().as_bytes();
+        pre.extend_from_slice(&(dm.len() as u32).to_le_bytes());
+        pre.extend_from_slice(dm);
+        pre.extend_from_slice(&d.amount_micro.to_le_bytes());
+        let mm = d.memo.as_bytes();
+        pre.extend_from_slice(&(mm.len() as u32).to_le_bytes());
+        pre.extend_from_slice(mm);
+    }
+    bytes32_to_le_words(&blake3_hash(b"penumbra2-voc-zk-deltas-v1", &pre))
+}
+
+/// Canonical hash of optional self-sovereign governance outputs as 8 LE `u32` words.
+pub fn zk_governance_hash_words(
+    next_program_id: Option<&str>,
+    next_collators: Option<&[CollatorEntry]>,
+) -> [u32; 8] {
+    let mut pre = Vec::with_capacity(128);
+    match next_program_id {
+        Some(p) => {
+            pre.push(1);
+            let pb = p.trim().to_ascii_lowercase();
+            let b = pb.as_bytes();
+            pre.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            pre.extend_from_slice(b);
+        }
+        None => pre.push(0),
+    }
+    match next_collators {
+        Some(cols) => {
+            pre.push(1);
+            pre.extend_from_slice(&(cols.len() as u64).to_le_bytes());
+            for c in cols {
+                let id = c.collator_id.trim().as_bytes();
+                pre.extend_from_slice(&(id.len() as u32).to_le_bytes());
+                pre.extend_from_slice(id);
+                pre.extend_from_slice(&c.entity_id.to_le_bytes());
+                pre.extend_from_slice(&c.wots_epoch.to_le_bytes());
+                let wr = c.wots_root_hex.trim().to_ascii_lowercase();
+                let wb = wr.as_bytes();
+                pre.extend_from_slice(&(wb.len() as u32).to_le_bytes());
+                pre.extend_from_slice(wb);
+                pre.extend_from_slice(&c.bond_micro.to_le_bytes());
+            }
+        }
+        None => pre.push(0),
+    }
+    bytes32_to_le_words(&blake3_hash(b"penumbra2-voc-zk-gov-v1", &pre))
+}
+
+fn sum_settlement_deltas_checked(deltas: &[SettlementDelta]) -> Result<u64, String> {
+    if deltas.len() > MAX_SETTLEMENT_DELTAS_PER_BLOCK {
+        return Err("too many settlement deltas in block".to_string());
+    }
+    let mut total = 0u64;
+    for d in deltas {
+        total = total
+            .checked_add(d.amount_micro)
+            .ok_or_else(|| "settlement delta sum overflow".to_string())?;
+    }
+    Ok(total)
+}
+
+/// Deterministic ABI header words constructed independently by L1 and the rollup prover.
+pub fn build_header_words(
+    rollup_height: u64,
+    total_delta_micro: u64,
+    remaining_cap_micro: u64,
+    state_len: usize,
+    batch_len: usize,
+    settlement_deltas: &[SettlementDelta],
+    next_program_id_hex: Option<&str>,
+    next_collators: Option<&[CollatorEntry]>,
+) -> [u32; HEADER_WORDS] {
+    let mut h = [0u32; HEADER_WORDS];
+    h[0] = rollup_height as u32;
+    h[1] = (rollup_height >> 32) as u32;
+    h[2] = total_delta_micro as u32;
+    h[3] = (total_delta_micro >> 32) as u32;
+    h[4] = remaining_cap_micro as u32;
+    h[5] = (remaining_cap_micro >> 32) as u32;
+    h[6] = state_len as u32;
+    h[7] = batch_len as u32;
+    h[8] = settlement_deltas.len() as u32;
+    h[9] = 0;
+
+    let deltas_hash = zk_deltas_hash_words(settlement_deltas);
+    let gov_hash = zk_governance_hash_words(next_program_id_hex, next_collators);
+    let recip_hash = if settlement_deltas.len() == 1 {
+        zk_recipient_hash_words(&settlement_deltas[0].recipient_pq_addr)
+    } else {
+        [0u32; 8]
+    };
+    let denom_hash = if settlement_deltas.len() == 1 {
+        zk_denom_hash_words(&settlement_deltas[0].denom)
+    } else {
+        [0u32; 8]
+    };
+
+    h[10..18].copy_from_slice(&deltas_hash);
+    h[18..26].copy_from_slice(&gov_hash);
+    h[26..34].copy_from_slice(&recip_hash);
+    h[34..42].copy_from_slice(&denom_hash);
+    h
+}
+
+/// Versioned envelope for a rollup block validity proof.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RollupZkProof {
+    LigeritoRv32i(LigeritoRollupProof),
+}
+
+/// Complete self-contained RV32I `ligerito-vm` proof payload for one rollup block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LigeritoRollupProof {
+    pub program: Program,
+    pub num_cycles: usize,
+    pub advice_words: usize,
+    pub prev_state_words: Vec<u32>,
+    pub new_state_words: Vec<u32>,
+    pub batch_words: Vec<u32>,
+    pub expected_final_regs: [u32; 32],
+    pub vm_proof: VmProof,
+}
+
+/// L1-authoritative public inputs bound into the verified `ligerito-vm` statement.
+#[derive(Clone, Debug)]
+pub struct RollupZkVerifyContext<'a> {
+    pub expected_program_id_hex: &'a str,
+    pub expected_prev_state_root_hex: &'a str,
+    pub new_state_root_hex: &'a str,
+    pub da_blob_hash_hex: &'a str,
+    pub rollup_height: u64,
+    pub remaining_cap_micro: u64,
+    pub settlement_deltas: &'a [SettlementDelta],
+    pub next_program_id_hex: Option<&'a str>,
+    pub next_collators: Option<&'a [CollatorEntry]>,
+}
+
+/// Result returned when L1 cryptographically verifies a rollup block ZK proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRollupZk {
+    pub mode: String,
+    pub proof_bytes: usize,
+}
+
+/// Build and validate the canonical `ligerito-vm` `Statement` from L1 context + proof metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rollup_vm_statement(
+    ctx: &RollupZkVerifyContext<'_>,
+    program: &Program,
+    num_cycles: usize,
+    advice_words: usize,
+    prev_state_words: &[u32],
+    new_state_words: &[u32],
+    batch_words: &[u32],
+    expected_final_regs: [u32; 32],
+) -> Result<Statement, String> {
+    if program.instrs.is_empty() || program.instrs.len() > MAX_ROLLUP_PROGRAM_INSTRS {
+        return Err(format!(
+            "program instruction count {} out of bounds (1..={MAX_ROLLUP_PROGRAM_INSTRS})",
+            program.instrs.len()
+        ));
+    }
+    if num_cycles == 0 || !num_cycles.is_power_of_two() || num_cycles > MAX_ROLLUP_VM_CYCLES {
+        return Err(format!(
+            "num_cycles {num_cycles} must be power of two in 1..={MAX_ROLLUP_VM_CYCLES}"
+        ));
+    }
+    if advice_words > MAX_ROLLUP_ADVICE_WORDS {
+        return Err(format!(
+            "advice_words {advice_words} exceeds max {MAX_ROLLUP_ADVICE_WORDS}"
+        ));
+    }
+    if prev_state_words.len() > MAX_ROLLUP_STATE_WORDS {
+        return Err(format!(
+            "state_words {} exceeds max {MAX_ROLLUP_STATE_WORDS}",
+            prev_state_words.len()
+        ));
+    }
+    if prev_state_words.len() != new_state_words.len() {
+        return Err("prev_state_words and new_state_words length mismatch".to_string());
+    }
+    if batch_words.len() > MAX_ROLLUP_BATCH_WORDS {
+        return Err(format!(
+            "batch_words {} exceeds max {MAX_ROLLUP_BATCH_WORDS}",
+            batch_words.len()
+        ));
+    }
+
+    let program_digest = program.program_digest();
+    let program_digest_hex = hex::encode(program_digest);
+    if program_digest_hex != ctx.expected_program_id_hex.trim().to_ascii_lowercase() {
+        return Err(format!(
+            "program_id mismatch: proof={program_digest_hex}, expected={}",
+            ctx.expected_program_id_hex
+        ));
+    }
+
+    let prev_root_hex = zk_state_root_hex(prev_state_words);
+    if prev_root_hex != ctx.expected_prev_state_root_hex.trim().to_ascii_lowercase() {
+        return Err(format!(
+            "prev_state_root mismatch: proof={prev_root_hex}, expected={}",
+            ctx.expected_prev_state_root_hex
+        ));
+    }
+
+    let new_root_hex = zk_state_root_hex(new_state_words);
+    if new_root_hex != ctx.new_state_root_hex.trim().to_ascii_lowercase() {
+        return Err(format!(
+            "new_state_root mismatch: proof={new_root_hex}, expected={}",
+            ctx.new_state_root_hex
+        ));
+    }
+
+    let da_hex = zk_da_blob_hash_hex(batch_words);
+    if da_hex != ctx.da_blob_hash_hex.trim().to_ascii_lowercase() {
+        return Err(format!(
+            "da_blob_hash mismatch: proof={da_hex}, expected={}",
+            ctx.da_blob_hash_hex
+        ));
+    }
+
+    let total_delta_micro = sum_settlement_deltas_checked(ctx.settlement_deltas)?;
+    if total_delta_micro > ctx.remaining_cap_micro {
+        return Err(format!(
+            "total_delta_micro {total_delta_micro} exceeds remaining cap {}",
+            ctx.remaining_cap_micro
+        ));
+    }
+
+    let delta_lo = total_delta_micro as u32;
+    let delta_hi = (total_delta_micro >> 32) as u32;
+    if expected_final_regs[0] != 0
+        || expected_final_regs[10] != 1
+        || expected_final_regs[11] != delta_lo
+        || expected_final_regs[12] != delta_hi
+    {
+        return Err(
+            "VM final register ABI check failed (require x0=0, x10=1, x11=delta_lo, x12=delta_hi)"
+                .to_string(),
+        );
+    }
+
+    let header = build_header_words(
+        ctx.rollup_height,
+        total_delta_micro,
+        ctx.remaining_cap_micro,
+        prev_state_words.len(),
+        batch_words.len(),
+        ctx.settlement_deltas,
+        ctx.next_program_id_hex,
+        ctx.next_collators,
+    );
+
+    let mut initial_regs = [0u32; 32];
+    initial_regs[1] = HEADER_BASE;
+    initial_regs[2] = STATE_BASE;
+    initial_regs[3] = BATCH_BASE;
+    initial_regs[4] = ADVICE_BASE;
+
+    let mut init_ram = Vec::with_capacity(HEADER_WORDS + prev_state_words.len() + batch_words.len());
+    let mut final_ram = Vec::with_capacity(HEADER_WORDS + new_state_words.len() + batch_words.len());
+    for (i, &w) in header.iter().enumerate() {
+        let addr = HEADER_BASE + (i as u32) * 4;
+        init_ram.push((addr, w));
+        final_ram.push((addr, w));
+    }
+    for (i, (&pw, &nw)) in prev_state_words.iter().zip(new_state_words.iter()).enumerate() {
+        let addr = STATE_BASE + (i as u32) * 4;
+        init_ram.push((addr, pw));
+        final_ram.push((addr, nw));
+    }
+    for (i, &w) in batch_words.iter().enumerate() {
+        let addr = BATCH_BASE + (i as u32) * 4;
+        init_ram.push((addr, w));
+        final_ram.push((addr, w));
+    }
+    // Strictly ordered by address (HEADER_BASE < STATE_BASE < BATCH_BASE < ADVICE_BASE).
+    debug_assert!(init_ram.windows(2).all(|w| w[0].0 < w[1].0));
+    debug_assert!(final_ram.windows(2).all(|w| w[0].0 < w[1].0));
+
+    let stmt = Statement {
+        program_digest,
+        num_cycles,
+        initial_regs,
+        public_initial_ram: init_ram,
+        expected_final_regs,
+        expected_public_final_ram: final_ram,
+        advice_base_addr: ADVICE_BASE,
+        advice_words,
+    };
+    stmt.validate(program)
+        .map_err(|e| format!("invalid rollup VM statement: {e}"))?;
+    Ok(stmt)
+}
+
+/// Cryptographically verify a serialized [`RollupZkProof`] against L1-authoritative block context.
+pub fn verify_rollup_zk_proof(
+    ctx: &RollupZkVerifyContext<'_>,
+    proof_bytes: &[u8],
+    policy: AdmissionPolicy,
+) -> Result<VerifiedRollupZk, String> {
+    if proof_bytes.is_empty() {
+        return Err("empty rollup ZK proof".to_string());
+    }
+    if proof_bytes.len() > MAX_ROLLUP_ZK_PROOF_BYTES {
+        return Err(format!(
+            "rollup ZK proof exceeds max {MAX_ROLLUP_ZK_PROOF_BYTES} bytes (got {})",
+            proof_bytes.len()
+        ));
+    }
+    let decoded: RollupZkProof = postcard::from_bytes(proof_bytes)
+        .map_err(|e| format!("failed to decode rollup ZK proof: {e:?}"))?;
+    match decoded {
+        RollupZkProof::LigeritoRv32i(p) => {
+            let stmt = build_rollup_vm_statement(
+                ctx,
+                &p.program,
+                p.num_cycles,
+                p.advice_words,
+                &p.prev_state_words,
+                &p.new_state_words,
+                &p.batch_words,
+                p.expected_final_regs,
+            )?;
+            let mode_str = match p.vm_proof.mode {
+                ZkMode::Fast => "ligerito-rv32i-fast",
+                ZkMode::Hvzk => "ligerito-rv32i-hvzk",
+            };
+            let ok = verify_vm(&p.program, &stmt, &p.vm_proof, policy)
+                .map_err(|e| format!("ligerito-vm verify error: {e}"))?;
+            if !ok {
+                return Err("ligerito-vm ZK proof verification failed".to_string());
+            }
+            Ok(VerifiedRollupZk {
+                mode: mode_str.to_string(),
+                proof_bytes: proof_bytes.len(),
+            })
+        }
+    }
+}
+
+/// Simulate an RV32I program under `PENUMBRA_ROLLUP_VM_ABI_V1` to capture `(new_state_words, final_regs)`.
+/// This mirrors `ligerito_vm::execute` semantics strictly for prover-side statement construction;
+/// soundness is always enforced by `ligerito_vm::prove_vm` and `ligerito_vm::verify_vm`.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_rollup_vm(
+    program: &Program,
+    num_cycles: usize,
+    rollup_height: u64,
+    remaining_cap_micro: u64,
+    settlement_deltas: &[SettlementDelta],
+    next_program_id_hex: Option<&str>,
+    next_collators: Option<&[CollatorEntry]>,
+    prev_state_words: &[u32],
+    batch_words: &[u32],
+    private_advice: &[u32],
+) -> Result<(Vec<u32>, [u32; 32]), String> {
+    let total_delta_micro = sum_settlement_deltas_checked(settlement_deltas)?;
+    let header = build_header_words(
+        rollup_height,
+        total_delta_micro,
+        remaining_cap_micro,
+        prev_state_words.len(),
+        batch_words.len(),
+        settlement_deltas,
+        next_program_id_hex,
+        next_collators,
+    );
+    let mut regs = [0u32; 32];
+    regs[1] = HEADER_BASE;
+    regs[2] = STATE_BASE;
+    regs[3] = BATCH_BASE;
+    regs[4] = ADVICE_BASE;
+
+    let mut ram: BTreeMap<u32, u32> = BTreeMap::new();
+    for (i, &w) in header.iter().enumerate() {
+        ram.insert(HEADER_BASE + (i as u32) * 4, w);
+    }
+    for (i, &w) in prev_state_words.iter().enumerate() {
+        ram.insert(STATE_BASE + (i as u32) * 4, w);
+    }
+    for (i, &w) in batch_words.iter().enumerate() {
+        ram.insert(BATCH_BASE + (i as u32) * 4, w);
+    }
+    for (i, &w) in private_advice.iter().enumerate() {
+        ram.insert(ADVICE_BASE + (i as u32) * 4, w);
+    }
+
+    let mut pc: u32 = 0;
+    let mut halted = false;
+    for t in 0..num_cycles {
+        let instr = if halted {
+            Instr::Halt
+        } else {
+            let idx = (pc / 4) as usize;
+            if pc & 3 != 0 || idx >= program.instrs.len() {
+                return Err(format!("pc out of bounds at cycle {t}: {pc:#x}"));
+            }
+            program.instrs[idx]
+        };
+        let d = instr.decode();
+        let rs1 = regs[d.rs1 as usize];
+        let rs2 = regs[d.rs2 as usize];
+        let imm_u = d.imm;
+        let imm_s = d.imm as i32;
+        let mut next_pc = pc.wrapping_add(4);
+        let mut write_val = 0u32;
+
+        match instr {
+            Instr::Add { .. } => write_val = rs1.wrapping_add(rs2),
+            Instr::Sub { .. } => write_val = rs1.wrapping_sub(rs2),
+            Instr::Xor { .. } => write_val = rs1 ^ rs2,
+            Instr::Or { .. } => write_val = rs1 | rs2,
+            Instr::And { .. } => write_val = rs1 & rs2,
+            Instr::Sll { .. } => write_val = rs1 << (rs2 & 31),
+            Instr::Srl { .. } => write_val = rs1 >> (rs2 & 31),
+            Instr::Sra { .. } => write_val = ((rs1 as i32) >> (rs2 & 31)) as u32,
+            Instr::Slt { .. } => write_val = u32::from((rs1 as i32) < (rs2 as i32)),
+            Instr::Sltu { .. } => write_val = u32::from(rs1 < rs2),
+            Instr::Addi { .. } => write_val = rs1.wrapping_add(imm_u),
+            Instr::Xori { .. } => write_val = rs1 ^ imm_u,
+            Instr::Ori { .. } => write_val = rs1 | imm_u,
+            Instr::Andi { .. } => write_val = rs1 & imm_u,
+            Instr::Slli { .. } => write_val = rs1 << (imm_u & 31),
+            Instr::Srli { .. } => write_val = rs1 >> (imm_u & 31),
+            Instr::Srai { .. } => write_val = ((rs1 as i32) >> (imm_u & 31)) as u32,
+            Instr::Slti { .. } => write_val = u32::from((rs1 as i32) < imm_s),
+            Instr::Sltiu { .. } => write_val = u32::from(rs1 < imm_u),
+            Instr::Lui { .. } => write_val = imm_u,
+            Instr::Beq { .. } => {
+                if rs1 == rs2 {
+                    next_pc = pc.wrapping_add(imm_u);
+                }
+            }
+            Instr::Bne { .. } => {
+                if rs1 != rs2 {
+                    next_pc = pc.wrapping_add(imm_u);
+                }
+            }
+            Instr::Blt { .. } => {
+                if (rs1 as i32) < (rs2 as i32) {
+                    next_pc = pc.wrapping_add(imm_u);
+                }
+            }
+            Instr::Bge { .. } => {
+                if (rs1 as i32) >= (rs2 as i32) {
+                    next_pc = pc.wrapping_add(imm_u);
+                }
+            }
+            Instr::Bltu { .. } => {
+                if rs1 < rs2 {
+                    next_pc = pc.wrapping_add(imm_u);
+                }
+            }
+            Instr::Bgeu { .. } => {
+                if rs1 >= rs2 {
+                    next_pc = pc.wrapping_add(imm_u);
+                }
+            }
+            Instr::Jal { .. } => {
+                write_val = pc.wrapping_add(4);
+                next_pc = pc.wrapping_add(imm_u);
+            }
+            Instr::Jalr { .. } => {
+                write_val = pc.wrapping_add(4);
+                next_pc = rs1.wrapping_add(imm_u) & !1;
+            }
+            Instr::Lw { .. } => {
+                let addr = rs1.wrapping_add(imm_u);
+                if addr & 3 != 0 {
+                    return Err(format!("unaligned Lw at cycle {t}: {addr:#x}"));
+                }
+                write_val = *ram
+                    .get(&addr)
+                    .ok_or_else(|| format!("uninitialized Lw at cycle {t}: {addr:#x}"))?;
+            }
+            Instr::Sw { .. } => {
+                let addr = rs1.wrapping_add(imm_u);
+                if addr & 3 != 0 || !ram.contains_key(&addr) {
+                    return Err(format!("invalid Sw at cycle {t}: {addr:#x}"));
+                }
+                ram.insert(addr, rs2);
+            }
+            Instr::Halt => {
+                halted = true;
+                next_pc = pc;
+            }
+        }
+        if instr.writes_rd() && d.rd != 0 {
+            regs[d.rd as usize] = write_val;
+        }
+        regs[0] = 0;
+        pc = next_pc;
+    }
+    if !halted {
+        return Err(format!("program did not halt within {num_cycles} cycles"));
+    }
+
+    let mut new_state = Vec::with_capacity(prev_state_words.len());
+    for i in 0..prev_state_words.len() {
+        new_state.push(ram[&(STATE_BASE + (i as u32) * 4)]);
+    }
+    Ok((new_state, regs))
+}
+
+/// Prove one rollup block transition using `ligerito-vm` under `PENUMBRA_ROLLUP_VM_ABI_V1`.
+/// Returns `(proof, postcard_serialized_bytes)`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_rollup_zk_block(
+    ctx: &RollupZkVerifyContext<'_>,
+    program: Program,
+    num_cycles: usize,
+    prev_state_words: Vec<u32>,
+    new_state_words: Vec<u32>,
+    batch_words: Vec<u32>,
+    private_advice: &[u32],
+    expected_final_regs: [u32; 32],
+    mode: ZkMode,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+) -> Result<(RollupZkProof, Vec<u8>), String> {
+    let stmt = build_rollup_vm_statement(
+        ctx,
+        &program,
+        num_cycles,
+        private_advice.len(),
+        &prev_state_words,
+        &new_state_words,
+        &batch_words,
+        expected_final_regs,
+    )?;
+    let vm_proof = prove_vm(&program, &stmt, private_advice, mode, policy, grind_bits)
+        .map_err(|e| format!("ligerito-vm prove error: {e}"))?;
+    let proof = RollupZkProof::LigeritoRv32i(LigeritoRollupProof {
+        program,
+        num_cycles,
+        advice_words: private_advice.len(),
+        prev_state_words,
+        new_state_words,
+        batch_words,
+        expected_final_regs,
+        vm_proof,
+    });
+    let bytes =
+        postcard::to_allocvec(&proof).map_err(|e| format!("encode rollup ZK proof: {e:?}"))?;
+    if bytes.len() > MAX_ROLLUP_ZK_PROOF_BYTES {
+        return Err(format!(
+            "encoded rollup ZK proof ({} B) exceeds L1 limit ({MAX_ROLLUP_ZK_PROOF_BYTES} B)",
+            bytes.len()
+        ));
+    }
+    Ok((proof, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_counter_program() -> Program {
+        // Increments state[0] by batch[0], checks total_delta_lo == batch[0], total_delta_hi == 0,
+        // and sets x10 = 1, x11 = delta_lo, x12 = 0.
+        Program::new(vec![
+            Instr::Lw { rd: 5, rs1: 2, offset: 0 }, // state[0]
+            Instr::Lw { rd: 6, rs1: 3, offset: 0 }, // batch[0]
+            Instr::Lw { rd: 7, rs1: 1, offset: HDR_OFF_DELTA_LO },
+            Instr::Lw { rd: 8, rs1: 1, offset: HDR_OFF_DELTA_HI },
+            Instr::Bne { rs1: 6, rs2: 7, offset: 28 }, // -> fail (0x2c)
+            Instr::Bne { rs1: 8, rs2: 0, offset: 24 }, // -> fail (0x2c)
+            Instr::Add { rd: 9, rs1: 5, rs2: 6 },
+            Instr::Sw { rs1: 2, rs2: 9, offset: 0 },
+            Instr::Addi { rd: 10, rs1: 0, imm: 1 },
+            Instr::Add { rd: 11, rs1: 7, rs2: 0 },
+            Instr::Add { rd: 12, rs1: 8, rs2: 0 },
+            Instr::Halt, // 0x2c
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn honest_hvzk_proof_verifies_and_all_forgeries_fail() {
+        let prog = test_counter_program();
+        let prog_hex = hex::encode(prog.program_digest());
+        let prev_state = vec![10u32];
+        let batch = vec![25u32];
+        let deltas = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra21testrecipient".to_string(),
+            denom: "USDC".to_string(),
+            amount_micro: 25,
+            memo: "test-payout".to_string(),
+        }];
+        let (new_state, final_regs) = simulate_rollup_vm(
+            &prog,
+            32,
+            1,
+            1_000,
+            &deltas,
+            None,
+            None,
+            &prev_state,
+            &batch,
+            &[42u32],
+        )
+        .unwrap();
+        assert_eq!(new_state, vec![35u32]);
+        assert_eq!(final_regs[10], 1);
+        assert_eq!(final_regs[11], 25);
+        assert_eq!(final_regs[12], 0);
+
+        let prev_root = zk_state_root_hex(&prev_state);
+        let new_root = zk_state_root_hex(&new_state);
+        let da_hash = zk_da_blob_hash_hex(&batch);
+
+        let ctx = RollupZkVerifyContext {
+            expected_program_id_hex: &prog_hex,
+            expected_prev_state_root_hex: &prev_root,
+            new_state_root_hex: &new_root,
+            da_blob_hash_hex: &da_hash,
+            rollup_height: 1,
+            remaining_cap_micro: 1_000,
+            settlement_deltas: &deltas,
+            next_program_id_hex: None,
+            next_collators: None,
+        };
+
+        let (_, proof_bytes) = prove_rollup_zk_block(
+            &ctx,
+            prog,
+            32,
+            prev_state,
+            new_state,
+            batch,
+            &[42u32],
+            final_regs,
+            ZkMode::Hvzk,
+            AdmissionPolicy::Release128,
+            12,
+        )
+        .unwrap();
+
+        // 1. Honest proof verifies cleanly under Release128.
+        let ok = verify_rollup_zk_proof(&ctx, &proof_bytes, AdmissionPolicy::Release128).unwrap();
+        assert_eq!(ok.mode, "ligerito-rv32i-hvzk");
+        assert!(ok.proof_bytes > 50_000);
+
+        // 2. Tampered settlement delta amount (+1 micro) MUST be rejected.
+        let mut bad_amt_deltas = deltas.clone();
+        bad_amt_deltas[0].amount_micro += 1;
+        let mut bad_ctx = ctx.clone();
+        bad_ctx.settlement_deltas = &bad_amt_deltas;
+        assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+
+        // 3. Tampered settlement delta recipient MUST be rejected.
+        let mut bad_recip_deltas = deltas.clone();
+        bad_recip_deltas[0].recipient_pq_addr = "penumbra21attacker".to_string();
+        let mut bad_ctx = ctx.clone();
+        bad_ctx.settlement_deltas = &bad_recip_deltas;
+        assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+
+        // 4. Tampered new_state_root_hex MUST be rejected.
+        let fake_root = hex::encode([0xEEu8; 32]);
+        let mut bad_ctx = ctx.clone();
+        bad_ctx.new_state_root_hex = &fake_root;
+        assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+
+        // 5. Wrong expected_program_id_hex MUST be rejected.
+        let fake_prog = hex::encode([0x99u8; 32]);
+        let mut bad_ctx = ctx.clone();
+        bad_ctx.expected_program_id_hex = &fake_prog;
+        assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+
+        // 6. Corrupted vm_proof bytes MUST be rejected.
+        let mut corrupted = proof_bytes.clone();
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0xFF;
+        assert!(verify_rollup_zk_proof(&ctx, &corrupted, AdmissionPolicy::Release128).is_err());
+    }
+}

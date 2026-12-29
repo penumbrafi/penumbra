@@ -295,6 +295,10 @@ pub struct RollupBlockHeader {
     pub sig: CollatorBlockSig,
     pub zk_proof_verified: bool,
     #[serde(default)]
+    pub zk_proof_mode: Option<String>,
+    #[serde(default)]
+    pub zk_proof_bytes: Option<usize>,
+    #[serde(default)]
     pub next_program_id_hex: Option<String>,
     #[serde(default)]
     pub next_collators: Option<Vec<CollatorEntry>>,
@@ -348,6 +352,8 @@ pub struct VocRollupRecord {
     pub treasury_pending_micro: u64,
     #[serde(default)]
     pub treasury_pq_addr: String,
+    #[serde(default)]
+    pub zk_required: bool,
     pub collators: Vec<CollatorEntry>,
     pub pending_blocks: Vec<RollupBlockHeader>,
     pub finalized_blocks: Vec<RollupBlockHeader>,
@@ -358,6 +364,13 @@ pub struct VocRollupRecord {
 }
 
 impl VocRollupRecord {
+    pub fn remaining_cap_micro(&self) -> u64 {
+        let committed = self
+            .treasury_disbursed_micro
+            .saturating_add(self.treasury_pending_micro);
+        self.treasury_escrow_cap_micro.saturating_sub(committed)
+    }
+
     pub fn active_collators(&self) -> Vec<&CollatorEntry> {
         self.collators.iter().filter(|c| c.active && !c.slashed).collect()
     }
@@ -448,6 +461,7 @@ pub struct RegisterRollupInput {
     pub min_collator_bond_micro: u64,
     pub treasury_escrow_cap_micro: u64,
     pub treasury_pq_addr: String,
+    pub zk_required: bool,
     pub initial_collators: Vec<CollatorEntry>,
     pub l1_height: u64,
 }
@@ -464,6 +478,8 @@ pub struct SubmitRollupBlockInput {
     pub settlement_deltas: Vec<SettlementDelta>,
     pub sig: CollatorBlockSig,
     pub zk_proof_verified: bool,
+    pub zk_proof_mode: Option<String>,
+    pub zk_proof_bytes: Option<usize>,
     pub next_program_id_hex: Option<String>,
     pub next_collators: Option<Vec<CollatorEntry>>,
 }
@@ -641,6 +657,7 @@ impl VocRollupStore {
             treasury_disbursed_micro: 0,
             treasury_pending_micro: 0,
             treasury_pq_addr: input.treasury_pq_addr.trim().to_string(),
+            zk_required: input.zk_required,
             collators: cols,
             pending_blocks: Vec::new(),
             finalized_blocks: Vec::new(),
@@ -808,11 +825,14 @@ impl VocRollupStore {
             None => None,
         };
 
+        if rec.zk_required && !input.zk_proof_verified {
+            return Err(VocRollupError::Invalid(
+                "rollup requires a verified Ligerito-VM ZK proof for every block",
+            ));
+        }
+
         let delta_sum = sum_deltas(&input.settlement_deltas)?;
-        let committed = rec
-            .treasury_disbursed_micro
-            .saturating_add(rec.treasury_pending_micro);
-        let available = rec.treasury_escrow_cap_micro.saturating_sub(committed);
+        let available = rec.remaining_cap_micro();
         if delta_sum > available {
             return Err(VocRollupError::BlastRadiusExceeded {
                 requested: delta_sum,
@@ -820,7 +840,8 @@ impl VocRollupStore {
             });
         }
 
-        let instant_final = input.zk_proof_verified || rec.challenge_window_blocks == 0;
+        let instant_final = (input.zk_proof_verified || rec.challenge_window_blocks == 0)
+            && rec.pending_blocks.is_empty();
         let new_norm = input.new_state_root_hex.trim().to_ascii_lowercase();
         let header = RollupBlockHeader {
             rollup_id: rec.rollup_id.clone(),
@@ -835,6 +856,8 @@ impl VocRollupStore {
             header_hash_hex: header_hash_hex.clone(),
             sig: input.sig,
             zk_proof_verified: input.zk_proof_verified,
+            zk_proof_mode: input.zk_proof_mode,
+            zk_proof_bytes: input.zk_proof_bytes,
             next_program_id_hex: next_prog_norm,
             next_collators: next_cols_norm,
             finalize_at_l1_height: if instant_final {
@@ -1146,6 +1169,8 @@ mod tests {
             settlement_deltas: deltas,
             sig,
             zk_proof_verified: zk,
+            zk_proof_mode: zk.then(|| "test-verified".to_string()),
+            zk_proof_bytes: zk.then_some(12345),
             next_program_id_hex,
             next_collators,
         }
@@ -1174,6 +1199,7 @@ mod tests {
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: false,
                 initial_collators: vec![c0, c1, c2],
                 l1_height: 99,
             })
@@ -1222,6 +1248,7 @@ mod tests {
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 50_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: false,
                 initial_collators: vec![c0, c1],
                 l1_height: 99,
             })
@@ -1247,9 +1274,12 @@ mod tests {
         assert!(store.rollups["compute-dao"].collators[0].slashed);
         assert_eq!(store.rollups["compute-dao"].treasury_escrow_cap_micro, 60_000_000);
 
-        // Remaining active collator col-1 can still advance cleanly
+        // Remaining active collator col-1 can still advance cleanly.
+        // Because block 1 was optimistic (unfinalized), block 2 cannot leapfrog it silently.
         let ok2 = sign_input("compute-dao", 2, 101, &s1, &s1_alt, &da, &prog, "col-1", vec![], &kp1, 0, true);
         store.submit_block(ok2).unwrap();
+        assert_eq!(store.rollups["compute-dao"].finalized_height, 0);
+        assert_eq!(store.finalize_due_blocks(111), 2);
         assert_eq!(store.rollups["compute-dao"].finalized_height, 2);
     }
 
@@ -1275,6 +1305,7 @@ mod tests {
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 50_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: false,
                 initial_collators: vec![c0],
                 l1_height: 99,
             })
@@ -1328,6 +1359,7 @@ mod tests {
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: false,
                 initial_collators: vec![c0.clone(), c1.clone()],
                 l1_height: 99,
             })
@@ -1421,6 +1453,7 @@ mod tests {
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: false,
                 initial_collators: vec![c0, c1],
                 l1_height: 99,
             })
@@ -1473,6 +1506,7 @@ mod tests {
             min_collator_bond_micro: 5_000_000,
             treasury_escrow_cap_micro: 100_000_000,
             treasury_pq_addr: "penumbra2_treasury".into(),
+            zk_required: false,
             initial_collators: vec![c0.clone()],
             l1_height: 99,
         });
@@ -1489,6 +1523,7 @@ mod tests {
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: false,
                 initial_collators: vec![c0, c1.clone()],
                 l1_height: 99,
             })
@@ -1527,5 +1562,45 @@ mod tests {
         assert_eq!(kept.bond_note_hex.as_deref(), Some("cafebabe"));
         assert_eq!(kept.bond_position, Some(77));
         assert_eq!(kept.bond_tx_hash.as_deref(), Some("0xtx77"));
+    }
+
+    #[test]
+    fn zk_required_rejects_unproved_and_finalizes_verified_instantly() {
+        let (c0, kp0) = mk_collator("col-0", 0x70, 70, 10_000_000);
+        let prog = hex::encode([0xAAu8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let s1 = hex::encode([0x01u8; 32]);
+        let da = hex::encode([0xDDu8; 32]);
+
+        let mut store = VocRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "zk-only".into(),
+                slug: "zk-only".into(),
+                voc_token_id: "ZK".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                challenge_window_blocks: 6,
+                min_collator_bond_micro: 5_000_000,
+                treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: true,
+                initial_collators: vec![c0],
+                l1_height: 99,
+            })
+            .unwrap();
+
+        let unproved = sign_input("zk-only", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, false);
+        assert!(matches!(
+            store.submit_block(unproved),
+            Err(VocRollupError::Invalid("rollup requires a verified Ligerito-VM ZK proof for every block"))
+        ));
+
+        let proved = sign_input("zk-only", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
+        let hdr = store.submit_block(proved).unwrap();
+        assert!(hdr.finalized);
+        assert!(hdr.zk_proof_verified);
+        assert!(store.rollups["zk-only"].pending_blocks.is_empty());
+        assert_eq!(store.rollups["zk-only"].finalized_height, 1);
     }
 }

@@ -877,6 +877,170 @@ pub fn pq_prove_lqt_vote(
     .map_err(err_js)
 }
 
+/// Derive a note's canonical spend nullifier hex for querying `/gov/vote-witness` or `/lqt/vote-witness`.
+#[wasm_bindgen]
+pub fn pq_derive_spend_nullifier(
+    seed_hex: &str,
+    note_json: &str,
+    epoch: u64,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, note) = decode_note_dto(note_json)?;
+    Ok(hex::encode(sk.derive_nullifier(epoch, &note.commitment())))
+}
+
+/// Prove a zero-knowledge non-spending `GovernanceDelegatorVote` bound to a real consensus snapshot
+/// anchor and `IndexedNullifierTree` non-membership witness fetched from `GET /gov/vote-witness`.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_gov_vote_with_snapshot(
+    seed_hex: &str,
+    delegation_note_json: &str,
+    witness_hex: &str,
+    nm_witness_hex: &str,
+    snapshot_nf_root_hex: &str,
+    validator_label: &str,
+    proposal_id: u64,
+    vote_choice: u8,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    if vote_choice > 2 {
+        return Err(err_js("vote_choice must be 0 (Abstain), 1 (Yes), or 2 (No)"));
+    }
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let snapshot_nf_root = hex_decode_32(snapshot_nf_root_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, del_note) = decode_note_dto(delegation_note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let nm_raw = hex::decode(nm_witness_hex.trim()).map_err(err_js)?;
+    let nm_witness: penumbra_pq_pool::tree::NullifierNonMembershipWitness =
+        postcard::from_bytes(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
+    let vote_nullifier = sk.derive_gov_vote_nullifier(proposal_id, &del_note.commitment());
+    let voting_power = del_note.amount;
+
+    let gv = GovVoteWitness {
+        proposal_id,
+        vote_choice,
+        validator_id,
+        delegation_note: del_note,
+        path,
+        nm_witness,
+    };
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![],
+        outputs: vec![],
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::GovernanceDelegatorVote {
+            proposal_id,
+            vote_choice,
+            validator_id,
+            voting_power,
+            snapshot_anchor: anchor,
+            snapshot_nf_root,
+            vote_nullifier,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_votes(&plan, anchor, &[], &[gv], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "voting_power": voting_power,
+        "vote_nullifier": hex::encode(vote_nullifier),
+    }))
+    .map_err(err_js)
+}
+
+/// Prove a zero-knowledge non-spending `LqtVote` bound to a real consensus snapshot anchor and
+/// `IndexedNullifierTree` non-membership witness fetched from `GET /lqt/vote-witness`.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn pq_prove_lqt_vote_with_snapshot(
+    seed_hex: &str,
+    note_json: &str,
+    witness_hex: &str,
+    nm_witness_hex: &str,
+    snapshot_nf_root_hex: &str,
+    validator_label: &str,
+    epoch_index: u64,
+    incentivized_asset_symbol: &str,
+    anchor_hex: &str,
+    epoch: u64,
+    qrom: bool,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
+    let snapshot_nf_root = hex_decode_32(snapshot_nf_root_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, del_note) = decode_note_dto(note_json)?;
+    let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
+    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let nm_raw = hex::decode(nm_witness_hex.trim()).map_err(err_js)?;
+    let nm_witness: penumbra_pq_pool::tree::NullifierNonMembershipWitness =
+        postcard::from_bytes(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
+    let lqt_scope_id = 0x4C51_5400_0000_0000u64 ^ epoch_index;
+    let vote_nullifier = sk.derive_gov_vote_nullifier(lqt_scope_id, &del_note.commitment());
+    let voting_power = del_note.amount;
+    let incentivized_asset = asset_id_from_denom(incentivized_asset_symbol.trim());
+
+    let gv = GovVoteWitness {
+        proposal_id: lqt_scope_id,
+        vote_choice: 1,
+        validator_id,
+        delegation_note: del_note,
+        path,
+        nm_witness,
+    };
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![],
+        outputs: vec![],
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::LqtVote {
+            epoch_index,
+            incentivized_asset,
+            validator_id,
+            voting_power,
+            snapshot_anchor: anchor,
+            snapshot_nf_root,
+            vote_nullifier,
+        }],
+    };
+    let (prover, profile) = prover_for(qrom);
+    let t0 = now_ms();
+    let (tx, metrics) = prover
+        .prove_tx_with_votes(&plan, anchor, &[], &[gv], &sk)
+        .map_err(err_js)?;
+    let prove_ms = (now_ms() - t0).max(metrics.prove_ms);
+    let tx_bytes = postcard::to_allocvec(&tx).map_err(|e| err_js(format!("{e:?}")))?;
+
+    serde_json::to_string(&serde_json::json!({
+        "tx_hex": hex::encode(tx_bytes),
+        "prove_ms": prove_ms,
+        "proof_bytes": metrics.proof_bytes,
+        "profile": profile,
+        "voting_power": voting_power,
+        "vote_nullifier": hex::encode(vote_nullifier),
+    }))
+    .map_err(err_js)
+}
+
 /// Prove a zero-knowledge non-spending `ExternalValueFlow::CompanyProposalVote` in browser WASM!
 /// Proves ownership of a real shielded Permanent Company (VOC) share note at the proposal's
 /// `snapshot_anchor_hex` with both vote-nullifier and canonical spend-nullifier binding.

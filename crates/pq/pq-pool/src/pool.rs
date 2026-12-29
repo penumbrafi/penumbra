@@ -360,6 +360,9 @@ pub struct GovProposalRegistry {
     /// so wallets can obtain unlinkable non-membership witnesses.
     #[serde(skip)]
     pub snapshot_nf_trees: BTreeMap<u64, crate::tree::IndexedNullifierTree>,
+    /// Historical `PqStateTree` edge metadata `(leaf_count, edge_hashes)` keyed by vote scope.
+    #[serde(skip)]
+    pub snapshot_tree_meta: BTreeMap<u64, (u64, Vec<Hash32>)>,
 }
 
 impl GovProposalRegistry {
@@ -767,6 +770,17 @@ impl PqShieldedPool {
             .snapshot_nf_trees
             .get(&scope)
             .and_then(|t| t.non_membership_witness(spend_nf))
+    }
+
+    /// Obtain the historical note commitment Merkle path at `position` as of `scope`'s snapshot.
+    pub fn snapshot_note_witness(
+        &self,
+        scope: u64,
+        position: u64,
+    ) -> Option<crate::tree::MerklePath> {
+        let (snap_len, edge_hashes) = self.gov_registry.snapshot_tree_meta.get(&scope)?;
+        self.state_tree
+            .witness_at_snapshot(position, *snap_len, edge_hashes)
     }
 
     /// Authorize a consensus-verified relayer bounty proof so the next `apply_tx_with_policy`
@@ -1278,6 +1292,9 @@ impl PqShieldedPool {
         self.gov_registry
             .snapshot_nf_trees
             .insert(proposal_id, self.spent_nf_tree.clone());
+        self.gov_registry
+            .snapshot_tree_meta
+            .insert(proposal_id, self.state_tree.snapshot_edge_hashes());
         Ok(snap)
     }
 
@@ -1296,6 +1313,10 @@ impl PqShieldedPool {
             .snapshot_nf_trees
             .entry(scope)
             .or_insert_with(|| self.spent_nf_tree.clone());
+        self.gov_registry
+            .snapshot_tree_meta
+            .entry(scope)
+            .or_insert_with(|| self.state_tree.snapshot_edge_hashes());
         entry.0
     }
 
