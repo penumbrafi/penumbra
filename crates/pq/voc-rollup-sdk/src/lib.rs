@@ -144,6 +144,9 @@ impl<S: VocStateMachine> MultiCollatorCluster<S> {
                 active: true,
                 slashed: false,
                 blocks_authored: 0,
+                bond_note_hex: None,
+                bond_position: None,
+                bond_tx_hash: None,
             };
             collators.push((entry, kp));
         }
@@ -429,6 +432,9 @@ mod tests {
                     active: true,
                     slashed: false,
                     blocks_authored: 0,
+                    bond_note_hex: None,
+                    bond_position: None,
+                    bond_tx_hash: None,
                 };
                 (e, kp)
             })
@@ -454,6 +460,7 @@ mod tests {
                 challenge_window_blocks: 4,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
                 initial_collators: kps.iter().map(|(e, _)| e.clone()).collect(),
                 l1_height: 99,
             })

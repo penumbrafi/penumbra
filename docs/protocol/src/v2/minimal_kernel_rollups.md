@@ -1,10 +1,11 @@
-# Minimal Financial Kernel & VOC Sovereign Rollups
+# Minimal Financial Kernel & Syndicate Rollups
 
 Penumbra v2 keeps its L1 consensus state machine **minimal, deterministic, and
 oracle-free**. Complex domain logic, proprietary pricing engines, experimental
 ML verification, and external credit underwriting live **outside** L1 consensus
-inside competing actors or **VOC Sovereign Rollups**, so bugs or bad debt
-remain strictly isolated to the actor that accepted the risk.
+inside competing actors or **Penumbra Rollups** operated by **Permanent Capital
+Syndicates**, so bugs or bad debt remain strictly isolated to the actor that
+accepted the risk.
 
 ---
 
@@ -12,9 +13,9 @@ remain strictly isolated to the actor that accepted the risk.
 
 | Layer | Responsibility | Who Bears Risk? |
 |---|---|---|
-| **Penumbra v2 L1** | Shielded notes (`P2K2` + cold `spend_auth_proof`), multi-asset conservation, batch DEX, P2P vault settlement, Token Factory / VOC treasuries, generic PayWord channels, ZODA DA (`DaPin`) | **Zero L1 bad debt** — zero ADL, zero synthetic PnL, zero ML oracles |
+| **Penumbra v2 L1** | Shielded notes (`P2K2` + cold `spend_auth_proof`), multi-asset conservation, batch DEX, P2P vault settlement, Token Factory / Syndicate treasuries, generic PayWord channels, ZODA DA (`DaPin`) | **Zero L1 bad debt** — zero ADL, zero synthetic PnL, zero ML oracles |
 | **Competing Solvers & Fillers** | Cross-chain fast-bridge fills (`fast_bridge`) and Just-In-Time (JIT) DEX intent fills (`/dex/intents`) | **Solver inventory** — fronts capital off-chain and prices reorg / execution risk |
-| **VOC Sovereign Rollups** | Guild/company-specific apps (e.g., RSI Embroidery Guild, Compute DAO, gaming/poker rollups) | **That VOC's treasury only** — net settlement deltas capped to deposited reserves |
+| **Syndicate Rollups (Penumbra Rollups)** | App-specific rollups (e.g., Stitches RSI, Compute Market, gaming/poker rollups) | **That Syndicate's treasury only** — net settlement deltas capped to deposited reserves |
 
 ---
 
@@ -28,7 +29,7 @@ Penumbra v2 pairs its passive batch-clearing DEX with **escrowed intents**:
    and specifies `output_denom`, `min_output_amount`, and `expiry_height`
    (`1..=600` blocks).
 2. **Compete & Fill (`POST /dex/intents/fill`):** Any off-chain JIT solver
-   (e.g., market makers, arb desks, or VOC solver syndicates) submits a real
+   (e.g., market makers, arb desks, or solver syndicates) submits a real
    Ligerito HVZK transaction delivering `fill_output_amount >= min_output_amount`
    directly to `maker_pq_addr`.
 3. **Atomic Release:** Only after the maker's output note finalizes in a
@@ -66,20 +67,20 @@ Inspect live open intents, recent fills, and solver competition via
 
 ---
 
-## 4. VOC Sovereign Rollups & Generic PayWord Channels
+## 4. Syndicate Rollups (Penumbra Rollups) & Generic PayWord Channels
 
-Any **Permanent Company (VOC)** launched via Token Factory can operate as a
-sovereign rollup settling on Penumbra v2:
+Any **Permanent Capital Syndicate** launched via Token Factory can operate as
+a sovereign Penumbra Rollup settling on Penumbra v2:
 
 - **L1 anchors:** share token (`share_asset_id`), keyless shielded treasury,
   snapshot-anchored voting (`CompanyProposalVote`, bound to cold
   `spend_auth_proof`), DEX liquidity, and optional encrypted DA (`DaPin`).
 - **Rollup / off-L1 execution:**
-  - *Example — RSI Embroidery Guild:* tracks custom orders, artisan royalties,
+  - *Example — Stitches RSI:* tracks custom orders, artisan royalties,
     membership credentials, and fulfillment disputes on its own state machine.
-  - *Example — Compute DAO:* runs `modgrad-router`, dynamic PropAMM curves,
+  - *Example — Compute Market:* runs `modgrad-router`, dynamic PropAMM curves,
     and experimental inference auditing off-L1, paying GPU hosts over generic
     **3-variant Shielded PayWord Channels** (`Open / Settle / Refund`).
-- **Blast-radius guarantee:** Even a complete failure inside a VOC rollup
-  cannot mint unbacked `UM`, halt Simplex consensus, or touch another VOC's
-  treasury.
+- **Blast-radius guarantee:** Even a complete failure inside a Syndicate Rollup
+  cannot mint unbacked `UM`, halt Simplex consensus, or touch another
+  Syndicate's treasury.

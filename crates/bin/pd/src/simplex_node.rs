@@ -9025,6 +9025,31 @@ async fn release_escrow_note_to(
     recipient_pq_addr: &str,
     rseed_tag: &[u8],
 ) -> std::result::Result<(String, u64, String, u64), (StatusCode, String)> {
+    let chain_id = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?
+        .chain_id
+        .clone();
+    release_keyed_escrow_note_to(
+        st,
+        dex_intent_escrow_key(&chain_id),
+        escrow_note_hex,
+        escrow_pos,
+        recipient_pq_addr,
+        rseed_tag,
+    )
+    .await
+}
+
+async fn release_keyed_escrow_note_to(
+    st: &PqHttpState,
+    escrow_sk: PqSpendKey,
+    escrow_note_hex: &str,
+    escrow_pos: u64,
+    recipient_pq_addr: &str,
+    rseed_tag: &[u8],
+) -> std::result::Result<(String, u64, String, u64), (StatusCode, String)> {
     let escrow_raw = hex::decode(escrow_note_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad escrow_note_hex: {e}")))?;
     let escrow_note: PqNote = postcard::from_bytes(&escrow_raw)
@@ -9032,7 +9057,7 @@ async fn release_escrow_note_to(
     let recipient_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient_pq_addr.trim())
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid recipient_pq_addr".to_string()))?;
 
-    let (chain_id, anchor, epoch, path, profile) = {
+    let (anchor, epoch, path, profile) = {
         let g = st
             .bridge
             .lock()
@@ -9045,13 +9070,7 @@ async fn release_escrow_note_to(
                 format!("escrow note position {escrow_pos} not found in state tree"),
             )
         })?;
-        (
-            g.chain_id.clone(),
-            anchor,
-            epoch,
-            path,
-            g.pool.min_security_profile,
-        )
+        (anchor, epoch, path, g.pool.min_security_profile)
     };
     let out_note = PqNote::new(
         escrow_note.asset_id,
@@ -9063,7 +9082,6 @@ async fn release_escrow_note_to(
         postcard::to_allocvec(&out_note)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?,
     );
-    let escrow_sk = dex_intent_escrow_key(&chain_id);
     let plan = PqTransactionPlan {
         epoch,
         spends: vec![penumbra_pq_pool::SpendPlan {
@@ -9396,6 +9414,29 @@ async fn handle_dex_intent_cancel(
 // Polkadot-Style Multi-Sequencer VOC Sovereign Rollups (`/voc/rollups/*`)
 // ---------------------------------------------------------------------------
 
+fn voc_bond_escrow_key(chain_id: &str) -> PqSpendKey {
+    let seed = blake3_hash(b"penumbra2-voc-bond-escrow-v1", chain_id.as_bytes());
+    PqSpendKey::from_seed(seed)
+}
+
+fn resolve_voc_bond_asset(launchpad: &TokenLaunchpad, voc_token_id: &str) -> (String, Hash32) {
+    let key = voc_token_id.trim();
+    let matched = launchpad.tokens.get(key).or_else(|| {
+        launchpad.tokens.values().find(|t| {
+            t.symbol.eq_ignore_ascii_case(key)
+                || t.asset_id.eq_ignore_ascii_case(key)
+                || format!("tf/{}/{}", t.token_id, t.symbol).eq_ignore_ascii_case(key)
+        })
+    });
+    if let Some(t) = matched {
+        let denom = format!("tf/{}/{}", t.token_id, t.symbol);
+        let asset_id = decode_hex_32(&t.asset_id).unwrap_or_else(|_| asset_id_from_denom(&denom));
+        (denom, asset_id)
+    } else {
+        (key.to_string(), asset_id_from_denom(key))
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct VocRollupRegisterRequest {
     rollup_id: String,
@@ -9409,6 +9450,8 @@ struct VocRollupRegisterRequest {
     min_collator_bond_micro: u64,
     #[serde(default)]
     treasury_escrow_cap_micro: u64,
+    #[serde(default)]
+    treasury_pq_addr: String,
     initial_collators: Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>,
 }
 
@@ -9420,6 +9463,18 @@ fn default_challenge_window() -> u64 {
 struct VocRollupAddCollatorRequest {
     rollup_id: String,
     collator: penumbra_consensus_simplex::voc_rollup::CollatorEntry,
+    #[serde(default)]
+    bond_tx_hex: Option<String>,
+    #[serde(default)]
+    bond_note_hex: Option<String>,
+    #[serde(default)]
+    bond_output_index: Option<usize>,
+}
+
+#[derive(serde::Deserialize)]
+struct VocRollupUnbondRequest {
+    rollup_id: String,
+    collator_id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -9468,9 +9523,13 @@ async fn handle_voc_rollups_list(
     if fin > 0 {
         let _ = g.voc_rollups.save(&g.voc_rollups_path);
     }
+    let bond_escrow_pq_addr = voc_bond_escrow_key(&g.chain_id)
+        .address(0)
+        .to_penumbra2_string();
     let list: Vec<_> = g.voc_rollups.rollups.values().cloned().collect();
     Ok(Json(serde_json::json!({
         "l1_height": h,
+        "bond_escrow_pq_addr": bond_escrow_pq_addr,
         "count": list.len(),
         "rollups": list,
     })))
@@ -9496,8 +9555,15 @@ async fn handle_voc_rollup_get(
         .cloned()
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("rollup '{id}' not found")))?;
     let (primary, fallback) = rec.expected_collators(h);
+    let bond_escrow_pq_addr = voc_bond_escrow_key(&g.chain_id)
+        .address(0)
+        .to_penumbra2_string();
+    let (bond_denom, bond_asset_id) = resolve_voc_bond_asset(&g.launchpad, &rec.voc_token_id);
     Ok(Json(serde_json::json!({
         "l1_height": h,
+        "bond_escrow_pq_addr": bond_escrow_pq_addr,
+        "bond_denom": bond_denom,
+        "bond_asset_id_hex": hex::encode(bond_asset_id),
         "aura_primary_collator": primary,
         "aura_fallback_collator": fallback,
         "rollup": rec,
@@ -9524,6 +9590,7 @@ async fn handle_voc_rollup_register(
             challenge_window_blocks: req.challenge_window_blocks,
             min_collator_bond_micro: req.min_collator_bond_micro,
             treasury_escrow_cap_micro: req.treasury_escrow_cap_micro,
+            treasury_pq_addr: req.treasury_pq_addr,
             initial_collators: req.initial_collators,
             l1_height,
         })
@@ -9547,8 +9614,73 @@ async fn handle_voc_rollup_register(
 
 async fn handle_voc_rollup_add_collator(
     State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupAddCollatorRequest>,
+    Json(mut req): Json<VocRollupAddCollatorRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Optionally verify & lock a real shielded Ligerito VOC-coin escrow bond note.
+    if let (Some(tx_hex), Some(note_hex)) = (req.bond_tx_hex.as_deref(), req.bond_note_hex.as_deref()) {
+        let out_idx = req.bond_output_index.unwrap_or(0);
+        let tx_bytes = hex::decode(tx_hex.trim())
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid bond_tx_hex: {e}")))?;
+        let bond_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode bond_tx: {e:?}")))?;
+        let note_raw = hex::decode(note_hex.trim())
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid bond_note_hex: {e}")))?;
+        let bond_note: PqNote = postcard::from_bytes(&note_raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode bond_note: {e:?}")))?;
+        let (escrow_addr, bond_denom, bond_asset_id) = {
+            let g = st
+                .bridge
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+            let rec = g
+                .voc_rollups
+                .rollups
+                .get(req.rollup_id.trim())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("rollup '{}' not found", req.rollup_id),
+                    )
+                })?;
+            if rec.collators.iter().any(|c| c.collator_id == req.collator.collator_id) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("duplicate collator '{}'", req.collator.collator_id),
+                ));
+            }
+            if req.collator.bond_micro < rec.min_collator_bond_micro {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "insufficient bond: got {}, min {}",
+                        req.collator.bond_micro, rec.min_collator_bond_micro
+                    ),
+                ));
+            }
+            let escrow_addr = voc_bond_escrow_key(&g.chain_id).address(0);
+            let (bond_denom, bond_asset_id) =
+                resolve_voc_bond_asset(&g.launchpad, &rec.voc_token_id);
+            (escrow_addr, bond_denom, bond_asset_id)
+        };
+        if bond_note.address != escrow_addr
+            || bond_note.asset_id != bond_asset_id
+            || bond_note.amount != req.collator.bond_micro
+            || bond_tx.body.output_commitments.get(out_idx) != Some(&bond_note.commitment())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "bond_note must lock exact syndicate share coin '{bond_denom}' bond_micro to bond_escrow_pq_addr"
+                ),
+            ));
+        }
+        let (resp, tx_hash) = submit_preverified_pq_tx(&st, tx_bytes, Vec::new()).await?;
+        let bond_pos = resp.first_output_pos.saturating_add(out_idx as u64);
+        req.collator.bond_note_hex = Some(note_hex.trim().to_string());
+        req.collator.bond_position = Some(bond_pos);
+        req.collator.bond_tx_hash = Some(tx_hash);
+    }
+
     let mut g = st
         .bridge
         .lock()
@@ -9561,62 +9693,143 @@ async fn handle_voc_rollup_add_collator(
     Ok(Json(serde_json::json!({ "ok": true, "rollup": rec })))
 }
 
+async fn handle_voc_rollup_unbond(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupUnbondRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (chain_id, removed) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let h = g.height;
+        let _ = g.voc_rollups.finalize_due_blocks(h);
+        let removed = g
+            .voc_rollups
+            .unbond_collator(&req.rollup_id, &req.collator_id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let _ = g.voc_rollups.save(&g.voc_rollups_path);
+        (g.chain_id.clone(), removed)
+    };
+    let mut refund_note_hex = None;
+    let mut refund_position = None;
+    let mut refund_tx_hash = None;
+    if let (Some(note_hex), Some(pos)) = (removed.bond_note_hex.as_deref(), removed.bond_position) {
+        let tag = format!("unbond:{}:{}", req.rollup_id, req.collator_id);
+        let (nh, rp, tx_h, _) = release_keyed_escrow_note_to(
+            &st,
+            voc_bond_escrow_key(&chain_id),
+            note_hex,
+            pos,
+            &removed.pq_payout_addr,
+            tag.as_bytes(),
+        )
+        .await?;
+        refund_note_hex = Some(nh);
+        refund_position = Some(rp);
+        refund_tx_hash = Some(tx_h);
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "collator_id": req.collator_id,
+        "refund_note_hex": refund_note_hex,
+        "refund_position": refund_position,
+        "refund_tx_hash": refund_tx_hash,
+    })))
+}
+
 async fn handle_voc_rollup_submit_block(
     State(st): State<PqHttpState>,
     Json(req): Json<VocRollupSubmitBlockRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut g = st
-        .bridge
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let l1_h = g.height;
-    let _ = g.voc_rollups.finalize_due_blocks(l1_h);
-    let res = g
-        .voc_rollups
-        .submit_block(penumbra_consensus_simplex::voc_rollup::SubmitRollupBlockInput {
-            rollup_id: req.rollup_id.clone(),
-            rollup_height: req.rollup_height,
-            l1_height: req.l1_height,
-            prev_state_root_hex: req.prev_state_root_hex,
-            new_state_root_hex: req.new_state_root_hex,
-            da_blob_hash_hex: req.da_blob_hash_hex,
-            program_id_hex: req.program_id_hex,
-            collator_id: req.collator_id,
-            settlement_deltas: req.settlement_deltas,
-            sig: req.sig,
-            zk_proof_verified: req.zk_proof_verified,
-            next_program_id_hex: req.next_program_id_hex,
-            next_collators: req.next_collators,
-        });
-    match res {
-        Ok(header) => {
-            let _ = g.voc_rollups.save(&g.voc_rollups_path);
-            push_tape(
-                &mut g,
-                "rollup",
-                &header.rollup_id,
-                &header.collator_id,
-                format!(
-                    "Rollup '{}' #{} by {} (deltas={}, final={})",
-                    header.rollup_id,
-                    header.rollup_height,
-                    header.collator_id,
-                    header.settlement_deltas.len(),
-                    header.finalized
-                ),
-                None,
-            );
-            Ok(Json(serde_json::json!({ "ok": true, "header": header })))
-        }
-        Err(e) => {
-            // Persist equivocation slashes even though the block itself is rejected.
-            if matches!(
-                e,
-                penumbra_consensus_simplex::voc_rollup::VocRollupError::EquivocationSlashed { .. }
-            ) {
+    let outcome = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let l1_h = g.height;
+        let _ = g.voc_rollups.finalize_due_blocks(l1_h);
+        let res = g
+            .voc_rollups
+            .submit_block(penumbra_consensus_simplex::voc_rollup::SubmitRollupBlockInput {
+                rollup_id: req.rollup_id.clone(),
+                rollup_height: req.rollup_height,
+                l1_height: req.l1_height,
+                prev_state_root_hex: req.prev_state_root_hex,
+                new_state_root_hex: req.new_state_root_hex,
+                da_blob_hash_hex: req.da_blob_hash_hex,
+                program_id_hex: req.program_id_hex,
+                collator_id: req.collator_id,
+                settlement_deltas: req.settlement_deltas,
+                sig: req.sig,
+                zk_proof_verified: req.zk_proof_verified,
+                next_program_id_hex: req.next_program_id_hex,
+                next_collators: req.next_collators,
+            });
+        match res {
+            Ok(header) => {
                 let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                push_tape(
+                    &mut g,
+                    "rollup",
+                    &header.rollup_id,
+                    &header.collator_id,
+                    format!(
+                        "Rollup '{}' #{} by {} (deltas={}, final={})",
+                        header.rollup_id,
+                        header.rollup_height,
+                        header.collator_id,
+                        header.settlement_deltas.len(),
+                        header.finalized
+                    ),
+                    None,
+                );
+                Ok(header)
             }
-            Err((StatusCode::CONFLICT, e.to_string()))
+            Err(e) => {
+                // Persist equivocation slashes and sweep any locked VOC-coin bond to treasury.
+                let sweep = if let penumbra_consensus_simplex::voc_rollup::VocRollupError::EquivocationSlashed {
+                    ref collator_id,
+                    ..
+                } = e
+                {
+                    let taken = g
+                        .voc_rollups
+                        .take_slashed_bond_escrow(&req.rollup_id, collator_id)
+                        .map(|(nh, pos, addr)| (g.chain_id.clone(), collator_id.clone(), nh, pos, addr));
+                    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                    taken
+                } else {
+                    None
+                };
+                Err((e.to_string(), sweep))
+            }
+        }
+    };
+    match outcome {
+        Ok(header) => Ok(Json(serde_json::json!({ "ok": true, "header": header }))),
+        Err((err_msg, sweep)) => {
+            if let Some((chain_id, col_id, nh, pos, treasury_addr)) = sweep {
+                if penumbra_pq_pool::PqAddress::from_penumbra2_string(treasury_addr.trim()).is_some() {
+                    let tag = format!("eqv-slash:{}:{}", req.rollup_id, col_id);
+                    if let Ok((_, _, tx_h, _)) = release_keyed_escrow_note_to(
+                        &st,
+                        voc_bond_escrow_key(&chain_id),
+                        &nh,
+                        pos,
+                        &treasury_addr,
+                        tag.as_bytes(),
+                    )
+                    .await
+                    {
+                        if let Ok(mut gg) = st.bridge.lock() {
+                            gg.voc_rollups.set_last_equivocation_slash_tx(&req.rollup_id, tx_h);
+                            let _ = gg.voc_rollups.save(&gg.voc_rollups_path);
+                        }
+                    }
+                }
+            }
+            Err((StatusCode::CONFLICT, err_msg))
         }
     }
 }
@@ -9625,34 +9838,65 @@ async fn handle_voc_rollup_challenge(
     State(st): State<PqHttpState>,
     Json(req): Json<VocRollupChallengeRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut g = st
-        .bridge
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let h = g.height;
-    let chal = g
-        .voc_rollups
-        .challenge_block(
+    let (chain_id, chal, sweep) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let h = g.height;
+        let chal = g
+            .voc_rollups
+            .challenge_block(
+                &req.rollup_id,
+                req.rollup_height,
+                &req.challenger_id,
+                &req.expected_state_root_hex,
+                &req.evidence_hex,
+                h,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let sweep = g
+            .voc_rollups
+            .take_slashed_bond_escrow(&req.rollup_id, &chal.slashed_collator_id);
+        let _ = g.voc_rollups.save(&g.voc_rollups_path);
+        push_tape(
+            &mut g,
+            "rollup",
             &req.rollup_id,
-            req.rollup_height,
-            &req.challenger_id,
-            &req.expected_state_root_hex,
-            &req.evidence_hex,
-            h,
-        )
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _ = g.voc_rollups.save(&g.voc_rollups_path);
-    push_tape(
-        &mut g,
-        "rollup",
-        &req.rollup_id,
-        &chal.slashed_collator_id,
-        format!(
-            "CHALLENGED '{}' #{} — slashed {}, rolled back {} blk(s)",
-            req.rollup_id, chal.rollup_height, chal.slashed_collator_id, chal.rolled_back_blocks
-        ),
-        None,
-    );
+            &chal.slashed_collator_id,
+            format!(
+                "CHALLENGED '{}' #{} — slashed {}, rolled back {} blk(s)",
+                req.rollup_id, chal.rollup_height, chal.slashed_collator_id, chal.rolled_back_blocks
+            ),
+            None,
+        );
+        (g.chain_id.clone(), chal, sweep)
+    };
+    if let Some((nh, pos, treasury_addr)) = sweep {
+        let recipient = if penumbra_pq_pool::PqAddress::from_penumbra2_string(req.challenger_id.trim()).is_some() {
+            req.challenger_id.clone()
+        } else {
+            treasury_addr
+        };
+        if penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient.trim()).is_some() {
+            let tag = format!("chal-slash:{}:{}", req.rollup_id, chal.rollup_height);
+            if let Ok((_, _, tx_h, _)) = release_keyed_escrow_note_to(
+                &st,
+                voc_bond_escrow_key(&chain_id),
+                &nh,
+                pos,
+                &recipient,
+                tag.as_bytes(),
+            )
+            .await
+            {
+                if let Ok(mut g) = st.bridge.lock() {
+                    g.voc_rollups.set_last_challenge_slash_tx(&req.rollup_id, tx_h);
+                    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                }
+            }
+        }
+    }
     Ok(Json(serde_json::json!({ "ok": true, "challenge": chal })))
 }
 
@@ -17660,9 +17904,18 @@ pub async fn run_simplex_node(
         .route("/voc/rollups/:id", get(handle_voc_rollup_get))
         .route("/voc/rollups/register", post(handle_voc_rollup_register))
         .route("/voc/rollups/collator", post(handle_voc_rollup_add_collator))
+        .route("/voc/rollups/unbond", post(handle_voc_rollup_unbond))
         .route("/voc/rollups/submit-block", post(handle_voc_rollup_submit_block))
         .route("/voc/rollups/challenge", post(handle_voc_rollup_challenge))
         .route("/voc/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
+        .route("/syndicates/rollups", get(handle_voc_rollups_list))
+        .route("/syndicates/rollups/:id", get(handle_voc_rollup_get))
+        .route("/syndicates/rollups/register", post(handle_voc_rollup_register))
+        .route("/syndicates/rollups/collator", post(handle_voc_rollup_add_collator))
+        .route("/syndicates/rollups/unbond", post(handle_voc_rollup_unbond))
+        .route("/syndicates/rollups/submit-block", post(handle_voc_rollup_submit_block))
+        .route("/syndicates/rollups/challenge", post(handle_voc_rollup_challenge))
+        .route("/syndicates/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/gov/proposals", get(handle_gov_proposals))
         .route("/stake/delegations", get(handle_stake_delegations))

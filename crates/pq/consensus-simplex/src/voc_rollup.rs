@@ -272,6 +272,12 @@ pub struct CollatorEntry {
     pub active: bool,
     pub slashed: bool,
     pub blocks_authored: u64,
+    #[serde(default)]
+    pub bond_note_hex: Option<String>,
+    #[serde(default)]
+    pub bond_position: Option<u64>,
+    #[serde(default)]
+    pub bond_tx_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +311,8 @@ pub struct EquivocationSlashRecord {
     pub second_header_hash_hex: String,
     pub slashed_bond_micro: u64,
     pub l1_height: u64,
+    #[serde(default)]
+    pub slash_tx_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,6 +325,8 @@ pub struct RollupChallengeRecord {
     pub evidence_hex: String,
     pub rolled_back_blocks: usize,
     pub l1_height: u64,
+    #[serde(default)]
+    pub slash_tx_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +346,8 @@ pub struct VocRollupRecord {
     pub treasury_escrow_cap_micro: u64,
     pub treasury_disbursed_micro: u64,
     pub treasury_pending_micro: u64,
+    #[serde(default)]
+    pub treasury_pq_addr: String,
     pub collators: Vec<CollatorEntry>,
     pub pending_blocks: Vec<RollupBlockHeader>,
     pub finalized_blocks: Vec<RollupBlockHeader>,
@@ -420,6 +432,10 @@ pub enum VocRollupError {
     PendingBlockNotFound(u64),
     #[error("challenge window closed for rollup height {0}")]
     ChallengeWindowClosed(u64),
+    #[error("collator '{0}' still has unfinalized pending blocks; wait for finalization before unbonding")]
+    PendingBlocksUnfinalized(String),
+    #[error("collator '{0}' has been slashed and cannot unbond")]
+    AlreadySlashed(String),
 }
 
 pub struct RegisterRollupInput {
@@ -431,6 +447,7 @@ pub struct RegisterRollupInput {
     pub challenge_window_blocks: u64,
     pub min_collator_bond_micro: u64,
     pub treasury_escrow_cap_micro: u64,
+    pub treasury_pq_addr: String,
     pub initial_collators: Vec<CollatorEntry>,
     pub l1_height: u64,
 }
@@ -486,6 +503,20 @@ fn apply_sovereign_governance_outputs(rec: &mut VocRollupRecord, blk: &RollupBlo
         rec.program_id_hex = next_prog.trim().to_ascii_lowercase();
     }
     if let Some(ref next_cols) = blk.next_collators {
+        let prev_bonds: BTreeMap<String, (Option<String>, Option<u64>, Option<String>)> = rec
+            .collators
+            .iter()
+            .map(|c| {
+                (
+                    c.collator_id.clone(),
+                    (
+                        c.bond_note_hex.clone(),
+                        c.bond_position,
+                        c.bond_tx_hash.clone(),
+                    ),
+                )
+            })
+            .collect();
         rec.collators = next_cols
             .iter()
             .cloned()
@@ -493,6 +524,17 @@ fn apply_sovereign_governance_outputs(rec: &mut VocRollupRecord, blk: &RollupBlo
                 c.active = true;
                 c.slashed = false;
                 c.wots_root_hex = c.wots_root_hex.trim().to_ascii_lowercase();
+                if let Some((prev_note, prev_pos, prev_tx)) = prev_bonds.get(&c.collator_id) {
+                    if c.bond_note_hex.is_none() {
+                        c.bond_note_hex = prev_note.clone();
+                    }
+                    if c.bond_position.is_none() {
+                        c.bond_position = *prev_pos;
+                    }
+                    if c.bond_tx_hash.is_none() {
+                        c.bond_tx_hash = prev_tx.clone();
+                    }
+                }
                 c
             })
             .collect();
@@ -549,6 +591,9 @@ impl VocRollupStore {
         if self.rollups.len() >= MAX_VOC_ROLLUPS {
             return Err(VocRollupError::CapacityReached);
         }
+        if input.voc_token_id.trim().is_empty() {
+            return Err(VocRollupError::Invalid("voc_token_id is required"));
+        }
         if !is_hex32(&input.program_id_hex) || !is_hex32(&input.genesis_state_root_hex) {
             return Err(VocRollupError::Invalid(
                 "program_id_hex and genesis_state_root_hex must be 32-byte hex",
@@ -595,6 +640,7 @@ impl VocRollupStore {
             treasury_escrow_cap_micro: input.treasury_escrow_cap_micro,
             treasury_disbursed_micro: 0,
             treasury_pending_micro: 0,
+            treasury_pq_addr: input.treasury_pq_addr.trim().to_string(),
             collators: cols,
             pending_blocks: Vec::new(),
             finalized_blocks: Vec::new(),
@@ -700,6 +746,7 @@ impl VocRollupStore {
                     second_header_hash_hex: header_hash_hex,
                     slashed_bond_micro: slashed_bond,
                     l1_height: input.l1_height,
+                    slash_tx_hash: None,
                 });
                 return Err(VocRollupError::EquivocationSlashed {
                     collator_id: input.collator_id,
@@ -917,9 +964,86 @@ impl VocRollupStore {
             evidence_hex: evidence_hex.trim().to_string(),
             rolled_back_blocks: dropped.len(),
             l1_height: current_l1_height,
+            slash_tx_hash: None,
         };
         rec.challenges.push(chal.clone());
         Ok(chal)
+    }
+
+    /// Gracefully unbond an active, unslashed collator once none of its blocks remain pending.
+    /// Returns the pre-clear `CollatorEntry` so `pd` can refund any locked `UM` escrow note.
+    pub fn unbond_collator(
+        &mut self,
+        rollup_id: &str,
+        collator_id: &str,
+    ) -> Result<CollatorEntry, VocRollupError> {
+        let rec = self
+            .rollups
+            .get_mut(rollup_id.trim())
+            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+        let active_cnt = rec.active_collators().len();
+        let idx = rec
+            .collators
+            .iter()
+            .position(|c| c.collator_id == collator_id.trim())
+            .ok_or_else(|| VocRollupError::UnknownCollator(collator_id.to_string()))?;
+        if rec.collators[idx].slashed {
+            return Err(VocRollupError::AlreadySlashed(collator_id.to_string()));
+        }
+        if !rec.collators[idx].active {
+            return Err(VocRollupError::UnknownCollator(collator_id.to_string()));
+        }
+        if active_cnt <= 1 {
+            return Err(VocRollupError::Invalid("cannot unbond last active collator"));
+        }
+        if rec
+            .pending_blocks
+            .iter()
+            .any(|b| b.collator_id == collator_id.trim())
+        {
+            return Err(VocRollupError::PendingBlocksUnfinalized(
+                collator_id.to_string(),
+            ));
+        }
+        let snapshot = rec.collators[idx].clone();
+        rec.collators[idx].active = false;
+        rec.collators[idx].bond_micro = 0;
+        rec.collators[idx].bond_note_hex = None;
+        rec.collators[idx].bond_position = None;
+        Ok(snapshot)
+    }
+
+    /// Extract a slashed collator's locked `UM` escrow note exactly once so it can be swept
+    /// on-chain (prevents double-refund or double-slash).
+    pub fn take_slashed_bond_escrow(
+        &mut self,
+        rollup_id: &str,
+        collator_id: &str,
+    ) -> Option<(String, u64, String)> {
+        let rec = self.rollups.get_mut(rollup_id.trim())?;
+        let col = rec
+            .collators
+            .iter_mut()
+            .find(|c| c.collator_id == collator_id.trim() && c.slashed)?;
+        let note_hex = col.bond_note_hex.take()?;
+        let pos = col.bond_position.take()?;
+        Some((note_hex, pos, rec.treasury_pq_addr.clone()))
+    }
+
+    pub fn set_last_equivocation_slash_tx(&mut self, rollup_id: &str, tx_hash: String) {
+        if let Some(rec) = self.rollups.get_mut(rollup_id.trim()) {
+            if let Some(last) = rec.equivocation_slashes.last_mut() {
+                last.slash_tx_hash = Some(tx_hash);
+            }
+        }
+    }
+
+    pub fn set_last_challenge_slash_tx(&mut self, rollup_id: &str, tx_hash: String) {
+        if let Some(rec) = self.rollups.get_mut(rollup_id.trim()) {
+            if let Some(last) = rec.challenges.last_mut() {
+                last.slash_tx_hash = Some(tx_hash);
+            }
+        }
     }
 
     pub fn upgrade_program(
@@ -955,6 +1079,9 @@ mod tests {
             active: true,
             slashed: false,
             blocks_authored: 0,
+            bond_note_hex: None,
+            bond_position: None,
+            bond_tx_hash: None,
         };
         (entry, kp)
     }
@@ -1046,6 +1173,7 @@ mod tests {
                 challenge_window_blocks: 5,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
                 initial_collators: vec![c0, c1, c2],
                 l1_height: 99,
             })
@@ -1093,6 +1221,7 @@ mod tests {
                 challenge_window_blocks: 10,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 50_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
                 initial_collators: vec![c0, c1],
                 l1_height: 99,
             })
@@ -1145,6 +1274,7 @@ mod tests {
                 challenge_window_blocks: 10,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 50_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
                 initial_collators: vec![c0],
                 l1_height: 99,
             })
@@ -1197,6 +1327,7 @@ mod tests {
                 challenge_window_blocks: 5,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
                 initial_collators: vec![c0.clone(), c1.clone()],
                 l1_height: 99,
             })
@@ -1265,5 +1396,136 @@ mod tests {
             .map(|c| c.collator_id.as_str())
             .collect();
         assert_eq!(ids, vec!["col-1", "col-2"]);
+    }
+
+    #[test]
+    fn collator_unbond_blocked_while_pending_and_allowed_after_finalization() {
+        let (mut c0, kp0) = mk_collator("col-0", 0x50, 40, 10_000_000);
+        c0.bond_note_hex = Some("deadbeef".into());
+        c0.bond_position = Some(42);
+        let (c1, _kp1) = mk_collator("col-1", 0x51, 41, 10_000_000);
+        let prog = hex::encode([0x11u8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let s1 = hex::encode([0x01u8; 32]);
+        let da = hex::encode([0x22u8; 32]);
+
+        let mut store = VocRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "unbond-test".into(),
+                slug: "unbond".into(),
+                voc_token_id: "UB".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                challenge_window_blocks: 5,
+                min_collator_bond_micro: 5_000_000,
+                treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
+                initial_collators: vec![c0, c1],
+                l1_height: 99,
+            })
+            .unwrap();
+
+        // L1 height 100 -> 100 % 2 == 0 -> col-0 authors pending block #1
+        let b1 = sign_input("unbond-test", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, false);
+        store.submit_block(b1).unwrap();
+
+        // Unbonding while block #1 is still pending MUST fail!
+        assert!(matches!(
+            store.unbond_collator("unbond-test", "col-0"),
+            Err(VocRollupError::PendingBlocksUnfinalized(_))
+        ));
+
+        // After finalization, col-0 unbonds cleanly and returns locked bond escrow info.
+        assert_eq!(store.finalize_due_blocks(105), 1);
+        let refunded = store.unbond_collator("unbond-test", "col-0").unwrap();
+        assert_eq!(refunded.bond_position, Some(42));
+        assert_eq!(refunded.bond_note_hex.as_deref(), Some("deadbeef"));
+
+        // Cannot unbond the last remaining active collator.
+        assert!(matches!(
+            store.unbond_collator("unbond-test", "col-1"),
+            Err(VocRollupError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn empty_voc_token_id_rejected_and_rotation_preserves_escrowed_bond() {
+        let (c0, kp0) = mk_collator("col-0", 0x60, 50, 10_000_000);
+        let (mut c1, _kp1) = mk_collator("col-1", 0x61, 51, 10_000_000);
+        c1.bond_note_hex = Some("cafebabe".into());
+        c1.bond_position = Some(77);
+        c1.bond_tx_hash = Some("0xtx77".into());
+        let (c2, _kp2) = mk_collator("col-2", 0x62, 52, 10_000_000);
+        let prog = hex::encode([0x11u8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let s1 = hex::encode([0x01u8; 32]);
+        let da = hex::encode([0x22u8; 32]);
+
+        let mut store = VocRollupStore::default();
+        let bad = store.register_rollup(RegisterRollupInput {
+            rollup_id: "no-voc".into(),
+            slug: "no-voc".into(),
+            voc_token_id: "   ".into(),
+            program_id_hex: prog.clone(),
+            genesis_state_root_hex: gen.clone(),
+            challenge_window_blocks: 5,
+            min_collator_bond_micro: 5_000_000,
+            treasury_escrow_cap_micro: 100_000_000,
+            treasury_pq_addr: "penumbra2_treasury".into(),
+            initial_collators: vec![c0.clone()],
+            l1_height: 99,
+        });
+        assert!(matches!(bad, Err(VocRollupError::Invalid("voc_token_id is required"))));
+
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "bond-keep".into(),
+                slug: "bond-keep".into(),
+                voc_token_id: "STITCH".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                challenge_window_blocks: 5,
+                min_collator_bond_micro: 5_000_000,
+                treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
+                initial_collators: vec![c0, c1.clone()],
+                l1_height: 99,
+            })
+            .unwrap();
+
+        // Next collator entry for col-1 omits bond metadata -> must be preserved on finalization.
+        let mut c1_next = c1;
+        c1_next.bond_note_hex = None;
+        c1_next.bond_position = None;
+        c1_next.bond_tx_hash = None;
+
+        let blk = sign_input_gov(
+            "bond-keep",
+            1,
+            100,
+            &gen,
+            &s1,
+            &da,
+            &prog,
+            "col-0",
+            vec![],
+            &kp0,
+            0,
+            false,
+            None,
+            Some(vec![c1_next, c2]),
+        );
+        store.submit_block(blk).unwrap();
+        assert_eq!(store.finalize_due_blocks(105), 1);
+
+        let kept = store.rollups["bond-keep"]
+            .collators
+            .iter()
+            .find(|c| c.collator_id == "col-1")
+            .unwrap();
+        assert_eq!(kept.bond_note_hex.as_deref(), Some("cafebabe"));
+        assert_eq!(kept.bond_position, Some(77));
+        assert_eq!(kept.bond_tx_hash.as_deref(), Some("0xtx77"));
     }
 }

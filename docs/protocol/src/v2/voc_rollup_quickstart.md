@@ -1,8 +1,13 @@
-# VOC Sovereign Rollup Quickstart (`penumbra-voc-rollup-sdk`)
+# Penumbra Rollup Quickstart (Permanent Capital Syndicates)
 
-Build a **sovereign, multi-sequencer post-quantum rollup** on top of Penumbra v2
-by implementing a single Rust trait (`VocStateMachine`) — **zero L1 hard forks,
-zero L1 governance bloat, and zero oracle risk to Penumbra L1**.
+Build a **sovereign, multi-sequencer post-quantum Penumbra Rollup** for your
+**Permanent Capital Syndicate** by implementing a single Rust trait
+(`VocStateMachine`) — **zero L1 hard forks, zero L1 governance bloat, and zero
+oracle risk to Penumbra L1**.
+
+> **API note:** Canonical HTTP routes live under `/syndicates/rollups/*`
+> (with legacy `/voc/rollups/*` aliases mounted identically). The SDK crate
+> keeps the name `penumbra-voc-rollup-sdk` for compatibility.
 
 ---
 
@@ -10,7 +15,7 @@ zero L1 governance bloat, and zero oracle risk to Penumbra L1**.
 
 ```mermaid
 flowchart TB
-    App["Your Business Logic (`impl VocStateMachine`) — RSI, Compute DAO, Guilds, Games"]
+    App["Your Business Logic (`impl VocStateMachine`) — Stitches RSI, Compute Market, Guilds, Games"]
     SDK["`penumbra-voc-rollup-sdk` — Aura Rotation, PQ-WOTS+C Sigs, DA Hashing, Fraud Watcher"]
     L1["Penumbra v2 L1 Minimal Kernel — Simplex 500ms Finality, ZODA DA, Shielded Treasury Cap"]
     App --> SDK --> L1
@@ -68,9 +73,9 @@ cargo run --offline -p penumbra-voc-rollup-sdk --example embroidery_rsi -- \
   --rpc https://pq.penumbra2.rotko.net
 ```
 
-### Example 2 — Compute Market DAO (`examples/compute_market.rs`)
+### Example 2 — Compute Market (`examples/compute_market.rs`)
 
-- Moves all AI compute marketplace state **off Penumbra L1**: GPU host registry, model pricing, PayWord settlement with SLA TTFT discounts, and experimental quality-drift slashing (20% auditor bounty paid strictly from the Compute DAO's own capped treasury).
+- Moves all AI compute marketplace state **off Penumbra L1**: GPU host registry, model pricing, PayWord settlement with SLA TTFT discounts, and experimental quality-drift slashing (20% auditor bounty paid strictly from the Compute Market syndicate's own capped treasury).
 - Self-sovereign router policy upgrade via `next_program_id_hex`.
 
 ```sh
@@ -80,8 +85,46 @@ cargo run --offline -p penumbra-voc-rollup-sdk --example compute_market -- \
 
 ---
 
-## 4. Inspecting Live Rollups
+## 4. Why L1-Anchored Aura + Syndicate Share-Coin Bonds?
+
+- **Aura beats nested BFT for most syndicate rollups:** Penumbra L1 Simplex
+  already provides 500 ms BFT finality. L1-anchored Aura slot rotation
+  (`active[H % k]`, fallback `(H + 1) % k`) stays live with even **1 surviving
+  collator** instead of halting when `>= 1/3` reboot.
+- **Permissionless bonded joining & unbonding in the syndicate's own share coin:**
+  `GET /syndicates/rollups/:id` (alias `/voc/rollups/:id`) exposes
+  `bond_escrow_pq_addr`, `bond_denom`, and `bond_asset_id_hex`. Permanent
+  collators lock a real shielded Ligerito note denominated in that syndicate's
+  **own share coin** via `POST /syndicates/rollups/collator` (`bond_tx_hex`,
+  `bond_note_hex`, `bond_output_index`), giving them direct equity skin in the
+  game in the syndicate they sequence. Equivocation or fraud challenges sweep
+  the slashed share-coin note back to the syndicate's treasury (or challenger);
+  honest collators exit cleanly via `POST /syndicates/rollups/unbond` once
+  their pending blocks finalize.
+- **Minimal L1 boundary:** Penumbra L1 intentionally stops at this settlement
+  cap and syndicate share-coin bond escrow boundary rather than rebuilding full
+  appchain frameworks (such as Commonware, Sovereign SDK, or Polkadot / JAM).
+
+## 5. Minimal Cross-Rollup Messaging (Planned XCM-Lite)
+
+Future rollup-to-rollup and L1-to-rollup composability follows an **XCM-lite**
+design — borrowing Polkadot XCM's typed sovereign-origin model without nested
+`MultiLocation` paths, weight auctions, or HRMP choreography:
+
+- **`Transfer`** *(live today via `SettlementDelta`)* — pay `(asset, amount)`
+  from the syndicate's capped treasury to a shielded `PqAddress`.
+- **`Swap`** *(planned)* — route a treasury trade directly through Penumbra's
+  Batch DEX / JIT solvers (for example, auto-buying back a syndicate's share
+  coin with service revenue).
+- **`SendToRollup`** *(planned)* — transfer `(asset, amount, payload_hash)`
+  into another rollup's L1 inbox (for example, Stitches RSI paying a Compute
+  Market syndicate atomically on L1).
+- **`Inbox` (`consumed_inbox_seq`)** *(planned)* — monotonic L1 → Rollup queue
+  of `(seq, asset, amount, memo)` that rollup blocks must consume in order so
+  collators cannot silently censor inbound deposits or messages.
+
+## 6. Inspecting Live Rollups
 
 ```sh
-curl -s https://pq.penumbra2.rotko.net/voc/rollups | jq
+curl -s https://pq.penumbra2.rotko.net/syndicates/rollups | jq
 ```

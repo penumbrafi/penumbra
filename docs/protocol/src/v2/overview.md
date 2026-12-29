@@ -78,7 +78,7 @@ When `pd` runs in mainnet mode (`TxApplyPolicy::mainnet()`):
   withdrawals (`total_lp_shares > 0`) and consensus-authorized ZODA fraud
   slashing remain active so funds cannot be trapped and repeat offenders cannot
   escape during the exit delay.
-- **Off-consensus testnet routes unmounted:** Faucet, launchpad/VOC token
+- **Off-consensus testnet routes unmounted:** Faucet, launchpad / syndicate token
   factory, margin/chat/tournament, raw Zcash header submission, and background
   Orchard scanning are disabled when `mainnet_mode || is_replicated_p2p`.
 - **Key & RPC isolation:** Admin endpoints bind strictly to loopback (or
@@ -134,7 +134,7 @@ for the full pipeline architecture, benchmark tables, and state-growth roadmap.
 - [R1CS Circuits](./circuits.md) — invariants, justifications, witnesses, public inputs, and constraints for transactions, cold-signed spends, and shielded governance/LQT/company votes.
 - [Keys, Notes, Memos & Nullifiers](./keys_notes_nullifiers.md) — domain tags, address encoding, fee-tiered encrypted memos, commitment trees, and nullifier semantics.
 - [Migration & Rolling Turnstile](./migration_turnstile.md) — `penumbra-1` migration notes, `TxApplyPolicy::mainnet()`, and velocity circuit breakers.
-- [Permanent Capital & Token Factory](./token_factory.md) — minimal 1602 VOC permanent-capital charters, keyless treasuries, snapshot-anchored community voting, and hard `≤ 25%` epoch spend caps.
-- [Minimal Kernel & VOC Rollups](./minimal_kernel_rollups.md) — actor-risk design, shielded DEX intents & competing JIT solvers, `P2K2`-encrypted margin terms, and sovereign VOC rollups (e.g., RSI, Compute DAO).
-- [VOC Rollup Quickstart (SDK)](./voc_rollup_quickstart.md) — `penumbra-voc-rollup-sdk` starting point with copy-pasteable `embroidery_rsi` and `compute_market` examples.
+- [Permanent Capital Syndicates & Token Factory](./token_factory.md) — minimal permanent-capital charters, keyless treasuries, snapshot-anchored community voting, and hard `≤ 25%` epoch spend caps.
+- [Minimal Kernel & Syndicate Rollups](./minimal_kernel_rollups.md) — actor-risk design, shielded DEX intents & competing JIT solvers, `P2K2`-encrypted margin terms, and sovereign Penumbra Rollups (e.g., Stitches RSI, Compute Market).
+- [Syndicate Rollup Quickstart (SDK)](./voc_rollup_quickstart.md) — `penumbra-voc-rollup-sdk` starting point with copy-pasteable `embroidery_rsi` and `compute_market` examples.
 - [Protocol Roadmap (v2.0 → v2.1+)](./roadmap.md) — v2.0 launch gates, v2.1 NOMT + QMDB dual storage engine, commitment-tree scaling, Tachyon bounded nullifiers, and block proof aggregation.

@@ -200,9 +200,9 @@ Because `nf_vote` uses `D_VOTE` and binds `scope`, and `spend_nf` never leaves
 the witness, voting never links a note's plaintext voting balance (`power`) to
 its eventual spend transaction or links multiple votes cast by the same note.
 
-### Permanent Company (VOC) Governance (`CompanyProposalVote`)
+### Permanent Capital Syndicate Governance (`CompanyProposalVote`)
 
-Share-asset holders vote on Permanent Company proposals via
+Share-asset holders vote on Permanent Capital Syndicate proposals via
 `ExternalValueFlow::CompanyProposalVote`, which reuses the exact same
 `VotePublic` snapshot-anchor + `spend_nullifier` R1CS proof with domain-separated
 scope:

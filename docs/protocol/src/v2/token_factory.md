@@ -7,7 +7,7 @@ communities launch fixed-supply shielded tokens, raise permanent capital into a
 founder multisigs, arbitrary smart-contract risk, or bank-run vectors.
 
 > **Implementation & Audit Scope:**
-> - **Implemented in `penumbra-2`:** The launchpad / VOC permanent-capital
+> - **Implemented in `penumbra-2`:** The launchpad / Permanent Capital Syndicate
 >   charter lives in `crates/pq/consensus-simplex/src/launchpad.rs`;
 >   shielded `SyndicateSubscribe`, `SyndicateRedeem`, and snapshot-anchored
 >   `CompanyProposalVote` live in `crates/pq/pq-pool/src/pool.rs`; and the
@@ -27,8 +27,9 @@ the smallest formally verifiable core and **explicitly excludes**:
 
 1. **No founder mint keys:** Supply is fixed at genesis (`MintCapability`
    burned); nobody can dilute holders or mint into a voting proposal.
-2. **No direct treasury redemption in Permanent Capital mode:** Like the 1602
-   VOC joint-stock charter, contributed capital is **permanent** — eliminating
+2. **No direct treasury redemption in Permanent Capital mode:** Modeled on the
+   1602 VOC joint-stock charter, contributed capital in a Permanent Capital
+   Syndicate is **permanent** — eliminating
    oracle-manipulation NAV drains and bank-run death spirals. Holders exit by
    trading shares on the Penumbra DEX at market price.
 3. **No arbitrary treasury execution:** The keyless treasury executes only a

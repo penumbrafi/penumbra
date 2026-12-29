@@ -7230,6 +7230,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "penumbra-voc-rollup-sdk"
+version = "2.1.1"
+dependencies = [
+ "hex",
+ "penumbra-consensus-simplex",
+ "penumbra-pq-pool",
+ "reqwest 0.12.9",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
