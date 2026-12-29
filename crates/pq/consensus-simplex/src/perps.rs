@@ -56,6 +56,10 @@ pub struct PerpMarket {
     /// Last timestamp (unix ms) at which time-scaled funding accrued.
     #[serde(default)]
     pub last_funding_ms: u64,
+    /// Exact signed fractional funding remainder in units of `(micro / EIGHT_HOURS_MS)`.
+    /// Eliminates retroactive rate billing across OI flips and sub-micro truncation.
+    #[serde(default)]
+    pub funding_remainder_ms_micro: i128,
     pub insurance_fund_micro: u64,
     pub total_volume_micro: u64,
     pub open_positions: usize,
@@ -269,6 +273,7 @@ impl ShieldedPerpEngine {
                 funding_rate_bps_8h: 1,
                 cumulative_funding_micro: 0,
                 last_funding_ms: 0,
+                funding_remainder_ms_micro: 0,
                 insurance_fund_micro: 50_000_000, // 50 USDC initial safety buffer
                 total_volume_micro: 0,
                 open_positions: 0,
@@ -685,7 +690,7 @@ impl ShieldedPerpEngine {
     }
 
     fn accrue_funding_at(mkt: &mut PerpMarket, now_ms: u64) {
-        const EIGHT_HOURS_MS: u128 = 8 * 3600 * 1000;
+        const EIGHT_HOURS_MS: i128 = 8 * 3600 * 1000;
         if mkt.last_funding_ms == 0 {
             // Initialize baseline timestamp without charging a phantom 8h epoch on first mark.
             if now_ms > 0 {
@@ -696,24 +701,20 @@ impl ShieldedPerpEngine {
         if now_ms <= mkt.last_funding_ms {
             return;
         }
+        let elapsed_ms = (now_ms - mkt.last_funding_ms) as i128;
+        mkt.last_funding_ms = now_ms;
         if mkt.funding_rate_bps_8h == 0 {
-            // Advance baseline across zero-rate idle windows so a future non-zero rate
-            // never accrues retroactively over elapsed zero-rate time.
-            mkt.last_funding_ms = now_ms;
             return;
         }
-        let elapsed_ms = (now_ms - mkt.last_funding_ms) as u128;
         let epoch_micro = (mkt.funding_rate_bps_8h as i128) * 100;
-        let accrued = (epoch_micro * (elapsed_ms as i128)) / (EIGHT_HOURS_MS as i128);
+        let delta_rem = epoch_micro.saturating_mul(elapsed_ms);
+        let total_rem = mkt.funding_remainder_ms_micro.saturating_add(delta_rem);
+        let accrued = total_rem / EIGHT_HOURS_MS;
+        mkt.funding_remainder_ms_micro = total_rem % EIGHT_HOURS_MS;
         if accrued != 0 {
             mkt.cumulative_funding_micro = mkt
                 .cumulative_funding_micro
                 .saturating_add(accrued.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
-            // Advance only by consumed whole-unit time so fractional sub-micro funding carries over.
-            let consumed_ms = (accrued.unsigned_abs() * EIGHT_HOURS_MS)
-                / epoch_micro.unsigned_abs();
-            let consumed_u64 = consumed_ms.min((now_ms - mkt.last_funding_ms) as u128) as u64;
-            mkt.last_funding_ms = mkt.last_funding_ms.saturating_add(consumed_u64);
         }
     }
 
@@ -976,5 +977,24 @@ mod tests {
             .close_position_at(pos.id, 10_020_000 + 8 * 3600 * 1000)
             .unwrap();
         assert!(closed.funding_paid_micro > 0);
+
+        // Rate flip mid-sub-micro window must NEVER retroactively bill the earlier interval
+        // at the new rate!
+        let mut eng2 = ShieldedPerpEngine::new();
+        eng2.register_market("FLIP-USDC", "FLIP", "USDC", 1_000_000, 10, None);
+        {
+            let m = eng2.markets.get_mut("FLIP-USDC").unwrap();
+            m.last_funding_ms = 1_000;
+            m.funding_rate_bps_8h = 1; // 100 micro / 28_800_000 ms (1 micro per 288_000 ms)
+        }
+        eng2.update_mark_and_sweep_at("FLIP-USDC", 1_000_000, 280_000).unwrap();
+        assert_eq!(eng2.markets["FLIP-USDC"].last_funding_ms, 280_000);
+        assert_eq!(eng2.markets["FLIP-USDC"].cumulative_funding_micro, 0);
+        eng2.markets.get_mut("FLIP-USDC").unwrap().funding_rate_bps_8h = -50;
+        eng2.update_mark_and_sweep_at("FLIP-USDC", 1_000_000, 280_001).unwrap();
+        assert_eq!(
+            eng2.markets["FLIP-USDC"].cumulative_funding_micro, 0,
+            "new -50 bps/8h rate must NOT retroactively bill prior 279s sub-micro window"
+        );
     }
 }

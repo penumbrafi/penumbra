@@ -1364,7 +1364,7 @@ fn remove_wal_durable(wp: &std::path::Path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            tracing::error!(path = %wp.display(), error = %e, "failed to remove pending_qmdb_batch WAL");
+            tracing::error!(path = %wp.display(), error = %e, "failed to remove WAL file");
         }
     }
     if let Some(parent) = wp.parent() {
@@ -1382,137 +1382,137 @@ fn reconcile_pending_qmdb_batch(
     last_app_hash: &[u8; 32],
 ) -> Result<()> {
     let wal_path = data_dir.join("pending_qmdb_batch.postcard");
-    if !wal_path.exists() {
-        return Ok(());
-    }
-    let raw = std::fs::read(&wal_path)
-        .with_context(|| format!("read {}", wal_path.display()))?;
-    let wal: PendingQmdbBatch = postcard::from_bytes(&raw)
-        .map_err(|e| anyhow!("corrupt {}: {e:?}", wal_path.display()))?;
-    if current_height > 0 && wal.height == current_height {
-        let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
-            .map_err(|e| anyhow!("open evm_qmdb for WAL reconciliation: {e}"))?;
-        let cur_next_seq: u64 = qmdb
-            .get(b"ibcv2/meta/next_seq")
-            .and_then(|v| v.try_into().ok())
-            .map(u64::from_be_bytes)
-            .unwrap_or(0);
-        let raw_batch_ops =
-            build_ordered_qmdb_batch_ops(&wal.ibcv2_ops, last_app_hash, &wal.post_jmt_ops);
-        let stale_next_seq = wal.new_next_seq > 0 && cur_next_seq > wal.new_next_seq;
-        let qmdb_root = if stale_next_seq {
-            tracing::warn!(
-                height = current_height,
-                cur_next_seq,
-                wal_next_seq = wal.new_next_seq,
-                "skipping stale WAL QMDB replay because ibcv2/meta/next_seq already advanced; recovering receipts only"
-            );
-            qmdb.root()
-        } else {
-            let needs_qmdb_replay = raw_batch_ops.iter().any(|op| match op {
-                penumbra_consensus_simplex::QmdbOp::Put { key, value } => {
-                    qmdb.get(key) != Some(value.as_slice())
-                }
-                penumbra_consensus_simplex::QmdbOp::Delete { key } => qmdb.get(key).is_some(),
-            });
-            if needs_qmdb_replay {
-                // Replay exact ordered batch verbatim so MMR leaf positions match normal commit.
-                let root = qmdb.commit_batch(&raw_batch_ops).map_err(|e| {
-                    anyhow!("reconcile evm_qmdb WAL at height {current_height}: {e}")
-                })?;
+    if wal_path.exists() {
+        let raw = std::fs::read(&wal_path)
+            .with_context(|| format!("read {}", wal_path.display()))?;
+        let wal: PendingQmdbBatch = postcard::from_bytes(&raw)
+            .map_err(|e| anyhow!("corrupt {}: {e:?}", wal_path.display()))?;
+        if current_height > 0 && wal.height == current_height {
+            let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
+                .map_err(|e| anyhow!("open evm_qmdb for WAL reconciliation: {e}"))?;
+            let cur_next_seq: u64 = qmdb
+                .get(b"ibcv2/meta/next_seq")
+                .and_then(|v| v.try_into().ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
+            let raw_batch_ops =
+                build_ordered_qmdb_batch_ops(&wal.ibcv2_ops, last_app_hash, &wal.post_jmt_ops);
+            let stale_next_seq = wal.new_next_seq > 0 && cur_next_seq > wal.new_next_seq;
+            let qmdb_root = if stale_next_seq {
                 tracing::warn!(
                     height = current_height,
-                    ops = raw_batch_ops.len(),
-                    "reconciled pending_qmdb_batch WAL into evm_qmdb after interrupted commit"
+                    cur_next_seq,
+                    wal_next_seq = wal.new_next_seq,
+                    "skipping stale WAL QMDB replay because ibcv2/meta/next_seq already advanced; recovering receipts only"
                 );
-                root
-            } else {
                 qmdb.root()
-            }
-        };
-        if !wal.pending_ibcv2.is_empty() {
-            let ts_path = data_dir.join("interop_turnstile.json");
-            let mut ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(&ts_path)
-                .map_err(|e| anyhow!("load interop_turnstile for WAL reconciliation: {e}"))?;
-            let wd_path = data_dir.join("evm_withdrawals.json");
-            let mut withdrawals: Vec<EvmWithdrawReceiptDto> = match std::fs::read_to_string(&wd_path) {
-                Ok(s) => serde_json::from_str(&s)
-                    .map_err(|e| anyhow!("corrupt {} during WAL reconciliation: {e}", wd_path.display()))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(anyhow!("read {} during WAL reconciliation: {e}", wd_path.display())),
+            } else {
+                let needs_qmdb_replay = raw_batch_ops.iter().any(|op| match op {
+                    penumbra_consensus_simplex::QmdbOp::Put { key, value } => {
+                        qmdb.get(key) != Some(value.as_slice())
+                    }
+                    penumbra_consensus_simplex::QmdbOp::Delete { key } => qmdb.get(key).is_some(),
+                });
+                if needs_qmdb_replay {
+                    // Replay exact ordered batch verbatim so MMR leaf positions match normal commit.
+                    let root = qmdb.commit_batch(&raw_batch_ops).map_err(|e| {
+                        anyhow!("reconcile evm_qmdb WAL at height {current_height}: {e}")
+                    })?;
+                    tracing::warn!(
+                        height = current_height,
+                        ops = raw_batch_ops.len(),
+                        "reconciled pending_qmdb_batch WAL into evm_qmdb after interrupted commit"
+                    );
+                    root
+                } else {
+                    qmdb.root()
+                }
             };
-            let mut ts_dirty = false;
-            let mut wd_dirty = false;
-            for item in &wal.pending_ibcv2 {
-                if ts.record_outbound_export_idempotent(
-                    item.seq,
-                    item.chain_id,
-                    &item.export_denom,
-                    item.amount_micro,
-                ) {
-                    ts_dirty = true;
+            if !wal.pending_ibcv2.is_empty() {
+                let ts_path = data_dir.join("interop_turnstile.json");
+                let mut ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(&ts_path)
+                    .map_err(|e| anyhow!("load interop_turnstile for WAL reconciliation: {e}"))?;
+                let wd_path = data_dir.join("evm_withdrawals.json");
+                let mut withdrawals: Vec<EvmWithdrawReceiptDto> = match std::fs::read_to_string(&wd_path) {
+                    Ok(s) => serde_json::from_str(&s)
+                        .map_err(|e| anyhow!("corrupt {} during WAL reconciliation: {e}", wd_path.display()))?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => return Err(anyhow!("read {} during WAL reconciliation: {e}", wd_path.display())),
+                };
+                let mut ts_dirty = false;
+                let mut wd_dirty = false;
+                for item in &wal.pending_ibcv2 {
+                    if ts.record_outbound_export_idempotent(
+                        item.seq,
+                        item.chain_id,
+                        &item.export_denom,
+                        item.amount_micro,
+                    ) {
+                        ts_dirty = true;
+                    }
+                    if !withdrawals.iter().any(|w| w.sequence == item.seq) {
+                        let (mmr_proof_hex, mmr_verified) = match qmdb.prove_inclusion(item.qmdb_key_str.as_bytes()) {
+                            Some(ref p) => {
+                                let ok = penumbra_consensus_simplex::verify_qmdb_inclusion(
+                                    &qmdb_root,
+                                    item.qmdb_key_str.as_bytes(),
+                                    item.pkt_payload.as_bytes(),
+                                    p,
+                                );
+                                let hex_p = postcard::to_allocvec(p).map(hex::encode).unwrap_or_default();
+                                (hex_p, ok)
+                            }
+                            None => (String::new(), false),
+                        };
+                        withdrawals.push(EvmWithdrawReceiptDto {
+                            sequence: item.seq,
+                            chain_id: item.chain_id,
+                            chain_name: item.chain_name.clone(),
+                            asset: item.asset.clone(),
+                            amount_micro: item.amount_micro,
+                            recipient_evm_addr: item.clean_addr.clone(),
+                            wrapped_um_contract: item.wrapped_um_contract.clone(),
+                            pq_burn_tx_hash: Some(item.burn_hash_hex.clone()),
+                            burn_verified: true,
+                            penumbra_height: item.block_height,
+                            qmdb_key: item.qmdb_key_str.clone(),
+                            qmdb_root: hex::encode(qmdb_root),
+                            mmr_proof_hex,
+                            mmr_verified,
+                            timestamp_ms: now_unix_ms(),
+                        });
+                        wd_dirty = true;
+                    }
                 }
-                if !withdrawals.iter().any(|w| w.sequence == item.seq) {
-                    let (mmr_proof_hex, mmr_verified) = match qmdb.prove_inclusion(item.qmdb_key_str.as_bytes()) {
-                        Some(ref p) => {
-                            let ok = penumbra_consensus_simplex::verify_qmdb_inclusion(
-                                &qmdb_root,
-                                item.qmdb_key_str.as_bytes(),
-                                item.pkt_payload.as_bytes(),
-                                p,
-                            );
-                            let hex_p = postcard::to_allocvec(p).map(hex::encode).unwrap_or_default();
-                            (hex_p, ok)
-                        }
-                        None => (String::new(), false),
-                    };
-                    withdrawals.push(EvmWithdrawReceiptDto {
-                        sequence: item.seq,
-                        chain_id: item.chain_id,
-                        chain_name: item.chain_name.clone(),
-                        asset: item.asset.clone(),
-                        amount_micro: item.amount_micro,
-                        recipient_evm_addr: item.clean_addr.clone(),
-                        wrapped_um_contract: item.wrapped_um_contract.clone(),
-                        pq_burn_tx_hash: Some(item.burn_hash_hex.clone()),
-                        burn_verified: true,
-                        penumbra_height: item.block_height,
-                        qmdb_key: item.qmdb_key_str.clone(),
-                        qmdb_root: hex::encode(qmdb_root),
-                        mmr_proof_hex,
-                        mmr_verified,
-                        timestamp_ms: now_unix_ms(),
-                    });
-                    wd_dirty = true;
+                if ts_dirty {
+                    ts.save(&ts_path)
+                        .map_err(|e| anyhow!("save interop_turnstile during WAL reconciliation: {e}"))?;
                 }
-            }
-            if ts_dirty {
-                ts.save(&ts_path)
-                    .map_err(|e| anyhow!("save interop_turnstile during WAL reconciliation: {e}"))?;
-            }
-            if wd_dirty {
-                if withdrawals.len() > 4096 {
-                    let drain = withdrawals.len() - 4096;
-                    withdrawals.drain(0..drain);
+                if wd_dirty {
+                    if withdrawals.len() > 4096 {
+                        let drain = withdrawals.len() - 4096;
+                        withdrawals.drain(0..drain);
+                    }
+                    let json_bytes = serde_json::to_vec_pretty(&withdrawals)
+                        .map_err(|e| anyhow!("serialize evm_withdrawals during WAL reconciliation: {e}"))?;
+                    atomic_write_fsync(&wd_path, &json_bytes)
+                        .map_err(|e| anyhow!("persist evm_withdrawals during WAL reconciliation: {e}"))?;
                 }
-                let json_bytes = serde_json::to_vec_pretty(&withdrawals)
-                    .map_err(|e| anyhow!("serialize evm_withdrawals during WAL reconciliation: {e}"))?;
-                atomic_write_fsync(&wd_path, &json_bytes)
-                    .map_err(|e| anyhow!("persist evm_withdrawals during WAL reconciliation: {e}"))?;
             }
         }
+        remove_wal_durable(&wal_path);
     }
-    remove_wal_durable(&wal_path);
-    // Reconcile interrupted devnet `handle_evm_withdraw` JSON persistence after `evm_qmdb` commit.
+    // Reconcile interrupted devnet `handle_evm_withdraw` JSON persistence after `evm_qmdb` commit
+    // unconditionally, even when no block-driver `pending_qmdb_batch.postcard` is present.
     let ew_wal_path = data_dir.join("pending_evm_withdraw.json");
     if ew_wal_path.exists() {
         let raw_ew = std::fs::read_to_string(&ew_wal_path)
             .with_context(|| format!("read {}", ew_wal_path.display()))?;
-        let ew: PendingEvmWithdrawWal = serde_json::from_str(&raw_ew)
+        let mut ew: PendingEvmWithdrawWal = serde_json::from_str(&raw_ew)
             .with_context(|| format!("corrupt {}", ew_wal_path.display()))?;
         let qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
             .map_err(|e| anyhow!("open evm_qmdb for evm_withdraw WAL reconciliation: {e}"))?;
-        if qmdb.get(ew.receipt.qmdb_key.as_bytes()).is_some() {
+        if qmdb.get(ew.receipt.qmdb_key.as_bytes()) == Some(ew.pkt_payload.as_bytes()) {
             let ts_path = data_dir.join("interop_turnstile.json");
             let mut ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(&ts_path)
                 .map_err(|e| anyhow!("load interop_turnstile for evm_withdraw WAL reconciliation: {e}"))?;
@@ -1533,6 +1533,24 @@ fn reconcile_pending_qmdb_batch(
                 Err(e) => return Err(anyhow!("read {} during evm_withdraw WAL reconciliation: {e}", wd_path.display())),
             };
             if !withdrawals.iter().any(|w| w.sequence == ew.receipt.sequence) {
+                let qmdb_root = qmdb.root();
+                let (mmr_proof_hex, mmr_verified) =
+                    match qmdb.prove_inclusion(ew.receipt.qmdb_key.as_bytes()) {
+                        Some(ref p) => {
+                            let ok = penumbra_consensus_simplex::verify_qmdb_inclusion(
+                                &qmdb_root,
+                                ew.receipt.qmdb_key.as_bytes(),
+                                ew.pkt_payload.as_bytes(),
+                                p,
+                            );
+                            let hex_p = postcard::to_allocvec(p).map(hex::encode).unwrap_or_default();
+                            (hex_p, ok)
+                        }
+                        None => (String::new(), false),
+                    };
+                ew.receipt.qmdb_root = hex::encode(qmdb_root);
+                ew.receipt.mmr_proof_hex = mmr_proof_hex;
+                ew.receipt.mmr_verified = mmr_verified;
                 withdrawals.push(ew.receipt);
                 if withdrawals.len() > 4096 {
                     let drain = withdrawals.len() - 4096;
@@ -1552,6 +1570,7 @@ fn reconcile_pending_qmdb_batch(
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PendingEvmWithdrawWal {
     export_denom: String,
+    pkt_payload: String,
     receipt: EvmWithdrawReceiptDto,
 }
 
@@ -4783,7 +4802,11 @@ async fn handle_evm_withdraw(
     // before issuing any QMDB outbound packet/proof.
     let requested_burn_hex = match req.pq_burn_tx_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
-            let clean = raw.trim_start_matches("0x").to_lowercase();
+            let clean = raw
+                .strip_prefix("0x")
+                .or_else(|| raw.strip_prefix("0X"))
+                .unwrap_or(raw)
+                .to_lowercase();
             if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -4869,6 +4892,7 @@ async fn handle_evm_withdraw(
     if let Some(ref wp) = ew_wal_path {
         let wal = PendingEvmWithdrawWal {
             export_denom: canon_export_denom.clone(),
+            pkt_payload: pkt_payload.clone(),
             receipt: receipt.clone(),
         };
         let wal_bytes = serde_json::to_vec(&wal)
@@ -4893,8 +4917,13 @@ async fn handle_evm_withdraw(
             },
         ])
         .map_err(|e| {
+            if matches!(e, penumbra_consensus_simplex::QmdbError::CorruptedLog) {
+                fatal_exit(&format!("fatal: evm_qmdb log corrupted during handle_evm_withdraw; WAL preserved: {e}"));
+            }
             if let Some(ref wp) = ew_wal_path {
-                remove_wal_durable(wp);
+                if g.evm_qmdb.get(qmdb_key_str.as_bytes()).is_none() {
+                    remove_wal_durable(wp);
+                }
             }
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -6925,15 +6954,17 @@ fn finalize_interop_mint(
         .pool
         .insert_bridge_note_commitment(prep.note.commitment())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("pq pool insert failed: {e}")))?;
-    g.interop_turnstile
-        .commit_inbound(
-            prep.chain_id,
-            &prep.denom,
-            prep.amount_base,
-            &prep.nf_hex,
-            prep.current_epoch,
-        )
-        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    if let Err(e) = g.interop_turnstile.commit_inbound(
+        prep.chain_id,
+        &prep.denom,
+        prep.amount_base,
+        &prep.nf_hex,
+        prep.current_epoch,
+    ) {
+        fatal_exit(&format!(
+            "fatal: interop_turnstile commit_inbound failed after pool note insert: {e}"
+        ));
+    }
     if let Err(e) = g.interop_turnstile.save(&g.interop_turnstile_path) {
         fatal_exit(&format!("fatal: failed to persist interop_turnstile after finalize_interop_mint: {e}"));
     }
@@ -14726,12 +14757,13 @@ async fn handle_perps_open(
     let height = g.height;
     let (pos, syndicate_fee) = g
         .perps
-        .open_position(
+        .open_position_at(
             &req.market_id,
             req.is_long,
             req.margin_micro,
             req.leverage_x,
             height,
+            now_unix_ms(),
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Some((ref tid, fee_share)) = syndicate_fee {
@@ -14808,7 +14840,7 @@ async fn handle_perps_close(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let pos = g
         .perps
-        .close_position(req.position_id)
+        .close_position_at(req.position_id, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     push_tape(
         &mut g,
@@ -24025,5 +24057,75 @@ mod pacer_tests {
 
         let _ = std::fs::remove_dir_all(&tmp_norm);
         let _ = std::fs::remove_dir_all(&tmp_wal);
+    }
+
+    #[test]
+    fn pending_evm_withdraw_wal_recovers_without_block_wal_and_populates_proof() {
+        let tmp = std::env::temp_dir().join(format!(
+            "penumbra_ew_wal_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let key = "ibcv2/packets/11155111/1";
+        let payload = "11155111:UM:7500:0x0102030405060708090a0b0c0d0e0f1011121314";
+        {
+            let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(tmp.join("evm_qmdb")).unwrap();
+            qmdb.commit_batch(&[
+                penumbra_consensus_simplex::QmdbOp::Put {
+                    key: key.as_bytes().to_vec(),
+                    value: payload.as_bytes().to_vec(),
+                },
+                penumbra_consensus_simplex::QmdbOp::Put {
+                    key: b"ibcv2/meta/next_seq".to_vec(),
+                    value: 2u64.to_be_bytes().to_vec(),
+                },
+            ])
+            .unwrap();
+        }
+        let wal = PendingEvmWithdrawWal {
+            export_denom: "upenumbra".into(),
+            pkt_payload: payload.into(),
+            receipt: EvmWithdrawReceiptDto {
+                sequence: 1,
+                chain_id: 11155111,
+                chain_name: "sepolia".into(),
+                asset: "UM".into(),
+                amount_micro: 7500,
+                recipient_evm_addr: "0x0102030405060708090a0b0c0d0e0f1011121314".into(),
+                wrapped_um_contract: None,
+                pq_burn_tx_hash: Some("aa".repeat(32)),
+                burn_verified: true,
+                penumbra_height: 10,
+                qmdb_key: key.into(),
+                qmdb_root: String::new(),
+                mmr_proof_hex: String::new(),
+                mmr_verified: false,
+                timestamp_ms: 1234,
+            },
+        };
+        let wal_bytes = serde_json::to_vec(&wal).unwrap();
+        atomic_write_fsync_mode(&tmp.join("pending_evm_withdraw.json"), &wal_bytes, true).unwrap();
+        assert!(!tmp.join("pending_qmdb_batch.postcard").exists());
+
+        reconcile_pending_qmdb_batch(&tmp, 10, &[0u8; 32]).unwrap();
+        assert!(!tmp.join("pending_evm_withdraw.json").exists());
+        let ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(
+            &tmp.join("interop_turnstile.json"),
+        )
+        .unwrap();
+        assert_eq!(ts.exported_um_by_chain.get(&11155111).copied(), Some(7500));
+        let wd_raw = std::fs::read_to_string(tmp.join("evm_withdrawals.json")).unwrap();
+        let wds: Vec<EvmWithdrawReceiptDto> = serde_json::from_str(&wd_raw).unwrap();
+        assert_eq!(wds.len(), 1);
+        assert!(wds[0].mmr_verified);
+        assert!(!wds[0].qmdb_root.is_empty());
+        assert!(!wds[0].mmr_proof_hex.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

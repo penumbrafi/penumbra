@@ -267,11 +267,18 @@ pub fn parse_bsc_header(rlp_header: &[u8], epoch_length: u64) -> Result<ParsedBs
             )));
         }
         let mut validators = Vec::with_capacity(n);
+        let mut seen_addrs = std::collections::BTreeSet::new();
+        let mut seen_pks = std::collections::BTreeSet::new();
         for i in 0..n {
             let off = 1 + i * 68;
             let mut address = [0u8; 20];
             address.copy_from_slice(&body[off..off + 20]);
             let bls_pubkey = body[off + 20..off + 68].to_vec();
+            if !seen_addrs.insert(address) || !seen_pks.insert(bls_pubkey.clone()) {
+                return Err(BscLcError::MalformedExtraData(format!(
+                    "duplicate validator entry at index {i}"
+                )));
+            }
             validators.push(BscValidator {
                 address,
                 bls_pubkey,
@@ -324,8 +331,14 @@ pub fn verify_bsc_bls_attestation(
         return Err(BscLcError::InvalidSignature);
     }
 
+    let mut seen_pks = std::collections::BTreeSet::new();
     let mut pks = Vec::with_capacity(validators.len());
     for (i, v) in validators.iter().enumerate() {
+        if !seen_pks.insert(v.bls_pubkey.as_slice()) {
+            return Err(BscLcError::InvalidPubkey(format!(
+                "duplicate bls_pubkey at validator {i}"
+            )));
+        }
         if ((att.vote_address_set >> i) & 1) == 1 {
             let pk = PublicKey::from_bytes(&v.bls_pubkey)
                 .map_err(|e| BscLcError::InvalidPubkey(format!("validator {i}: {e:?}")))?;
@@ -630,7 +643,7 @@ impl BscLightClientState {
         if promoted_next.is_none()
             && src_epoch == expected_next_ep
             && src_hdr.header.block_number % self.epoch_length != 0
-            && self.next_validators.is_none()
+            && trusted_next.is_none()
             && ancestor_next_validators.is_none()
         {
             return Err(BscLcError::EpochSkipped {

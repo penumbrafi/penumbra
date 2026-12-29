@@ -745,7 +745,7 @@ impl TokenLaunchpad {
 
             let mut remaining_quote = total_net_quote;
             let mut total_tokens_out: u128 = 0;
-            let mut last_swept_idx: Option<usize> = None;
+            let mut swept: Vec<(usize, u64)> = Vec::new();
             for (idx, tr) in token.tranches.iter_mut().enumerate() {
                 if remaining_quote == 0 || tr.token_reserve == 0 {
                     continue;
@@ -761,35 +761,52 @@ impl TokenLaunchpad {
                 tr.quote_reserve = tr.quote_reserve.saturating_add(cost_u64);
                 remaining_quote -= cost;
                 total_tokens_out += take as u128;
-                last_swept_idx = Some(idx);
+                swept.push((idx, take));
                 slot_high = slot_high.max(tr.price_micro_quote);
                 slot_low = slot_low.min(tr.price_micro_quote);
             }
             if total_tokens_out == 0 {
                 return Err(LaunchpadError::InsufficientLiquidity);
             }
-            // Distribute pro-rata preserving exact equal-buyer symmetry; return any integer-division
-            // remainder (< buys.len()) to the last swept tranche so circulating_supply == Σ fills!
+            // Distribute pro-rata preserving exact equal-buyer symmetry; unwind any
+            // integer-division dust LIFO across swept tranches capped at each tranche's
+            // own `take` so no token ever crosses price tiers or orphans quote reserves.
             let allocations: Vec<u64> = net_per_buyer
                 .iter()
                 .map(|&net| ((net as u128) * total_tokens_out / total_net_quote) as u64)
                 .collect();
             let allocated_sum: u128 = allocations.iter().map(|&a| a as u128).sum();
-            let dust = total_tokens_out.saturating_sub(allocated_sum) as u64;
+            if allocated_sum == 0 {
+                // Full dust unwind: restore exact tranche reserves without touching candles/fills.
+                for (idx, take) in swept.into_iter().rev() {
+                    let tr = &mut token.tranches[idx];
+                    tr.token_reserve = tr.token_reserve.saturating_add(take);
+                    let refund = (take as u128)
+                        .saturating_mul(tr.price_micro_quote as u128)
+                        .min(tr.quote_reserve as u128) as u64;
+                    tr.quote_reserve = tr.quote_reserve.saturating_sub(refund);
+                }
+                return Err(LaunchpadError::InsufficientLiquidity);
+            }
+            let mut dust = total_tokens_out.saturating_sub(allocated_sum) as u64;
             if dust > 0 {
-                if let Some(li) = last_swept_idx {
-                    let tr = &mut token.tranches[li];
-                    tr.token_reserve = tr.token_reserve.saturating_add(dust);
-                    let refund = (dust as u128)
+                for (idx, take) in swept.into_iter().rev() {
+                    if dust == 0 {
+                        break;
+                    }
+                    let back = dust.min(take);
+                    let tr = &mut token.tranches[idx];
+                    tr.token_reserve = tr.token_reserve.saturating_add(back);
+                    let refund = (back as u128)
                         .saturating_mul(tr.price_micro_quote as u128)
                         .min(tr.quote_reserve as u128) as u64;
                     tr.quote_reserve = tr.quote_reserve.saturating_sub(refund);
                     remaining_quote = remaining_quote.saturating_add(refund as u128);
+                    dust -= back;
                 }
             }
             let spent_net_quote = total_net_quote.saturating_sub(remaining_quote);
-            let effective_tokens_out = allocated_sum.max(1);
-            let uniform_price = (spent_net_quote / effective_tokens_out).max(1) as u64;
+            let uniform_price = (spent_net_quote / allocated_sum).max(1) as u64;
             slot_high = slot_high.max(uniform_price);
             slot_low = slot_low.min(uniform_price);
 
@@ -2339,5 +2356,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn multi_tranche_dust_unwind_preserves_tier_prices_and_rejects_zero_alloc() {
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "DustTest".into(),
+                    symbol: "DUST".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 100,
+                    start_price_micro: 10,
+                    end_price_micro: 100,
+                    curve: CurveType::Linear,
+                    num_positions: 2,
+                    fee_bps: 0,
+                    charter_mode: CharterMode::BondingCurve,
+                    subscription_target_quote: None,
+                    permanent_treasury_bps: None,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        {
+            let t = lp.tokens.get_mut(&tok.token_id).unwrap();
+            t.tranches[0].price_micro_quote = 10;
+            t.tranches[0].token_reserve = 5;
+            t.tranches[0].quote_reserve = 0;
+            t.tranches[1].price_micro_quote = 100;
+            t.tranches[1].token_reserve = 1;
+            t.tranches[1].quote_reserve = 0;
+            t.total_supply = 6;
+            t.spot_price_micro = 10;
+        }
+
+        // 7 equal buyers * 22 = 154 -> takes 5@10 + 1@100 = 6 tokens -> allocated_sum = 0.
+        // Must reject cleanly without mutating tranche reserves or slot candles.
+        let seven_buys: Vec<BatchOrder> = (0..7)
+            .map(|i| BatchOrder {
+                trader: format!("b{i}"),
+                is_buy: true,
+                amount_in: 22,
+            })
+            .collect();
+        assert!(matches!(
+            lp.execute_uniform_slot_batch(&tok.token_id, &seven_buys, 1),
+            Err(LaunchpadError::InsufficientLiquidity)
+        ));
+        {
+            let t = &lp.tokens[&tok.token_id];
+            assert_eq!(t.tranches[0].token_reserve, 5);
+            assert_eq!(t.tranches[0].quote_reserve, 0);
+            assert_eq!(t.tranches[1].token_reserve, 1);
+            assert_eq!(t.tranches[1].quote_reserve, 0);
+            assert_eq!(t.circulating_supply, 0);
+        }
+
+        // 4 equal buyers * 38 = 152 -> takes 5@10 + 1@100 = 6 tokens -> each gets 1 (sum=4, dust=2).
+        // LIFO unwind puts 1 back in tranche 1 (@100) and 1 back in tranche 0 (@10).
+        let four_buys: Vec<BatchOrder> = (0..4)
+            .map(|i| BatchOrder {
+                trader: format!("b{i}"),
+                is_buy: true,
+                amount_in: 38,
+            })
+            .collect();
+        lp.execute_uniform_slot_batch(&tok.token_id, &four_buys, 2)
+            .unwrap();
+        let t = &lp.tokens[&tok.token_id];
+        assert_eq!(t.circulating_supply, 4);
+        assert_eq!(t.tranches[0].token_reserve, 1);
+        assert_eq!(t.tranches[0].quote_reserve, 40);
+        assert_eq!(t.tranches[1].token_reserve, 1);
+        assert_eq!(t.tranches[1].quote_reserve, 0);
     }
 }
