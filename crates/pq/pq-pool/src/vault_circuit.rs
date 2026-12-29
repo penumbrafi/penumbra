@@ -14,6 +14,7 @@ use ligerito_binary_fields::BinaryElem128 as F;
 use serde::{Deserialize, Serialize};
 
 use crate::gadgets::{add_bits, alloc_bits, const_bits, enforce_bits_eq, extend, hash_elems, select};
+use crate::memo::{DaMemoTier, MemoError, PqKemEncryptedMemo, MLKEM768_EK_BYTES};
 use crate::r1cs::{Cs, Lc};
 use crate::r1cs_proof::{self, R1csError, R1csProof};
 use crate::vision::{self, fe, Digest};
@@ -76,6 +77,56 @@ pub fn vault_terms_hash_digest(apr_bps: u32, maint_bps: u32, window_blocks: u32)
 
 pub fn vault_terms_hash(apr_bps: u32, maint_bps: u32, window_blocks: u32) -> [u8; 32] {
     vision::digest_to_bytes(vault_terms_hash_digest(apr_bps, maint_bps, window_blocks))
+}
+
+/// Bilateral margin-vault terms encrypted end-to-end to the matched lender's diversified
+/// ML-KEM-768 encapsulation key (`P2K2`) and bound to `terms_hash` as AEAD AAD.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarginTermsEnvelope {
+    pub apr_bps: u32,
+    pub maint_bps: u32,
+    pub window_blocks: u32,
+    pub nonce: [u8; 16],
+}
+
+/// Encrypt bilateral `MarginTermsEnvelope` using diversified `P2K2` ML-KEM-768, rejecting
+/// any mismatch against `terms_hash`.
+pub fn encrypt_margin_terms_p2k2(
+    recipient_ek: &[u8; MLKEM768_EK_BYTES],
+    terms: &MarginTermsEnvelope,
+    terms_hash: &[u8; 32],
+) -> Result<Vec<u8>, MemoError> {
+    if vault_terms_hash(terms.apr_bps, terms.maint_bps, terms.window_blocks) != *terms_hash {
+        return Err(MemoError::AuthFailed);
+    }
+    let plain = postcard::to_allocvec(terms).map_err(|_| MemoError::CodecError)?;
+    let env = PqKemEncryptedMemo::encrypt_to_ek_v2(
+        recipient_ek,
+        DaMemoTier::Standard512,
+        &plain,
+        terms_hash,
+    )?;
+    env.to_v2_envelope_bytes()
+}
+
+/// Decrypt a `P2K2`-encrypted `MarginTermsEnvelope` using the lender's `(ivk, diversifier)`
+/// and re-verify `vault_terms_hash(...) == expected_terms_hash` fail-closed.
+pub fn decrypt_margin_terms_p2k2(
+    wire: &[u8],
+    ivk: &[u8; 32],
+    diversifier: &[u8; 16],
+    expected_terms_hash: &[u8; 32],
+) -> Result<MarginTermsEnvelope, MemoError> {
+    let env = PqKemEncryptedMemo::from_v2_envelope_bytes(wire)
+        .ok_or(MemoError::CodecError)??;
+    let plain = env.decrypt_with_ivk_diversified(ivk, diversifier, expected_terms_hash)?;
+    let terms: MarginTermsEnvelope =
+        postcard::from_bytes(&plain).map_err(|_| MemoError::CodecError)?;
+    if vault_terms_hash(terms.apr_bps, terms.maint_bps, terms.window_blocks) != *expected_terms_hash
+    {
+        return Err(MemoError::AuthFailed);
+    }
+    Ok(terms)
 }
 
 /// Compute Vision-4 `vault_cm = H(D_VAULT_CM, [collateral, debt, is_long, terms_hash, r_vault])`.
@@ -381,5 +432,49 @@ mod tests {
             is_long: true,
         };
         assert!(prove_vault_solvency(&p_insolvent, &w_long).is_err());
+    }
+
+    #[test]
+    fn margin_terms_p2k2_bilateral_encryption_and_tamper_rejection() {
+        let lender = crate::keys::PqSpendKey::from_seed([0x71u8; 32]);
+        let intruder = crate::keys::PqSpendKey::from_seed([0x72u8; 32]);
+        let div = lender.address(3).diversifier;
+        let other_div = lender.address(4).diversifier;
+        let ek = lender.diversified_memo_encapsulation_key(&div);
+
+        let terms = MarginTermsEnvelope {
+            apr_bps: 750,
+            maint_bps: 10_800,
+            window_blocks: 24,
+            nonce: [0xABu8; 16],
+        };
+        let th = vault_terms_hash(terms.apr_bps, terms.maint_bps, terms.window_blocks);
+        let wire = encrypt_margin_terms_p2k2(&ek, &terms, &th).expect("encrypt terms");
+
+        // Matched lender decrypts cleanly and verifies exact terms_hash
+        let got = decrypt_margin_terms_p2k2(&wire, lender.ivk(), &div, &th).expect("decrypt terms");
+        assert_eq!(got, terms);
+
+        // Wrong terms_hash rejects on encrypt and decrypt
+        let mut bad_th = th;
+        bad_th[0] ^= 0x01;
+        assert_eq!(
+            encrypt_margin_terms_p2k2(&ek, &terms, &bad_th),
+            Err(MemoError::AuthFailed)
+        );
+        assert_eq!(
+            decrypt_margin_terms_p2k2(&wire, lender.ivk(), &div, &bad_th),
+            Err(MemoError::AuthFailed)
+        );
+
+        // Wrong diversifier or wrong viewing key fails closed
+        assert_eq!(
+            decrypt_margin_terms_p2k2(&wire, lender.ivk(), &other_div, &th),
+            Err(MemoError::AuthFailed)
+        );
+        assert_eq!(
+            decrypt_margin_terms_p2k2(&wire, intruder.ivk(), &div, &th),
+            Err(MemoError::AuthFailed)
+        );
     }
 }

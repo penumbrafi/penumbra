@@ -1,0 +1,573 @@
+//! Shielded DEX Intents & Competing JIT Solver Settlement (`intents`).
+//!
+//! Actor-risk minimal-kernel design:
+//! - Makers lock real shielded `input_amount` of `input_denom` in a deterministic
+//!   intent-escrow `PqNote` (`POST /dex/intents/submit`, verified Ligerito HVZK proof).
+//! - Competing off-chain JIT solvers (`pd` bots, market makers, or VOC solver desks)
+//!   front their own inventory (`fill_output_amount >= min_output_amount` of `output_denom`)
+//!   directly to `maker_pq_addr` in a real Ligerito HVZK transaction (`POST /dex/intents/fill`).
+//! - Only after the maker's output note is finalized does consensus release the escrowed
+//!   input note to `solver_pq_addr` via a real Ligerito HVZK transaction.
+//! - Expired or maker-cancelled intents refund `input_amount` back to `maker_pq_addr`
+//!   (`POST /dex/intents/cancel`).
+//! - Zero protocol bad debt, zero unbacked minting, zero resting LP requirement.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use penumbra_pq_pool::blake3_hash;
+use serde::{Deserialize, Serialize};
+
+pub const MAX_DEX_INTENTS: usize = 4_096;
+pub const DEFAULT_INTENT_TTL_BLOCKS: u64 = 120;
+pub const MAX_INTENT_TTL_BLOCKS: u64 = 600;
+const RECENT_FILLS_CAP: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DexIntentStatus {
+    Open,
+    Filled,
+    Cancelled,
+    Expired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DexIntent {
+    pub intent_id: String,
+    pub maker_pq_addr: String,
+    pub input_denom: String,
+    pub output_denom: String,
+    pub input_amount: u64,
+    pub min_output_amount: u64,
+    pub created_height: u64,
+    pub expiry_height: u64,
+    pub escrow_note_hex: String,
+    pub escrow_position: u64,
+    pub escrow_tx_hash: String,
+    pub status: DexIntentStatus,
+    #[serde(default)]
+    pub filled_by: Option<String>,
+    #[serde(default)]
+    pub solver_label: Option<String>,
+    #[serde(default)]
+    pub fill_output_amount: Option<u64>,
+    #[serde(default)]
+    pub fill_tx_hash: Option<String>,
+    #[serde(default)]
+    pub release_tx_hash: Option<String>,
+    #[serde(default)]
+    pub fill_height: Option<u64>,
+    #[serde(default)]
+    pub improvement_bps: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SolverLeaderboardRow {
+    pub solver_label: String,
+    pub solver_pq_addr: String,
+    pub fills: u64,
+    pub volume_input_total: u128,
+    pub avg_improvement_bps: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DexIntentSnapshot {
+    pub escrow_pq_addr: String,
+    pub open_intents: Vec<DexIntent>,
+    pub recent_fills: Vec<DexIntent>,
+    pub total_submitted: u64,
+    pub total_filled: u64,
+    pub total_cancelled: u64,
+    pub avg_improvement_bps: u64,
+    pub solvers: Vec<SolverLeaderboardRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DexIntentError {
+    #[error("invalid intent: {0}")]
+    Invalid(&'static str),
+    #[error("intent store at capacity ({MAX_DEX_INTENTS})")]
+    CapacityReached,
+    #[error("intent {0} already exists")]
+    Duplicate(String),
+    #[error("intent {0} not found")]
+    NotFound(String),
+    #[error("intent {0} is not open (status={1:?})")]
+    NotOpen(String, DexIntentStatus),
+    #[error("intent {0} has expired at height {1}")]
+    Expired(String, u64),
+    #[error("intent {0} is already being settled")]
+    InFlight(String),
+    #[error("fill output {got} is below min_output_amount {min}")]
+    InsufficientOutput { got: u64, min: u64 },
+    #[error("unauthorized cancel: caller does not match maker and intent has not expired")]
+    UnauthorizedCancel,
+    #[error("io error: {0}")]
+    Io(String),
+}
+
+pub struct RegisterDexIntentInput {
+    pub maker_pq_addr: String,
+    pub input_denom: String,
+    pub output_denom: String,
+    pub input_amount: u64,
+    pub min_output_amount: u64,
+    pub current_height: u64,
+    pub ttl_blocks: Option<u64>,
+    pub nonce_hex: String,
+    pub escrow_note_hex: String,
+    pub escrow_position: u64,
+    pub escrow_tx_hash: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DexIntentStore {
+    #[serde(default)]
+    pub intents: BTreeMap<String, DexIntent>,
+    #[serde(skip)]
+    in_flight: BTreeSet<String>,
+    #[serde(default)]
+    pub total_submitted: u64,
+    #[serde(default)]
+    pub total_filled: u64,
+    #[serde(default)]
+    pub total_cancelled: u64,
+    #[serde(default)]
+    pub total_improvement_bps: u128,
+}
+
+pub fn compute_dex_intent_id(
+    maker_pq_addr: &str,
+    input_denom: &str,
+    output_denom: &str,
+    input_amount: u64,
+    min_output_amount: u64,
+    expiry_height: u64,
+    nonce_hex: &str,
+) -> String {
+    let mut preimage = Vec::with_capacity(
+        maker_pq_addr.len() + input_denom.len() + output_denom.len() + nonce_hex.len() + 32,
+    );
+    preimage.extend_from_slice(maker_pq_addr.trim().as_bytes());
+    preimage.push(0);
+    preimage.extend_from_slice(input_denom.trim().as_bytes());
+    preimage.push(0);
+    preimage.extend_from_slice(output_denom.trim().as_bytes());
+    preimage.push(0);
+    preimage.extend_from_slice(&input_amount.to_le_bytes());
+    preimage.extend_from_slice(&min_output_amount.to_le_bytes());
+    preimage.extend_from_slice(&expiry_height.to_le_bytes());
+    preimage.extend_from_slice(nonce_hex.trim().as_bytes());
+    hex::encode(blake3_hash(b"penumbra2-dex-intent-id-v1", &preimage))
+}
+
+impl DexIntentStore {
+    pub fn load_or_init(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), DexIntentError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|e| DexIntentError::Io(e.to_string()))?;
+        std::fs::write(&tmp, bytes).map_err(|e| DexIntentError::Io(e.to_string()))?;
+        std::fs::rename(&tmp, path).map_err(|e| DexIntentError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Prune oldest closed intents when approaching `MAX_DEX_INTENTS` so live nodes stay bounded.
+    fn prune_closed_if_needed(&mut self) {
+        if self.intents.len() < MAX_DEX_INTENTS {
+            return;
+        }
+        let mut closed: Vec<(u64, String)> = self
+            .intents
+            .iter()
+            .filter(|(_, it)| it.status != DexIntentStatus::Open)
+            .map(|(id, it)| (it.fill_height.unwrap_or(it.created_height), id.clone()))
+            .collect();
+        closed.sort();
+        let to_drop = (self.intents.len() + 1).saturating_sub(MAX_DEX_INTENTS);
+        for (_, id) in closed.into_iter().take(to_drop) {
+            self.intents.remove(&id);
+        }
+    }
+
+    pub fn register_intent(
+        &mut self,
+        input: RegisterDexIntentInput,
+    ) -> Result<DexIntent, DexIntentError> {
+        if input.input_amount == 0 || input.min_output_amount == 0 {
+            return Err(DexIntentError::Invalid("amounts must be greater than zero"));
+        }
+        let in_d = input.input_denom.trim();
+        let out_d = input.output_denom.trim();
+        if in_d.is_empty() || out_d.is_empty() || in_d.eq_ignore_ascii_case(out_d) {
+            return Err(DexIntentError::Invalid(
+                "input_denom and output_denom must be non-empty and distinct",
+            ));
+        }
+        let ttl = input.ttl_blocks.unwrap_or(DEFAULT_INTENT_TTL_BLOCKS);
+        if ttl == 0 || ttl > MAX_INTENT_TTL_BLOCKS {
+            return Err(DexIntentError::Invalid(
+                "ttl_blocks must be within 1..=600",
+            ));
+        }
+        self.prune_closed_if_needed();
+        if self.intents.len() >= MAX_DEX_INTENTS {
+            return Err(DexIntentError::CapacityReached);
+        }
+        let expiry_height = input.current_height.saturating_add(ttl);
+        let intent_id = compute_dex_intent_id(
+            &input.maker_pq_addr,
+            in_d,
+            out_d,
+            input.input_amount,
+            input.min_output_amount,
+            expiry_height,
+            &input.nonce_hex,
+        );
+        if self.intents.contains_key(&intent_id) {
+            return Err(DexIntentError::Duplicate(intent_id));
+        }
+        let intent = DexIntent {
+            intent_id: intent_id.clone(),
+            maker_pq_addr: input.maker_pq_addr.trim().to_string(),
+            input_denom: in_d.to_string(),
+            output_denom: out_d.to_string(),
+            input_amount: input.input_amount,
+            min_output_amount: input.min_output_amount,
+            created_height: input.current_height,
+            expiry_height,
+            escrow_note_hex: input.escrow_note_hex,
+            escrow_position: input.escrow_position,
+            escrow_tx_hash: input.escrow_tx_hash,
+            status: DexIntentStatus::Open,
+            filled_by: None,
+            solver_label: None,
+            fill_output_amount: None,
+            fill_tx_hash: None,
+            release_tx_hash: None,
+            fill_height: None,
+            improvement_bps: None,
+        };
+        self.intents.insert(intent_id, intent.clone());
+        self.total_submitted += 1;
+        Ok(intent)
+    }
+
+    pub fn expire_stale(&mut self, current_height: u64) -> usize {
+        let mut count = 0usize;
+        for (id, intent) in self.intents.iter_mut() {
+            if intent.status == DexIntentStatus::Open
+                && current_height > intent.expiry_height
+                && !self.in_flight.contains(id)
+            {
+                intent.status = DexIntentStatus::Expired;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn validate_and_reserve_fill(
+        &mut self,
+        intent_id: &str,
+        fill_output_amount: u64,
+        current_height: u64,
+    ) -> Result<DexIntent, DexIntentError> {
+        let id = intent_id.trim();
+        if self.in_flight.contains(id) {
+            return Err(DexIntentError::InFlight(id.to_string()));
+        }
+        let intent = self
+            .intents
+            .get(id)
+            .ok_or_else(|| DexIntentError::NotFound(id.to_string()))?;
+        if intent.status != DexIntentStatus::Open {
+            return Err(DexIntentError::NotOpen(id.to_string(), intent.status));
+        }
+        if current_height > intent.expiry_height {
+            return Err(DexIntentError::Expired(id.to_string(), intent.expiry_height));
+        }
+        if fill_output_amount < intent.min_output_amount {
+            return Err(DexIntentError::InsufficientOutput {
+                got: fill_output_amount,
+                min: intent.min_output_amount,
+            });
+        }
+        let cloned = intent.clone();
+        self.in_flight.insert(id.to_string());
+        Ok(cloned)
+    }
+
+    pub fn release_reservation(&mut self, intent_id: &str) {
+        self.in_flight.remove(intent_id.trim());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_fill(
+        &mut self,
+        intent_id: &str,
+        solver_pq_addr: String,
+        solver_label: String,
+        fill_output_amount: u64,
+        fill_tx_hash: String,
+        release_tx_hash: String,
+        fill_height: u64,
+    ) -> Result<DexIntent, DexIntentError> {
+        let id = intent_id.trim();
+        self.in_flight.remove(id);
+        let intent = self
+            .intents
+            .get_mut(id)
+            .ok_or_else(|| DexIntentError::NotFound(id.to_string()))?;
+        if intent.status != DexIntentStatus::Open {
+            return Err(DexIntentError::NotOpen(id.to_string(), intent.status));
+        }
+        let improvement_bps = ((fill_output_amount.saturating_sub(intent.min_output_amount) as u128)
+            * 10_000u128
+            / (intent.min_output_amount.max(1) as u128)) as u64;
+        intent.status = DexIntentStatus::Filled;
+        intent.filled_by = Some(solver_pq_addr.trim().to_string());
+        intent.solver_label = Some(if solver_label.trim().is_empty() {
+            "anon-solver".to_string()
+        } else {
+            solver_label.trim().to_string()
+        });
+        intent.fill_output_amount = Some(fill_output_amount);
+        intent.fill_tx_hash = Some(fill_tx_hash);
+        intent.release_tx_hash = Some(release_tx_hash);
+        intent.fill_height = Some(fill_height);
+        intent.improvement_bps = Some(improvement_bps);
+
+        self.total_filled += 1;
+        self.total_improvement_bps = self
+            .total_improvement_bps
+            .saturating_add(improvement_bps as u128);
+        Ok(intent.clone())
+    }
+
+    pub fn validate_and_reserve_cancel(
+        &mut self,
+        intent_id: &str,
+        caller_pq_addr: &str,
+        current_height: u64,
+    ) -> Result<(DexIntent, bool), DexIntentError> {
+        let id = intent_id.trim();
+        if self.in_flight.contains(id) {
+            return Err(DexIntentError::InFlight(id.to_string()));
+        }
+        let intent = self
+            .intents
+            .get(id)
+            .ok_or_else(|| DexIntentError::NotFound(id.to_string()))?;
+        if intent.status != DexIntentStatus::Open && intent.status != DexIntentStatus::Expired {
+            return Err(DexIntentError::NotOpen(id.to_string(), intent.status));
+        }
+        let expired = current_height > intent.expiry_height || intent.status == DexIntentStatus::Expired;
+        if !expired && caller_pq_addr.trim() != intent.maker_pq_addr {
+            return Err(DexIntentError::UnauthorizedCancel);
+        }
+        let cloned = intent.clone();
+        self.in_flight.insert(id.to_string());
+        Ok((cloned, expired))
+    }
+
+    pub fn complete_cancel(
+        &mut self,
+        intent_id: &str,
+        expired: bool,
+    ) -> Result<DexIntent, DexIntentError> {
+        let id = intent_id.trim();
+        self.in_flight.remove(id);
+        let intent = self
+            .intents
+            .get_mut(id)
+            .ok_or_else(|| DexIntentError::NotFound(id.to_string()))?;
+        intent.status = if expired {
+            DexIntentStatus::Expired
+        } else {
+            DexIntentStatus::Cancelled
+        };
+        self.total_cancelled += 1;
+        Ok(intent.clone())
+    }
+
+    pub fn snapshot(&self, escrow_pq_addr: String, current_height: u64) -> DexIntentSnapshot {
+        let mut open_intents = Vec::new();
+        let mut recent_fills = Vec::new();
+        let mut solver_map: BTreeMap<String, (String, u64, u128, u128)> = BTreeMap::new();
+
+        for intent in self.intents.values() {
+            match intent.status {
+                DexIntentStatus::Open if current_height <= intent.expiry_height => {
+                    open_intents.push(intent.clone());
+                }
+                DexIntentStatus::Filled => {
+                    recent_fills.push(intent.clone());
+                    let label = intent
+                        .solver_label
+                        .clone()
+                        .unwrap_or_else(|| "anon-solver".to_string());
+                    let addr = intent.filled_by.clone().unwrap_or_default();
+                    let imp = intent.improvement_bps.unwrap_or(0) as u128;
+                    let entry = solver_map.entry(label).or_insert((addr, 0, 0, 0));
+                    entry.1 += 1;
+                    entry.2 = entry.2.saturating_add(intent.input_amount as u128);
+                    entry.3 = entry.3.saturating_add(imp);
+                }
+                _ => {}
+            }
+        }
+        open_intents.sort_by_key(|i| i.expiry_height);
+        recent_fills.sort_by(|a, b| {
+            b.fill_height
+                .unwrap_or(0)
+                .cmp(&a.fill_height.unwrap_or(0))
+        });
+        recent_fills.truncate(RECENT_FILLS_CAP);
+
+        let mut solvers: Vec<SolverLeaderboardRow> = solver_map
+            .into_iter()
+            .map(|(solver_label, (solver_pq_addr, fills, volume_input_total, imp_sum))| {
+                SolverLeaderboardRow {
+                    solver_label,
+                    solver_pq_addr,
+                    fills,
+                    volume_input_total,
+                    avg_improvement_bps: (imp_sum / (fills.max(1) as u128)) as u64,
+                }
+            })
+            .collect();
+        solvers.sort_by(|a, b| {
+            b.fills
+                .cmp(&a.fills)
+                .then_with(|| b.avg_improvement_bps.cmp(&a.avg_improvement_bps))
+        });
+
+        let avg_improvement_bps = if self.total_filled > 0 {
+            (self.total_improvement_bps / (self.total_filled as u128)) as u64
+        } else {
+            0
+        };
+
+        DexIntentSnapshot {
+            escrow_pq_addr,
+            open_intents,
+            recent_fills,
+            total_submitted: self.total_submitted,
+            total_filled: self.total_filled,
+            total_cancelled: self.total_cancelled,
+            avg_improvement_bps,
+            solvers,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_input(nonce: &str, min_out: u64, height: u64, ttl: u64) -> RegisterDexIntentInput {
+        RegisterDexIntentInput {
+            maker_pq_addr: "penumbra2_maker".to_string(),
+            input_denom: "upenumbra".to_string(),
+            output_denom: "USDC".to_string(),
+            input_amount: 100_000_000,
+            min_output_amount: min_out,
+            current_height: height,
+            ttl_blocks: Some(ttl),
+            nonce_hex: nonce.to_string(),
+            escrow_note_hex: "aa".to_string(),
+            escrow_position: 7,
+            escrow_tx_hash: "bb".to_string(),
+        }
+    }
+
+    #[test]
+    fn dex_intent_lifecycle_improvement_and_double_fill_protection() {
+        let mut store = DexIntentStore::default();
+        let intent = store.register_intent(mk_input("n1", 99_000_000, 100, 50)).unwrap();
+        assert_eq!(intent.expiry_height, 150);
+
+        // Under-paying solver rejected strictly
+        assert!(matches!(
+            store.validate_and_reserve_fill(&intent.intent_id, 98_999_999, 105),
+            Err(DexIntentError::InsufficientOutput { .. })
+        ));
+
+        // First solver reserves; second solver blocked with InFlight
+        store
+            .validate_and_reserve_fill(&intent.intent_id, 100_980_000, 105)
+            .unwrap();
+        assert!(matches!(
+            store.validate_and_reserve_fill(&intent.intent_id, 102_000_000, 105),
+            Err(DexIntentError::InFlight(_))
+        ));
+
+        // Complete fill computes exact 200 bps improvement over 99.00 USDC min
+        let filled = store
+            .complete_fill(
+                &intent.intent_id,
+                "penumbra2_solver_a".to_string(),
+                "jit-solver-tight".to_string(),
+                100_980_000,
+                "fill_tx".to_string(),
+                "rel_tx".to_string(),
+                106,
+            )
+            .unwrap();
+        assert_eq!(filled.status, DexIntentStatus::Filled);
+        assert_eq!(filled.improvement_bps, Some(200));
+
+        // Re-fill after completion rejected
+        assert!(matches!(
+            store.validate_and_reserve_fill(&intent.intent_id, 105_000_000, 107),
+            Err(DexIntentError::NotOpen(_, DexIntentStatus::Filled))
+        ));
+
+        let snap = store.snapshot("penumbra2_escrow".to_string(), 107);
+        assert_eq!(snap.open_intents.len(), 0);
+        assert_eq!(snap.recent_fills.len(), 1);
+        assert_eq!(snap.total_filled, 1);
+        assert_eq!(snap.avg_improvement_bps, 200);
+        assert_eq!(snap.solvers[0].solver_label, "jit-solver-tight");
+    }
+
+    #[test]
+    fn dex_intent_cancel_and_expiry_rules() {
+        let mut store = DexIntentStore::default();
+        let intent = store.register_intent(mk_input("n2", 50_000_000, 100, 10)).unwrap();
+
+        // Non-maker cannot cancel before expiry
+        assert!(matches!(
+            store.validate_and_reserve_cancel(&intent.intent_id, "penumbra2_other", 105),
+            Err(DexIntentError::UnauthorizedCancel)
+        ));
+        // After expiry anyone can trigger refund back to maker
+        let (_it, expired) = store
+            .validate_and_reserve_cancel(&intent.intent_id, "penumbra2_other", 111)
+            .unwrap();
+        assert!(expired);
+        let done = store.complete_cancel(&intent.intent_id, expired).unwrap();
+        assert_eq!(done.status, DexIntentStatus::Expired);
+        assert_eq!(store.total_cancelled, 1);
+
+        // Maker can cancel before expiry
+        let i2 = store.register_intent(mk_input("n3", 50_000_000, 100, 10)).unwrap();
+        let (_it2, exp2) = store
+            .validate_and_reserve_cancel(&i2.intent_id, "penumbra2_maker", 101)
+            .unwrap();
+        assert!(!exp2);
+        let done2 = store.complete_cancel(&i2.intent_id, exp2).unwrap();
+        assert_eq!(done2.status, DexIntentStatus::Cancelled);
+    }
+}

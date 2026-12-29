@@ -3044,6 +3044,7 @@ struct SpeciesStats {
     initial_equity_usd: f64,
     last_equity_by_agent: BTreeMap<String, f64>,
     init_equity_by_agent: BTreeMap<String, f64>,
+    faucet_inflow_usd_by_agent: BTreeMap<String, f64>,
     trades: u64,
     volume_usd: f64,
     quotes: u64,
@@ -3052,6 +3053,8 @@ struct SpeciesStats {
     solvency_proofs: u64,
     liquidations: u64,
     perp_opens: u64,
+    intent_submits: u64,
+    intent_fills: u64,
     ticks_sum: u64,
     ticks_cnt: u64,
 }
@@ -3099,6 +3102,21 @@ impl Scoreboard {
         }
     }
 
+    fn record_faucet_refill(&self, species: &str, agent: &str, usd_value: f64) {
+        if !usd_value.is_finite() || usd_value <= 0.0 {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            let st = g.entry(species.to_string()).or_default();
+            // Only count top-ups after the agent's baseline equity is recorded.
+            if st.init_equity_by_agent.contains_key(agent) {
+                *st.faucet_inflow_usd_by_agent
+                    .entry(agent.to_string())
+                    .or_default() += usd_value;
+            }
+        }
+    }
+
     fn bump(&self, species: &str, field: &str, delta: u64) {
         if let Ok(mut g) = self.inner.lock() {
             let st = g.entry(species.to_string()).or_default();
@@ -3108,6 +3126,8 @@ impl Scoreboard {
                 "solvency_proofs" => st.solvency_proofs += delta,
                 "liquidations" => st.liquidations += delta,
                 "perp_opens" => st.perp_opens += delta,
+                "intent_submits" => st.intent_submits += delta,
+                "intent_fills" => st.intent_fills += delta,
                 _ => {}
             }
         }
@@ -3121,14 +3141,15 @@ impl Scoreboard {
         for (species, st) in g.iter() {
             let init_eq: f64 = st.init_equity_by_agent.values().sum();
             let last_eq: f64 = st.last_equity_by_agent.values().sum();
-            let pnl = last_eq - init_eq;
+            let faucet_in: f64 = st.faucet_inflow_usd_by_agent.values().sum();
+            let pnl = last_eq - init_eq - faucet_in;
             let avg_ticks = if st.ticks_cnt > 0 {
                 st.ticks_sum as f64 / st.ticks_cnt as f64
             } else {
                 0.0
             };
             rows.push((
-                st.volume_usd + st.quotes as f64 * 10.0,
+                st.volume_usd + st.quotes as f64 * 10.0 + (st.intent_fills + st.intent_submits) as f64 * 25.0,
                 serde_json::json!({
                     "species": species,
                     "agents": st.last_equity_by_agent.len(),
@@ -3140,7 +3161,10 @@ impl Scoreboard {
                     "solvency_proofs": st.solvency_proofs,
                     "liquidations": st.liquidations,
                     "perp_opens": st.perp_opens,
+                    "intent_submits": st.intent_submits,
+                    "intent_fills": st.intent_fills,
                     "avg_ticks": (avg_ticks * 100.0).round() / 100.0,
+                    "faucet_inflow_usd": (faucet_in * 100.0).round() / 100.0,
                     "pnl_usd": (pnl * 100.0).round() / 100.0,
                 }),
             ));
@@ -3352,6 +3376,8 @@ async fn execute_real_swap(
     notional_quote: f64,
     ref_price: f64,
     reason: &str,
+    zoo: &ZooShared,
+    species: &str,
 ) -> Result<Option<(u64, f64)>, String> {
     assert_no_unbacked_taz(cfg.base_denom)?;
     assert_no_unbacked_taz(cfg.quote_denom)?;
@@ -3362,11 +3388,21 @@ async fn execute_real_swap(
 
     if taker.total_base() < seed_base_units * 15 / 100 {
         if let Ok((n, p)) = client.devnet_pq_faucet(&addr, cfg.base_denom, seed_base_units).await {
+            zoo.scoreboard.record_faucet_refill(
+                species,
+                &taker.name,
+                (seed_base_units as f64 / base_unit as f64) * ref_price,
+            );
             taker.base_notes.push((n, p));
         }
     }
     if taker.total_quote() < seed_quote_units * 15 / 100 {
         if let Ok((n, p)) = client.devnet_pq_faucet(&addr, cfg.quote_denom, seed_quote_units).await {
+            zoo.scoreboard.record_faucet_refill(
+                species,
+                &taker.name,
+                seed_quote_units as f64 / quote_unit as f64,
+            );
             taker.quote_notes.push((n, p));
         }
     }
@@ -3691,6 +3727,8 @@ async fn run_taker_task(
                 clip,
                 state.fair,
                 reason,
+                &zoo,
+                species,
             )
             .await
             {
@@ -3777,11 +3815,21 @@ async fn requote_maker_once(
 
     if ag.total_base() < seed_base_units * 15 / 100 {
         if let Ok((n, p)) = client.devnet_pq_faucet(&addr, cfg.base_denom, seed_base_units).await {
+            zoo.scoreboard.record_faucet_refill(
+                species,
+                &ag.name,
+                (seed_base_units as f64 / base_unit as f64) * live_mid,
+            );
             ag.base_notes.push((n, p));
         }
     }
     if ag.total_quote() < seed_quote_units * 15 / 100 {
         if let Ok((n, p)) = client.devnet_pq_faucet(&addr, cfg.quote_denom, seed_quote_units).await {
+            zoo.scoreboard.record_faucet_refill(
+                species,
+                &ag.name,
+                seed_quote_units as f64 / quote_unit as f64,
+            );
             ag.quote_notes.push((n, p));
         }
     }
@@ -5081,7 +5129,7 @@ async fn run_liquidator_and_scoreboard_task(
             println!("[live-bots][scoreboard] ===== 60s LIVE SPECIES LEADERBOARD =====");
             for r in &rows {
                 println!(
-                    "  {:<14} agents={:<2} quotes={:<4} trades={:<4} vol=${:<10.0} margin={} ch={} zk_ok={} liq={} perp={} ticks={:.2} pnl=${:+.0}",
+                    "  {:<15} agents={:<2} quotes={:<4} trades={:<4} vol=${:<10.0} margin={} ch={} zk_ok={} liq={} perp={} int={}/{} ticks={:.2} pnl=${:+.0} (faucet=${:.0})",
                     r["species"].as_str().unwrap_or(""),
                     r["agents"].as_u64().unwrap_or(0),
                     r["quotes"].as_u64().unwrap_or(0),
@@ -5092,8 +5140,11 @@ async fn run_liquidator_and_scoreboard_task(
                     r["solvency_proofs"].as_u64().unwrap_or(0),
                     r["liquidations"].as_u64().unwrap_or(0),
                     r["perp_opens"].as_u64().unwrap_or(0),
+                    r["intent_submits"].as_u64().unwrap_or(0),
+                    r["intent_fills"].as_u64().unwrap_or(0),
                     r["avg_ticks"].as_f64().unwrap_or(0.0),
                     r["pnl_usd"].as_f64().unwrap_or(0.0),
+                    r["faucet_inflow_usd"].as_f64().unwrap_or(0.0),
                 );
             }
             zoo.telemetry.log(serde_json::json!({
@@ -5105,6 +5156,336 @@ async fn run_liquidator_and_scoreboard_task(
 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+}
+
+async fn prove_intent_transfer_tx(
+    client: &PqClient,
+    sk: &PqSpendKey,
+    in_notes: &mut Vec<(PqNote, u64)>,
+    asset_id: AssetId,
+    send_amount: u64,
+    recipient: penumbra_pq_pool::PqAddress,
+    rseed_tag: &[u8],
+) -> Result<(PqTransaction, PqNote, usize, Option<PqNote>), String> {
+    let mut picked = Vec::new();
+    let mut picked_sum = 0u64;
+    let mut rem = Vec::new();
+    for (n, p) in in_notes.drain(..) {
+        if picked_sum < send_amount && n.asset_id == asset_id {
+            picked_sum = picked_sum.saturating_add(n.amount);
+            picked.push((n, p));
+        } else {
+            rem.push((n, p));
+        }
+    }
+    if picked_sum < send_amount {
+        *in_notes = picked.into_iter().chain(rem).collect();
+        return Err("insufficient balance for intent transfer".to_string());
+    }
+    let out_note = PqNote::new(
+        asset_id,
+        send_amount,
+        recipient,
+        blake3_hash(b"penumbra2-intent-bot-out", rseed_tag),
+    );
+    let change_amt = picked_sum - send_amount;
+    let mut outputs = vec![out_note.clone()];
+    let change_note = if change_amt > 0 {
+        let cn = PqNote::new(
+            asset_id,
+            change_amt,
+            sk.address(0),
+            blake3_hash(b"penumbra2-intent-bot-chg", rseed_tag),
+        );
+        outputs.push(cn.clone());
+        Some(cn)
+    } else {
+        None
+    };
+    let positions: Vec<u64> = picked.iter().map(|(_, p)| *p).collect();
+    let spends: Vec<SpendPlan> = picked
+        .iter()
+        .map(|(n, p)| SpendPlan {
+            note: n.clone(),
+            position: *p,
+        })
+        .collect();
+    let (anchor, epoch, witnesses) = match client.fetch_matching_witnesses_many(&positions).await {
+        Ok(v) => v,
+        Err(e) => {
+            *in_notes = picked.into_iter().chain(rem).collect();
+            return Err(e);
+        }
+    };
+    let plan = PqTransactionPlan {
+        epoch,
+        spends,
+        outputs,
+        swaps: vec![],
+        external_flows: vec![],
+    };
+    let sk_c = sk.clone();
+    let tx_res = tokio::task::spawn_blocking(move || {
+        let prover = PqTxProver::with_profile(penumbra_pq_pool::SecurityProfile::Classical100);
+        let fvk = sk_c.full_viewing_key();
+        let (unsigned, r_auths, _) = prover
+            .prove_tx_hot_unsigned(&plan, anchor, &witnesses, &[], &fvk)
+            .map_err(|e| format!("intent hot prove: {e}"))?;
+        let (tx, _, _) = prover
+            .sign_spend_auth_cold(unsigned, &plan, &r_auths, &sk_c)
+            .map_err(|e| format!("intent cold sign: {e}"))?;
+        Ok::<_, String>(tx)
+    })
+    .await
+    .map_err(|e| format!("join: {e}"))?;
+    match tx_res {
+        Ok(tx) => {
+            *in_notes = rem;
+            Ok((tx, out_note, 0, change_note))
+        }
+        Err(e) => {
+            *in_notes = picked.into_iter().chain(rem).collect();
+            Err(e)
+        }
+    }
+}
+
+async fn run_dex_intent_arena_task(
+    client: PqClient,
+    seed: String,
+    zoo: ZooShared,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+        _ = shutdown.changed() => return,
+    }
+    let um_id = asset_id_from_denom("upenumbra");
+    let usdc_id = asset_id_from_denom("USDC");
+    let maker_sk = PqSpendKey::from_seed(blake3_hash(b"p2-intent-maker", seed.as_bytes()));
+    let maker_addr = maker_sk.address(0).to_penumbra2_string();
+    let mut maker_um: Vec<(PqNote, u64)> = Vec::new();
+    let mut maker_usdc: Vec<(PqNote, u64)> = Vec::new();
+
+    let solver_specs: [(&str, u64, u64); 2] = [
+        ("jit-solver-fast", 8, 10),
+        ("jit-solver-tight", 16, 13),
+    ];
+    let mut solvers: Vec<(&str, u64, u64, PqSpendKey, String, Vec<(PqNote, u64)>, Vec<(PqNote, u64)>)> =
+        Vec::new();
+    for (name, imp_bps, _cadence) in solver_specs {
+        let sk = PqSpendKey::from_seed(blake3_hash(name.as_bytes(), seed.as_bytes()));
+        let addr = sk.address(0).to_penumbra2_string();
+        solvers.push((name, imp_bps, _cadence, sk, addr, Vec::new(), Vec::new()));
+    }
+
+    let mut seq = 0u64;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        seq += 1;
+
+        // Top up maker and solvers if low (strictly UM/USDC only, zero unbacked TAZ).
+        let maker_um_bal: u64 = maker_um.iter().map(|(n, _)| n.amount).sum();
+        if maker_um_bal < 500_000_000 {
+            if let Ok((n, p)) = client.devnet_pq_faucet(&maker_addr, "upenumbra", 2_000_000_000).await {
+                maker_um.push((n, p));
+            }
+        }
+        let maker_usdc_bal: u64 = maker_usdc.iter().map(|(n, _)| n.amount).sum();
+        if maker_usdc_bal < 500_000_000 {
+            if let Ok((n, p)) = client.devnet_pq_faucet(&maker_addr, "USDC", 2_000_000_000).await {
+                maker_usdc.push((n, p));
+            }
+        }
+        for (_, _, _, _, addr, s_um, s_usdc) in &mut solvers {
+            if s_um.iter().map(|(n, _)| n.amount).sum::<u64>() < 500_000_000 {
+                if let Ok((n, p)) = client.devnet_pq_faucet(addr, "upenumbra", 2_000_000_000).await {
+                    s_um.push((n, p));
+                }
+            }
+            if s_usdc.iter().map(|(n, _)| n.amount).sum::<u64>() < 500_000_000 {
+                if let Ok((n, p)) = client.devnet_pq_faucet(addr, "USDC", 2_000_000_000).await {
+                    s_usdc.push((n, p));
+                }
+            }
+        }
+
+        let Ok(snap) = client.get_json("/dex/intents").await else {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+                _ = shutdown.changed() => break,
+            }
+            continue;
+        };
+        let Some(escrow_addr_str) = snap.get("escrow_pq_addr").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(escrow_addr) = penumbra_pq_pool::PqAddress::from_penumbra2_string(escrow_addr_str) else {
+            continue;
+        };
+
+        // 1. Submit a fresh shielded UM -> USDC or USDC -> UM intent if fewer than 2 open.
+        let open_arr = snap
+            .get("open_intents")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if open_arr.len() < 2 {
+            let live_mid = client
+                .get_json("/margin/markets")
+                .await
+                .ok()
+                .and_then(|m| {
+                    m.get("markets")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|x| x.get("market_id").and_then(|v| v.as_str()) == Some("UM-USDC"))
+                        })
+                        .and_then(|x| x.get("mark_price_micro").and_then(|v| v.as_u64()))
+                })
+                .unwrap_or(1_000_000) as f64
+                / 1e6;
+
+            let sell_um = seq % 2 == 1;
+            let (in_denom, out_denom, in_asset, in_amt, min_out, notes_mut) = if sell_um {
+                let in_amt = 120_000_000u64; // 120 UM
+                let min_out = ((120.0 * live_mid * 0.9970) * 1e6).round().max(1.0) as u64; // 30 bps room for JIT competition
+                ("upenumbra", "USDC", um_id, in_amt, min_out, &mut maker_um)
+            } else {
+                let in_amt = 120_000_000u64; // 120 USDC
+                let min_out = ((120.0 / live_mid.max(0.1) * 0.9970) * 1e6).round().max(1.0) as u64;
+                ("USDC", "upenumbra", usdc_id, in_amt, min_out, &mut maker_usdc)
+            };
+            let nonce_hex = format!("intent-{seq}-{}", now_ms());
+            if let Ok((tx, escrow_note, idx, chg)) = prove_intent_transfer_tx(
+                &client,
+                &maker_sk,
+                notes_mut,
+                in_asset,
+                in_amt,
+                escrow_addr,
+                nonce_hex.as_bytes(),
+            )
+            .await
+            {
+                let tx_hex = hex::encode(postcard::to_allocvec(&tx).unwrap_or_default());
+                let note_hex = hex::encode(postcard::to_allocvec(&escrow_note).unwrap_or_default());
+                let body = serde_json::json!({
+                    "maker_pq_addr": maker_addr,
+                    "input_denom": in_denom,
+                    "output_denom": out_denom,
+                    "input_amount": in_amt,
+                    "min_output_amount": min_out,
+                    "ttl_blocks": 120,
+                    "nonce_hex": nonce_hex,
+                    "escrow_note_hex": note_hex,
+                    "escrow_output_index": idx,
+                    "escrow_tx_hex": tx_hex,
+                });
+                if let Ok(resp) = client.post_json("/dex/intents/submit", &body).await {
+                    if let (Some(cn), Some(_h)) = (chg, resp.get("block_height").and_then(|v| v.as_u64())) {
+                        // Track change note conservatively by refreshing witness only when needed; skip guessing pos here.
+                        let _ = cn;
+                    }
+                    zoo.scoreboard.bump("intent-maker", "intent_submits", 1);
+                    zoo.telemetry.log(serde_json::json!({
+                        "event": "intent_submit",
+                        "ts_ms": now_ms(),
+                        "pair": format!("{in_denom}/{out_denom}"),
+                        "agent": "intent-maker",
+                        "species": "intent-maker",
+                        "input_amount": in_amt,
+                        "min_output_amount": min_out,
+                    }));
+                }
+            }
+        }
+
+        // 2. Competing JIT solvers race to fill open intents with price improvement over min_output_amount.
+        if let Ok(snap2) = client.get_json("/dex/intents").await {
+            if let Some(open) = snap2.get("open_intents").and_then(|v| v.as_array()) {
+                for (oi, it) in open.iter().enumerate() {
+                    let Some(intent_id) = it.get("intent_id").and_then(|v| v.as_str()) else { continue };
+                    let Some(maker_pq_str) = it.get("maker_pq_addr").and_then(|v| v.as_str()) else { continue };
+                    let Some(maker_pq) = penumbra_pq_pool::PqAddress::from_penumbra2_string(maker_pq_str) else { continue };
+                    let Some(in_denom) = it.get("input_denom").and_then(|v| v.as_str()) else { continue };
+                    let Some(out_denom) = it.get("output_denom").and_then(|v| v.as_str()) else { continue };
+                    let min_out = it.get("min_output_amount").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if min_out == 0 {
+                        continue;
+                    }
+                    // Alternate priority so both solvers compete and appear on leaderboard.
+                    let pick_idx = ((seq as usize) + oi) % solvers.len();
+                    let (s_name, imp_bps, _, ref s_sk, ref s_addr, ref mut s_um, ref mut s_usdc) =
+                        solvers[pick_idx];
+                    let fill_out = min_out.saturating_add((min_out as u128 * imp_bps as u128 / 10_000) as u64);
+                    let out_asset = asset_id_from_denom(out_denom);
+                    let (notes_in, notes_recv) = if out_denom == "USDC" {
+                        (s_usdc, s_um)
+                    } else {
+                        (s_um, s_usdc)
+                    };
+                    let tag = format!("fill:{intent_id}:{s_name}:{seq}");
+                    if let Ok((fill_tx, maker_out_note, out_idx, _chg)) = prove_intent_transfer_tx(
+                        &client,
+                        s_sk,
+                        notes_in,
+                        out_asset,
+                        fill_out,
+                        maker_pq,
+                        tag.as_bytes(),
+                    )
+                    .await
+                    {
+                        let body = serde_json::json!({
+                            "intent_id": intent_id,
+                            "solver_pq_addr": s_addr,
+                            "solver_label": s_name,
+                            "fill_output_amount": fill_out,
+                            "maker_output_note_hex": hex::encode(postcard::to_allocvec(&maker_out_note).unwrap_or_default()),
+                            "maker_output_index": out_idx,
+                            "fill_tx_hex": hex::encode(postcard::to_allocvec(&fill_tx).unwrap_or_default()),
+                        });
+                        if let Ok(resp) = client.post_json("/dex/intents/fill", &body).await {
+                            if let (Some(pn_hex), Some(pos)) = (
+                                resp.get("solver_payout_note_hex").and_then(|v| v.as_str()),
+                                resp.get("solver_payout_position").and_then(|v| v.as_u64()),
+                            ) {
+                                if let Ok(raw) = hex::decode(pn_hex) {
+                                    if let Ok(pn) = postcard::from_bytes::<PqNote>(&raw) {
+                                        notes_recv.push((pn, pos));
+                                    }
+                                }
+                            }
+                            zoo.scoreboard.bump(s_name, "intent_fills", 1);
+                            zoo.telemetry.log(serde_json::json!({
+                                "event": "intent_fill",
+                                "ts_ms": now_ms(),
+                                "pair": format!("{in_denom}/{out_denom}"),
+                                "agent": s_name,
+                                "species": s_name,
+                                "intent_id": intent_id,
+                                "fill_output_amount": fill_out,
+                                "improvement_bps": imp_bps,
+                            }));
+                            println!(
+                                "[live-bots][intent] {s_name} JIT-filled #{} ({in_denom}->{out_denom}, +{imp_bps}bps vs min)",
+                                &intent_id[..8.min(intent_id.len())]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(12)) => {}
             _ = shutdown.changed() => break,
         }
     }
@@ -5878,6 +6259,15 @@ async fn run_live_market(
             l2_client,
             seed.to_string(),
             nonce_store.clone(),
+            zoo.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
+    // Shielded DEX intent maker + 2 competing JIT solvers (fast vs tight price improvement).
+    if let Ok(int_client) = PqClient::new(rpc) {
+        handles.push(tokio::spawn(run_dex_intent_arena_task(
+            int_client,
+            seed.to_string(),
             zoo.clone(),
             shutdown_rx.clone(),
         )));

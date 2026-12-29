@@ -844,6 +844,8 @@ struct PqBridgeState {
     dot_lc: penumbra_consensus_simplex::polkadot_light_client::PolkadotLightClientStore,
     fast_bridge_path: PathBuf,
     fast_bridge: penumbra_consensus_simplex::fast_bridge::FastBridgeStore,
+    dex_intents_path: PathBuf,
+    dex_intents: penumbra_consensus_simplex::intents::DexIntentStore,
 }
 
 /// Options for running `pd simplex-start` as a permissionless, stake-free observer / full node
@@ -8883,6 +8885,511 @@ async fn handle_fast_bridge_fill(
     })))
 }
 
+// ---------------------------------------------------------------------------
+// Shielded DEX Intents & Competing JIT Solver Settlement (`/dex/intents/*`)
+// ---------------------------------------------------------------------------
+
+fn dex_intent_escrow_key(chain_id: &str) -> PqSpendKey {
+    let seed = blake3_hash(b"penumbra2-dex-intent-escrow-v1", chain_id.as_bytes());
+    PqSpendKey::from_seed(seed)
+}
+
+#[derive(serde::Deserialize)]
+struct DexIntentSubmitRequest {
+    maker_pq_addr: String,
+    input_denom: String,
+    output_denom: String,
+    input_amount: u64,
+    min_output_amount: u64,
+    #[serde(default)]
+    ttl_blocks: Option<u64>,
+    nonce_hex: String,
+    escrow_note_hex: String,
+    escrow_output_index: usize,
+    escrow_tx_hex: String,
+    #[serde(default)]
+    encrypted_memos: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct DexIntentFillRequest {
+    intent_id: String,
+    solver_pq_addr: String,
+    #[serde(default)]
+    solver_label: String,
+    fill_output_amount: u64,
+    maker_output_note_hex: String,
+    maker_output_index: usize,
+    fill_tx_hex: String,
+    #[serde(default)]
+    encrypted_memos: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct DexIntentCancelRequest {
+    intent_id: String,
+    caller_pq_addr: String,
+}
+
+async fn submit_preverified_pq_tx(
+    st: &PqHttpState,
+    tx_bytes: Vec<u8>,
+    encrypted_memos: Vec<String>,
+) -> std::result::Result<(PqSubmitTxResponse, String), (StatusCode, String)> {
+    let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
+    let (snap_anchors, snap_min_profile, snap_spent_nfs) = match st.bridge.lock() {
+        Ok(g) => (
+            g.pool.valid_anchors.clone(),
+            g.pool.min_security_profile,
+            g.pool.spent_canonical_nullifiers.clone(),
+        ),
+        Err(_) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock poisoned".to_string(),
+            ))
+        }
+    };
+    let tx_bytes_check = tx_bytes.clone();
+    let verify_res = tokio::task::spawn_blocking(move || {
+        let tx = postcard::from_bytes::<PqTransaction>(&tx_bytes_check)
+            .map_err(|e| format!("decode PqTransaction: {e:?}"))?;
+        crate::rpc_security::check_public_submit_tx_flows(&tx)?;
+        let eff_hex = hex::encode(tx.body.effect_hash());
+        let metrics = penumbra_pq_pool::verify_tx_independent_with_min_profile(
+            &tx,
+            &snap_anchors,
+            snap_min_profile,
+            |nf| snap_spent_nfs.contains(nf),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok::<_, String>((tx, metrics, eff_hex))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("preverify join: {e}")))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, format!("proof rejected: {e}")))?;
+    let (tx, metrics, eff_hex) = verify_res;
+    if let Ok(mut cache) = st.preverify_cache.lock() {
+        cache.insert(
+            preverify_key,
+            PreverifiedEntry {
+                tx,
+                metrics,
+                verified_min_profile: snap_min_profile,
+            },
+        );
+    }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    st.pq_submit
+        .send(PendingPqTx {
+            tx_bytes,
+            encrypted_memos,
+            swap_recipient: None,
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "simplex block driver stopped".to_string(),
+            )
+        })?;
+    let resp = tokio::time::timeout(Duration::from_secs(20), reply_rx)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "timed out waiting for Simplex block finality".to_string(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "simplex driver dropped reply".to_string(),
+            )
+        })?;
+    if !resp.ok {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            resp.error.unwrap_or_else(|| "tx rejected by pool".to_string()),
+        ));
+    }
+    Ok((resp, eff_hex))
+}
+
+async fn release_escrow_note_to(
+    st: &PqHttpState,
+    escrow_note_hex: &str,
+    escrow_pos: u64,
+    recipient_pq_addr: &str,
+    rseed_tag: &[u8],
+) -> std::result::Result<(String, u64, String, u64), (StatusCode, String)> {
+    let escrow_raw = hex::decode(escrow_note_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad escrow_note_hex: {e}")))?;
+    let escrow_note: PqNote = postcard::from_bytes(&escrow_raw)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode escrow note: {e:?}")))?;
+    let recipient_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient_pq_addr.trim())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid recipient_pq_addr".to_string()))?;
+
+    let (chain_id, anchor, epoch, path, profile) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let anchor = g.pool.state_tree.root();
+        let epoch = g.pool.nullifiers.current_epoch;
+        let path = g.pool.state_tree.witness(escrow_pos).ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                format!("escrow note position {escrow_pos} not found in state tree"),
+            )
+        })?;
+        (
+            g.chain_id.clone(),
+            anchor,
+            epoch,
+            path,
+            g.pool.min_security_profile,
+        )
+    };
+    let out_note = PqNote::new(
+        escrow_note.asset_id,
+        escrow_note.amount,
+        recipient_addr,
+        blake3_hash(b"penumbra2-dex-intent-release-rseed", rseed_tag),
+    );
+    let out_note_hex = hex::encode(
+        postcard::to_allocvec(&out_note)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?,
+    );
+    let escrow_sk = dex_intent_escrow_key(&chain_id);
+    let plan = PqTransactionPlan {
+        epoch,
+        spends: vec![penumbra_pq_pool::SpendPlan {
+            note: escrow_note,
+            position: escrow_pos,
+        }],
+        outputs: vec![out_note],
+        swaps: vec![],
+        external_flows: vec![],
+    };
+    let tx_bytes = tokio::task::spawn_blocking(move || {
+        let prover = PqTxProver::with_profile(profile);
+        let fvk = escrow_sk.full_viewing_key();
+        let (unsigned, r_auths, _) = prover
+            .prove_tx_hot_unsigned(&plan, anchor, &[path], &[], &fvk)
+            .map_err(|e| format!("hot prove escrow release: {e}"))?;
+        let (tx, _, _) = prover
+            .sign_spend_auth_cold(unsigned, &plan, &r_auths, &escrow_sk)
+            .map_err(|e| format!("cold sign escrow release: {e}"))?;
+        postcard::to_allocvec(&tx).map_err(|e| format!("encode release tx: {e:?}"))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("release join: {e}")))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let (resp, tx_hash) = submit_preverified_pq_tx(st, tx_bytes, Vec::new()).await?;
+    Ok((out_note_hex, resp.first_output_pos, tx_hash, resp.height))
+}
+
+async fn handle_dex_intents_list(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<penumbra_consensus_simplex::intents::DexIntentSnapshot>, StatusCode> {
+    let mut g = st.bridge.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let escrow_addr = dex_intent_escrow_key(&g.chain_id).address(0).to_penumbra2_string();
+    let height = g.height;
+    g.dex_intents.expire_stale(height);
+    Ok(Json(g.dex_intents.snapshot(escrow_addr, height)))
+}
+
+async fn handle_dex_intent_submit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<DexIntentSubmitRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.submit_tx_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for dex intent submit".to_string(),
+        ));
+    }
+    let _maker_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(req.maker_pq_addr.trim())
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid maker_pq_addr".to_string()))?;
+    let tx_bytes = hex::decode(req.escrow_tx_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid escrow_tx_hex: {e}")))?;
+    if tx_bytes.len() > 512 * 1024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "PQ transaction exceeds 512 KB cap".to_string(),
+        ));
+    }
+    let escrow_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode escrow_tx: {e:?}")))?;
+    let note_raw = hex::decode(req.escrow_note_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid escrow_note_hex: {e}")))?;
+    let escrow_note: PqNote = postcard::from_bytes(&note_raw)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode escrow_note: {e:?}")))?;
+
+    let escrow_addr = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        dex_intent_escrow_key(&g.chain_id).address(0)
+    };
+    if escrow_note.address != escrow_addr {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "escrow_note.address does not match DEX intent escrow address".to_string(),
+        ));
+    }
+    let expected_in_asset = asset_id_from_denom(req.input_denom.trim());
+    if escrow_note.asset_id != expected_in_asset || escrow_note.amount != req.input_amount {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "escrow_note asset or amount does not match intent input".to_string(),
+        ));
+    }
+    if escrow_tx.body.output_commitments.get(req.escrow_output_index)
+        != Some(&escrow_note.commitment())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "escrow_tx output commitment does not match escrow_note".to_string(),
+        ));
+    }
+
+    let (resp, tx_hash) = submit_preverified_pq_tx(&st, tx_bytes, req.encrypted_memos).await?;
+    let escrow_pos = resp
+        .first_output_pos
+        .saturating_add(req.escrow_output_index as u64);
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let intent = g
+        .dex_intents
+        .register_intent(penumbra_consensus_simplex::intents::RegisterDexIntentInput {
+            maker_pq_addr: req.maker_pq_addr,
+            input_denom: req.input_denom,
+            output_denom: req.output_denom,
+            input_amount: req.input_amount,
+            min_output_amount: req.min_output_amount,
+            current_height: resp.height,
+            ttl_blocks: req.ttl_blocks,
+            nonce_hex: req.nonce_hex,
+            escrow_note_hex: req.escrow_note_hex,
+            escrow_position: escrow_pos,
+            escrow_tx_hash: tx_hash,
+        })
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = g.dex_intents.save(&g.dex_intents_path);
+    push_tape(
+        &mut g,
+        "intent",
+        &format!("{}/{}", intent.input_denom, intent.output_denom),
+        "open",
+        format!(
+            "Intent #{} opened (in={}, min_out={}, exp=#{})",
+            &intent.intent_id[..8],
+            intent.input_amount,
+            intent.min_output_amount,
+            intent.expiry_height
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": intent,
+        "block_height": resp.height,
+    })))
+}
+
+async fn handle_dex_intent_fill(
+    State(st): State<PqHttpState>,
+    Json(req): Json<DexIntentFillRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.submit_tx_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for dex intent fill".to_string(),
+        ));
+    }
+    if penumbra_pq_pool::PqAddress::from_penumbra2_string(req.solver_pq_addr.trim()).is_none() {
+        return Err((StatusCode::BAD_REQUEST, "invalid solver_pq_addr".to_string()));
+    }
+    let tx_bytes = hex::decode(req.fill_tx_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid fill_tx_hex: {e}")))?;
+    if tx_bytes.len() > 512 * 1024 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "PQ transaction exceeds 512 KB cap".to_string(),
+        ));
+    }
+    let fill_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode fill_tx: {e:?}")))?;
+    let maker_note_raw = hex::decode(req.maker_output_note_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid maker_output_note_hex: {e}")))?;
+    let maker_note: PqNote = postcard::from_bytes(&maker_note_raw)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode maker_note: {e:?}")))?;
+
+    let reserved = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let height = g.height;
+        g.dex_intents
+            .validate_and_reserve_fill(&req.intent_id, req.fill_output_amount, height)
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
+    };
+
+    let release_res = |st: &PqHttpState, id: &str| {
+        if let Ok(mut g) = st.bridge.lock() {
+            g.dex_intents.release_reservation(id);
+        }
+    };
+
+    let maker_addr = match penumbra_pq_pool::PqAddress::from_penumbra2_string(&reserved.maker_pq_addr) {
+        Some(a) => a,
+        None => {
+            release_res(&st, &req.intent_id);
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "corrupt maker_pq_addr".to_string()));
+        }
+    };
+    let expected_out_asset = asset_id_from_denom(&reserved.output_denom);
+    if maker_note.address != maker_addr
+        || maker_note.asset_id != expected_out_asset
+        || maker_note.amount != req.fill_output_amount
+        || fill_tx.body.output_commitments.get(req.maker_output_index)
+            != Some(&maker_note.commitment())
+    {
+        release_res(&st, &req.intent_id);
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "maker_output_note does not match intent output or fill_tx commitment".to_string(),
+        ));
+    }
+
+    let (fill_resp, fill_tx_hash) = match submit_preverified_pq_tx(&st, tx_bytes, req.encrypted_memos).await {
+        Ok(ok) => ok,
+        Err(e) => {
+            release_res(&st, &req.intent_id);
+            return Err(e);
+        }
+    };
+    let maker_output_pos = fill_resp
+        .first_output_pos
+        .saturating_add(req.maker_output_index as u64);
+
+    let rseed_tag = format!("fill:{}:{}", reserved.intent_id, fill_resp.height);
+    let (solver_payout_note_hex, solver_payout_position, release_tx_hash, release_height) =
+        match release_escrow_note_to(
+            &st,
+            &reserved.escrow_note_hex,
+            reserved.escrow_position,
+            &req.solver_pq_addr,
+            rseed_tag.as_bytes(),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                release_res(&st, &req.intent_id);
+                return Err(e);
+            }
+        };
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let filled = g
+        .dex_intents
+        .complete_fill(
+            &req.intent_id,
+            req.solver_pq_addr,
+            req.solver_label,
+            req.fill_output_amount,
+            fill_tx_hash,
+            release_tx_hash,
+            release_height,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = g.dex_intents.save(&g.dex_intents_path);
+    push_tape(
+        &mut g,
+        "intent",
+        &format!("{}/{}", filled.input_denom, filled.output_denom),
+        filled.solver_label.as_deref().unwrap_or("jit-solver"),
+        format!(
+            "JIT-filled #{} by {} (+{} bps vs min, out={}, h=#{})",
+            &filled.intent_id[..8],
+            filled.solver_label.as_deref().unwrap_or("solver"),
+            filled.improvement_bps.unwrap_or(0),
+            req.fill_output_amount,
+            release_height
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": filled,
+        "maker_output_position": maker_output_pos,
+        "solver_payout_note_hex": solver_payout_note_hex,
+        "solver_payout_position": solver_payout_position,
+    })))
+}
+
+async fn handle_dex_intent_cancel(
+    State(st): State<PqHttpState>,
+    Json(req): Json<DexIntentCancelRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (reserved, expired) = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let height = g.height;
+        g.dex_intents
+            .validate_and_reserve_cancel(&req.intent_id, &req.caller_pq_addr, height)
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
+    };
+    let rseed_tag = format!("cancel:{}:{}", reserved.intent_id, expired);
+    let (refund_note_hex, refund_position, refund_tx_hash, _) = match release_escrow_note_to(
+        &st,
+        &reserved.escrow_note_hex,
+        reserved.escrow_position,
+        &reserved.maker_pq_addr,
+        rseed_tag.as_bytes(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if let Ok(mut g) = st.bridge.lock() {
+                g.dex_intents.release_reservation(&req.intent_id);
+            }
+            return Err(e);
+        }
+    };
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let done = g
+        .dex_intents
+        .complete_cancel(&req.intent_id, expired)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = g.dex_intents.save(&g.dex_intents_path);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": done,
+        "refund_note_hex": refund_note_hex,
+        "refund_position": refund_position,
+        "refund_tx_hash": refund_tx_hash,
+    })))
+}
+
 async fn handle_stake_delegations(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
@@ -10470,6 +10977,8 @@ struct MarginOpenRequest {
     r1cs_vault_cm: Option<String>,
     #[serde(default)]
     terms_hash: Option<String>,
+    #[serde(default)]
+    encrypted_terms_hex: Option<String>,
 }
 
 fn default_max_apr_bps() -> u32 {
@@ -10943,6 +11452,11 @@ async fn handle_margin_open(
         let _ = g
             .margin
             .set_vault_r1cs_commitment(pos.id, cm.to_string(), th.to_string());
+    }
+    if let Some(enc_terms) = req.encrypted_terms_hex.as_deref() {
+        g.margin
+            .set_encrypted_terms(pos.id, enc_terms.to_string())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     }
     if let Some((ref tid, fee_share)) = syn_fee {
         if fee_share > 0 {
@@ -13780,6 +14294,10 @@ pub async fn run_simplex_node(
         fast_bridge_path: data_dir.join("fast_bridge.json"),
         fast_bridge: penumbra_consensus_simplex::fast_bridge::FastBridgeStore::load_or_init(
             &data_dir.join("fast_bridge.json"),
+        ),
+        dex_intents_path: data_dir.join("dex_intents.json"),
+        dex_intents: penumbra_consensus_simplex::intents::DexIntentStore::load_or_init(
+            &data_dir.join("dex_intents.json"),
         ),
     }));
 
@@ -16836,6 +17354,10 @@ pub async fn run_simplex_node(
         .route("/dex/candles", get(handle_dex_candles))
         .route("/dex/pairs", get(handle_dex_pairs))
         .route("/dex/archive.bin", get(handle_dex_archive))
+        .route("/dex/intents", get(handle_dex_intents_list))
+        .route("/dex/intents/submit", post(handle_dex_intent_submit))
+        .route("/dex/intents/fill", post(handle_dex_intent_fill))
+        .route("/dex/intents/cancel", post(handle_dex_intent_cancel))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/gov/proposals", get(handle_gov_proposals))
         .route("/stake/delegations", get(handle_stake_delegations))

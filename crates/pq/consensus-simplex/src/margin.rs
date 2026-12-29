@@ -261,6 +261,8 @@ pub struct MarginVaultPosition {
     #[serde(default)]
     pub r1cs_vault_cm: String,
     #[serde(default)]
+    pub encrypted_terms_hex: Option<String>,
+    #[serde(default)]
     pub auction: Option<DutchAuctionState>,
     #[serde(default)]
     pub settlement_mode: String,
@@ -880,6 +882,7 @@ impl LendingMarginEngine {
             last_solvency_height: height,
             terms_hash: hex::encode(vault_terms_hash(blended_apr_bps, mkt.maintenance_ratio_bps, 24)),
             r1cs_vault_cm: vault_commitment.clone(),
+            encrypted_terms_hex: None,
             auction: None,
             settlement_mode: String::new(),
             matched_loans,
@@ -970,6 +973,33 @@ impl LendingMarginEngine {
             pos.r1cs_vault_cm = vault_cm_hex.trim().to_string();
             pos.terms_hash = terms_hash_hex.trim().to_string();
         }
+        Ok(())
+    }
+
+    /// Attach a `P2K2`-encrypted `MarginTermsEnvelope` bound to the vault's `terms_hash`
+    /// so the matched lender can decrypt bilateral terms off-chain with zero plaintext leakage.
+    pub fn set_encrypted_terms(
+        &mut self,
+        position_id: u64,
+        encrypted_terms_hex: String,
+    ) -> Result<(), MarginError> {
+        let pos = self
+            .positions
+            .iter_mut()
+            .find(|p| p.id == position_id)
+            .ok_or(MarginError::UnknownPosition(position_id))?;
+        let trimmed = encrypted_terms_hex.trim();
+        let Ok(raw) = hex::decode(trimmed) else {
+            return Err(MarginError::InvalidProof(
+                "encrypted_terms_hex must be valid hex".into(),
+            ));
+        };
+        if raw.len() > 8_192 || !raw.starts_with(&penumbra_pq_pool::MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC) {
+            return Err(MarginError::InvalidProof(
+                "encrypted_terms_hex must be a bounded P2K2 ML-KEM-768 envelope".into(),
+            ));
+        }
+        pos.encrypted_terms_hex = Some(trimmed.to_string());
         Ok(())
     }
 

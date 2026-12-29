@@ -2843,4 +2843,224 @@ mod tests {
             .unwrap();
         assert!(pool.cancelled_loan_offers.contains(&offer_id));
     }
+
+    #[test]
+    fn atomic_margin_close_with_dex_swap_claim_preserves_conservation() {
+        let usdc = asset_id_from_denom("USDC");
+        let um = asset_id_from_denom("upenumbra");
+        let lender = PqSpendKey::from_seed([0x61u8; 32]);
+        let borrower = PqSpendKey::from_seed([0x62u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let prover = PqTxProver::new();
+
+        let lender_usdc = PqNote::new(usdc, 200_000_000, lender.address(0), [1u8; 32]);
+        let borrower_usdc = PqNote::new(usdc, 50_000_000, borrower.address(0), [2u8; 32]);
+        let (seed_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![lender_usdc.clone(), borrower_usdc.clone()],
+                    swaps: vec![],
+                    external_flows: vec![
+                        ExternalValueFlow::PoolMigrateIn {
+                            asset_id: usdc,
+                            amount: 200_000_000,
+                            penumbra1_nullifier: [0xB1u8; 32],
+                        },
+                        ExternalValueFlow::PoolMigrateIn {
+                            asset_id: usdc,
+                            amount: 50_000_000,
+                            penumbra1_nullifier: [0xB2u8; 32],
+                        },
+                    ],
+                },
+                &pool.state_tree,
+                &lender,
+            )
+            .unwrap();
+        pool.apply_tx_with_policy(&seed_tx, crate::pool::TxApplyPolicy::test_fixtures())
+            .unwrap();
+
+        let offer_id = [0x63u8; 32];
+        let offer_nft_id = loan_offer_nft_asset_id(&offer_id);
+        let offer_nft = PqNote::new(offer_nft_id, 1, lender.address(0), [3u8; 32]);
+        let (open_offer_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: lender_usdc,
+                        position: 0,
+                    }],
+                    outputs: vec![offer_nft],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::LoanOfferOpen {
+                        offer_id,
+                        asset_id: usdc,
+                        amount: 200_000_000,
+                        apr_bps: 600,
+                        max_leverage_bps: 50_000,
+                        loan_offer_nft_id: offer_nft_id,
+                    }],
+                },
+                &pool.state_tree,
+                &lender,
+            )
+            .unwrap();
+        pool.apply_tx_with_policy(&open_offer_tx, crate::pool::TxApplyPolicy::test_fixtures())
+            .unwrap();
+
+        let pos_id = [0x64u8; 32];
+        let pos_nft_id = margin_position_nft_asset_id(&pos_id);
+        let pos_nft = PqNote::new(pos_nft_id, 1, borrower.address(0), [4u8; 32]);
+        let (open_margin_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: borrower_usdc,
+                        position: 1,
+                    }],
+                    outputs: vec![pos_nft.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::MarginPositionOpen {
+                        position_id: pos_id,
+                        offer_id,
+                        collateral_asset_id: usdc,
+                        collateral_amount: 50_000_000,
+                        borrow_asset_id: usdc,
+                        borrow_amount: 150_000_000,
+                        position_nft_id: pos_nft_id,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        pool.apply_tx_with_policy(&open_margin_tx, crate::pool::TxApplyPolicy::test_fixtures())
+            .unwrap();
+        let pos_nft_pos = pool.state_tree.len() - 1;
+        assert_eq!(pool.active_loan_offers[&offer_id].available(), 50_000_000);
+
+        // Single atomic Ligerito HVZK tx: close collateral vault (50 USDC) + claim batch DEX swap profit (18 UM).
+        let swap_cm = [0x65u8; 32];
+        let mut policy = crate::pool::TxApplyPolicy::test_fixtures();
+        policy.allow_unverified_dex_claims = true;
+        let (atomic_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: pos_nft.clone(),
+                        position: pos_nft_pos,
+                    }],
+                    outputs: vec![
+                        PqNote::new(usdc, 50_000_000, borrower.address(0), [5u8; 32]),
+                        PqNote::new(um, 18_000_000, borrower.address(0), [6u8; 32]),
+                    ],
+                    swaps: vec![],
+                    external_flows: vec![
+                        ExternalValueFlow::MarginPositionClose {
+                            position_id: pos_id,
+                            position_nft_id: pos_nft_id,
+                            payout_asset_id: usdc,
+                            payout_amount: 50_000_000,
+                        },
+                        ExternalValueFlow::DexSwapClaim {
+                            swap_commitment: swap_cm,
+                            asset_1: usdc,
+                            asset_2: um,
+                            lambda_1_i: 0,
+                            lambda_2_i: 18_000_000,
+                        },
+                    ],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        pool.apply_tx_with_policy(&atomic_tx, policy).unwrap();
+        assert!(pool.closed_margin_positions.contains(&pos_id));
+        assert!(pool.claimed_swaps.contains(&swap_cm));
+        assert_eq!(pool.active_loan_offers[&offer_id].available(), 200_000_000);
+
+        // Unbacked margin payout inflation (> locked collateral 50 USDC) MUST be rejected!
+        let pos_id2 = [0x66u8; 32];
+        let pos_nft_id2 = margin_position_nft_asset_id(&pos_id2);
+        let pos_nft2 = PqNote::new(pos_nft_id2, 1, borrower.address(0), [7u8; 32]);
+        let usdc_col2 = PqNote::new(usdc, 50_000_000, borrower.address(0), [8u8; 32]);
+        let (seed2, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![usdc_col2.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::PoolMigrateIn {
+                        asset_id: usdc,
+                        amount: 50_000_000,
+                        penumbra1_nullifier: [0xB3u8; 32],
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        pool.apply_tx_with_policy(&seed2, crate::pool::TxApplyPolicy::test_fixtures())
+            .unwrap();
+        let col2_pos = pool.state_tree.len() - 1;
+        let (open2, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: usdc_col2,
+                        position: col2_pos,
+                    }],
+                    outputs: vec![pos_nft2.clone()],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::MarginPositionOpen {
+                        position_id: pos_id2,
+                        offer_id,
+                        collateral_asset_id: usdc,
+                        collateral_amount: 50_000_000,
+                        borrow_asset_id: usdc,
+                        borrow_amount: 50_000_000,
+                        position_nft_id: pos_nft_id2,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        pool.apply_tx_with_policy(&open2, crate::pool::TxApplyPolicy::test_fixtures())
+            .unwrap();
+        let nft2_pos = pool.state_tree.len() - 1;
+        let (bad_close, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![SpendPlan {
+                        note: pos_nft2,
+                        position: nft2_pos,
+                    }],
+                    outputs: vec![PqNote::new(usdc, 50_000_001, borrower.address(0), [9u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::MarginPositionClose {
+                        position_id: pos_id2,
+                        position_nft_id: pos_nft_id2,
+                        payout_asset_id: usdc,
+                        payout_amount: 50_000_001,
+                    }],
+                },
+                &pool.state_tree,
+                &borrower,
+            )
+            .unwrap();
+        assert!(matches!(
+            pool.apply_tx_with_policy(&bad_close, crate::pool::TxApplyPolicy::test_fixtures()),
+            Err(PqPoolError::BalanceMismatch)
+        ));
+    }
 }
