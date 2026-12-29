@@ -756,16 +756,32 @@ impl EthLightClientStore {
     pub fn save(&self, path: &Path) -> Result<(), EthLcError> {
         use std::io::Write as _;
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| EthLcError::Io(format!("create parent: {e}")))?;
+        }
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| EthLcError::Io(format!("serialize: {e}")))?;
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| EthLcError::Io(format!("create tmp: {e}")))?;
-        f.write_all(&json).map_err(|e| EthLcError::Io(format!("write tmp: {e}")))?;
-        f.sync_all().map_err(|e| EthLcError::Io(format!("sync tmp: {e}")))?;
-        drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| EthLcError::Io(format!("rename: {e}")))?;
-        Ok(())
+        let res = (|| -> Result<(), EthLcError> {
+            let mut f =
+                std::fs::File::create(&tmp).map_err(|e| EthLcError::Io(format!("create tmp: {e}")))?;
+            f.write_all(&json).map_err(|e| EthLcError::Io(format!("write tmp: {e}")))?;
+            f.sync_all().map_err(|e| EthLcError::Io(format!("sync tmp: {e}")))?;
+            drop(f);
+            std::fs::rename(&tmp, path).map_err(|e| EthLcError::Io(format!("rename: {e}")))?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     fn roll_epoch(&mut self, current_epoch: u64) {

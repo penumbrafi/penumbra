@@ -512,7 +512,14 @@ impl QmdbStore {
         frame.extend_from_slice(&len_u32.to_le_bytes());
         frame.extend_from_slice(&checksum);
         frame.extend_from_slice(&payload);
-        self.log_file.write_all(&frame)?;
+        let prev_len = self.total_log_bytes;
+        if let Err(e) = self.log_file.write_all(&frame) {
+            use std::io::Seek as _;
+            let _ = self.log_file.set_len(prev_len);
+            let _ = self.log_file.seek(std::io::SeekFrom::End(0));
+            let _ = self.log_file.sync_data();
+            return Err(e.into());
+        }
         self.total_log_bytes += frame.len() as u64;
         Self::apply_in_mem(
             &mut self.index,

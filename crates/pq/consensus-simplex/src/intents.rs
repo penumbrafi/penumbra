@@ -48,6 +48,12 @@ pub struct DexIntent {
     pub escrow_tx_hash: String,
     #[serde(default)]
     pub cancel_auth_hash_hex: Option<String>,
+    #[serde(default)]
+    pub maker_memo_ek_hex: Option<String>,
+    #[serde(default)]
+    pub solver_memo_ek_hex: Option<String>,
+    #[serde(default)]
+    pub release_note_hex: Option<String>,
     pub status: DexIntentStatus,
     #[serde(default)]
     pub filled_by: Option<String>,
@@ -125,6 +131,7 @@ pub struct RegisterDexIntentInput {
     pub escrow_position: u64,
     pub escrow_tx_hash: String,
     pub cancel_auth_hash_hex: Option<String>,
+    pub maker_memo_ek_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -176,6 +183,16 @@ impl DexIntentStore {
             return Self::default();
         };
         serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Strictly load from disk; returns an empty store only when the file does not exist.
+    pub fn load_strict(path: &Path) -> Result<Self, DexIntentError> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map_err(|e| DexIntentError::Io(format!("corrupt dex_intents at {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(DexIntentError::Io(format!("read dex_intents at {}: {e}", path.display()))),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), DexIntentError> {
@@ -253,12 +270,19 @@ impl DexIntentStore {
         if ttl == 0 || ttl > MAX_INTENT_TTL_BLOCKS {
             return Err(DexIntentError::Invalid("ttl_blocks must be within 1..=600"));
         }
-        let has_closed = self
+        let closed_count = self
             .intents
             .values()
-            .any(|it| it.status != DexIntentStatus::Open && it.status != DexIntentStatus::PendingRelease);
-        if self.intents.len().saturating_add(self.pending_registrations.len()) >= MAX_DEX_INTENTS
-            && !has_closed
+            .filter(|it| {
+                it.status != DexIntentStatus::Open && it.status != DexIntentStatus::PendingRelease
+            })
+            .count();
+        if self
+            .intents
+            .len()
+            .saturating_sub(closed_count)
+            .saturating_add(self.pending_registrations.len())
+            >= MAX_DEX_INTENTS
         {
             return Err(DexIntentError::CapacityReached);
         }
@@ -341,6 +365,9 @@ impl DexIntentStore {
             escrow_position: input.escrow_position,
             escrow_tx_hash: input.escrow_tx_hash,
             cancel_auth_hash_hex: input.cancel_auth_hash_hex.map(|s| s.trim().to_ascii_lowercase()),
+            maker_memo_ek_hex: input.maker_memo_ek_hex.map(|s| s.trim().to_ascii_lowercase()),
+            solver_memo_ek_hex: None,
+            release_note_hex: None,
             status: DexIntentStatus::Open,
             filled_by: None,
             solver_label: None,
@@ -481,6 +508,9 @@ impl DexIntentStore {
             escrow_position: input.escrow_position,
             escrow_tx_hash: input.escrow_tx_hash,
             cancel_auth_hash_hex: input.cancel_auth_hash_hex.map(|s| s.trim().to_ascii_lowercase()),
+            maker_memo_ek_hex: input.maker_memo_ek_hex.map(|s| s.trim().to_ascii_lowercase()),
+            solver_memo_ek_hex: None,
+            release_note_hex: None,
             status: DexIntentStatus::Open,
             filled_by: None,
             solver_label: None,
@@ -654,6 +684,18 @@ impl DexIntentStore {
         Ok((cloned, expired))
     }
 
+    pub fn set_solver_memo_ek(&mut self, intent_id: &str, ek_hex: Option<String>) {
+        if let Some(intent) = self.intents.get_mut(intent_id.trim()) {
+            intent.solver_memo_ek_hex = ek_hex.map(|s| s.trim().to_ascii_lowercase());
+        }
+    }
+
+    pub fn set_release_note_hex(&mut self, intent_id: &str, note_hex: String) {
+        if let Some(intent) = self.intents.get_mut(intent_id.trim()) {
+            intent.release_note_hex = Some(note_hex);
+        }
+    }
+
     pub fn complete_cancel(
         &mut self,
         intent_id: &str,
@@ -685,16 +727,19 @@ impl DexIntentStore {
                 DexIntentStatus::Open if current_height <= intent.expiry_height => {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
+                    redacted.release_note_hex = None;
                     open_intents.push(redacted);
                 }
                 DexIntentStatus::PendingRelease => {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
+                    redacted.release_note_hex = None;
                     pending_releases.push(redacted);
                 }
                 DexIntentStatus::Filled => {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
+                    redacted.release_note_hex = None;
                     recent_fills.push(redacted);
                     let label = intent
                         .solver_label
@@ -774,6 +819,7 @@ mod tests {
             escrow_position: 7,
             escrow_tx_hash: "bb".to_string(),
             cancel_auth_hash_hex: None,
+            maker_memo_ek_hex: None,
         }
     }
 
@@ -931,5 +977,24 @@ mod tests {
         let reg = store.register_intent_reserved(&rid, exp, moved).unwrap();
         assert_eq!(reg.intent_id, rid);
         assert_eq!(reg.expiry_height, 120);
+    }
+
+    #[test]
+    fn precheck_counts_closed_slots_accurately_for_reservations() {
+        let mut store = DexIntentStore::default();
+        for i in 0..MAX_DEX_INTENTS {
+            let it = store.register_intent(mk_input(&format!("c-{i}"), 1_000, 10, 100)).unwrap();
+            if i == 0 {
+                store.intents.get_mut(&it.intent_id).unwrap().status = DexIntentStatus::Filled;
+            }
+        }
+        // Only 1 closed slot -> 1st reservation succeeds, 2nd must be rejected with CapacityReached!
+        let r1 = mk_input("res-1", 1_000, 20, 100);
+        let r2 = mk_input("res-2", 1_000, 20, 100);
+        assert!(store.reserve_register_intent(&r1).is_ok());
+        assert!(matches!(
+            store.reserve_register_intent(&r2),
+            Err(DexIntentError::CapacityReached)
+        ));
     }
 }

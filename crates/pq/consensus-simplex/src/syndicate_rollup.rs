@@ -1598,6 +1598,15 @@ impl SyndicateRollupStore {
         {
             return Err(SyndicateRollupError::DuplicateCollator(collator.collator_id));
         }
+        if rec
+            .pending_unbonds
+            .iter()
+            .any(|u| u.collator_id == collator.collator_id)
+        {
+            return Err(SyndicateRollupError::Invalid(
+                "cannot add collator while an unbond for the same collator_id is pending",
+            ));
+        }
         if collator.bond_micro < rec.min_collator_bond_micro {
             return Err(SyndicateRollupError::InsufficientBond {
                 got: collator.bond_micro,
@@ -2217,6 +2226,8 @@ impl SyndicateRollupStore {
         for (id, rec) in &self.rollups {
             push_lp(&mut pre, id.as_bytes());
             push_lp(&mut pre, rec.share_token_id.as_bytes());
+            push_lp(&mut pre, rec.bond_denom.as_deref().unwrap_or("").as_bytes());
+            push_lp(&mut pre, rec.bond_asset_id_hex.as_deref().unwrap_or("").as_bytes());
             push_lp(&mut pre, rec.program_id_hex.as_bytes());
             pre.extend_from_slice(&rec.finalized_height.to_le_bytes());
             push_lp(&mut pre, rec.finalized_state_root_hex.as_bytes());
@@ -2459,25 +2470,32 @@ impl SyndicateRollupStore {
             return Err(SyndicateRollupError::UnknownCollator(cid.to_string()));
         }
 
-        let (ent, ep, root) = if let Some(ci) = col_idx {
-            (
-                rec.collators[ci].entity_id,
-                rec.collators[ci].wots_epoch,
-                rec.collators[ci].wots_root_hex.clone(),
-            )
-        } else {
-            let u = &rec.pending_unbonds[unbond_idx.unwrap()];
-            if u.wots_root_hex.trim().is_empty() {
-                return Err(SyndicateRollupError::UnknownCollator(cid.to_string()));
+        let mut matched_root: Option<String> = None;
+        if let Some(ci) = col_idx {
+            let ent = rec.collators[ci].entity_id;
+            let ep = rec.collators[ci].wots_epoch;
+            let root = &rec.collators[ci].wots_root_hex;
+            let ok_a = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, root, &ha_arr, sig_a);
+            let ok_b = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, root, &hb_arr, sig_b);
+            if ok_a && ok_b {
+                matched_root = Some(root.clone());
             }
-            (u.entity_id, u.wots_epoch, u.wots_root_hex.clone())
-        };
-
-        let ok_a = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, &root, &ha_arr, sig_a);
-        let ok_b = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, &root, &hb_arr, sig_b);
-        if !ok_a || !ok_b {
-            return Err(SyndicateRollupError::InvalidSignature);
         }
+        if matched_root.is_none() {
+            if let Some(ui) = unbond_idx {
+                let u = &rec.pending_unbonds[ui];
+                if !u.wots_root_hex.trim().is_empty() {
+                    let ok_a = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, u.entity_id, u.wots_epoch, &u.wots_root_hex, &ha_arr, sig_a);
+                    let ok_b = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, u.entity_id, u.wots_epoch, &u.wots_root_hex, &hb_arr, sig_b);
+                    if ok_a && ok_b {
+                        matched_root = Some(u.wots_root_hex.clone());
+                    }
+                }
+            }
+        }
+        let Some(root) = matched_root else {
+            return Err(SyndicateRollupError::InvalidSignature);
+        };
 
         // Slash collator and cancel any pending unbond so equivocators cannot escape slashing.
         let mut slashed_bond = 0u64;
@@ -3892,11 +3910,13 @@ mod tests {
         let decoded = SyndicateRollupStore::from_postcard_compat(&v2_bytes).expect("V2 compat decode");
         assert!(decoded.rollups["rot"].bond_denom.is_none());
 
-        // Requesting unbond clears bond_locked_on_l1 and blocks reactivation via governance rotation.
+        // Requesting unbond clears bond_locked_on_l1 and blocks reactivation via governance rotation
+        // or add_collator while pending_unbonds holds the same collator_id.
         let unbond_auth = compute_unbond_auth_hash(chain, "rot", "col-0", c0.wots_epoch);
         let usig = kp0.sign_header(0, &unbond_auth).unwrap();
         store.request_unbond(chain, "rot", "col-0", &usig, 11).unwrap();
         assert!(!store.rollups["rot"].collators[0].bond_locked_on_l1);
-        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[c0]).is_err());
+        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[c0.clone()]).is_err());
+        assert!(store.add_collator("rot", c0).is_err());
     }
 }

@@ -166,6 +166,21 @@ fn encrypt_note_memo(key: &[u8; 32], denom: &str, note: &PqNote) -> Result<Strin
 
 fn load_or_create_seed(path: &Path) -> Result<[u8; 32]> {
     if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path)
+                .with_context(|| format!("stat seed file {}", path.display()))?
+                .permissions()
+                .mode();
+            if (mode & 0o077) != 0 {
+                return Err(anyhow::anyhow!(
+                    "seed file {} has insecure permissions {:04o}; expected 0600",
+                    path.display(),
+                    mode & 0o777
+                ));
+            }
+        }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("read seed file {}", path.display()))?;
         let bytes = hex_to_bytes(raw.trim())?;

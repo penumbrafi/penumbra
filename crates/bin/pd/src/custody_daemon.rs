@@ -272,10 +272,12 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("custody.json");
-    let tmp = path.with_file_name(format!("{file_name}.tmp"));
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.{}.{}.tmp", std::process::id(), seq));
     let write_res: Result<()> = (|| {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;

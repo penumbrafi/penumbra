@@ -344,15 +344,12 @@ pub fn synthesize_vault_solvency(
     cs.enforce_eq(cm[1].clone(), Lc::constant(exp_cm[1]));
 }
 
-/// Client-side prover: proves 1-bit vault solvency with zero leakage of plaintext position values.
+/// Client-side prover: proves 1-bit vault solvency under `Release128` (12-bit Grover-halved grinding).
 pub fn prove_vault_solvency(
     pub_in: &VaultSolvencyPublic,
     witness: &VaultSolvencyWitness,
 ) -> Result<R1csProof, R1csError> {
-    let mut cs = Cs::new_prover();
-    synthesize_vault_solvency(&mut cs, pub_in, Some(witness));
-    let ctx = pub_in.context_bytes();
-    r1cs_proof::prove(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, VAULT_SOLVENCY_QUERIES)
+    prove_vault_solvency_with_policy(pub_in, witness, AdmissionPolicy::Release128, 12)
 }
 
 /// Client-side prover enforcing an explicit [`AdmissionPolicy`] (e.g. `Release128` with Grover-halved grinding).
@@ -370,12 +367,9 @@ pub fn prove_vault_solvency_with_policy(
     r1cs_proof::prove_grinded_with_rate(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, q, grind_bits, 3)
 }
 
-/// Validator-side verifier: checks only public `(vault_cm, terms_hash, mark_price_micro, blocks_elapsed, is_long)`.
+/// Validator-side verifier: checks public statement under `Release128`.
 pub fn verify_vault_solvency(pub_in: &VaultSolvencyPublic, proof: &R1csProof) -> bool {
-    let mut cs = Cs::new_verifier();
-    synthesize_vault_solvency(&mut cs, pub_in, None);
-    let ctx = pub_in.context_bytes();
-    r1cs_proof::verify(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, proof, VAULT_SOLVENCY_QUERIES)
+    verify_vault_solvency_with_policy(pub_in, proof, AdmissionPolicy::Release128)
 }
 
 /// Validator-side verifier enforcing an explicit [`AdmissionPolicy`] (e.g. `Release128`).

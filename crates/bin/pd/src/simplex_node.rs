@@ -1187,7 +1187,7 @@ fn atomic_write_fsync_mode(
     let tmp = path.with_file_name(format!("{fname}.{}.{}.tmp", std::process::id(), seq));
     let res = (|| -> std::io::Result<()> {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         if secret_0600 {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -4497,6 +4497,7 @@ async fn handle_evm_withdraw(
             let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         })?;
+    let prev_next_seq_bytes = g.evm_qmdb.get(b"ibcv2/meta/next_seq").map(|v| v.to_vec());
     g.evm_qmdb
         .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec())
         .map_err(|e| {
@@ -4507,6 +4508,9 @@ async fn handle_evm_withdraw(
     let qmdb_root = g.evm_qmdb.commit().map_err(|e| {
         let _ = g.evm_qmdb.delete(consumed_key.as_bytes());
         let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
+        if let Some(prev) = prev_next_seq_bytes {
+            let _ = g.evm_qmdb.put(b"ibcv2/meta/next_seq".to_vec(), prev);
+        }
         (StatusCode::INTERNAL_SERVER_ERROR, format!("evm_qmdb commit failed: {e}"))
     })?;
     g.evm_next_seq = next_seq;
@@ -6920,6 +6924,12 @@ async fn handle_eth_prove_deposit(
             })
             .map(|f| f.filler_pq_addr.clone())
     };
+    if g.fast_bridge.is_in_flight(eth_cid, log.nonce) {
+        return Err((
+            StatusCode::CONFLICT,
+            "fast-bridge fill is currently in flight for this deposit".to_string(),
+        ));
+    }
     let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
     let (pq_position, pq_note_hex, _) = mint_via_interop_turnstile(
         &mut g,
@@ -7981,6 +7991,14 @@ async fn handle_tempo_prove_deposit(
         }
     }
 
+    if let Some(n) = fast_nonce {
+        if g.fast_bridge.is_in_flight(chain_id, n) {
+            return Err((
+                StatusCode::CONFLICT,
+                "fast-bridge fill is currently in flight for this deposit".to_string(),
+            ));
+        }
+    }
     let mint_to = pending_filler_addr.as_deref().unwrap_or(&recipient);
     let (pq_position, pq_note_hex, _) = mint_via_interop_turnstile(
         &mut g,
@@ -8424,6 +8442,12 @@ async fn handle_base_prove_deposit(
             })
             .map(|f| f.filler_pq_addr.clone())
     };
+    if g.fast_bridge.is_in_flight(cid, log.nonce) {
+        return Err((
+            StatusCode::CONFLICT,
+            "fast-bridge fill is currently in flight for this deposit".to_string(),
+        ));
+    }
     let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
     let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
         &mut g,
@@ -8844,6 +8868,12 @@ async fn handle_arb_prove_deposit(
             })
             .map(|f| f.filler_pq_addr.clone())
     };
+    if g.fast_bridge.is_in_flight(cid, log.nonce) {
+        return Err((
+            StatusCode::CONFLICT,
+            "fast-bridge fill is currently in flight for this deposit".to_string(),
+        ));
+    }
     let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
     let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
         &mut g,
@@ -9181,6 +9211,12 @@ async fn handle_inj_prove_deposit(
             })
             .map(|f| f.filler_pq_addr.clone())
     };
+    if g.fast_bridge.is_in_flight(cid, req.deposit.nonce) {
+        return Err((
+            StatusCode::CONFLICT,
+            "fast-bridge fill is currently in flight for this deposit".to_string(),
+        ));
+    }
     let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
     let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
         &mut g,
@@ -9557,6 +9593,12 @@ async fn handle_dot_prove_deposit(
             })
             .map(|f| f.filler_pq_addr.clone())
     };
+    if g.fast_bridge.is_in_flight(cid, req.deposit.nonce) {
+        return Err((
+            StatusCode::CONFLICT,
+            "fast-bridge fill is currently in flight for this deposit".to_string(),
+        ));
+    }
     let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
     let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
         &mut g,
@@ -10321,6 +10363,10 @@ async fn handle_fast_bridge_fill(
         }
     }
 
+    if let Err(e) = validate_encrypted_memos(&req.encrypted_memos) {
+        release_on_err(&st, req.chain_id, req.nonce);
+        return Err(e);
+    }
     let (reply_tx, reply_rx) = oneshot::channel();
     if st
         .pq_submit
@@ -10464,6 +10510,8 @@ struct DexIntentSubmitRequest {
     encrypted_memos: Vec<String>,
     #[serde(default)]
     cancel_auth_hash_hex: Option<String>,
+    #[serde(default)]
+    maker_memo_ek_hex: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -10478,6 +10526,8 @@ struct DexIntentFillRequest {
     fill_tx_hex: String,
     #[serde(default)]
     encrypted_memos: Vec<String>,
+    #[serde(default)]
+    solver_memo_ek_hex: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -10488,17 +10538,43 @@ struct DexIntentCancelRequest {
     cancel_preimage_hex: Option<String>,
 }
 
+fn validate_encrypted_memos(memos: &[String]) -> Result<(), (StatusCode, String)> {
+    if memos.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "encrypted_memos exceeds max count (64)".to_string(),
+        ));
+    }
+    for m in memos {
+        let trimmed = m.trim();
+        if trimmed.len() > 4096 || (trimmed.len() % 2 != 0) || hex::decode(trimmed).is_err() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "encrypted_memos entry exceeds 4096 hex chars or is invalid hex".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn submit_preverified_pq_tx(
     st: &PqHttpState,
     tx_bytes: Vec<u8>,
     encrypted_memos: Vec<String>,
 ) -> std::result::Result<(PqSubmitTxResponse, String), (StatusCode, String)> {
+    validate_encrypted_memos(&encrypted_memos)?;
     let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
-    let (snap_anchors, snap_min_profile, snap_spent_nfs) = match st.bridge.lock() {
+    let tx_peek = postcard::from_bytes::<PqTransaction>(&tx_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode PqTransaction: {e:?}")))?;
+    let (anchor_ok, any_nf_spent, snap_min_profile) = match st.bridge.lock() {
         Ok(g) => (
-            g.pool.valid_anchors.clone(),
+            g.pool.valid_anchors.contains(&tx_peek.body.anchor_root),
+            tx_peek
+                .body
+                .nullifiers
+                .iter()
+                .any(|nf| g.pool.spent_canonical_nullifiers.contains(nf)),
             g.pool.min_security_profile,
-            g.pool.spent_canonical_nullifiers.clone(),
         ),
         Err(_) => {
             return Err((
@@ -10507,20 +10583,32 @@ async fn submit_preverified_pq_tx(
             ))
         }
     };
-    let tx_bytes_check = tx_bytes.clone();
+    if !anchor_ok {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "proof rejected: unknown anchor root".to_string(),
+        ));
+    }
+    if any_nf_spent {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "proof rejected: nullifier already spent".to_string(),
+        ));
+    }
+    let anchor_root_check = tx_peek.body.anchor_root;
     let verify_res = tokio::task::spawn_blocking(move || {
-        let tx = postcard::from_bytes::<PqTransaction>(&tx_bytes_check)
-            .map_err(|e| format!("decode PqTransaction: {e:?}"))?;
-        crate::rpc_security::check_public_submit_tx_flows(&tx)?;
-        let eff_hex = hex::encode(tx.body.effect_hash());
+        crate::rpc_security::check_public_submit_tx_flows(&tx_peek)?;
+        let eff_hex = hex::encode(tx_peek.body.effect_hash());
+        let mut allowed_anchors = std::collections::BTreeSet::new();
+        allowed_anchors.insert(anchor_root_check);
         let metrics = penumbra_pq_pool::verify_tx_independent_with_min_profile(
-            &tx,
-            &snap_anchors,
+            &tx_peek,
+            &allowed_anchors,
             snap_min_profile,
-            |nf| snap_spent_nfs.contains(nf),
+            |_| false,
         )
         .map_err(|e| e.to_string())?;
-        Ok::<_, String>((tx, metrics, eff_hex))
+        Ok::<_, String>((tx_peek, metrics, eff_hex))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("preverify join: {e}")))?
@@ -10579,6 +10667,8 @@ async fn release_escrow_note_to(
     escrow_pos: u64,
     recipient_pq_addr: &str,
     rseed_tag: &[u8],
+    recipient_denom: &str,
+    recipient_ek_hex: Option<&str>,
 ) -> std::result::Result<(String, u64, String, u64), (StatusCode, String)> {
     let escrow_seed = st
         .bridge
@@ -10588,10 +10678,13 @@ async fn release_escrow_note_to(
     release_keyed_escrow_note_to(
         st,
         dex_intent_escrow_key(&escrow_seed),
+        escrow_seed,
         escrow_note_hex,
         escrow_pos,
         recipient_pq_addr,
         rseed_tag,
+        recipient_denom,
+        recipient_ek_hex,
     )
     .await
 }
@@ -10599,10 +10692,13 @@ async fn release_escrow_note_to(
 async fn release_keyed_escrow_note_to(
     st: &PqHttpState,
     escrow_sk: PqSpendKey,
+    escrow_seed: [u8; 32],
     escrow_note_hex: &str,
     escrow_pos: u64,
     recipient_pq_addr: &str,
     rseed_tag: &[u8],
+    recipient_denom: &str,
+    recipient_ek_hex: Option<&str>,
 ) -> std::result::Result<(String, u64, String, u64), (StatusCode, String)> {
     let escrow_raw = hex::decode(escrow_note_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad escrow_note_hex: {e}")))?;
@@ -10626,15 +10722,19 @@ async fn release_keyed_escrow_note_to(
         })?;
         (anchor, epoch, path, g.pool.min_security_profile)
     };
-    let mut out_rseed = [0u8; 32];
-    let _ = rseed_tag;
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut out_rseed);
+    // Secret-keyed PRF derived from the node's 0600 `dex_intent_escrow.key`:
+    // unpredictable to third parties while remaining deterministic across retries.
+    let mut prf_in = Vec::with_capacity(32 + rseed_tag.len());
+    prf_in.extend_from_slice(&escrow_seed);
+    prf_in.extend_from_slice(rseed_tag);
+    let out_rseed = blake3_hash(b"penumbra2-dex-intent-release-rseed-v2", &prf_in);
     let out_note = PqNote::new(
         escrow_note.asset_id,
         escrow_note.amount,
         recipient_addr,
         out_rseed,
     );
+    let out_note_for_memo = out_note.clone();
     let out_note_hex = hex::encode(
         postcard::to_allocvec(&out_note)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?,
@@ -10665,6 +10765,17 @@ async fn release_keyed_escrow_note_to(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let (resp, tx_hash) = submit_preverified_pq_tx(st, tx_bytes, Vec::new()).await?;
+    if let Some(ek_hex) = recipient_ek_hex {
+        if let Ok(mut g) = st.bridge.lock() {
+            push_encrypted_note_memo_with_ek(
+                &mut g,
+                recipient_denom,
+                &out_note_for_memo,
+                resp.first_output_pos,
+                Some(ek_hex),
+            );
+        }
+    }
     Ok((out_note_hex, resp.first_output_pos, tx_hash, resp.height))
 }
 
@@ -10755,6 +10866,7 @@ async fn handle_dex_intent_submit(
             escrow_position: 0,
             escrow_tx_hash: String::new(),
             cancel_auth_hash_hex: req.cancel_auth_hash_hex.clone(),
+            maker_memo_ek_hex: req.maker_memo_ek_hex.clone(),
         };
         g.dex_intents
             .reserve_register_intent(&pre)
@@ -10796,6 +10908,7 @@ async fn handle_dex_intent_submit(
                 escrow_position: escrow_pos,
                 escrow_tx_hash: tx_hash,
                 cancel_auth_hash_hex: req.cancel_auth_hash_hex,
+                maker_memo_ek_hex: req.maker_memo_ek_hex,
             },
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -10906,6 +11019,8 @@ async fn handle_dex_intent_fill(
             reserved.escrow_position,
             &req.solver_pq_addr,
             rseed_tag.as_bytes(),
+            &reserved.input_denom,
+            req.solver_memo_ek_hex.as_deref(),
         )
         .await
         {
@@ -10914,6 +11029,10 @@ async fn handle_dex_intent_fill(
                 // fill_tx already committed on-chain; never reset back to Open (would allow
                 // double-fill or maker cancel after solver paid). Mark PendingRelease instead.
                 if let Ok(mut g) = st.bridge.lock() {
+                    g.dex_intents.set_solver_memo_ek(
+                        &req.intent_id,
+                        req.solver_memo_ek_hex.clone(),
+                    );
                     let _ = g.dex_intents.mark_pending_release(
                         &req.intent_id,
                         req.solver_pq_addr.clone(),
@@ -11006,6 +11125,8 @@ async fn handle_dex_intent_cancel(
         reserved.escrow_position,
         &reserved.maker_pq_addr,
         rseed_tag.as_bytes(),
+        &reserved.input_denom,
+        reserved.maker_memo_ek_hex.as_deref(),
     )
     .await
     {
@@ -11021,13 +11142,20 @@ async fn handle_dex_intent_cancel(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    g.dex_intents
+        .set_release_note_hex(&req.intent_id, refund_note_hex.clone());
     let mut done = g
         .dex_intents
         .complete_cancel(&req.intent_id, expired)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = g.dex_intents.save(&g.dex_intents_path);
     done.escrow_note_hex.clear();
-    let exposed_refund_note = if is_priv { Some(refund_note_hex) } else { None };
+    done.release_note_hex = None;
+    let exposed_refund_note = if is_priv || !expired {
+        Some(refund_note_hex)
+    } else {
+        None
+    };
     Ok(Json(serde_json::json!({
         "ok": true,
         "intent": done,
@@ -11040,10 +11168,14 @@ async fn handle_dex_intent_cancel(
 #[derive(serde::Deserialize)]
 struct DexIntentRetryReleaseRequest {
     intent_id: String,
+    #[serde(default)]
+    solver_memo_ek_hex: Option<String>,
 }
 
 async fn handle_dex_intent_retry_release(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<DexIntentRetryReleaseRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     if !st.public_mutation_limiter.allow() {
@@ -11052,6 +11184,7 @@ async fn handle_dex_intent_retry_release(
             "rate limit exceeded for dex intent retry release".to_string(),
         ));
     }
+    let is_priv = require_privileged_caller(peer, &headers, st.admin_token.as_deref()).is_ok();
     let reserved = {
         let mut g = st
             .bridge
@@ -11061,6 +11194,19 @@ async fn handle_dex_intent_retry_release(
             .begin_retry_release(&req.intent_id)
             .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
     };
+    let eff_ek = reserved
+        .solver_memo_ek_hex
+        .as_deref()
+        .or(req.solver_memo_ek_hex.as_deref());
+    if !is_priv && eff_ek.is_none() {
+        if let Ok(mut g) = st.bridge.lock() {
+            g.dex_intents.release_reservation(&req.intent_id);
+        }
+        return Err((
+            StatusCode::FORBIDDEN,
+            "retry-release requires privileged caller or bound solver_memo_ek_hex so payout note is recoverable".to_string(),
+        ));
+    }
     let solver_addr = reserved
         .filled_by
         .as_deref()
@@ -11074,13 +11220,16 @@ async fn handle_dex_intent_retry_release(
             )
         })?
         .to_string();
-    let (_out_note_hex, solver_payout_position, release_tx_hash, release_height) =
+    let rseed_tag = format!("retry-release:{}", reserved.intent_id);
+    let (out_note_hex, solver_payout_position, release_tx_hash, release_height) =
         match release_escrow_note_to(
             &st,
             &reserved.escrow_note_hex,
             reserved.escrow_position,
             &solver_addr,
-            b"retry-release",
+            rseed_tag.as_bytes(),
+            &reserved.input_denom,
+            eff_ek,
         )
         .await
         {
@@ -11096,15 +11245,20 @@ async fn handle_dex_intent_retry_release(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    g.dex_intents
+        .set_release_note_hex(&req.intent_id, out_note_hex.clone());
     let mut done = g
         .dex_intents
         .complete_retry_release(&req.intent_id, release_tx_hash.clone())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = g.dex_intents.save(&g.dex_intents_path);
     done.escrow_note_hex.clear();
+    done.release_note_hex = None;
+    let exposed_note = if is_priv { Some(out_note_hex) } else { None };
     Ok(Json(serde_json::json!({
         "ok": true,
         "intent": done,
+        "solver_payout_note_hex": exposed_note,
         "solver_payout_position": solver_payout_position,
         "release_tx_hash": release_tx_hash,
         "release_height": release_height,
@@ -13876,6 +14030,10 @@ struct MarginOpenRequest {
     terms_hash: Option<String>,
     #[serde(default)]
     encrypted_terms_hex: Option<String>,
+    #[serde(default)]
+    r_vault_hex: Option<String>,
+    #[serde(default)]
+    window_blocks: Option<u32>,
 }
 
 fn default_max_apr_bps() -> u32 {
@@ -14399,26 +14557,81 @@ async fn handle_margin_open(
         }
     }
 
+    let has_r1cs_req =
+        req.r1cs_vault_cm.is_some() || req.terms_hash.is_some() || req.r_vault_hex.is_some();
+    let caller_cm_present = req
+        .r1cs_vault_cm
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let parsed_r_vault: Option<[u8; 32]> = if let Some(rv_hex) = req
+        .r_vault_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let decoded = hex::decode(rv_hex)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "invalid r_vault_hex".to_string()))?;
+        let arr = <[u8; 32]>::try_from(decoded.as_slice())
+            .map_err(|_| (StatusCode::BAD_REQUEST, "r_vault_hex must be 32 bytes".to_string()))?;
+        Some(arr)
+    } else {
+        None
+    };
+    if caller_cm_present && parsed_r_vault.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "r_vault_hex is required to bind caller-supplied r1cs_vault_cm".to_string(),
+        ));
+    }
+
     let height = g.height;
-    let (pos, syn_fee) = g
-        .margin
-        .open_margin(
-            &req.market_id,
-            req.is_long,
-            req.margin_micro,
-            req.leverage_x,
-            req.max_apr_bps,
-            req.owner_label,
-            height,
-        )
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (pos, syn_fee) = if has_r1cs_req {
+        let mut r_vault = [0u8; 32];
+        if let Some(rv) = parsed_r_vault {
+            r_vault = rv;
+        } else {
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut r_vault);
+        }
+        let window_blocks = req.window_blocks.unwrap_or(24).max(1);
+        let mut trial_margin = g.margin.clone();
+        let (pos, syn_fee) = trial_margin
+            .open_margin(
+                &req.market_id,
+                req.is_long,
+                req.margin_micro,
+                req.leverage_x,
+                req.max_apr_bps,
+                req.owner_label,
+                height,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        trial_margin
+            .set_vault_r1cs_commitment_bound(
+                pos.id,
+                r_vault,
+                window_blocks,
+                req.r1cs_vault_cm.as_deref(),
+                req.terms_hash.as_deref(),
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        g.margin = trial_margin;
+        (pos, syn_fee)
+    } else {
+        g.margin
+            .open_margin(
+                &req.market_id,
+                req.is_long,
+                req.margin_micro,
+                req.leverage_x,
+                req.max_apr_bps,
+                req.owner_label,
+                height,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
     g.margin_pos_links.insert(pos.id, onchain_pos_id);
     g.linked_margin_positions.insert(onchain_pos_id);
-    if let (Some(cm), Some(th)) = (req.r1cs_vault_cm.as_deref(), req.terms_hash.as_deref()) {
-        let _ = g
-            .margin
-            .set_vault_r1cs_commitment(pos.id, cm.to_string(), th.to_string());
-    }
     if let Some(enc_terms) = req.encrypted_terms_hex.as_deref() {
         let _ = g.margin.set_encrypted_terms(pos.id, enc_terms.to_string());
     }
@@ -14578,26 +14791,36 @@ async fn handle_margin_challenge(
 
 async fn handle_margin_respond(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<MarginRespondRequest>,
 ) -> std::result::Result<Json<MarginSnapshot>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "experimental margin respond disabled in consensus mode".to_string(),
+        ));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    let proof_hex = req.r1cs_proof_hex.as_deref().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "r1cs_proof_hex is required for vault solvency verification".to_string(),
+        )
+    })?;
+    let raw = hex::decode(proof_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid r1cs_proof_hex: {e}")))?;
+    let proof: penumbra_pq_pool::r1cs_proof::R1csProof = postcard::from_bytes(&raw)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode R1csProof: {e:?}")))?;
     let mut g = st
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let height = g.height;
-    let pos = if let Some(ref proof_hex) = req.r1cs_proof_hex {
-        let raw = hex::decode(proof_hex.trim())
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid r1cs_proof_hex: {e}")))?;
-        let proof: penumbra_pq_pool::r1cs_proof::R1csProof = postcard::from_bytes(&raw)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode R1csProof: {e:?}")))?;
-        g.margin
-            .respond_challenge_r1cs(req.position_id, &proof, height)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-    } else {
-        g.margin
-            .respond_challenge(req.position_id, height)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-    };
+    let pos = g
+        .margin
+        .respond_challenge_r1cs(req.position_id, &proof, height)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     push_tape(
         &mut g,
         "margin",
@@ -17411,9 +17634,10 @@ pub async fn run_simplex_node(
         )
         .map_err(|e| anyhow::anyhow!("load fast_bridge.json: {e}"))?,
         dex_intents_path: data_dir.join("dex_intents.json"),
-        dex_intents: penumbra_consensus_simplex::intents::DexIntentStore::load_or_init(
+        dex_intents: penumbra_consensus_simplex::intents::DexIntentStore::load_strict(
             &data_dir.join("dex_intents.json"),
-        ),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to load dex_intents (refusing unsafe boot): {e}"))?,
         dex_intent_escrow_seed: load_or_create_dex_intent_escrow_seed(
             &data_dir.join("dex_intent_escrow.key"),
         )?,
@@ -18150,7 +18374,8 @@ pub async fn run_simplex_node(
                                             if collator.bond_micro < min_bond {
                                                 continue;
                                             }
-                                            if min_bond > 0 || bond_pq_tx_bytes.is_some() {
+                                            let had_bond_tx = min_bond > 0 || bond_pq_tx_bytes.is_some();
+                                            if had_bond_tx {
                                                 let (Some(txb), Some(nb)) = (bond_pq_tx_bytes, bond_note_bytes) else {
                                                     continue;
                                                 };
@@ -18173,7 +18398,10 @@ pub async fn run_simplex_node(
                                                 collator.bond_locked_on_l1 = true;
                                                 collator.bond_tx_hash = Some(hex::encode(btx.body.effect_hash()));
                                             }
-                                            if bg.syndicate_rollups.add_collator(&rid, collator).is_ok() && needs_pin {
+                                            if bg.syndicate_rollups.add_collator(&rid, collator).is_ok()
+                                                && needs_pin
+                                                && had_bond_tx
+                                            {
                                                 if let Some(r) = bg.syndicate_rollups.rollups.get_mut(&rid) {
                                                     r.bond_denom = Some(bond_denom);
                                                     r.bond_asset_id_hex = Some(hex::encode(bond_asset_id));
@@ -19063,6 +19291,9 @@ pub async fn run_simplex_node(
                                 ..
                             } => {
                                 let Some((dep_tx, dep_metrics)) = preverified_dep_tx else {
+                                    rejected_pq_keys.push(
+                                        penumbra_consensus_simplex::replicated::tx_dedup_key(2, &pq_tx_bytes),
+                                    );
                                     pq_results.push((pq_reply, Err("missing preverified deposit tx".to_string())));
                                     continue;
                                 };
@@ -20065,15 +20296,19 @@ pub async fn run_simplex_node(
                                                     if let Some(memo_hex) =
                                                         pq_encrypted_memos.get(idx)
                                                     {
-                                                        if !memo_hex.trim().is_empty() {
+                                                        let m_trimmed = memo_hex.trim();
+                                                        if !m_trimmed.is_empty()
+                                                            && m_trimmed.len() <= 4096
+                                                            && m_trimmed.len() % 2 == 0
+                                                            && idx < 64
+                                                        {
                                                             g.encrypted_notes.push(
                                                                 PqEncryptedNoteEntry {
                                                                     position: first_pos
                                                                         .saturating_add(idx as u64),
                                                                     height: next_height,
                                                                     commitment_hex: hex::encode(cm),
-                                                                    memo_hex: memo_hex
-                                                                        .trim()
+                                                                    memo_hex: m_trimmed
                                                                         .to_string(),
                                                                 },
                                                             );
@@ -21946,9 +22181,15 @@ pub async fn run_simplex_node(
     }
 
     // Experimental devnet modules are compiled OUT when `devnet-experimental` feature is disabled.
+    // All experimental mutation POST routes are mounted ONLY in single-node non-mainnet mode AND
+    // guarded by `require_privileged_middleware` (never exposed on public replicated/mainnet nodes).
     #[cfg(feature = "devnet-experimental")]
     if !mainnet_mode {
-        public_router = public_router
+        public_router = public_router.route("/perps/markets", get(handle_perps_markets));
+    }
+    #[cfg(feature = "devnet-experimental")]
+    if !mainnet_mode && !is_replicated_p2p {
+        let exp_mutations = Router::new()
             .route("/escrow/room/open", post(handle_escrow_room_open))
             .route("/escrow/room/settle", post(handle_escrow_room_settle))
             .route("/launch/create", post(handle_launch_create))
@@ -21963,7 +22204,6 @@ pub async fn run_simplex_node(
             .route("/launch/derivative/settle", post(handle_launch_derivative_settle))
             .route("/launch/legal", post(handle_launch_attach_legal))
             .route("/launch/treasury/allocate", post(handle_launch_treasury_allocate))
-            .route("/perps/markets", get(handle_perps_markets))
             .route("/perps/open", post(handle_perps_open))
             .route("/perps/margin", post(handle_perps_margin))
             .route("/perps/close", post(handle_perps_close))
@@ -21998,7 +22238,12 @@ pub async fn run_simplex_node(
             .route("/market/court/tally", post(handle_market_court_tally))
             .route("/market/appeal/fund", post(handle_market_appeal_fund))
             .route("/market/court/finalize", post(handle_market_court_finalize))
-            .route("/market/review", post(handle_market_review));
+            .route("/market/review", post(handle_market_review))
+            .layer(axum::middleware::from_fn_with_state(
+                pq_http_state.clone(),
+                require_privileged_middleware,
+            ));
+        public_router = public_router.merge(exp_mutations);
     }
 
     // Dedicated loopback-only admin/operator router (physically unmounted on public :26657!).

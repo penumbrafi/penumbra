@@ -16,9 +16,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use ligerito::eval_proof::EvalClaim;
+use ligerito::security::queries_for_bits_udr;
 use ligerito::{
-    hardcoded_config_16, hardcoded_config_16_verifier, proof_to_bytes, prove_zk_with_evaluations,
-    verify_zk_with_evaluations, FiatShamir, FinalizedLigeritoProof, Transcript, ZkLayout,
+    admit, proof_to_bytes, prove_zk_with_evaluations, prover_config_narrow_r8,
+    verifier_config_narrow_r8, verify_zk_with_evaluations, AdmissionPolicy, FiatShamir,
+    FinalizedLigeritoProof, Transcript, ZkLayout,
 };
 use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
 use penumbra_pq_pool::blake3_hash;
@@ -1012,25 +1014,108 @@ impl LendingMarginEngine {
     }
 
     /// Register a client-computed Vision-4 R1CS commitment `(vault_cm, terms_hash)` on an open
-    /// vault so the client can answer margin-call challenges with its private blinding `r_vault`.
+    /// vault (only allowed before any challenge is active, write-once once set, and rejects
+    /// malformed hex instead of silently ignoring it).
     pub fn set_vault_r1cs_commitment(
         &mut self,
         position_id: u64,
         vault_cm_hex: String,
         terms_hash_hex: String,
     ) -> Result<(), MarginError> {
+        let cm_trimmed = vault_cm_hex.trim();
+        let th_trimmed = terms_hash_hex.trim();
+        if hex::decode(cm_trimmed).map(|b| b.len() != 32).unwrap_or(true)
+            || hex::decode(th_trimmed).map(|b| b.len() != 32).unwrap_or(true)
+        {
+            return Err(MarginError::InvalidProof(
+                "r1cs_vault_cm and terms_hash must be valid 32-byte hex strings".into(),
+            ));
+        }
         let pos = self
             .positions
             .iter_mut()
             .find(|p| p.id == position_id)
             .ok_or(MarginError::UnknownPosition(position_id))?;
-        if hex::decode(vault_cm_hex.trim()).map(|b| b.len() == 32).unwrap_or(false)
-            && hex::decode(terms_hash_hex.trim()).map(|b| b.len() == 32).unwrap_or(false)
-        {
-            pos.r1cs_vault_cm = vault_cm_hex.trim().to_string();
-            pos.terms_hash = terms_hash_hex.trim().to_string();
+        if pos.status != "open" {
+            return Err(MarginError::AlreadyClosed(position_id));
         }
+        if pos.active_challenge.is_some() {
+            return Err(MarginError::InvalidProof(
+                "cannot overwrite vault commitment while a margin-call challenge is active".into(),
+            ));
+        }
+        if cm_trimmed.eq_ignore_ascii_case(pos.vault_commitment.trim()) {
+            return Err(MarginError::InvalidProof(
+                "r1cs_vault_cm cannot reuse the BLAKE3 vault_commitment placeholder".into(),
+            ));
+        }
+        let already_locked = !pos.r1cs_vault_cm.trim().is_empty()
+            && !pos
+                .r1cs_vault_cm
+                .trim()
+                .eq_ignore_ascii_case(pos.vault_commitment.trim());
+        if already_locked {
+            return Err(MarginError::InvalidProof(
+                "vault R1CS commitment and terms_hash are immutable once committed".into(),
+            ));
+        }
+        pos.r1cs_vault_cm = cm_trimmed.to_ascii_lowercase();
+        pos.terms_hash = th_trimmed.to_ascii_lowercase();
         Ok(())
+    }
+
+    /// Compute and bind a canonical Vision-4 `(vault_cm, terms_hash)` strictly from the vault's
+    /// actual locked `(collateral_amount_micro, debt_principal_micro, blended_apr_bps, maint_bps, is_long)`.
+    /// If the caller supplies `expected_cm_hex` / `expected_terms_hex`, they MUST match exactly.
+    pub fn set_vault_r1cs_commitment_bound(
+        &mut self,
+        position_id: u64,
+        r_vault: [u8; 32],
+        window_blocks: u32,
+        expected_cm_hex: Option<&str>,
+        expected_terms_hex: Option<&str>,
+    ) -> Result<(String, String), MarginError> {
+        let pos_idx = self
+            .positions
+            .iter()
+            .position(|p| p.id == position_id)
+            .ok_or(MarginError::UnknownPosition(position_id))?;
+        let market_id = self.positions[pos_idx].market_id.clone();
+        let maint_bps = self
+            .markets
+            .get(&market_id)
+            .ok_or_else(|| MarginError::UnknownMarket(market_id.clone()))?
+            .maintenance_ratio_bps;
+        let pos = &self.positions[pos_idx];
+        let wit = penumbra_pq_pool::vault_circuit::VaultSolvencyWitness {
+            collateral_micro: pos.collateral_amount_micro,
+            debt_principal_micro: pos.debt_principal_micro,
+            apr_bps: pos.blended_apr_bps,
+            maint_bps,
+            window_blocks,
+            r_vault,
+        };
+        let cm_hex = hex::encode(penumbra_pq_pool::vault_circuit::vault_commitment(
+            &wit,
+            pos.is_long,
+        ));
+        let th_hex = hex::encode(vault_terms_hash(pos.blended_apr_bps, maint_bps, window_blocks));
+        if let Some(exp_cm) = expected_cm_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            if !exp_cm.eq_ignore_ascii_case(&cm_hex) {
+                return Err(MarginError::InvalidProof(
+                    "supplied r1cs_vault_cm does not bind to locked vault parameters".into(),
+                ));
+            }
+        }
+        if let Some(exp_th) = expected_terms_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            if !exp_th.eq_ignore_ascii_case(&th_hex) {
+                return Err(MarginError::InvalidProof(
+                    "supplied terms_hash does not bind to matched loan terms".into(),
+                ));
+            }
+        }
+        self.set_vault_r1cs_commitment(position_id, cm_hex.clone(), th_hex.clone())?;
+        Ok((cm_hex, th_hex))
     }
 
     /// Attach a `P2K2`-encrypted `MarginTermsEnvelope` bound to the vault's `terms_hash`
@@ -1909,11 +1994,12 @@ fn prove_and_verify_vault_solvency(
     liq_price_micro: u64,
     is_long: bool,
 ) -> Result<(usize, f64, f64), MarginError> {
-    let cfg = hardcoded_config_16(
-        std::marker::PhantomData::<BinaryElem32>,
-        std::marker::PhantomData::<BinaryElem128>,
-    );
-    let vcfg = hardcoded_config_16_verifier();
+    let q = queries_for_bits_udr(3, 128.0)
+        .ok_or_else(|| MarginError::ProofError("no admissible Release128 query count".into()))?;
+    let cfg = prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q);
+    let vcfg = verifier_config_narrow_r8(16, q);
+    admit(&vcfg, 0, AdmissionPolicy::Release128)
+        .map_err(|e| MarginError::ProofError(format!("Release128 admission: {e:?}")))?;
     let layout = ZkLayout::for_config(&vcfg, MARGIN_PUBLIC_ROWS)
         .map_err(|e| MarginError::ProofError(format!("layout: {e:?}")))?;
 
@@ -2373,5 +2459,33 @@ mod tests {
         assert_eq!(eng2.offers[0].lent_micro, p2_debt);
         eng2.close_margin(p2.id, 50_030).unwrap();
         assert_eq!(eng2.offers[0].lent_micro, 0);
+    }
+
+    #[test]
+    fn set_vault_r1cs_commitment_bound_rejects_mismatch_and_invalid_hex() {
+        let mut eng = LendingMarginEngine::new();
+        eng.update_mark_price("UM-USDC", 1_000_000);
+        eng.post_offer("UM-USDC", "lender".into(), "USDC".into(), 1_000_000_000, 800, 3.0, 0, 1).unwrap();
+        let (pos, _) = eng.open_margin("UM-USDC", true, 100_000_000, 3.0, 1_000, "bob".into(), 10).unwrap();
+        assert!(eng.set_vault_r1cs_commitment(pos.id, "not-hex".into(), "zz".into()).is_err());
+        let fake = hex::encode([0xAAu8; 32]);
+        assert!(eng
+            .set_vault_r1cs_commitment_bound(pos.id, [0x42u8; 32], 20, Some(&fake), None)
+            .is_err());
+        let (cm, th) = eng
+            .set_vault_r1cs_commitment_bound(pos.id, [0x42u8; 32], 20, None, None)
+            .expect("canonical bound commitment");
+        assert_eq!(cm.len(), 64);
+        assert_eq!(th.len(), 64);
+        // Write-once immutability forbids overwriting even before any challenge is active.
+        assert!(eng
+            .set_vault_r1cs_commitment(pos.id, cm.clone(), th.clone())
+            .is_err());
+        assert!(eng
+            .set_vault_r1cs_commitment_bound(pos.id, [0x43u8; 32], 24, None, None)
+            .is_err());
+        // Active challenge also forbids mutating commitment.
+        eng.challenge_position_as_lender(pos.id, "lender".into(), Some(1), 15, 20).unwrap();
+        assert!(eng.set_vault_r1cs_commitment(pos.id, cm, th).is_err());
     }
 }

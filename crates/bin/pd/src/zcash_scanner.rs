@@ -374,14 +374,30 @@ impl ZcashVaultRuntime {
         let path = data_dir.join(format!("zcash_watch_vault_{network_label}.json"));
 
         let (last_scanned_height, routes_hex, seen_nullifiers, minted_notes) = if path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&path)
+                    .map_err(|e| format!("stat {}: {e}", path.display()))?
+                    .permissions()
+                    .mode();
+                if (mode & 0o077) != 0 {
+                    return Err(format!(
+                        "watch-only vault {} has insecure permissions {:04o}; expected 0600",
+                        path.display(),
+                        mode & 0o777
+                    ));
+                }
+            }
             let raw = std::fs::read_to_string(&path)
                 .map_err(|e| format!("read {}: {e}", path.display()))?;
             let persisted: PersistedZcashVault = serde_json::from_str(&raw)
                 .map_err(|e| format!("parse {}: {e}", path.display()))?;
-            if let Some(ref saved_ufvk) = persisted.ufvk {
-                if saved_ufvk.trim() != ufvk {
+            match persisted.ufvk.as_deref().map(str::trim) {
+                Some(saved_ufvk) if saved_ufvk == ufvk => {}
+                _ => {
                     return Err(
-                        "watch-only vault UFVK mismatch; refusing to overwrite existing scanner state"
+                        "watch-only vault UFVK missing or mismatch; refusing to overwrite existing scanner state"
                             .to_string(),
                     );
                 }
@@ -504,7 +520,23 @@ impl ZcashVaultRuntime {
         let raw = addr.to_raw_address_bytes();
         let ua = encode_orchard_ua(raw, self.network)?;
         if !self.routes.contains_key(&raw) && self.routes.len() >= MAX_ZCASH_ROUTES {
-            return Err("zcash deposit route registry capacity reached".to_string());
+            // Evict one unfunded route (never evict addresses with credited deposits)
+            // so unauthenticated GET requests cannot permanently lock out real users.
+            let funded: std::collections::BTreeSet<&str> = self
+                .minted_notes
+                .iter()
+                .map(|n| n.recipient_pq_addr.as_str())
+                .collect();
+            let victim = self
+                .routes
+                .iter()
+                .find(|(_, addr)| !funded.contains(addr.as_str()))
+                .map(|(k, _)| *k);
+            if let Some(v) = victim {
+                self.routes.remove(&v);
+            } else {
+                return Err("zcash deposit route registry capacity reached".to_string());
+            }
         }
         if self.routes.get(&raw).map(|s| s.as_str()) != Some(clean) {
             self.routes.insert(raw, clean.to_string());

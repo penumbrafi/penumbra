@@ -291,7 +291,8 @@ pub fn verify_base_l2_update(
             //   bytes 24..32: createdAt (uint64)
             //   bytes 16..24: resolvedAt (uint64)
             //   byte  15:     status (uint8, 2 = DEFENDER_WINS)
-            //   bytes 0..15:  must be zero
+            //   byte  14:     initialized (bool, 1 = true)
+            //   bytes 0..14:  must be zero
             let status_raw = verify_account_storage_proof(
                 l1_state_root,
                 addr,
@@ -301,10 +302,12 @@ pub fn verify_base_l2_update(
             )?
             .ok_or(L2LcError::GameNotDefenderWins(0))?;
             let status_word = decode_eip1186_storage_word(&status_raw)?;
+            let initialized = status_word[14];
             let status = status_word[15];
             let created_at = u64::from_be_bytes(status_word[24..32].try_into().unwrap());
             let resolved_at = u64::from_be_bytes(status_word[16..24].try_into().unwrap());
-            if status_word[0..15] != [0u8; 15]
+            if status_word[0..14] != [0u8; 14]
+                || initialized != 1
                 || status != 2
                 || created_at == 0
                 || resolved_at < created_at
@@ -869,13 +872,15 @@ mod tests {
         let game_proxy = [0xAB; 20];
 
         // Build game proxy storage trie with packed Solidity slot 0:
-        // status = 2 (DEFENDER_WINS) at byte 15, resolvedAt at bytes 16..24, createdAt at bytes 24..32.
+        // initialized = 1 at byte 14, status = 2 (DEFENDER_WINS) at byte 15,
+        // resolvedAt at bytes 16..24, createdAt at bytes 24..32.
         let mut slot0_word = [0u8; 32];
+        slot0_word[14] = 1;
         slot0_word[15] = 2;
         slot0_word[16..24].copy_from_slice(&1_735_003_600u64.to_be_bytes());
         slot0_word[24..32].copy_from_slice(&1_735_000_000u64.to_be_bytes());
         let (game_storage_root, game_status_proof) = build_mpt_proof(
-            &[(keccak256(&[0u8; 32]).to_vec(), encode_rlp_bytes(&slot0_word[15..32]))],
+            &[(keccak256(&[0u8; 32]).to_vec(), encode_rlp_bytes(&slot0_word[14..32]))],
             &keccak256(&[0u8; 32]),
         )
         .unwrap();
@@ -1055,6 +1060,62 @@ mod tests {
                 BASE_SEPOLIA_DISPUTE_GAME_FACTORY
             ),
             Err(L2LcError::GameNotDefenderWins(0))
+        ));
+
+        // Uninitialized slot 0 (byte 14 == 0, even with status == 2) MUST be rejected!
+        let mut uninit_slot0 = slot0_word;
+        uninit_slot0[14] = 0;
+        let (uninit_gsr, uninit_proof) = build_mpt_proof(
+            &[(keccak256(&[0u8; 32]).to_vec(), encode_rlp_bytes(&uninit_slot0[15..32]))],
+            &keccak256(&[0u8; 32]),
+        )
+        .unwrap();
+        let uninit_acct_rlp = encode_rlp_list(&[
+            encode_rlp_u64(1),
+            encode_rlp_u64(0),
+            encode_rlp_bytes(&uninit_gsr),
+            encode_rlp_bytes(&game_code_hash),
+        ]);
+        let (uninit_dgf_sr, uninit_dgf_sp) = build_mpt_proof(
+            &[(keccak256(&dgf_elem_slot_b).to_vec(), encode_rlp_bytes(&proxy_word_b[12..32]))],
+            &keccak256(&dgf_elem_slot_b),
+        )
+        .unwrap();
+        let uninit_dgf_rlp = encode_rlp_list(&[
+            encode_rlp_u64(1),
+            encode_rlp_u64(0),
+            encode_rlp_bytes(&uninit_dgf_sr),
+            encode_rlp_bytes(&[0xDD; 32]),
+        ]);
+        let uninit_entries = vec![
+            (keccak256(&BASE_SEPOLIA_DISPUTE_GAME_FACTORY).to_vec(), uninit_dgf_rlp),
+            (keccak256(&game_proxy).to_vec(), uninit_acct_rlp),
+        ];
+        let (uninit_l1_root, uninit_dgf_ap) =
+            build_mpt_proof(&uninit_entries, &keccak256(&BASE_SEPOLIA_DISPUTE_GAME_FACTORY)).unwrap();
+        let (_, uninit_game_ap) =
+            build_mpt_proof(&uninit_entries, &keccak256(&game_proxy)).unwrap();
+        let uninit_dgf = BaseL2Update {
+            l1_block_number: 12_400_000,
+            source: BaseAnchorSource::DisputeGameFactory {
+                game_index: 5,
+                dgf_account_proof: uninit_dgf_ap,
+                dgf_slot_proof: uninit_dgf_sp,
+                game_status_proof: uninit_proof,
+            },
+            game_account_proof: uninit_game_ap,
+            game_code: bad_dgf.game_code,
+            l2_header_rlp: bad_dgf.l2_header_rlp,
+            withdrawal_storage_root: wd_root,
+        };
+        assert!(matches!(
+            verify_base_l2_update(
+                uninit_l1_root,
+                &uninit_dgf,
+                BASE_SEPOLIA_ANCHOR_STATE_REGISTRY,
+                BASE_SEPOLIA_DISPUTE_GAME_FACTORY
+            ),
+            Err(L2LcError::GameNotDefenderWins(2))
         ));
     }
 

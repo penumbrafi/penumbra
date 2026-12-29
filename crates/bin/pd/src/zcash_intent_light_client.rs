@@ -514,6 +514,66 @@ fn network_min_block_work(network: &str) -> Result<[u8; 32], ZcashLightClientErr
     block_work_from_bits(min_bits)
 }
 
+fn u256_shl_sat_le(a: &[u8; 32], shift: u32) -> [u8; 32] {
+    if shift >= 256 {
+        return [0xffu8; 32];
+    }
+    let mut limbs = u256_from_le(a);
+    let mut rem = shift;
+    while rem > 0 {
+        let step = rem.min(63);
+        let mut carry = 0u128;
+        for limb in &mut limbs {
+            let v = ((*limb as u128) << step) | carry;
+            *limb = v as u64;
+            carry = v >> 64;
+        }
+        if carry != 0 {
+            return [0xffu8; 32];
+        }
+        rem -= step;
+    }
+    u256_to_le(limbs)
+}
+
+fn u256_mul_u64_sat_le(a: &[u8; 32], factor: u64) -> [u8; 32] {
+    let limbs = u256_from_le(a);
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let prod = (limbs[i] as u128) * (factor as u128) + carry;
+        out[i] = prod as u64;
+        carry = prod >> 64;
+    }
+    if carry != 0 {
+        return [0xffu8; 32];
+    }
+    u256_to_le(out)
+}
+
+fn check_node_work_span_bound(
+    node: &Zip221NodeV2,
+    max_block_work: &[u8; 32],
+    label: &str,
+) -> Result<(), ZcashLightClientError> {
+    if node.end_height < node.start_height {
+        return Err(ZcashLightClientError::InvalidZip221Node(format!(
+            "{label}: end_height < start_height"
+        )));
+    }
+    let span = node
+        .end_height
+        .saturating_sub(node.start_height)
+        .saturating_add(1);
+    let max_span_work = u256_mul_u64_sat_le(max_block_work, span);
+    if u256_cmp_le(&node.subtree_total_work, &max_span_work) == core::cmp::Ordering::Greater {
+        return Err(ZcashLightClientError::FlyClientLeafMismatch(format!(
+            "{label}: subtree_total_work exceeds span-bounded maximum"
+        )));
+    }
+    Ok(())
+}
+
 fn u256_shr_le(a: &[u8; 32], shift: u32) -> [u8; 32] {
     if shift >= 256 {
         return [0u8; 32];
@@ -661,6 +721,8 @@ pub struct ZcashHeaderChain {
     pub checkpoint_height: u32,
     #[serde(default)]
     pub checkpoint_block_hash: [u8; 32],
+    #[serde(default)]
+    pub checkpoint_block_work: [u8; 32],
     pub tip_height: u32,
     pub tip_block_hash: [u8; 32],
     #[serde(default)]
@@ -1510,6 +1572,7 @@ impl ZcashHeaderChain {
             network: network.into(),
             checkpoint_height,
             checkpoint_block_hash,
+            checkpoint_block_work: [0u8; 32],
             tip_height: checkpoint_height,
             tip_block_hash: checkpoint_block_hash,
             tip_total_work: [0u8; 32],
@@ -1571,6 +1634,7 @@ impl ZcashHeaderChain {
         let work = block_work_from_bits(header.bits)?;
         self.checkpoint_height = height;
         self.checkpoint_block_hash = block_hash;
+        self.checkpoint_block_work = work;
         self.tip_height = height;
         self.tip_block_hash = block_hash;
         self.tip_total_work = work;
@@ -1829,18 +1893,44 @@ impl ZcashHeaderChain {
             return Err(ZcashLightClientError::BlockCommitmentsMismatch);
         }
 
+        // Compute span-bounded max_block_work across observed verified headers & checkpoint
+        // so neither `cp_leaf` nor any unsampled sibling subtree can inflate cumulative work.
+        let mut max_observed_work = self.checkpoint_block_work;
+        for hdr in &proof.trailing_headers {
+            let hw = block_work_from_bits(hdr.bits)?;
+            if u256_cmp_le(&hw, &max_observed_work) == core::cmp::Ordering::Greater {
+                max_observed_work = hw;
+            }
+        }
+        for s in &proof.sampled_leaves {
+            let sw = block_work_from_bits(s.header.bits)?;
+            if u256_cmp_le(&sw, &max_observed_work) == core::cmp::Ordering::Greater {
+                max_observed_work = sw;
+            }
+        }
+        let max_block_work = u256_shl_sat_le(&max_observed_work, 2);
+        check_node_work_span_bound(&proof.mmr_root_node, &max_block_work, "mmr_root_node")?;
+
         // 3. Verify checkpoint continuity when anchored at checkpoint_height > 0.
         if self.checkpoint_height > 0 {
             let (cp_leaf, cp_path) = proof
                 .checkpoint_proof
                 .as_ref()
                 .ok_or(ZcashLightClientError::MissingCheckpointProof)?;
+            let cp_bits_work = block_work_from_bits(cp_leaf.end_target)?;
             if cp_leaf.consensus_branch_id != proof.branch_id
                 || cp_leaf.start_height != self.checkpoint_height as u64
                 || cp_leaf.end_height != self.checkpoint_height as u64
                 || cp_leaf.subtree_commitment != self.checkpoint_block_hash
+                || cp_leaf.start_target != cp_leaf.end_target
+                || cp_leaf.subtree_total_work != cp_bits_work
+                || (self.checkpoint_block_work != [0u8; 32]
+                    && cp_leaf.subtree_total_work != self.checkpoint_block_work)
             {
                 return Err(ZcashLightClientError::CheckpointMismatch);
+            }
+            for step in cp_path {
+                check_node_work_span_bound(&step.sibling, &max_block_work, "cp_path sibling")?;
             }
             verify_zip221_node_inclusion_with_work_offset(&proof.mmr_root_node, cp_leaf, cp_path)?;
         }
@@ -1905,6 +1995,9 @@ impl ZcashHeaderChain {
                 if !hash_meets_target(&hdr_hash, &target) {
                     return Err(ZcashLightClientError::PowTargetNotMet);
                 }
+            }
+            for step in &sample.path {
+                check_node_work_span_bound(&step.sibling, &max_block_work, "sample path sibling")?;
             }
             let left_work = verify_zip221_node_inclusion_with_work_offset(
                 &proof.mmr_root_node,
@@ -2011,6 +2104,9 @@ impl ZcashHeaderChain {
             if u256_cmp_le(&fin_work, &min_allowed_work) == core::cmp::Ordering::Less {
                 return Err(ZcashLightClientError::PowTargetNotMet);
             }
+        }
+        for step in &proof.finalized_path {
+            check_node_work_span_bound(&step.sibling, &max_block_work, "finalized_path sibling")?;
         }
         verify_zip221_node_inclusion_with_work_offset(
             &proof.mmr_root_node,
@@ -4184,6 +4280,16 @@ mod tests {
         assert!(matches!(
             u_chain.submit_flyclient_proof(&bad_fin_proof),
             Err(ZcashLightClientError::FlyClientLeafMismatch(_))
+        ));
+
+        // Inflating cp_leaf.subtree_total_work must be rejected!
+        let mut inflated_cp_proof = bad_fin_proof.clone();
+        if let Some((ref mut cpl, _)) = inflated_cp_proof.checkpoint_proof {
+            cpl.subtree_total_work = u256_shl_sat_le(&cpl.subtree_total_work, 1);
+        }
+        assert!(matches!(
+            u_chain.submit_flyclient_proof(&inflated_cp_proof),
+            Err(ZcashLightClientError::CheckpointMismatch)
         ));
     }
 }

@@ -482,11 +482,11 @@ impl Program {
                 ));
             }
             let linked_vaddr = p_vaddr.wrapping_add((i as u32).wrapping_mul(4));
-            if opcode == 0x17 && need_trampoline {
+            if opcode == 0x17 && (p_vaddr != 0 || need_trampoline) {
                 let target = linked_vaddr.wrapping_add(word & 0xffff_f000);
                 if target >= p_vaddr && target < seg_vaddr_end {
                     return Err(VmError::InvalidProgram(
-                        "AUIPC targeting shifted executable segment is unsupported with entry trampoline".into(),
+                        "AUIPC targeting shifted executable segment is unsupported with non-zero p_vaddr or entry trampoline".into(),
                     ));
                 }
             }

@@ -4842,6 +4842,8 @@ async fn run_margin_trader_task(
                                                     "position_id_hex": hex::encode(onchain_pos_id),
                                                     "r1cs_vault_cm": hex::encode(pre_cm),
                                                     "terms_hash": hex::encode(pre_th),
+                                                    "r_vault_hex": hex::encode(r_vault),
+                                                    "window_blocks": pre_wit.window_blocks,
                                                 });
                                                 if let Ok(msnap) = client.post_margin_open(&link_body).await {
                                                     let matched_p = msnap

@@ -186,6 +186,10 @@ pub struct CommitFillInput {
 }
 
 impl FastBridgeStore {
+    pub fn is_in_flight(&self, chain_id: u64, nonce: u64) -> bool {
+        self.in_flight.contains(&intent_key(chain_id, nonce))
+    }
+
     pub fn load_or_init(path: &Path) -> Self {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::default();

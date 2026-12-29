@@ -3275,12 +3275,16 @@ impl ReplicatedSimplexActor {
             pq_txs.retain(|b| !stale_pq.contains(&tx_dedup_key(2, b)));
             for k in &stale_v1 {
                 self.proposal_attempts.remove(k);
+                self.v1_seen.remove(k);
             }
             for k in &stale_pq {
                 self.proposal_attempts.remove(k);
+                self.pq_seen.remove(k);
             }
             self.v1_mempool.retain(|(k, _)| !stale_v1.contains(k));
             self.pq_mempool.retain(|(k, _)| !stale_pq.contains(k));
+            self.v1_mempool_bytes = self.v1_mempool.iter().map(|(_, b)| b.len()).sum();
+            self.pq_mempool_bytes = self.pq_mempool.iter().map(|(_, b)| b.len()).sum();
         }
 
         let Ok(da_payload) = encode_replicated_da_payload(slot_time_ms, &v1_txs, &pq_txs) else {

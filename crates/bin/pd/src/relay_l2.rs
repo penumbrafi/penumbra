@@ -418,9 +418,21 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayL2Options) -> Result
                     let payload_len = usize::try_from(u64::from_be_bytes(ldata[216..224].try_into().unwrap_or([0; 8]))).unwrap_or(0);
                     if ldata.len() < 224 + payload_len { continue; }
                     let payload_hex = format!("0x{}", hex::encode(&ldata[224..224 + payload_len]));
+                    // Query ArbSys(0x64).sendMerkleTreeState() -> selector 0x3446c806 for exact confirmed sendCount.
+                    let Ok(tree_state_res) = fetch_json_rpc(
+                        client,
+                        &opts.arb_rpc,
+                        "eth_call",
+                        json!([{"to": "0x0000000000000000000000000000000000000064", "data": "0x3446c806"}, format!("0x{finalized_l2:x}")]),
+                    )
+                    .await else { continue };
+                    let Ok(ts_raw) = hex_to_bytes(tree_state_res.as_str().unwrap_or("0x")) else { continue };
+                    // ABI layout: (uint256 size, bytes32 root, bytes32[] partials) -> size is bytes 0..32 (low u64 at 24..32).
+                    if ts_raw.len() < 32 { continue; }
+                    let send_count = u64::from_be_bytes(ts_raw[24..32].try_into().unwrap_or([0; 8]));
+                    if send_count <= position { continue; }
                     // Call NodeInterface(0xC8).constructOutboxProof(size, leaf) -> selector 0x42696350
-                    // Use `position + 1` as lower-bound tree size query (NodeInterface requires actual sendCount <= confirmed size).
-                    let call_data = format!("0x42696350{:064x}{:064x}", position + 1, position);
+                    let call_data = format!("0x42696350{:064x}{:064x}", send_count, position);
                     let Ok(proof_res) = fetch_json_rpc(
                         client,
                         &opts.arb_rpc,
@@ -478,7 +490,57 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayL2Options) -> Result
     Ok(())
 }
 
-const BASE_OUTPUT_CACHE_PATH: &str = "/var/tmp/penumbra2-base-output-cache.json";
+fn base_output_cache_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("PENUMBRA_L2_CACHE_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return std::path::PathBuf::from(home).join(".cache/penumbra2-base-output-cache.json");
+        }
+    }
+    std::path::PathBuf::from(".cache/penumbra2-base-output-cache.json")
+}
+
+fn atomic_write_private_json(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct BaseOutputCache {
@@ -500,7 +562,8 @@ async fn cache_and_relay_base_outputs(
     pd: &str,
     finalized_l1: u64,
 ) -> Result<()> {
-    let mut cache: BaseOutputCache = std::fs::read_to_string(BASE_OUTPUT_CACHE_PATH)
+    let cache_path = base_output_cache_path();
+    let mut cache: BaseOutputCache = std::fs::read_to_string(&cache_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -561,7 +624,7 @@ async fn cache_and_relay_base_outputs(
                                             },
                                         );
                                         if let Ok(serialized) = serde_json::to_vec_pretty(&cache) {
-                                            let _ = std::fs::write(BASE_OUTPUT_CACHE_PATH, serialized);
+                                            let _ = atomic_write_private_json(&cache_path, &serialized);
                                         }
                                         tracing::info!(game_index = latest_idx, l2_blk, "cached Base Sepolia withdrawalStorageRoot");
                                     }
