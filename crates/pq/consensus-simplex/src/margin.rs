@@ -2021,7 +2021,7 @@ mod tests {
     }
 
     #[test]
-    fn test_angeris_twap_resists_single_block_wick_and_lender_auth() {
+    fn test_twap_resists_single_block_wick_and_lender_auth() {
         let mut eng = LendingMarginEngine::new();
         eng.update_mark_price("UM-USDC", 1_000_000);
         // 19 normal $10k fills @ $1.00
@@ -2045,7 +2045,7 @@ mod tests {
     }
 
     #[test]
-    fn test_angeris_client_side_r1cs_respond_and_partial_auction_restore() {
+    fn test_client_side_r1cs_respond_and_partial_auction_restore() {
         use penumbra_pq_pool::vault_circuit::{
             prove_vault_solvency, vault_commitment, vault_terms_hash, VaultSolvencyPublic,
             VaultSolvencyWitness,

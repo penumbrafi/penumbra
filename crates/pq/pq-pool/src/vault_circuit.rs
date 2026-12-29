@@ -1,4 +1,4 @@
-//! Client-side Ligerito R1CS half-space vault solvency circuit (Guillermo Angeris design).
+//! Client-side Ligerito R1CS half-space vault solvency circuit.
 //!
 //! Proves in zero knowledge that a shielded bilateral margin vault satisfies the half-space
 //! solvency inequality `<p, x> >= maint * (debt + accrued_interest)` at public mark price `P_H`
