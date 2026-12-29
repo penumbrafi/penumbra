@@ -1,6 +1,7 @@
 //! `penumbra-pq-pool`: the `penumbra-2` coexisting post-quantum shielded pool & DEX tx engine.
 
 pub mod compute;
+pub mod epoch_ivc;
 pub mod faucet_pow;
 pub mod hub;
 pub mod keys;

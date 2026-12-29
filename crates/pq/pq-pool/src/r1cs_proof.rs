@@ -74,7 +74,14 @@ pub struct R1csProof {
     /// Per-phase grinding nonces (empty when `grind_bits == 0`).
     #[serde(default)]
     pub grind_nonces: Vec<u64>,
+    /// Reed-Solomon inverse-rate exponent (`3` = `1/8`, `4` = `1/16`, `5` = `1/32`).
+    #[serde(default = "default_log_inv_rate")]
+    pub log_inv_rate: u8,
     pub pcs: Vec<u8>,
+}
+
+fn default_log_inv_rate() -> u8 {
+    3
 }
 
 impl R1csProof {
@@ -245,8 +252,54 @@ fn row_log(cs: &Cs) -> usize {
         .trailing_zeros() as usize
 }
 
+/// Narrow-row shapes shared across `log_inv_rate ∈ {3 (1/8), 4 (1/16), 5 (1/32)}`.
+const NARROW_SHAPES: [(u32, usize, usize, &[(usize, usize)]); 11] = [
+    (16, 11, 5, &[(8, 3)]),
+    (17, 12, 5, &[(9, 3)]),
+    (18, 13, 5, &[(10, 3)]),
+    (19, 14, 5, &[(10, 4)]),
+    (20, 14, 6, &[(10, 4)]),
+    (21, 15, 6, &[(11, 4)]),
+    (22, 16, 6, &[(12, 4), (8, 4)]),
+    (23, 17, 6, &[(13, 4), (9, 4)]),
+    (24, 18, 6, &[(14, 4), (10, 4)]),
+    (25, 19, 6, &[(15, 4), (11, 4)]),
+    (26, 20, 6, &[(16, 4), (12, 4), (8, 4)]),
+];
+
 fn vcfg_for(log: u32, queries: usize) -> ligerito::VerifierConfig {
     verifier_config_narrow_r8(log, queries)
+}
+
+fn vcfg_for_rate(log: u32, queries: usize, log_inv_rate: u8) -> Option<ligerito::VerifierConfig> {
+    if !(3..=5).contains(&log_inv_rate) || !(MIN_LOG..=MAX_LOG).contains(&log) {
+        return None;
+    }
+    if log_inv_rate == 3 {
+        return Some(verifier_config_narrow_r8(log, queries));
+    }
+    let (_, m0_log, k0, dims_ks) = NARROW_SHAPES[(log - 16) as usize];
+    Some(ligerito::VerifierConfig {
+        recursive_steps: dims_ks.len(),
+        initial_dim: m0_log,
+        log_dims: dims_ks.iter().map(|&(d, _)| d).collect(),
+        initial_k: k0,
+        ks: dims_ks.iter().map(|&(_, k)| k).collect(),
+        num_queries: queries,
+        log_inv_rate: log_inv_rate as usize,
+    })
+}
+
+fn prover_cfg_for_rate(
+    log: u32,
+    queries: usize,
+    log_inv_rate: u8,
+) -> ligerito::ProverConfig<T, F> {
+    if log_inv_rate == 3 {
+        return prover_config_narrow_r8::<T, F>(log, queries);
+    }
+    let (_, m0_log, k0, dims_ks) = NARROW_SHAPES[(log - 16) as usize];
+    ligerito::prover_config_custom::<T, F>(m0_log, k0, dims_ks, log_inv_rate as usize, queries)
 }
 
 /// Number of 4-row `GF(2^128)` blinding groups needed so `num_groups * data_cols >= 2*initial_k + 1`
@@ -270,7 +323,7 @@ fn total_private_limbs(
     eval_limbs + 4 * (n_wit + BLIND_VARS + 3 * m)
 }
 
-type LayoutCacheKey = (usize, usize, usize, u32);
+type LayoutCacheKey = (usize, usize, usize, u32, u8);
 type LayoutCacheVal = Option<(u32, ligerito::VerifierConfig, ZkLayout)>;
 const LAYOUT_CACHE_MAX: usize = 4096;
 
@@ -279,10 +332,11 @@ fn select_layout(
     m: usize,
     queries: usize,
     grind_bits: u32,
+    log_inv_rate: u8,
 ) -> Option<(u32, ligerito::VerifierConfig, ZkLayout)> {
     static LAYOUT_CACHE: OnceLock<RwLock<HashMap<LayoutCacheKey, LayoutCacheVal>>> =
         OnceLock::new();
-    let key = (n_wit, m, queries, grind_bits);
+    let key = (n_wit, m, queries, grind_bits, log_inv_rate);
     let cache = LAYOUT_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(guard) = cache.read() {
         if let Some(hit) = guard.get(&key) {
@@ -290,7 +344,7 @@ fn select_layout(
         }
     }
     let val = (MIN_LOG..=MAX_LOG).find_map(|log| {
-        let vcfg = vcfg_for(log, queries);
+        let vcfg = vcfg_for_rate(log, queries, log_inv_rate)?;
         let layout = ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, grind_bits).ok()?;
         let needed = total_private_limbs(&vcfg, &layout, n_wit, m);
         (layout.private_capacity() >= needed).then_some((log, vcfg, layout))
@@ -310,6 +364,7 @@ fn init_transcript(
     log_size: u32,
     queries: usize,
     grind_bits: u32,
+    log_inv_rate: u8,
 ) -> FiatShamir {
     let mut fs = FiatShamir::new_blake3();
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-domain", domain);
@@ -319,6 +374,9 @@ fn init_transcript(
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-queries", &(queries as u64).to_le_bytes());
     if grind_bits > 0 {
         fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-grind", &grind_bits.to_le_bytes());
+    }
+    if log_inv_rate != 3 {
+        fs.absorb_bytes(b"penumbra2-r1cs-rate", &[log_inv_rate]);
     }
     absorb_f(&mut fs, b"penumbra2-r1cs-v3-hvzk-public", &cs.public);
     fs
@@ -475,7 +533,8 @@ pub fn prove(cs: &Cs, domain: &[u8], context: &[u8], queries: usize) -> Result<R
     prove_grinded(cs, domain, context, queries, 0)
 }
 
-/// Prove a satisfied prover-mode `cs` with `grind_bits` of per-phase Fiat-Shamir query grinding.
+/// Prove a satisfied prover-mode `cs` with `grind_bits` of per-phase Fiat-Shamir query grinding
+/// at rate `1/8` (`log_inv_rate = 3`).
 pub fn prove_grinded(
     cs: &Cs,
     domain: &[u8],
@@ -483,18 +542,84 @@ pub fn prove_grinded(
     queries: usize,
     grind_bits: u32,
 ) -> Result<R1csProof, R1csError> {
+    prove_grinded_with_rate(cs, domain, context, queries, grind_bits, 3)
+}
+
+/// Prove a satisfied prover-mode `cs` with explicit `grind_bits` and Reed-Solomon
+/// `log_inv_rate ∈ {3 (1/8), 4 (1/16), 5 (1/32)}`.
+pub fn prove_grinded_with_rate(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    queries: usize,
+    grind_bits: u32,
+    log_inv_rate: u8,
+) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
     if let Some(i) = cs.first_unsatisfied(z) {
         return Err(R1csError::Unsatisfied(i));
     }
-    prove_split_grinded(cs, z, domain, context, queries, grind_bits)
+    prove_split_grinded_with_rate(cs, z, domain, context, queries, grind_bits, log_inv_rate)
+}
+
+/// Minimal query count at `log_size = 16` passing `admit` under `policy` for `grind_bits`
+/// (credited with Grover-halved `effective_grind_bits` under `Release128`) and `log_inv_rate`.
+pub fn queries_for_policy_and_rate(
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+    log_inv_rate: u8,
+) -> Option<usize> {
+    if !(3..=5).contains(&log_inv_rate) || grind_bits > MAX_GRIND_BITS {
+        return None;
+    }
+    let target = match policy {
+        AdmissionPolicy::Experimental => 81.0,
+        AdmissionPolicy::Release100 => 101.0,
+        AdmissionPolicy::Release128 => 128.0,
+    };
+    let eff_grind = effective_grind_bits(grind_bits, policy);
+    let mut q = ligerito::queries_for_bits_udr_grinded(log_inv_rate as usize, target, eff_grind)?;
+    for _ in 0..8 {
+        let vcfg = vcfg_for_rate(16, q, log_inv_rate)?;
+        if admit(&vcfg, eff_grind, policy).is_ok() {
+            return Some(q);
+        }
+        q += 1;
+    }
+    None
+}
+
+/// Compact `1/16`-rate terminal/client prover helper under `policy`.
+pub fn prove_compact_r16(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+) -> Result<R1csProof, R1csError> {
+    let q = queries_for_policy_and_rate(policy, grind_bits, 4)
+        .ok_or_else(|| R1csError::Ligerito("no admissible rate-1/16 query count".into()))?;
+    prove_grinded_with_rate(cs, domain, context, q, grind_bits, 4)
+}
+
+/// High-blowup `1/32`-rate Shape-B terminal prover helper under `policy`.
+pub fn prove_terminal_r32(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+) -> Result<R1csProof, R1csError> {
+    let q = queries_for_policy_and_rate(policy, grind_bits, 5)
+        .ok_or_else(|| R1csError::Ligerito("no admissible rate-1/32 query count".into()))?;
+    prove_grinded_with_rate(cs, domain, context, q, grind_bits, 5)
 }
 
 /// The prover without its satisfaction check. Tests use it as a cheating prover.
 #[cfg(test)]
 pub(crate) fn prove_core(cs: &Cs, domain: &[u8], context: &[u8], queries: usize) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
-    prove_split_grinded(cs, z, domain, context, queries, 0)
+    prove_split_grinded_with_rate(cs, z, domain, context, queries, 0, 3)
 }
 
 /// Commits `committed_z` but computes the sumcheck from `cs.values`. Honest provers pass the
@@ -507,26 +632,30 @@ pub(crate) fn prove_split(
     context: &[u8],
     queries: usize,
 ) -> Result<R1csProof, R1csError> {
-    prove_split_grinded(cs, committed_z, domain, context, queries, 0)
+    prove_split_grinded_with_rate(cs, committed_z, domain, context, queries, 0, 3)
 }
 
-pub(crate) fn prove_split_grinded(
+pub(crate) fn prove_split_grinded_with_rate(
     cs: &Cs,
     committed_z: &[F],
     domain: &[u8],
     context: &[u8],
     queries: usize,
     grind_bits: u32,
+    log_inv_rate: u8,
 ) -> Result<R1csProof, R1csError> {
     if grind_bits > MAX_GRIND_BITS {
         return Err(R1csError::Ligerito(format!("grind_bits {grind_bits} > MAX_GRIND_BITS")));
+    }
+    if !(3..=5).contains(&log_inv_rate) {
+        return Err(R1csError::Ligerito(format!("unsupported log_inv_rate {log_inv_rate}")));
     }
     let z = cs.values.as_ref().expect("prover-mode constraint system");
     let first_wit = 1 + cs.n_pub;
     let m = row_log(cs);
     let rows = 1usize << m;
     let (log_size, vcfg, layout) =
-        select_layout(cs.n_wit, m, queries, grind_bits).ok_or(R1csError::TooLarge)?;
+        select_layout(cs.n_wit, m, queries, grind_bits, log_inv_rate).ok_or(R1csError::TooLarge)?;
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
 
@@ -581,7 +710,7 @@ pub(crate) fn prove_split_grinded(
         }
     }
 
-    let cfg = prover_config_narrow_r8::<T, F>(log_size, queries);
+    let cfg = prover_cfg_for_rate(log_size, queries, log_inv_rate);
     let mut poly = ligerito::pack_zk_poly(&layout, &[], &limbs, &mut rng)
         .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
     zeroize_slice(&mut limbs, T::zero());
@@ -606,7 +735,7 @@ pub(crate) fn prove_split_grinded(
     tb[m0 + 2] = b_v;
     tc[m0 + 2] = b_w;
 
-    let fs = init_transcript(domain, context, cs, log_size, queries, grind_bits);
+    let fs = init_transcript(domain, context, cs, log_size, queries, grind_bits, log_inv_rate);
     let select_fn = |fs: &mut FiatShamir, _root: &[u8; 32]| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
@@ -700,6 +829,7 @@ pub(crate) fn prove_split_grinded(
         eval_mask: val(eval_mask),
         grind_bits,
         grind_nonces,
+        log_inv_rate,
         pcs: proof_to_bytes(&proof).map_err(|e| R1csError::Ligerito(format!("{e:?}")))?,
     })
 }
@@ -727,6 +857,7 @@ pub fn verify_with_policy(
     let queries = proof.queries as usize;
     if proof.rounds.len() != m
         || !(MIN_LOG..=MAX_LOG).contains(&proof.log_size)
+        || !(3..=5).contains(&proof.log_inv_rate)
         || proof.grind_bits > MAX_GRIND_BITS
         || (proof.grind_bits == 0 && !proof.grind_nonces.is_empty())
         || queries == 0
@@ -735,7 +866,7 @@ pub fn verify_with_policy(
         return false;
     }
     let Some((log_size, vcfg, layout)) =
-        select_layout(cs.n_wit, m, queries, proof.grind_bits)
+        select_layout(cs.n_wit, m, queries, proof.grind_bits, proof.log_inv_rate)
     else {
         return false;
     };
@@ -754,7 +885,7 @@ pub fn verify_with_policy(
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
     let eval_mask = fe(proof.eval_mask);
 
-    let fs = init_transcript(domain, context, cs, log_size, queries, proof.grind_bits);
+    let fs = init_transcript(domain, context, cs, log_size, queries, proof.grind_bits, proof.log_inv_rate);
     let select_fn = |fs: &mut FiatShamir, _root: &[u8; 32]| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
@@ -812,6 +943,7 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
     let queries = proof.queries as usize;
     if proof.rounds.len() != m
         || !(MIN_LOG..=MAX_LOG).contains(&proof.log_size)
+        || proof.log_inv_rate != 3
         || proof.grind_bits != 0
         || !proof.grind_nonces.is_empty()
         || queries < min_queries
@@ -819,7 +951,7 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
     {
         return false;
     }
-    let Some((log_size, vcfg, layout)) = select_layout(cs.n_wit, m, queries, 0) else {
+    let Some((log_size, vcfg, layout)) = select_layout(cs.n_wit, m, queries, 0, 3) else {
         return false;
     };
     if log_size != proof.log_size || proof.pcs.len() > max_proof_bytes_for_config::<T, F>(&vcfg) {
@@ -833,7 +965,7 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
     let eval_mask = fe(proof.eval_mask);
 
-    let fs = init_transcript(domain, context, cs, log_size, queries, 0);
+    let fs = init_transcript(domain, context, cs, log_size, queries, 0, 3);
     let ok = verify_with_post_commit_linear_claims(&vcfg, &pcs, fs, |fs, _root| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
@@ -964,7 +1096,7 @@ pub(crate) fn prove_with_cfg(
     tb[m0 + 2] = b_v;
     tc[m0 + 2] = b_w;
 
-    let fs = init_transcript(domain, context, cs, log_size, queries, 0);
+    let fs = init_transcript(domain, context, cs, log_size, queries, 0, vcfg.log_inv_rate as u8);
     let (proof, (rounds, finals, eval_mask)) =
         prove_with_post_commit_linear_claims(cfg, &poly, fs, |fs, _root| {
             let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
@@ -1039,6 +1171,7 @@ pub(crate) fn prove_with_cfg(
         eval_mask: val(eval_mask),
         grind_bits: 0,
         grind_nonces: Vec::new(),
+        log_inv_rate: vcfg.log_inv_rate as u8,
         pcs: proof_to_bytes(&proof).map_err(|e| R1csError::Ligerito(format!("{e:?}")))?,
     })
 }
@@ -1068,7 +1201,7 @@ pub(crate) fn verify_with_cfg(
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
     let eval_mask = fe(proof.eval_mask);
 
-    let fs = init_transcript(domain, context, cs, log_size, queries, 0);
+    let fs = init_transcript(domain, context, cs, log_size, queries, 0, vcfg.log_inv_rate as u8);
     let ok = verify_with_post_commit_linear_claims(vcfg, &pcs, fs, |fs, _root| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
@@ -1419,8 +1552,8 @@ mod tests {
         preimage_circuit(&mut vcs, digest, None);
 
         let q128_0 = 155usize;
-        let q128_12 = ligerito::queries_for_bits_udr_grinded(3, 128.0, 12).unwrap();
-        let q128_16 = ligerito::queries_for_bits_udr_grinded(3, 128.0, 16).unwrap();
+        let q128_12 = queries_for_policy_and_rate(AdmissionPolicy::Release128, 12, 3).unwrap();
+        let q128_16 = queries_for_policy_and_rate(AdmissionPolicy::Release128, 16, 3).unwrap();
 
         let p0 = prove_grinded(&pcs, b"gr", b"ctx", q128_0, 0).unwrap();
         let p12 = prove_grinded(&pcs, b"gr", b"ctx", q128_12, 12).unwrap();
