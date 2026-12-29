@@ -15,7 +15,7 @@ accepted the risk.
 |---|---|---|
 | **Penumbra v2 L1** | Shielded notes (`P2K2` + cold `spend_auth_proof`), multi-asset conservation, batch DEX, P2P vault settlement, Token Factory / Syndicate treasuries, generic PayWord channels, ZODA DA (`DaPin`) | **Zero L1 bad debt** — zero ADL, zero synthetic PnL, zero ML oracles |
 | **Competing Solvers & Fillers** | Cross-chain fast-bridge fills (`fast_bridge`) and Just-In-Time (JIT) DEX intent fills (`/dex/intents`) | **Solver inventory** — fronts capital off-chain and prices reorg / execution risk |
-| **Syndicate Rollups (Penumbra Rollups)** | App-specific rollups (e.g., Stitches RSI, Compute Market, gaming/poker rollups) | **That Syndicate's treasury only** — net settlement deltas capped to deposited reserves |
+| **Syndicate Rollups (Penumbra Rollups)** | Simplex-consensus ZK rollups (`ligerito-vm` RV32I HVZK `Release128`, ELF32 loader, ZODA DA, keyless vault + inbox/escape hatch, JAM-style permissionless fallback) | **That Syndicate's vault only** — net settlement deltas capped to backed reserves |
 
 ---
 
@@ -67,20 +67,33 @@ Inspect live open intents, recent fills, and solver competition via
 
 ---
 
-## 4. Syndicate Rollups (Penumbra Rollups) & Generic PayWord Channels
+## 4. Syndicate Rollups (Simplex-Consensus ZK Rollups)
 
 Any **Permanent Capital Syndicate** launched via Token Factory can operate as
-a sovereign Penumbra Rollup settling on Penumbra v2:
+a sovereign **post-quantum ZK Rollup** settling directly inside Penumbra v2
+Simplex BFT consensus (see [Syndicate Rollup Quickstart (SDK)](./voc_rollup_quickstart.md)):
 
-- **L1 anchors:** share token (`share_asset_id`), keyless shielded treasury,
-  snapshot-anchored voting (`CompanyProposalVote`, bound to cold
-  `spend_auth_proof`), DEX liquidity, and optional encrypted DA (`DaPin`).
-- **Rollup / off-L1 execution:**
-  - *Example — Stitches RSI:* tracks custom orders, artisan royalties,
-    membership credentials, and fulfillment disputes on its own state machine.
-  - *Example — Compute Market:* runs `modgrad-router`, dynamic PropAMM curves,
-    and experimental inference auditing off-L1, paying GPU hosts over generic
-    **3-variant Shielded PayWord Channels** (`Open / Settle / Refund`).
-- **Blast-radius guarantee:** Even a complete failure inside a Syndicate Rollup
-  cannot mint unbacked `UM`, halt Simplex consensus, or touch another
-  Syndicate's treasury.
+- **L1 anchors & consensus execution (`P2RL`):** `RegisterRollup`,
+  `SubmitBlock`, `DepositInbox`, and `ForceExit` run as Simplex-consensus L1
+  transactions inside `pq_txs` with `voc_rollups.commitment()` anchored in
+  `evm_qmdb` (`consensus/voc_rollups_root`) under `app_state_root`.
+- **Real PQ ZK validity proofs + ELF32 guests:** By default (`zk_required: true`),
+  every block is verified on L1 via `ligerito-vm` (RV32I + HVZK +
+  `AdmissionPolicy::Release128`, `~360–415 ms` prove, `~260 KB` proof, instant
+  finality). Wire `zk_proof_verified` flags are ignored. Guests can be compiled
+  as standard little-endian RV32I ELF32 binaries (`Program::from_elf`).
+- **On-chain ZODA DA, keyless vault & escape hatch:** Verified `batch_words`
+  are ZODA erasure-coded into `SimplexBlockHeader.zoda_root` and served via
+  `GET /syndicates/rollups/:id/da/:height`. Deposits lock into a keyless
+  BLAKE3-derived vault (`voc_rollup_vault_address`); finalized
+  `SettlementDelta`s disburse real shielded `PqNote`s strictly when backed;
+  unconsumed inbox deposits (`consumed_inbox_seq`) can be refunded via
+  `ForceExit` after `escape_hatch_delay_blocks`.
+- **JAM-style permissionless continuation:** After
+  `permissionless_fallback_blocks` idle L1 blocks on a `zk_required` rollup,
+  anyone can sync `latest_state_words` (or replay `/da/1..=H`) and advance the
+  rollup with a valid `LigeritoRv32i` proof and zero collator key (governance
+  mutations disabled on fallback).
+- **Blast-radius guarantee:** Even a complete bug inside a Syndicate Rollup
+  cannot mint unbacked `UM`, halt Simplex consensus, hijack unapproved upgrades,
+  or touch another Syndicate's vault.

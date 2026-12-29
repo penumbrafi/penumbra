@@ -54,6 +54,13 @@ transparent, post-quantum constructions.
   `nonverifiable_put_raw` pool snapshots, and conservative low-resource default
   caps (`64 tx / 8 MiB` per 2 s slot = `32 TPS` on 4–8 vCPUs; measured
   **`105.69 TPS`** at `256 tx / 32 MiB` on 32 EPYC vCPUs).
+- **Syndicate ZK Rollups (Simplex-consensus `P2RL`):** Live `ligerito-vm`
+  RV32I HVZK `Release128` rollup verifier (`~360–415 ms` prove, `~260 KB`
+  proof, instant finality) with pure-Rust RV32I ELF32 guest loading,
+  on-chain ZODA DA (`/da/:height` + `consensus/voc_rollups_root`), keyless
+  shielded vault (`voc_rollup_vault_address`), monotonic L1→Rollup inbox +
+  timeout `ForceExit` escape hatch, and JAM-style permissionless ZK
+  continuation fallback (`latest_state_words`).
 - **Four isolated bridge surfaces:** `penumbra-1` rolling turnstile, Cosmos
   IBC v1 + external `pd kms-signer`, external 67-of-100 `pd custody-node` +
   keyless `custody-coordinator`, and EVM/`xx-bnbchain` IBC v2 + QMDB BLAKE3
@@ -232,8 +239,11 @@ remain strictly on native $\mathbb{F}_{2^{128}}$ + Vision-4 + Ligerito HVZK.
 BitZ does not yet include zero-knowledge blinding (restricting near-term use
 to public validity proofs), retains $O(\sqrt{\ell})$ non-Ligerito proof and
 verifier components (polylogarithmic reduction remains open work), and
-`worldfnd/BitZ` is unaudited WIP. Any adoption is gated on independent audit
-and — for private witness statements — formal HVZK blinding.
+`worldfnd/BitZ` is unaudited WIP. A sibling research prototype crate
+(`ligerito-bitz`) implements commit-before-`q` dual-prime integer R1CS and
+cyclotomic NTT lattice proofs over `ligerito` `0.10.0` (public-validity only).
+Any adoption is gated on independent audit and — for private witness
+statements — formal HVZK blinding.
 
 ---
 

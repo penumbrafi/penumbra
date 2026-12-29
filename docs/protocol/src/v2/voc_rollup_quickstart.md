@@ -1,9 +1,14 @@
 # Penumbra Rollup Quickstart (Permanent Capital Syndicates)
 
-Build a **sovereign, multi-sequencer post-quantum Penumbra Rollup** for your
-**Permanent Capital Syndicate** by implementing a single Rust trait
-(`VocStateMachine`) — **zero L1 hard forks, zero L1 governance bloat, and zero
-oracle risk to Penumbra L1**.
+Build a **sovereign, post-quantum ZK Rollup** settling inside **Penumbra v2
+Simplex BFT consensus** — **zero L1 hard forks, zero L1 governance bloat, zero
+oracle risk to Penumbra L1, and unstoppable JAM-style permissionless liveness**.
+
+By default (`zk_required: true`), every rollup block is proved in
+**`ligerito-vm`** (binary-field RV32I + HVZK + `AdmissionPolicy::Release128`,
+`~360–415 ms` prove, `~260 KB` proof, **instant finality**, zero optimistic
+challenge wait). The legacy optimistic `VocStateMachine` trait mode remains
+available only as an explicit opt-in (`zk_required: false`, `--optimistic`).
 
 > **API note:** Canonical HTTP routes live under `/syndicates/rollups/*`
 > (with legacy `/voc/rollups/*` aliases mounted identically). The SDK crate
@@ -11,119 +16,224 @@ oracle risk to Penumbra L1**.
 
 ---
 
-## 1. The 3-Layer Stack
+## 1. The 3-Layer ZK Rollup Stack
 
 ```mermaid
 flowchart TB
-    App["Your Business Logic (`impl VocStateMachine`) — Stitches RSI, Compute Market, Guilds, Games"]
-    SDK["`penumbra-voc-rollup-sdk` — Aura Rotation, PQ-WOTS+C Sigs, DA Hashing, Fraud Watcher"]
-    L1["Penumbra v2 L1 Minimal Kernel — Simplex 500ms Finality, ZODA DA, Shielded Treasury Cap"]
+    App["Your Guest Program (RV32I ELF32 or `Asm`) — Stitches RSI, Compute Market, Vaults, Games"]
+    SDK["`penumbra-voc-rollup-sdk` — `ligerito-vm` HVZK Prover, Aura Rotation, PQ-WOTS+C Sigs, MPP/HTTP 402"]
+    L1["Penumbra v2 L1 Consensus — `P2RL` Simplex BFT, `Release128` Verifier, ZODA DA, Keyless Vault & Inbox"]
     App --> SDK --> L1
 ```
 
 | Layer | What You Get Out of the Box |
 |---|---|
-| **Your `VocStateMachine`** | Deterministic state struct, custom transactions (`type Tx`), custom governance rules, optional `next_program_id_hex` / `next_collators` outputs |
-| **`penumbra-voc-rollup-sdk`** | Bonded PQ-WOTS+C (`ligerito-wots`) depth-8 XMSS-lite collator keys, Polkadot-style Aura slot rotation + async-backing fallback, independent watcher replay + automatic `/voc/rollups/challenge` |
-| **Penumbra v2 L1** | Shared 500 ms finality, equivocation slashing, finalization-gated self-sovereign upgrades, and hard blast-radius cap (`disbursed + pending + deltas <= treasury_escrow_cap_micro`) |
-
-> **Stage-2 Execution Upgrade (`jar` / PolkaVM):** Because `VocStateMachine`
-> already pins `program_id_hex`, `da_blob_hash_hex`, and `state_root_hex`,
-> rollups can later compile their STF to PVM (`javm`), add a ~5 ms basic-block
-> `trace_root` + ~62 ms / 129 KB Ligerito grand-product memory proof, and verify
-> disputes via ~500 µs single-block ELVES spot-checks.
+| **Your RV32I guest** | Compiled little-endian RV32I ELF32 (`Program::from_elf`) or hand-assembled `Asm` executing deterministically against `PENUMBRA_ROLLUP_VM_ABI_V1` |
+| **`penumbra-voc-rollup-sdk`** | Client-side `ligerito-vm` HVZK `Release128` proving (`prepare_zk_rollup_block` / `prepare_permissionless_zk_block`), depth-8 XMSS-lite `PQ-WOTS+C` collator keys, Aura slot rotation, DA sync, and MPP/HTTP `402` |
+| **Penumbra v2 L1** | Simplex consensus `P2RL` execution, `Release128` proof verification (instant finality), ZODA erasure-coded DA (`zoda_root` + `/da/:height`), keyless shielded vault, monotonic L1→Rollup inbox + timeout `ForceExit`, equivocation slashing, and permissionless fallback continuation |
 
 ---
 
-## 2. The Trait (Your Starting Point)
+## 2. Simplex Consensus Execution (`P2RL`) & On-Chain ZODA DA
 
-```rust
-pub trait VocStateMachine: Clone + Serialize + DeserializeOwned + Send + Sync {
-    type Tx: Clone + Serialize + DeserializeOwned + Send + Sync;
-    type Error: Display;
+Rollup state transitions are **real Simplex BFT L1 transactions**, not RPC-local
+sidecar mutations. Every transaction rides inside `pq_txs` prefixed with the
+4-byte magic **`P2RL`** (`ROLLUP_CONSENSUS_TX_MAGIC`):
 
-    fn rollup_id(&self) -> &str;
-    fn slug(&self) -> &str;
-    fn voc_token_id(&self) -> &str;
-    fn program_id_hex(&self) -> String;
-    fn treasury_escrow_cap_micro(&self) -> u64;
+- `RollupConsensusTx::RegisterRollup` — registers a rollup, binds its
+  `program_id_hex`, genesis root, vault rules, `escape_hatch_delay_blocks`, and
+  `permissionless_fallback_blocks`.
+- `RollupConsensusTx::SubmitBlock { input, zk_proof_bytes }` — verifies the
+  `LigeritoRv32i` HVZK `Release128` proof inside consensus, commits the block,
+  disburses backed shielded notes from the keyless vault, and archives
+  proof-verified DA `batch_words`.
+- `RollupConsensusTx::DepositInbox` — atomically applies a real signed L1
+  `PqTransaction` locking notes into the rollup's keyless vault and appends a
+  1-indexed `RollupInboxEntry`.
+- `RollupConsensusTx::ForceExit` — refunds a matured unconsumed inbox deposit
+  directly to the depositor's shielded `PqAddress`.
 
-    /// Pure deterministic STF re-executed by every collator & watcher.
-    fn apply_batch(&mut self, txs: &[Self::Tx]) -> Result<BatchOutcome, Self::Error>;
-}
-```
-
-Return `BatchOutcome { settlement_deltas, next_program_id_hex, next_collators }`
-— Penumbra L1 executes payouts and activates `next_program_id_hex` /
-`next_collators` **strictly once the block passes `challenge_window_blocks`
-unchallenged**.
+**Security & DA guarantees:**
+- **Zero trust in wire flags:** Consensus unconditionally zeroes
+  `input.zk_proof_verified = false` and sets it **only** after
+  `verify_rollup_zk_proof(..., AdmissionPolicy::Release128)` succeeds.
+- **Pre-auth DoS gate:** `POST /syndicates/rollups/submit-block` checks Aura
+  slot leader, height, roots, `program_id`, `consumed_inbox_seq`, and the 528 B
+  `PQ-WOTS+C` signature (or fallback window + statement sanity check) **before**
+  decoding up to 1 MiB or gossiping into Simplex.
+- **On-chain ZODA DA:** Every finalized ZK block's `batch_words` rides inside
+  the Simplex block `da_payload` (erasure-coded into
+  `SimplexBlockHeader.zoda_root`), is retained on-chain via
+  `GET /syndicates/rollups/:id/da/:height` (bounded to `MAX_RECENT_DA_BATCHES = 256`),
+  and `VocRollupStore::commitment()` is committed into `evm_qmdb`
+  (`consensus/voc_rollups_root`) under `SimplexBlockHeader.app_state_root`.
 
 ---
 
-## 3. Two Reference Examples
+## 3. Keyless Shielded Vault, Monotonic Inbox & Escape Hatch
+
+Each rollup gets a canonical keyless shielded vault address derived via
+`voc_rollup_vault_address(chain_id, rollup_id)`:
+
+- **Cryptographically unspendable directly:** `diversifier` and `spend_tag`
+  come from domain-separated BLAKE3 hashes with no `Vision4(ivk || d)`
+  preimage. No collator, admin, or validator holds a spend key for the vault.
+- **Funded deposits (`POST /syndicates/rollups/deposit`):** Atomically verifies
+  and applies a real L1 `PqTransaction` locking exact `(denom, amount_micro)` to
+  `vault_pq_addr`, credits `vault_balances_micro[denom]`, and enqueues a
+  monotonic `RollupInboxEntry` (`seq = 1, 2, ...`).
+- **Strict conservation:** On finalization, each `SettlementDelta` disburses a
+  real shielded `PqNote` **only** when `vault_balances_micro[denom]` covers it
+  (deducting immediately). When `require_funded_vault: true`, underfunded
+  payouts are rejected outright with `VaultBalanceInsufficient`.
+- **Censorship-resistant escape hatch (`POST /syndicates/rollups/force-exit`):**
+  If collators ignore or censor an inbox deposit (`seq > consumed_inbox_seq`)
+  past `deposited_l1_height + escape_hatch_delay_blocks` (default **`100`** L1
+  blocks), anyone can trigger `ForceExit` to refund the full amount as a
+  shielded note back to `sender_pq_addr`.
+
+---
+
+## 4. JAM-Style Permissionless ZK Fallback & Browser-WASM Self-Exit
+
+Because `zk_required: true` rollups derive **safety from the `LigeritoRv32i`
+proof** (collator bonds only govern fast-path ordering and equivocation
+slashing), rollups cannot be permanently halted even if **100% of bonded
+collators disappear**:
+
+1. **Fast path (`l1_height < last_l1_height + permissionless_fallback_blocks`, default `16`):**
+   Only bonded Aura primary/fallback collators (`active[H % k]`, fallback
+   `(H + 1) % k`) can author blocks. Double-signing slashes the collator's
+   share-coin bond immediately.
+2. **Permissionless fallback (`l1_height >= last_l1_height + permissionless_fallback_blocks`):**
+   **Anyone** can read `latest_state_words` from `GET /syndicates/rollups/:id`
+   (or reconstruct state from genesis via `/da/1..=H`), verify
+   `zk_state_root_hex(&words) == state_root_hex`, prove a valid `LigeritoRv32i`
+   HVZK `Release128` transition using `prepare_permissionless_zk_block(...)`,
+   and submit it with `"permissionless_fallback": true` and **zero collator key
+   or signature**.
+   - Governance mutations (`next_program_id_hex`, `next_collators`) are
+     **forbidden** on fallback blocks.
+   - Pre-mempool rate limiting and `build_rollup_vm_statement` sanity checks
+     block spam from entering Simplex consensus.
+3. **Browser-WASM self-exit path:** `ligerito-vm`'s entire dependency graph
+   (`ligerito`, `ligerito-binary-fields`, `rand`, `serde`, `sha2`, `hex`,
+   `thiserror`) is pure Rust and already compiles into Veil's `pq-wasm`
+   (`wasm32-unknown-unknown`). A 128-cycle HVZK `Release128` exit block proof
+   (`~360–415 ms` native, `~260 KB`) can be generated inside a browser Web
+   Worker in a few seconds with zero CLI or collator cooperation.
+
+---
+
+## 5. RV32I Guest ABI (`PENUMBRA_ROLLUP_VM_ABI_V1`) & ELF32 Loader
+
+### Memory Map & Limits
+
+| Region | Base Addr | Description |
+|---|---|---|
+| **Header** (RO) | `0x1000` | `52` `u32` words (`0x1000..0x10d0`) constructed independently by L1 and prover |
+| **State** (RW) | `0x1100` | `prev_state_words` → `new_state_words` (same length, committed via `zk_state_root`) |
+| **DA Batch** (RO) | `0x1200` | `batch_words` (committed via `zk_da_blob_hash`, stored in ZODA DA & `/da/:height`) |
+| **Private Advice** (RO) | `0x2000` | Private witness words hidden under `ZkMode::Hvzk` |
+
+Key header offsets from `HEADER_BASE` (`x1`):
+- `0x00..0x24`: `height`, `total_delta_micro`, `remaining_cap_micro`,
+  `state_len`, `batch_len`, `deltas_len`, `prev_inbox_seq` (`0x24`)
+- `0x28..0x48`: `HDR_OFF_DELTAS_HASH` (8 words)
+- `0x48..0x68`: `HDR_OFF_GOV_HASH` (8 words)
+- `0x68..0x88`: `HDR_OFF_RECIP_HASH` (8 words, full 256-bit lock when `deltas.len() == 1`)
+- `0x88..0xa8`: `HDR_OFF_DENOM_HASH` (8 words, full 256-bit lock when `deltas.len() == 1`)
+- `0xa8`: `HDR_OFF_NEW_INBOX_SEQ`
+- `0xac`: `HDR_OFF_INBOX_COUNT`
+- `0xb0..0xd0`: `HDR_OFF_INBOX_HASH` (8 words over consumed `RollupInboxEntry` slice)
+
+**Register ABI:**
+- Initial: `x1 = HEADER_BASE`, `x2 = STATE_BASE`, `x3 = BATCH_BASE`, `x4 = ADVICE_BASE`, all others `0`.
+- Final (enforced by L1): `x0 == 0`, `x10 == 1` (accept), `x11 == total_delta_lo`, `x12 == total_delta_hi`, `x13 == u32::from(has_gov_update)`, `x14 == new_consumed_inbox_seq as u32`.
+
+**Protocol bounds:** `2048` instructions, `4096` power-of-two cycles, `128`
+state words, `256` batch words, `512` advice words, `1 MiB` max proof / `P2RL`
+envelope.
+
+### Pure-Rust RV32I ELF32 Loader
+
+Syndicate developers can compile standard little-endian RV32I ELF32 binaries
+and load them directly into `ligerito-vm` with zero extra dependencies:
+
+- `Program::from_elf(elf_bytes)` — parses the executable `PT_LOAD` segment,
+  lowers `AUIPC` to full-width `Lui` at the instruction's VM PC, maps
+  `ECALL`/`EBREAK` → `Instr::Halt`, inserts a `JAL` trampoline if
+  `e_entry > p_vaddr`, and rejects unsupported opcodes (compressed `RVC`, `M`,
+  byte/halfword loads/stores, CSRs) fail-closed.
+- `penumbra_voc_rollup_sdk::zk::register_elf_rollup(...)` — registers a
+  `zk_required: true` rollup directly from an ELF32 byte slice.
+
+---
+
+## 6. Reference Examples
 
 ### Example 1 — Embroidery RSI Guild (`examples/embroidery_rsi.rs`)
 
-- Paid digitizing orders (`80%` treasury revenue / `20%` royalty `SettlementDelta` to active RSI champion author).
-- Self-sovereign RSI governance: promotes a new champion automatically iff `eval_score_bps >= active_score_bps + 100` (emits `next_program_id_hex` with zero L1 voting).
-- Loads the real latest champion ID from `stiches-vault/rsi_champions/`.
+Default mode runs the full live ZK rollup flow against `embroidery-rsi-zk-v3`:
+- Registers the rollup in Simplex consensus (`zk_required: true`, `permissionless_fallback_blocks: 2`).
+- Confirms a forged `zk_proof_verified: true` bypass is rejected (`HTTP 400`).
+- Proves & finalizes bonded block `#1` (`~386 ms`, `~260 KB` HVZK `Release128`, exact 20% royalty floor + 256-bit recipient/denom/gov lock + champion promotion) and verifies `GET /da/1`.
+- Waits 2 idle L1 blocks for `permissionless_fallback_open == true`, syncs `latest_state_words` from L1, proves & finalizes **block `#2` permissionlessly with zero collator key**, and verifies `GET /da/2`.
 
 ```sh
-cargo run --offline -p penumbra-voc-rollup-sdk --example embroidery_rsi -- \
+cargo run --offline --release -p penumbra-voc-rollup-sdk --example embroidery_rsi -- \
   --rpc https://pq.penumbra2.rotko.net
 ```
 
-### Example 2 — Compute Market (`examples/compute_market.rs`)
+### Example 2 — Compute Market & Inbox Vault Programs (`src/zk.rs`, `examples/compute_market.rs`)
 
-- Moves all AI compute marketplace state **off Penumbra L1**: GPU host registry, model pricing, PayWord settlement with SLA TTFT discounts, and experimental quality-drift slashing (20% auditor bounty paid strictly from the Compute Market syndicate's own capped treasury).
-- Self-sovereign router policy upgrade via `next_program_id_hex`.
-
-```sh
-cargo run --offline -p penumbra-voc-rollup-sdk --example compute_market -- \
-  --rpc https://pq.penumbra2.rotko.net
-```
+- **`compute_market_zk_program`:** enforces strict SLA drift slashing inside
+  RV32I (if `measured_drift_ppm > max_drift_ppm`, payout MUST be `0` and
+  `deltas.len() == 0`).
+- **`inbox_vault_zk_program`:** consumes L1→Rollup inbox deposits strictly in
+  order (`new_inbox_seq == prev_inbox_seq + 1`), locks `payout <= deposit`,
+  locks 256-bit denom & governance, and emits `x14 = new_inbox_seq`.
+- Pass `--optimistic` to `embroidery_rsi` or run `compute_market` to exercise
+  the legacy opt-in `VocStateMachine` trait flow.
 
 ---
 
-## 4. Why L1-Anchored Aura + Syndicate Share-Coin Bonds?
+## 7. Why L1-Anchored Aura + Syndicate Share-Coin Bonds?
 
 - **Aura beats nested BFT for most syndicate rollups:** Penumbra L1 Simplex
-  already provides 500 ms BFT finality. L1-anchored Aura slot rotation
+  already provides fast BFT finality. L1-anchored Aura slot rotation
   (`active[H % k]`, fallback `(H + 1) % k`) stays live with even **1 surviving
-  collator** instead of halting when `>= 1/3` reboot.
+  collator** — and permissionless ZK fallback keeps the rollup live even with
+  **0** surviving collators.
 - **Permissionless bonded joining & unbonding in the syndicate's own share coin:**
-  `GET /syndicates/rollups/:id` (alias `/voc/rollups/:id`) exposes
-  `bond_escrow_pq_addr`, `bond_denom`, and `bond_asset_id_hex`. Permanent
-  collators lock a real shielded Ligerito note denominated in that syndicate's
-  **own share coin** via `POST /syndicates/rollups/collator` (`bond_tx_hex`,
-  `bond_note_hex`, `bond_output_index`), giving them direct equity skin in the
-  game in the syndicate they sequence. Equivocation or fraud challenges sweep
-  the slashed share-coin note back to the syndicate's treasury (or challenger);
-  honest collators exit cleanly via `POST /syndicates/rollups/unbond` once
-  their pending blocks finalize.
-- **Minimal L1 boundary:** Penumbra L1 intentionally stops at this settlement
-  cap and syndicate share-coin bond escrow boundary rather than rebuilding full
-  appchain frameworks (such as Commonware, Sovereign SDK, or Polkadot / JAM).
+  `GET /syndicates/rollups/:id` exposes `bond_escrow_pq_addr`, `bond_denom`,
+  and `bond_asset_id_hex`. Permanent collators lock a real shielded note
+  denominated in that syndicate's share coin via
+  `POST /syndicates/rollups/collator` (`bond_tx_hex`, `bond_note_hex`,
+  `bond_output_index`). Equivocation or fraud challenges sweep the slashed note
+  back to the treasury (or challenger); honest collators exit via
+  `POST /syndicates/rollups/unbond` once pending blocks finalize.
 
-## 5. Minimal Cross-Rollup Messaging (Planned XCM-Lite)
+---
 
-Future rollup-to-rollup and L1-to-rollup composability follows an **XCM-lite**
-design — borrowing Polkadot XCM's typed sovereign-origin model without nested
+## 8. Minimal Cross-Rollup Messaging (XCM-Lite)
+
+Borrowed from Polkadot XCM's typed sovereign-origin model without nested
 `MultiLocation` paths, weight auctions, or HRMP choreography:
 
-- **`Transfer`** *(live today via `SettlementDelta`)* — pay `(asset, amount)`
-  from the syndicate's capped treasury to a shielded `PqAddress`.
+- **`Transfer`** *(live today via `SettlementDelta`)* — disburse real shielded
+  `(asset, amount)` notes from the rollup's keyless vault to a `PqAddress`.
+- **`Inbox` (`consumed_inbox_seq`)** *(live today via `/deposit` + `/force-exit`)* —
+  monotonic L1 → Rollup queue of `(seq, sender, denom, amount, memo)` bound to
+  `HDR_OFF_INBOX_HASH` and `x14` inside the guest proof, with timeout escape hatch.
 - **`Swap`** *(planned)* — route a treasury trade directly through Penumbra's
-  Batch DEX / JIT solvers (for example, auto-buying back a syndicate's share
-  coin with service revenue).
+  Batch DEX / JIT solvers (e.g., auto-buying back a syndicate's share coin).
 - **`SendToRollup`** *(planned)* — transfer `(asset, amount, payload_hash)`
-  into another rollup's L1 inbox (for example, Stitches RSI paying a Compute
-  Market syndicate atomically on L1).
-- **`Inbox` (`consumed_inbox_seq`)** *(planned)* — monotonic L1 → Rollup queue
-  of `(seq, asset, amount, memo)` that rollup blocks must consume in order so
-  collators cannot silently censor inbound deposits or messages.
+  into another rollup's L1 inbox atomically on L1.
 
-## 6. Machine Payments Protocol (MPP / HTTP 402)
+---
+
+## 9. Machine Payments Protocol (MPP / HTTP 402)
 
 `penumbra_voc_rollup_sdk::mpp` adds drop-in support for the **Machine Payments
 Protocol (MPP / HTTP `402 Payment Required`)** via `method="penumbra"` — zero
@@ -160,7 +270,25 @@ accounts, zero API keys, and zero L1 consensus changes:
   proofs** and **`PenumbraV2BridgeVaultV2` EIP-1186 storage proofs**, settling
   `fast_bridge` solvers canonically via `/bridge/tempo/{status,register-claim,header,prove-deposit}`.
 
-## 7. Inspecting Live Rollups
+---
+
+## 10. HTTP API Reference
+
+All routes are served under `/syndicates/rollups/*` (and aliased at `/voc/rollups/*`):
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /syndicates/rollups` | List all registered rollups + `l1_height` + `bond_escrow_pq_addr` |
+| `GET /syndicates/rollups/:id` | Rollup state, `vault_pq_addr`, `vault_balances_micro`, `consumed_inbox_seq`, `next_inbox_seq`, `escape_hatch_delay_blocks`, `permissionless_fallback_blocks`, `permissionless_fallback_open`, `latest_state_words`, `da_heights` |
+| `GET /syndicates/rollups/:id/da/:height` | Fetch proof-verified DA `batch_words`, `da_blob_hash_hex`, `l1_height`, and `zoda_root_hex` |
+| `POST /syndicates/rollups/register` | Submit `RollupConsensusTx::RegisterRollup` through Simplex consensus (`zk_required: true` default) |
+| `POST /syndicates/rollups/submit-block` | Submit `RollupConsensusTx::SubmitBlock` (bonded Aura or `permissionless_fallback: true`) verified under `Release128` |
+| `POST /syndicates/rollups/deposit` | Submit `RollupConsensusTx::DepositInbox` locking a shielded L1 note into the keyless vault |
+| `POST /syndicates/rollups/force-exit` | Submit `RollupConsensusTx::ForceExit` refunding a matured unconsumed inbox entry |
+| `POST /syndicates/rollups/collator` | Bond a share-coin shielded note and join as a collator |
+| `POST /syndicates/rollups/unbond` | Unbond an unslashed collator after its pending blocks finalize |
+| `POST /syndicates/rollups/challenge` | Challenge an optimistic (`zk_required: false`) pending block |
+| `POST /syndicates/rollups/upgrade-program` | Administrative program upgrade helper (non-ZK/legacy) |
 
 ```sh
 curl -s https://pq.penumbra2.rotko.net/syndicates/rollups | jq
