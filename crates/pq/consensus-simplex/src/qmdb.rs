@@ -530,6 +530,8 @@ impl QmdbStore {
                 .and_then(|_| self.log_file.sync_data());
             if rb.is_err() {
                 self.corrupted = true;
+                tracing::error!(error = %e, "QMDB append_op rollback failed; log poisoned as CorruptedLog");
+                return Err(QmdbError::CorruptedLog);
             }
             return Err(e.into());
         }
@@ -554,6 +556,11 @@ impl QmdbStore {
     /// O(1) sequential append delete (marks prior log location inactive in the bitmap).
     pub fn delete(&mut self, key: impl Into<Vec<u8>>) -> Result<(), QmdbError> {
         self.append_op(QmdbOp::Delete { key: key.into() })
+    }
+
+    /// Returns true if an earlier write/sync rollback failed and the log is poisoned.
+    pub fn is_corrupted(&self) -> bool {
+        self.corrupted
     }
 
     /// O(1) in-memory lookup of current live value.
@@ -618,18 +625,24 @@ impl QmdbStore {
                 .and_then(|_| self.log_file.sync_data());
             if rb.is_err() {
                 self.corrupted = true;
+                tracing::error!(error = %e, "QMDB commit_batch rollback failed; log poisoned as CorruptedLog");
+                return Err(QmdbError::CorruptedLog);
             }
             return Err(e.into());
         }
         self.total_log_bytes = self.total_log_bytes.saturating_add(batch_buf.len() as u64);
         for op in ops {
-            Self::apply_in_mem(
+            if let Err(e) = Self::apply_in_mem(
                 &mut self.index,
                 &mut self.mmr,
                 &mut self.bitmap,
                 &mut self.next_loc,
                 op.clone(),
-            )?;
+            ) {
+                self.corrupted = true;
+                tracing::error!(error = %e, "QMDB commit_batch apply_in_mem failed after sync; log poisoned as CorruptedLog");
+                return Err(QmdbError::CorruptedLog);
+            }
         }
         Ok(self.root())
     }

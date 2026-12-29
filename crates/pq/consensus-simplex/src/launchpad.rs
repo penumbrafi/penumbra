@@ -762,8 +762,6 @@ impl TokenLaunchpad {
                 remaining_quote -= cost;
                 total_tokens_out += take as u128;
                 swept.push((idx, take));
-                slot_high = slot_high.max(tr.price_micro_quote);
-                slot_low = slot_low.min(tr.price_micro_quote);
             }
             if total_tokens_out == 0 {
                 return Err(LaunchpadError::InsufficientLiquidity);
@@ -790,19 +788,27 @@ impl TokenLaunchpad {
             }
             let mut dust = total_tokens_out.saturating_sub(allocated_sum) as u64;
             if dust > 0 {
-                for (idx, take) in swept.into_iter().rev() {
+                for (idx, take) in swept.iter_mut().rev() {
                     if dust == 0 {
                         break;
                     }
-                    let back = dust.min(take);
-                    let tr = &mut token.tranches[idx];
+                    let back = dust.min(*take);
+                    let tr = &mut token.tranches[*idx];
                     tr.token_reserve = tr.token_reserve.saturating_add(back);
                     let refund = (back as u128)
                         .saturating_mul(tr.price_micro_quote as u128)
                         .min(tr.quote_reserve as u128) as u64;
                     tr.quote_reserve = tr.quote_reserve.saturating_sub(refund);
                     remaining_quote = remaining_quote.saturating_add(refund as u128);
+                    *take -= back;
                     dust -= back;
+                }
+            }
+            for &(idx, kept) in &swept {
+                if kept > 0 {
+                    let p = token.tranches[idx].price_micro_quote;
+                    slot_high = slot_high.max(p);
+                    slot_low = slot_low.min(p);
                 }
             }
             let spent_net_quote = total_net_quote.saturating_sub(remaining_quote);

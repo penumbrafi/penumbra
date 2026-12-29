@@ -1512,7 +1512,9 @@ fn reconcile_pending_qmdb_batch(
             .with_context(|| format!("corrupt {}", ew_wal_path.display()))?;
         let qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
             .map_err(|e| anyhow!("open evm_qmdb for evm_withdraw WAL reconciliation: {e}"))?;
-        if qmdb.get(ew.receipt.qmdb_key.as_bytes()) == Some(ew.pkt_payload.as_bytes()) {
+        if qmdb.get(ew.receipt.qmdb_key.as_bytes()) == Some(ew.pkt_payload.as_bytes())
+            && (ew.consumed_key.is_empty() || qmdb.get(ew.consumed_key.as_bytes()).is_some())
+        {
             let ts_path = data_dir.join("interop_turnstile.json");
             let mut ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(&ts_path)
                 .map_err(|e| anyhow!("load interop_turnstile for evm_withdraw WAL reconciliation: {e}"))?;
@@ -1571,6 +1573,8 @@ fn reconcile_pending_qmdb_batch(
 struct PendingEvmWithdrawWal {
     export_denom: String,
     pkt_payload: String,
+    #[serde(default)]
+    consumed_key: String,
     receipt: EvmWithdrawReceiptDto,
 }
 
@@ -4893,6 +4897,7 @@ async fn handle_evm_withdraw(
         let wal = PendingEvmWithdrawWal {
             export_denom: canon_export_denom.clone(),
             pkt_payload: pkt_payload.clone(),
+            consumed_key: consumed_key.clone(),
             receipt: receipt.clone(),
         };
         let wal_bytes = serde_json::to_vec(&wal)
@@ -4900,13 +4905,11 @@ async fn handle_evm_withdraw(
         atomic_write_fsync_mode(wp, &wal_bytes, true)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("persist evm_withdraw WAL: {e}")))?;
     }
+    // Put consumed_key and next_seq BEFORE qmdb_key_str so a torn tail write can never
+    // expose an outbound packet receipt without its burn already consumed and sequence bumped.
     let qmdb_root = g
         .evm_qmdb
         .commit_batch(&[
-            penumbra_consensus_simplex::QmdbOp::Put {
-                key: qmdb_key_str.as_bytes().to_vec(),
-                value: pkt_payload.as_bytes().to_vec(),
-            },
             penumbra_consensus_simplex::QmdbOp::Put {
                 key: consumed_key.as_bytes().to_vec(),
                 value: format!("{}:{}", spec.chain_id, seq).into_bytes(),
@@ -4915,13 +4918,19 @@ async fn handle_evm_withdraw(
                 key: b"ibcv2/meta/next_seq".to_vec(),
                 value: next_seq.to_be_bytes().to_vec(),
             },
+            penumbra_consensus_simplex::QmdbOp::Put {
+                key: qmdb_key_str.as_bytes().to_vec(),
+                value: pkt_payload.as_bytes().to_vec(),
+            },
         ])
         .map_err(|e| {
-            if matches!(e, penumbra_consensus_simplex::QmdbError::CorruptedLog) {
+            if matches!(e, penumbra_consensus_simplex::QmdbError::CorruptedLog)
+                || g.evm_qmdb.is_corrupted()
+            {
                 fatal_exit(&format!("fatal: evm_qmdb log corrupted during handle_evm_withdraw; WAL preserved: {e}"));
             }
             if let Some(ref wp) = ew_wal_path {
-                if g.evm_qmdb.get(qmdb_key_str.as_bytes()).is_none() {
+                if !g.evm_qmdb.is_corrupted() && g.evm_qmdb.get(qmdb_key_str.as_bytes()).is_none() {
                     remove_wal_durable(wp);
                 }
             }
@@ -24072,24 +24081,12 @@ mod pacer_tests {
         std::fs::create_dir_all(&tmp).unwrap();
 
         let key = "ibcv2/packets/11155111/1";
+        let consumed_key = format!("ibcv2/consumed_burns/{}/0", "aa".repeat(32));
         let payload = "11155111:UM:7500:0x0102030405060708090a0b0c0d0e0f1011121314";
-        {
-            let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(tmp.join("evm_qmdb")).unwrap();
-            qmdb.commit_batch(&[
-                penumbra_consensus_simplex::QmdbOp::Put {
-                    key: key.as_bytes().to_vec(),
-                    value: payload.as_bytes().to_vec(),
-                },
-                penumbra_consensus_simplex::QmdbOp::Put {
-                    key: b"ibcv2/meta/next_seq".to_vec(),
-                    value: 2u64.to_be_bytes().to_vec(),
-                },
-            ])
-            .unwrap();
-        }
         let wal = PendingEvmWithdrawWal {
             export_denom: "upenumbra".into(),
             pkt_payload: payload.into(),
+            consumed_key: consumed_key.clone(),
             receipt: EvmWithdrawReceiptDto {
                 sequence: 1,
                 chain_id: 11155111,
@@ -24109,17 +24106,53 @@ mod pacer_tests {
             },
         };
         let wal_bytes = serde_json::to_vec(&wal).unwrap();
-        atomic_write_fsync_mode(&tmp.join("pending_evm_withdraw.json"), &wal_bytes, true).unwrap();
-        assert!(!tmp.join("pending_qmdb_batch.postcard").exists());
 
+        // Torn batch missing `consumed_key` must NOT emit a withdrawal receipt or turnstile export.
+        {
+            let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(tmp.join("evm_qmdb")).unwrap();
+            qmdb.commit_batch(&[penumbra_consensus_simplex::QmdbOp::Put {
+                key: key.as_bytes().to_vec(),
+                value: payload.as_bytes().to_vec(),
+            }])
+            .unwrap();
+        }
+        atomic_write_fsync_mode(&tmp.join("pending_evm_withdraw.json"), &wal_bytes, true).unwrap();
         reconcile_pending_qmdb_batch(&tmp, 10, &[0u8; 32]).unwrap();
-        assert!(!tmp.join("pending_evm_withdraw.json").exists());
+        assert!(!tmp.join("evm_withdrawals.json").exists());
+        assert!(!tmp.join("interop_turnstile.json").exists());
+
+        // Full batch in safe commit order `[consumed_key, next_seq, packet]` recovers cleanly.
+        let tmp_ok = tmp.join("ok");
+        std::fs::create_dir_all(&tmp_ok).unwrap();
+        {
+            let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(tmp_ok.join("evm_qmdb")).unwrap();
+            qmdb.commit_batch(&[
+                penumbra_consensus_simplex::QmdbOp::Put {
+                    key: consumed_key.as_bytes().to_vec(),
+                    value: b"11155111:1".to_vec(),
+                },
+                penumbra_consensus_simplex::QmdbOp::Put {
+                    key: b"ibcv2/meta/next_seq".to_vec(),
+                    value: 2u64.to_be_bytes().to_vec(),
+                },
+                penumbra_consensus_simplex::QmdbOp::Put {
+                    key: key.as_bytes().to_vec(),
+                    value: payload.as_bytes().to_vec(),
+                },
+            ])
+            .unwrap();
+        }
+        atomic_write_fsync_mode(&tmp_ok.join("pending_evm_withdraw.json"), &wal_bytes, true).unwrap();
+        assert!(!tmp_ok.join("pending_qmdb_batch.postcard").exists());
+
+        reconcile_pending_qmdb_batch(&tmp_ok, 10, &[0u8; 32]).unwrap();
+        assert!(!tmp_ok.join("pending_evm_withdraw.json").exists());
         let ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(
-            &tmp.join("interop_turnstile.json"),
+            &tmp_ok.join("interop_turnstile.json"),
         )
         .unwrap();
         assert_eq!(ts.exported_um_by_chain.get(&11155111).copied(), Some(7500));
-        let wd_raw = std::fs::read_to_string(tmp.join("evm_withdrawals.json")).unwrap();
+        let wd_raw = std::fs::read_to_string(tmp_ok.join("evm_withdrawals.json")).unwrap();
         let wds: Vec<EvmWithdrawReceiptDto> = serde_json::from_str(&wd_raw).unwrap();
         assert_eq!(wds.len(), 1);
         assert!(wds[0].mmr_verified);
