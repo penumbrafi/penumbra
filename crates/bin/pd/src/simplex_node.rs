@@ -1513,7 +1513,9 @@ fn reconcile_pending_qmdb_batch(
         let qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
             .map_err(|e| anyhow!("open evm_qmdb for evm_withdraw WAL reconciliation: {e}"))?;
         if qmdb.get(ew.receipt.qmdb_key.as_bytes()) == Some(ew.pkt_payload.as_bytes())
-            && (ew.consumed_key.is_empty() || qmdb.get(ew.consumed_key.as_bytes()).is_some())
+            && (ew.consumed_key.is_empty()
+                || qmdb.get(ew.consumed_key.as_bytes())
+                    == Some(format!("{}:{}", ew.receipt.chain_id, ew.receipt.sequence).as_bytes()))
         {
             let ts_path = data_dir.join("interop_turnstile.json");
             let mut ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(&ts_path)

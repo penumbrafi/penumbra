@@ -402,6 +402,9 @@ pub struct QmdbStore {
     corrupted: bool,
 }
 
+/// Sentinel header (`u32::MAX`) distinguishing atomic batch frames from legacy single-op records.
+const QMDB_BATCH_MAGIC: u32 = u32::MAX;
+
 impl QmdbStore {
     /// Open or create a persistent QMDB directory, replaying `ops.qmdb` cleanly on restart.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, QmdbError> {
@@ -425,12 +428,47 @@ impl QmdbStore {
                     // Truncated tail record from an interrupted write; truncate cleanly.
                     break;
                 }
-                let len = u32::from_le_bytes([
+                let len_or_magic = u32::from_le_bytes([
                     raw[offset],
                     raw[offset + 1],
                     raw[offset + 2],
                     raw[offset + 3],
-                ]) as usize;
+                ]);
+                if len_or_magic == QMDB_BATCH_MAGIC {
+                    // Atomic batch frame: [u32::MAX:4][payload_len:4][blake3:32][postcard(Vec<QmdbOp>)].
+                    if offset + 40 > raw.len() {
+                        break;
+                    }
+                    let payload_len = u32::from_le_bytes([
+                        raw[offset + 4],
+                        raw[offset + 5],
+                        raw[offset + 6],
+                        raw[offset + 7],
+                    ]) as usize;
+                    let mut expected_hash = [0u8; 32];
+                    expected_hash.copy_from_slice(&raw[offset + 8..offset + 40]);
+                    let start = offset + 40;
+                    let end = start.saturating_add(payload_len);
+                    if end > raw.len() {
+                        // Incomplete torn batch tail; truncate the entire batch atomically.
+                        break;
+                    }
+                    let payload = &raw[start..end];
+                    if blake3_hash(b"penumbra2-qmdb-batch-v1", payload) != expected_hash {
+                        if end == raw.len() {
+                            break;
+                        }
+                        return Err(QmdbError::CorruptedRecord(offset));
+                    }
+                    let ops: Vec<QmdbOp> = postcard::from_bytes(payload)
+                        .map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
+                    for op in ops {
+                        Self::apply_in_mem(&mut index, &mut mmr, &mut bitmap, &mut next_loc, op)?;
+                    }
+                    offset = end;
+                    continue;
+                }
+                let len = len_or_magic as usize;
                 let mut expected_hash = [0u8; 32];
                 expected_hash.copy_from_slice(&raw[offset + 4..offset + 36]);
                 let start = offset + 36;
@@ -536,13 +574,18 @@ impl QmdbStore {
             return Err(e.into());
         }
         self.total_log_bytes += frame.len() as u64;
-        Self::apply_in_mem(
+        if let Err(e) = Self::apply_in_mem(
             &mut self.index,
             &mut self.mmr,
             &mut self.bitmap,
             &mut self.next_loc,
             op,
-        )
+        ) {
+            self.corrupted = true;
+            tracing::error!(error = %e, "QMDB append_op apply_in_mem failed after write; log poisoned as CorruptedLog");
+            return Err(QmdbError::CorruptedLog);
+        }
+        Ok(())
     }
 
     /// O(1) sequential append update.
@@ -598,18 +641,16 @@ impl QmdbStore {
         if ops.is_empty() {
             return self.commit();
         }
-        let mut batch_buf = Vec::new();
-        for op in ops {
-            let payload =
-                postcard::to_allocvec(op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
-            let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
-            let len_u32 = u32::try_from(payload.len())
-                .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?;
-            batch_buf.reserve(36 + payload.len());
-            batch_buf.extend_from_slice(&len_u32.to_le_bytes());
-            batch_buf.extend_from_slice(&checksum);
-            batch_buf.extend_from_slice(&payload);
-        }
+        let payload =
+            postcard::to_allocvec(ops).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| QmdbError::Codec("QMDB batch exceeds u32 length".into()))?;
+        let checksum = blake3_hash(b"penumbra2-qmdb-batch-v1", &payload);
+        let mut batch_buf = Vec::with_capacity(40 + payload.len());
+        batch_buf.extend_from_slice(&QMDB_BATCH_MAGIC.to_le_bytes());
+        batch_buf.extend_from_slice(&payload_len.to_le_bytes());
+        batch_buf.extend_from_slice(&checksum);
+        batch_buf.extend_from_slice(&payload);
         let prev_len = self.total_log_bytes;
         let io_res = self
             .log_file
@@ -974,6 +1015,42 @@ mod tests {
         assert_eq!(db2.root(), root);
         assert_eq!(db2.get(b"k1"), None);
         assert_eq!(db2.get(b"k2"), Some(b"v2".as_slice()));
+        let len_after_batch1 = db2.log_bytes();
+        drop(db2);
+
+        // Append a second framed batch, then truncate mid-frame to simulate a torn write.
+        // Reopening must drop the ENTIRE second batch atomically, preserving `root` and MMR layout.
+        let batch2 = [
+            QmdbOp::Put {
+                key: b"consumed".to_vec(),
+                value: b"11155111:1".to_vec(),
+            },
+            QmdbOp::Put {
+                key: b"packet".to_vec(),
+                value: b"payload".to_vec(),
+            },
+        ];
+        let mut db_clean = QmdbStore::open(&tmp).expect("reopen clean");
+        let clean_root2 = db_clean.commit_batch(&batch2).expect("commit batch2");
+        let len_after_batch2 = db_clean.log_bytes();
+        drop(db_clean);
+
+        let log_path = tmp.join("ops.qmdb");
+        let torn_len = len_after_batch1 + (len_after_batch2 - len_after_batch1) / 2;
+        assert!(torn_len > len_after_batch1 && torn_len < len_after_batch2);
+        OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_len(torn_len)
+            .unwrap();
+
+        let mut db_recovered = QmdbStore::open(&tmp).expect("reopen torn");
+        assert_eq!(db_recovered.root(), root, "torn batch must truncate atomically");
+        assert_eq!(db_recovered.get(b"consumed"), None);
+        assert_eq!(db_recovered.get(b"packet"), None);
+        let replayed_root2 = db_recovered.commit_batch(&batch2).expect("replay batch2");
+        assert_eq!(replayed_root2, clean_root2, "replayed batch must match clean root exactly");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
