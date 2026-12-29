@@ -61,7 +61,11 @@ pub const ORCHARD_MERKLE_DEPTH: usize = 32;
 pub const DEFAULT_ZCASH_MIN_CONFIRMATIONS: u32 = 6;
 
 /// Default number of work-weighted FlyClient samples verified per fast-sync proof.
-pub const DEFAULT_FLYCLIENT_SAMPLES: usize = 80;
+/// At `FLYCLIENT_DELTA_LOG2 = 10` (`c = 1/2`), 528 samples yield >= 80 bits of soundness.
+pub const DEFAULT_FLYCLIENT_SAMPLES: usize = 528;
+
+/// Hard upper bound on FlyClient samples accepted per proof (headroom for scaled `effective_delta_log2`).
+pub const MAX_FLYCLIENT_SAMPLES: usize = 2048;
 
 /// FlyClient PDF parameter exponent (`delta = 2^-10 = 1/1024`).
 pub const FLYCLIENT_DELTA_LOG2: u32 = 10;
@@ -574,7 +578,7 @@ fn check_node_work_span_bound(
     Ok(())
 }
 
-fn u256_shr_le(a: &[u8; 32], shift: u32) -> [u8; 32] {
+pub fn u256_shr_le(a: &[u8; 32], shift: u32) -> [u8; 32] {
     if shift >= 256 {
         return [0u8; 32];
     }
@@ -1348,6 +1352,27 @@ pub fn verify_zip221_node_inclusion_with_work_offset(
     Ok(left_work)
 }
 
+/// Reconstruct the exact ZIP-221 prefix MMR root covering all leaves strictly to the left
+/// of the proved leaf from the left-side siblings of its inclusion path.
+pub fn compute_prefix_mmr_root_from_path(
+    path: &[Zip221NodeProofStep],
+) -> Result<Option<Zip221NodeV2>, ZcashLightClientError> {
+    let mut left_peaks: Vec<&Zip221NodeV2> = path
+        .iter()
+        .filter(|s| !s.sibling_on_right)
+        .map(|s| &s.sibling)
+        .collect();
+    if left_peaks.is_empty() {
+        return Ok(None);
+    }
+    left_peaks.reverse();
+    let mut acc = left_peaks[0].clone();
+    for peak in &left_peaks[1..] {
+        acc = Zip221NodeV2::combine(&acc, peak)?;
+    }
+    Ok(Some(acc))
+}
+
 /// Incremental `O(log N)` ZIP-221 V2/V3 MMR builder with exact left-to-right peak bagging
 /// and binary-search work-interval lookup.
 #[derive(Clone, Debug)]
@@ -1520,6 +1545,11 @@ pub struct FlyClientSampledLeaf {
     pub header: ZcashBlockHeader,
     pub leaf: Zip221NodeV2,
     pub path: Vec<Zip221NodeProofStep>,
+    /// ZIP-244 `auth_data_root` of `header` used to bind `header.block_commitments` to the
+    /// exact prefix MMR root preceding `leaf.start_height` (required when `verify_pow = true`
+    /// and `leaf.start_height > mmr_root_node.start_height`).
+    #[serde(default)]
+    pub auth_data_root: Option<[u8; 32]>,
 }
 
 /// Non-interactive ZIP-221 FlyClient `O(log N)` fast-sync proof anchoring a new tip
@@ -1973,9 +2003,9 @@ impl ZcashHeaderChain {
                 max_observed_work = hw;
             }
         }
-        if proof.sampled_leaves.len() > 512 {
+        if proof.sampled_leaves.len() > MAX_FLYCLIENT_SAMPLES {
             return Err(ZcashLightClientError::InvalidZip221Node(format!(
-                "too many FlyClient sampled leaves: {} > 512",
+                "too many FlyClient sampled leaves: {} > {MAX_FLYCLIENT_SAMPLES}",
                 proof.sampled_leaves.len()
             )));
         }
@@ -1985,7 +2015,7 @@ impl ZcashHeaderChain {
                 max_observed_work = sw;
             }
         }
-        let max_block_work = u256_shl_sat_le(&max_observed_work, 2);
+        let max_block_work = u256_shl_sat_le(&max_observed_work, 1);
         check_node_work_span_bound(&proof.mmr_root_node, &max_block_work, "mmr_root_node")?;
 
         // 3. Verify checkpoint continuity when anchored at checkpoint_height > 0.
@@ -2095,6 +2125,39 @@ impl ZcashHeaderChain {
                 leaf,
                 &sample.path,
             )?;
+            // Cryptographically bind every sampled leaf after the MMR start height to the
+            // exact prefix MMR root preceding it, preventing reuse of honest suffix blocks
+            // on top of a forged/inflated prefix subtree.
+            if leaf.start_height > proof.mmr_root_node.start_height {
+                let prefix_root = compute_prefix_mmr_root_from_path(&sample.path)?
+                    .ok_or_else(|| {
+                        ZcashLightClientError::FlyClientLeafMismatch(format!(
+                            "sample {idx}: missing prefix MMR siblings for height {}",
+                            leaf.start_height
+                        ))
+                    })?;
+                if prefix_root.end_height.checked_add(1) != Some(leaf.start_height) {
+                    return Err(ZcashLightClientError::FlyClientLeafMismatch(format!(
+                        "sample {idx}: prefix MMR end_height {} does not precede leaf {}",
+                        prefix_root.end_height, leaf.start_height
+                    )));
+                }
+                match sample.auth_data_root {
+                    Some(adr) => {
+                        if !verify_nu5_block_commitments(
+                            &hdr.block_commitments,
+                            &prefix_root.hash(),
+                            &adr,
+                        ) {
+                            return Err(ZcashLightClientError::BlockCommitmentsMismatch);
+                        }
+                    }
+                    None if self.verify_pow => {
+                        return Err(ZcashLightClientError::BlockCommitmentsMismatch);
+                    }
+                    None => {}
+                }
+            }
             let right_work = u256_checked_add_le(&left_work, &leaf.subtree_total_work)?;
             let target_work = flyclient_sample_target_work(
                 &seed,
@@ -2177,8 +2240,8 @@ impl ZcashHeaderChain {
                 .collect();
             sample_works.sort_by(|a, b| u256_cmp_le(a, b));
             let ref_work = sample_works[sample_works.len() / 2];
-            let min_allowed_work = u256_shr_le(&ref_work, 2); // >= ref_work / 4
-            let mut prev_hdr_work: Option<[u8; 32]> = None;
+            let min_allowed_work = u256_shr_le(&ref_work, 1); // >= ref_work / 2
+            let mut prev_hdr_work: Option<[u8; 32]> = Some(ref_work);
             for hdr in &proof.trailing_headers {
                 let w = block_work_from_bits(hdr.bits)?;
                 if u256_cmp_le(&w, &min_allowed_work) == core::cmp::Ordering::Less {
@@ -3482,6 +3545,7 @@ mod tests {
                 header: headers[leaf_idx].clone(),
                 leaf,
                 path,
+                auth_data_root: None,
             });
         }
 
@@ -3599,6 +3663,7 @@ mod tests {
             header: headers[alt_idx].clone(),
             leaf: alt_leaf,
             path: alt_path,
+            auth_data_root: None,
         };
         assert_eq!(
             make_chain(false).submit_flyclient_proof(&wrong_sample),
@@ -4040,6 +4105,7 @@ mod tests {
                 header: headers[leaf_idx].clone(),
                 leaf,
                 path,
+                auth_data_root: None,
             });
         }
 
@@ -4281,6 +4347,7 @@ mod tests {
                 header: headers[leaf_idx].clone(),
                 leaf,
                 path,
+                auth_data_root: None,
             });
         }
         let mut chain = ZcashHeaderChain::from_checkpoint(
@@ -4389,6 +4456,7 @@ mod tests {
                 header: uniq_headers[li].clone(),
                 leaf: l,
                 path: p,
+                auth_data_root: None,
             });
         }
         let (ucp, ucp_p) = u_mmr.prove_leaf(0).unwrap();
@@ -4428,5 +4496,72 @@ mod tests {
             u_chain.submit_flyclient_proof(&inflated_cp_proof),
             Err(ZcashLightClientError::CheckpointMismatch)
         ));
+
+        // Verify prefix MMR root reconstruction matches exact incremental prefix root for every leaf > 0,
+        // and tampering with a left prefix while reusing an honest suffix block fails BlockCommitmentsMismatch.
+        let mut prefix_mmr = Zip221MmrBuilder::new();
+        let mut p_headers: Vec<ZcashBlockHeader> = Vec::new();
+        let mut p_auths = Vec::new();
+        for i in 0..12u32 {
+            let h = start_height + i;
+            let auth = [i as u8 + 1; 32];
+            let bc = if i == 0 {
+                [0xaa; 32]
+            } else {
+                let pr = prefix_mmr.root().unwrap();
+                compute_nu5_block_commitments(&pr.hash(), &auth)
+            };
+            let prev = if i == 0 {
+                [0u8; 32]
+            } else {
+                p_headers[i as usize - 1].block_hash().unwrap()
+            };
+            let mut hdr = ZcashBlockHeader {
+                version: 5,
+                prev_block_hash: prev,
+                merkle_root: [i as u8; 32],
+                block_commitments: bc,
+                time: 1_700_000_000 + i * 75,
+                bits: 0x2007_ffff,
+                nonce: [i as u8; 32],
+                solution: vec![0u8; 1344],
+            };
+            if i == 0 {
+                hdr.nonce = [0x42; 32];
+            }
+            let leaf = Zip221NodeV2::leaf_from_header(
+                branch_id,
+                h as u64,
+                &hdr,
+                [0x11; 32],
+                [0x22; 32],
+                1,
+                1,
+            )
+            .unwrap();
+            if i > 0 {
+                let expected_pr = prefix_mmr.root().unwrap();
+                prefix_mmr.push_leaf(leaf.clone()).unwrap();
+                let (_l, p) = prefix_mmr.prove_leaf(i as usize).unwrap();
+                let got_pr = compute_prefix_mmr_root_from_path(&p).unwrap().unwrap();
+                assert_eq!(got_pr, expected_pr, "prefix MMR root mismatch at index {i}");
+            } else {
+                prefix_mmr.push_leaf(leaf).unwrap();
+            }
+            p_headers.push(hdr);
+            p_auths.push(auth);
+        }
+        // Build a tampered MMR replacing leaf 1 while keeping honest suffix leaf 11 unchanged.
+        let mut tampered_leaves = prefix_mmr.leaves().to_vec();
+        tampered_leaves[1].end_orchard_root = [0xee; 32];
+        let tampered_mmr = Zip221MmrBuilder::from_leaves(tampered_leaves).unwrap();
+        let tampered_root = tampered_mmr.root().unwrap();
+        let (honest_l11, tampered_path11) = tampered_mmr.prove_leaf(11).unwrap();
+        let t_pr = compute_prefix_mmr_root_from_path(&tampered_path11).unwrap().unwrap();
+        assert!(
+            !verify_nu5_block_commitments(&p_headers[11].block_commitments, &t_pr.hash(), &p_auths[11]),
+            "honest suffix block must NOT verify against tampered prefix MMR"
+        );
+        assert_ne!(honest_l11.subtree_commitment, tampered_root.subtree_commitment);
     }
 }

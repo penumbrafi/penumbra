@@ -424,6 +424,11 @@ impl QmdbStore {
             let raw = fs::read(&log_path)?;
             let mut offset = 0usize;
             while offset < raw.len() {
+                // Zero-filled extended tail from a power-loss write before data blocks flushed;
+                // truncate cleanly back to `offset` instead of bricking restart.
+                if raw[offset..].iter().all(|&b| b == 0) {
+                    break;
+                }
                 if offset + 36 > raw.len() {
                     // Truncated tail record from an interrupted write; truncate cleanly.
                     break;
@@ -499,10 +504,14 @@ impl QmdbStore {
         }
         let _ = valid_offset;
 
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
+        let mut log_opts = OpenOptions::new();
+        log_opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            log_opts.mode(0o600);
+        }
+        let log_file = log_opts.open(&log_path)?;
 
         Ok(Self {
             dir,
@@ -553,7 +562,9 @@ impl QmdbStore {
             postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
         let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
         let len_u32 = u32::try_from(payload.len())
-            .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?;
+            .ok()
+            .filter(|&n| n != QMDB_BATCH_MAGIC)
+            .ok_or_else(|| QmdbError::Codec("QMDB record exceeds valid single-op length".into()))?;
         let mut frame = Vec::with_capacity(36 + payload.len());
         frame.extend_from_slice(&len_u32.to_le_bytes());
         frame.extend_from_slice(&checksum);
@@ -758,7 +769,11 @@ impl QmdbStore {
                     postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
                 let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
                 let len = u32::try_from(payload.len())
-                    .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?
+                    .ok()
+                    .filter(|&n| n != QMDB_BATCH_MAGIC)
+                    .ok_or_else(|| {
+                        QmdbError::Codec("QMDB record exceeds valid single-op length".into())
+                    })?
                     .to_le_bytes();
                 let mut frame = Vec::with_capacity(36 + payload.len());
                 frame.extend_from_slice(&len);
@@ -1051,6 +1066,22 @@ mod tests {
         assert_eq!(db_recovered.get(b"packet"), None);
         let replayed_root2 = db_recovered.commit_batch(&batch2).expect("replay batch2");
         assert_eq!(replayed_root2, clean_root2, "replayed batch must match clean root exactly");
+        let len_after_replay = db_recovered.log_bytes();
+        drop(db_recovered);
+
+        // Append 64 zero bytes simulating an extended zero-filled tail after power loss.
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+            f.sync_data().unwrap();
+        }
+        let db_zero_recovered = QmdbStore::open(&tmp).expect("reopen zero-filled tail");
+        assert_eq!(
+            db_zero_recovered.root(),
+            clean_root2,
+            "zero-filled torn tail must truncate cleanly without bricking"
+        );
+        assert_eq!(db_zero_recovered.log_bytes(), len_after_replay);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

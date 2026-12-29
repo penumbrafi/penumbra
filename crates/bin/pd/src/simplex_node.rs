@@ -96,11 +96,17 @@ struct SharedProxyState {
     tx_index: HashMap<[u8; 32], (u64, Vec<u8>)>,
 }
 
+const MAX_V1_MEMPOOL_QUEUE: usize = 256;
+const MAX_V1_TX_BYTES: usize = 512 * 1024;
+const MAX_BLOCK_V1_TXS: usize = 64;
+const MAX_BLOCK_V1_BYTES: usize = 4 * 1024 * 1024;
+
 /// In-process `TendermintProxyService` backed directly by our Simplex BFT engine (no CometBFT!).
 #[derive(Clone)]
 pub struct SimplexProxy {
     inner: Arc<RwLock<SharedProxyState>>,
-    tx_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
+    tx_submit: mpsc::Sender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
+    submit_tx_limiter: Arc<SlidingWindowLimiter>,
 }
 
 #[tonic::async_trait]
@@ -134,11 +140,28 @@ impl TendermintProxyService for SimplexProxy {
         &self,
         req: tonic::Request<BroadcastTxAsyncRequest>,
     ) -> std::result::Result<tonic::Response<BroadcastTxAsyncResponse>, tonic::Status> {
+        if !self.submit_tx_limiter.allow() {
+            return Err(tonic::Status::resource_exhausted(
+                "rate limit exceeded for transaction broadcast",
+            ));
+        }
         let params = req.into_inner().params;
+        if params.is_empty() || params.len() > MAX_V1_TX_BYTES {
+            return Err(tonic::Status::invalid_argument(
+                "transaction size must be between 1 and 524288 bytes",
+            ));
+        }
         let hash = Sha256::digest(&params).to_vec();
         self.tx_submit
-            .send((params, None))
-            .map_err(|_| tonic::Status::unavailable("simplex mempool closed"))?;
+            .try_send((params, None))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    tonic::Status::resource_exhausted("simplex v1 mempool full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    tonic::Status::unavailable("simplex mempool closed")
+                }
+            })?;
         Ok(tonic::Response::new(BroadcastTxAsyncResponse {
             code: 0,
             data: vec![],
@@ -151,12 +174,29 @@ impl TendermintProxyService for SimplexProxy {
         &self,
         req: tonic::Request<BroadcastTxSyncRequest>,
     ) -> std::result::Result<tonic::Response<BroadcastTxSyncResponse>, tonic::Status> {
+        if !self.submit_tx_limiter.allow() {
+            return Err(tonic::Status::resource_exhausted(
+                "rate limit exceeded for transaction broadcast",
+            ));
+        }
         let params = req.into_inner().params;
+        if params.is_empty() || params.len() > MAX_V1_TX_BYTES {
+            return Err(tonic::Status::invalid_argument(
+                "transaction size must be between 1 and 524288 bytes",
+            ));
+        }
         let hash = Sha256::digest(&params).to_vec();
         let (tx, rx) = oneshot::channel();
         self.tx_submit
-            .send((params, Some(tx)))
-            .map_err(|_| tonic::Status::unavailable("simplex mempool closed"))?;
+            .try_send((params, Some(tx)))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    tonic::Status::resource_exhausted("simplex v1 mempool full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    tonic::Status::unavailable("simplex mempool closed")
+                }
+            })?;
         match tokio::time::timeout(Duration::from_secs(15), rx).await {
             Ok(Ok(Ok(()))) => Ok(tonic::Response::new(BroadcastTxSyncResponse {
                 code: 0,
@@ -2162,7 +2202,7 @@ struct PqHttpState {
     replicated_handle: Option<penumbra_consensus_simplex::ReplicatedConsensusHandle>,
     observer_bootstrap_url: Option<String>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
-    v1_submit: mpsc::UnboundedSender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
+    v1_submit: mpsc::Sender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
     ibc_relay_submit: mpsc::UnboundedSender<PendingIbcRelay>,
     dex_mm_close_submit: mpsc::UnboundedSender<PendingDexMmClose>,
@@ -5671,12 +5711,16 @@ async fn handle_migrate_pool(
             })?;
             let (v1_tx_reply, v1_tx_rx_once) = oneshot::channel();
             st.v1_submit
-                .send((v1_bytes, Some(v1_tx_reply)))
-                .map_err(|_| {
-                    (
+                .try_send((v1_bytes, Some(v1_tx_reply)))
+                .map_err(|e| match e {
+                    mpsc::error::TrySendError::Full(_) => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "simplex v1 mempool full".to_string(),
+                    ),
+                    mpsc::error::TrySendError::Closed(_) => (
                         StatusCode::SERVICE_UNAVAILABLE,
                         "simplex driver stopped".to_string(),
-                    )
+                    ),
                 })?;
             let v1_res = tokio::time::timeout(Duration::from_secs(20), v1_tx_rx_once)
                 .await
@@ -13595,7 +13639,7 @@ async fn handle_launch_subscribe(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     *g.syndicate_treasury_accounted
         .entry((tid_hash, quote_asset_id))
-        .or_default() = already_accounted.saturating_add(req.quote_amount as u128);
+        .or_default() = already_accounted.saturating_add(entry.quote_committed as u128);
     let tok = g
         .launchpad
         .tokens
@@ -16347,8 +16391,11 @@ async fn handle_tm_broadcast(
     let hash_hex = hex::encode_upper(Sha256::digest(&tx_bytes));
     if method == "broadcast_tx_async" {
         st.v1_submit
-            .send((tx_bytes, None))
-            .map_err(|_| anyhow!("simplex mempool closed"))?;
+            .try_send((tx_bytes, None))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => anyhow!("simplex v1 mempool full"),
+                mpsc::error::TrySendError::Closed(_) => anyhow!("simplex mempool closed"),
+            })?;
         return Ok(serde_json::json!({
             "code": 0,
             "data": "",
@@ -16359,8 +16406,11 @@ async fn handle_tm_broadcast(
     }
     let (tx, rx) = oneshot::channel();
     st.v1_submit
-        .send((tx_bytes, Some(tx)))
-        .map_err(|_| anyhow!("simplex mempool closed"))?;
+        .try_send((tx_bytes, Some(tx)))
+        .map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => anyhow!("simplex v1 mempool full"),
+            mpsc::error::TrySendError::Closed(_) => anyhow!("simplex mempool closed"),
+        })?;
     match tokio::time::timeout(Duration::from_secs(15), rx).await {
         Ok(Ok(Ok(()))) => Ok(serde_json::json!({
             "code": 0,
@@ -17477,8 +17527,14 @@ pub async fn run_simplex_node(
         pq_pool.set_turnstile_cap(asset_id_from_denom(denom), cap);
     }
 
+    let submit_tx_limiter = Arc::new(SlidingWindowLimiter::new(
+        env_usize_or("PENUMBRA_SUBMIT_RPS", DEFAULT_SUBMIT_TX_RPS),
+        Duration::from_secs(1),
+    ));
     let (v1_tx_sender, mut v1_tx_rx) =
-        mpsc::unbounded_channel::<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>();
+        mpsc::channel::<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>(
+            MAX_V1_MEMPOOL_QUEUE,
+        );
     let v1_tx_sender_http = v1_tx_sender.clone();
     let (pq_tx_sender, mut pq_tx_rx) = mpsc::unbounded_channel::<PendingPqTx>();
     let (faucet_sender, mut faucet_rx) = mpsc::unbounded_channel::<PendingFaucetMint>();
@@ -17494,6 +17550,7 @@ pub async fn run_simplex_node(
     let simplex_proxy = SimplexProxy {
         inner: proxy_state.clone(),
         tx_submit: v1_tx_sender,
+        submit_tx_limiter: submit_tx_limiter.clone(),
     };
 
     let total_vp: u64 = default_stakes.iter().sum();
@@ -19582,6 +19639,8 @@ pub async fn run_simplex_node(
         };
         let mut pacer = BlockPacer::new(slot_ms, eff_empty_block_interval_ms);
         let mut evm_dex_seeded = false;
+        let mut v1_overflow: VecDeque<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)> =
+            VecDeque::new();
         let mut pq_overflow: VecDeque<PendingPqTx> = VecDeque::new();
         let mut p2p_v1_waiters: HashMap<Hash32, Vec<oneshot::Sender<Result<(), String>>>> =
             HashMap::new();
@@ -19831,13 +19890,28 @@ pub async fn run_simplex_node(
                 // so Header(H+1).app_hash == JMT(H), matching Penumbra IBC proof_height = H + 1!
                 let header_app_hash = last_app_hash;
 
-                // Drain all queued v1 gRPC txs & penumbra-2 PQ txs into this slot batch!
+                // Drain queued v1 gRPC txs & penumbra-2 PQ txs within per-block caps!
                 let mut v1_batch = Vec::new();
+                let mut v1_batch_bytes = 0usize;
                 if let Some(item) = first_v1 {
-                    v1_batch.push(item);
+                    v1_overflow.push_front(item);
                 }
-                while let Ok(item) = v1_tx_rx.try_recv() {
-                    v1_batch.push(item);
+                while v1_batch.len() < MAX_BLOCK_V1_TXS {
+                    let next_item = match v1_overflow.pop_front() {
+                        Some(item) => item,
+                        None => match v1_tx_rx.try_recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        },
+                    };
+                    if !v1_batch.is_empty()
+                        && v1_batch_bytes.saturating_add(next_item.0.len()) > MAX_BLOCK_V1_BYTES
+                    {
+                        v1_overflow.push_front(next_item);
+                        break;
+                    }
+                    v1_batch_bytes = v1_batch_bytes.saturating_add(next_item.0.len());
+                    v1_batch.push(next_item);
                 }
                 let max_pq_txs = effective_max_block_pq_txs();
                 let max_pq_bytes = effective_max_block_pq_bytes();
@@ -23280,10 +23354,6 @@ pub async fn run_simplex_node(
     let faucet_limiter = Arc::new(SlidingWindowLimiter::new(
         env_usize_or("PENUMBRA_FAUCET_RPM", DEFAULT_FAUCET_RPM),
         Duration::from_secs(60),
-    ));
-    let submit_tx_limiter = Arc::new(SlidingWindowLimiter::new(
-        env_usize_or("PENUMBRA_SUBMIT_RPS", DEFAULT_SUBMIT_TX_RPS),
-        Duration::from_secs(1),
     ));
     let public_mutation_limiter = Arc::new(SlidingWindowLimiter::new(
         env_usize_or("PENUMBRA_PUBLIC_MUTATION_RPM", DEFAULT_PUBLIC_MUTATION_RPM),

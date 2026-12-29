@@ -769,24 +769,36 @@ impl DexIntentStore {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
                     redacted.release_note_hex = None;
+                    redacted.maker_memo_ek_hex = None;
+                    redacted.solver_memo_ek_hex = None;
+                    redacted.cancel_auth_hash_hex = None;
                     open_intents.push(redacted);
                 }
                 DexIntentStatus::PendingRelease => {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
                     redacted.release_note_hex = None;
+                    redacted.maker_memo_ek_hex = None;
+                    redacted.solver_memo_ek_hex = None;
+                    redacted.cancel_auth_hash_hex = None;
                     pending_releases.push(redacted);
                 }
                 DexIntentStatus::Expired => {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
                     redacted.release_note_hex = None;
+                    redacted.maker_memo_ek_hex = None;
+                    redacted.solver_memo_ek_hex = None;
+                    redacted.cancel_auth_hash_hex = None;
                     expired_unrefunded.push(redacted);
                 }
                 DexIntentStatus::Filled => {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
                     redacted.release_note_hex = None;
+                    redacted.maker_memo_ek_hex = None;
+                    redacted.solver_memo_ek_hex = None;
+                    redacted.cancel_auth_hash_hex = None;
                     recent_fills.push(redacted);
                     let label = intent
                         .solver_label
@@ -1085,5 +1097,25 @@ mod tests {
         ));
         // Now 1 closed (Refunded) slot is available!
         assert!(store.precheck_register_intent(&mk_input("exp-new", 1_000, 21, 5)).is_ok());
+    }
+
+    #[test]
+    fn snapshot_redacts_memo_eks_and_cancel_auth_hash_while_preserving_internal_state() {
+        let mut store = DexIntentStore::default();
+        let mut inp = mk_input("redact-1", 1_000, 100, 5);
+        inp.maker_memo_ek_hex = Some("aa".repeat(1184));
+        inp.cancel_auth_hash_hex = Some("bb".repeat(32));
+        let it = store.register_intent(inp).unwrap();
+        let snap = store.snapshot("escrow".into(), 10);
+        assert_eq!(snap.open_intents.len(), 1);
+        let view = &snap.open_intents[0];
+        assert!(view.maker_memo_ek_hex.is_none());
+        assert!(view.solver_memo_ek_hex.is_none());
+        assert!(view.cancel_auth_hash_hex.is_none());
+        assert!(view.escrow_note_hex.is_empty());
+        // Internal store retains values for cancel/release handling.
+        let raw = &store.intents[&it.intent_id];
+        assert!(raw.maker_memo_ek_hex.is_some());
+        assert_eq!(raw.cancel_auth_hash_hex.as_deref(), Some("bb".repeat(32).as_str()));
     }
 }

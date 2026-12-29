@@ -332,6 +332,28 @@ fn write_new_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bool {
     let Some(expected) = expected_token.as_deref() else {
+        // In tokenless loopback mode, reject reverse-proxy and cross-origin browser requests.
+        const PROXY_HEADERS: &[&str] = &[
+            "x-forwarded-for",
+            "forwarded",
+            "cf-connecting-ip",
+            "x-real-ip",
+            "true-client-ip",
+        ];
+        if PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+            return false;
+        }
+        if headers.contains_key("origin") {
+            return false;
+        }
+        if headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("cross-site"))
+            .unwrap_or(false)
+        {
+            return false;
+        }
         return true;
     };
     let Some(val) = headers.get("authorization").and_then(|h| h.to_str().ok()) else {
@@ -603,9 +625,9 @@ pub async fn run_kms_signer(
     let auth_token = std::env::var("PENUMBRA_KMS_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    if !bind.ip().is_loopback() && auth_token.is_none() {
+    if !bind.ip().is_loopback() && auth_token.as_deref().map(|t| t.len() >= 8).unwrap_or(false) == false {
         return Err(anyhow!(
-            "refusing to bind kms-signer on non-loopback address {bind} without PENUMBRA_KMS_RPC_TOKEN"
+            "refusing to bind kms-signer on non-loopback address {bind} without PENUMBRA_KMS_RPC_TOKEN (>= 8 bytes)"
         ));
     }
     let wm_path = watermark_file.unwrap_or_else(|| default_watermark_path(&key_file));

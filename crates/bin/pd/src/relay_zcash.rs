@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::zcash_intent_light_client::{
-    auth_data_root_zip244, compact_bits_to_target, compute_flyclient_seed,
+    auth_data_root_zip244, block_work_from_bits, compact_bits_to_target, compute_flyclient_seed,
     compute_nu5_block_commitments, flyclient_sample_target_work, hash_meets_target,
-    verify_equihash_200_9, FlyClientProof, FlyClientSampledLeaf, ZcashBlockHeader,
-    Zip221MmrBuilder, Zip221NodeV2, DEFAULT_FLYCLIENT_SAMPLES, FLYCLIENT_DELTA_LOG2,
-    NU5_TESTNET_BRANCH_ID,
+    u256_checked_add_le, u256_cmp_le, u256_shr_le, verify_equihash_200_9, FlyClientProof,
+    FlyClientSampledLeaf, ZcashBlockHeader, Zip221MmrBuilder, Zip221NodeV2,
+    DEFAULT_FLYCLIENT_SAMPLES, FLYCLIENT_DELTA_LOG2, NU5_TESTNET_BRANCH_ID,
 };
 
 #[derive(Clone, Debug)]
@@ -769,32 +769,68 @@ async fn run_one_flyclient_pass(
         ));
     }
 
-    // 6. Generate Fiat-Shamir work-weighted samples (caching duplicate heights).
+    // 6. Generate Fiat-Shamir work-weighted samples (caching duplicate heights & auth_data_roots),
+    // scaling sample count when trailing_work requires a higher effective_delta_log2.
+    let mut trailing_work = [0u8; 32];
+    for hdr in trailing_headers.iter().take(trailing_headers.len().saturating_sub(1)) {
+        if let Ok(hw) = block_work_from_bits(hdr.bits) {
+            if let Ok(sum) = u256_checked_add_le(&trailing_work, &hw) {
+                trailing_work = sum;
+            }
+        }
+    }
+    let mut effective_delta_log2 = FLYCLIENT_DELTA_LOG2;
+    while effective_delta_log2 < 24
+        && u256_cmp_le(
+            &u256_shr_le(&mmr_root.subtree_total_work, effective_delta_log2),
+            &trailing_work,
+        ) == std::cmp::Ordering::Greater
+    {
+        effective_delta_log2 += 1;
+    }
+    let required_samples = if effective_delta_log2 > FLYCLIENT_DELTA_LOG2 {
+        let base_rate = -(1.0 - 1.0 / (FLYCLIENT_DELTA_LOG2 as f64)).log2();
+        let eff_rate = -(1.0 - 1.0 / (effective_delta_log2 as f64)).log2();
+        (((flyclient_samples as f64) * (base_rate / eff_rate)).ceil() as usize)
+            .max(flyclient_samples)
+    } else {
+        flyclient_samples
+    };
     let seed = compute_flyclient_seed(&tip_hash, &mmr_root, &trailing_hashes);
-    let mut hdr_cache: BTreeMap<u32, ZcashBlockHeader> = BTreeMap::new();
-    let mut sampled_leaves = Vec::with_capacity(flyclient_samples);
-    for idx in 0..flyclient_samples {
+    let mut hdr_cache: BTreeMap<u32, (ZcashBlockHeader, Option<[u8; 32]>)> = BTreeMap::new();
+    let mut sampled_leaves = Vec::with_capacity(required_samples);
+    for idx in 0..required_samples {
         let target_work = flyclient_sample_target_work(
             &seed,
             idx,
             &mmr_root.subtree_total_work,
-            FLYCLIENT_DELTA_LOG2,
+            effective_delta_log2,
         );
         let leaf_idx = mmr
             .find_leaf_for_work(&target_work)
             .ok_or_else(|| anyhow!("no MMR leaf covers sample {idx} target work"))?;
         let leaf_h = meta.epoch_start.saturating_add(leaf_idx as u32);
-        let header = if let Some(h) = hdr_cache.get(&leaf_h) {
-            h.clone()
+        let (header, auth_data_root) = if let Some(entry) = hdr_cache.get(&leaf_h) {
+            entry.clone()
         } else {
             let (h, _) = fetch_raw_header_verified(client, &opts.zcash_rpc, leaf_h).await?;
-            hdr_cache.insert(leaf_h, h.clone());
-            h
+            let adr = if leaf_h > meta.epoch_start {
+                Some(fetch_block_auth_data_root(client, &opts.zcash_rpc, leaf_h).await?)
+            } else {
+                None
+            };
+            hdr_cache.insert(leaf_h, (h.clone(), adr));
+            (h, adr)
         };
         let (leaf, path) = mmr
             .prove_leaf(leaf_idx)
             .map_err(|e| anyhow!("prove sample leaf {leaf_idx}: {e}"))?;
-        sampled_leaves.push(FlyClientSampledLeaf { header, leaf, path });
+        sampled_leaves.push(FlyClientSampledLeaf {
+            header,
+            leaf,
+            path,
+            auth_data_root,
+        });
     }
 
     let (cp_leaf, cp_path) = mmr

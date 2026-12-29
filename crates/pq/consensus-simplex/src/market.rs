@@ -1943,6 +1943,7 @@ impl EncryptedMarketplace {
         target_seats: usize,
         buyer_label: &str,
         seller_label: &str,
+        excluded_guild_id: Option<&str>,
         now_ms: u64,
     ) -> Result<Vec<DrawnJurorSeat>, MarketError> {
         let target_sc = if round >= 3 { "general" } else { subcourt_id };
@@ -1952,7 +1953,10 @@ impl EncryptedMarketplace {
             .filter_map(|j| {
                 let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
                 let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
+                let guild_conflict = excluded_guild_id.is_some()
+                    && j.guild_id.as_deref() == excluded_guild_id;
                 if j.active
+                    && !guild_conflict
                     && max_seats > 0
                     && j.subcourts.iter().any(|s| s == target_sc)
                     && !j.handle.eq_ignore_ascii_case(buyer_label)
@@ -1971,7 +1975,10 @@ impl EncryptedMarketplace {
             let extra = self.jurors.values().filter_map(|j| {
                 let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
                 let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
+                let guild_conflict = excluded_guild_id.is_some()
+                    && j.guild_id.as_deref() == excluded_guild_id;
                 if j.active
+                    && !guild_conflict
                     && max_seats > 0
                     && !existing.contains(&j.juror_id)
                     && !j.handle.eq_ignore_ascii_case(buyer_label)
@@ -2060,7 +2067,7 @@ impl EncryptedMarketplace {
         order_id: &str,
         now_ms: u64,
     ) -> Result<MarketOrder, MarketError> {
-        let (subcourt_id, buyer_label, seller_label, price_um) = {
+        let (subcourt_id, buyer_label, seller_label, excluded_guild_id, price_um) = {
             let order = self
                 .orders
                 .get(order_id)
@@ -2075,6 +2082,7 @@ impl EncryptedMarketplace {
                 order.subcourt_id.clone(),
                 order.buyer_label.clone(),
                 order.seller_label.clone(),
+                order.guild_id.clone(),
                 swap_to_um_micro(order.price_micro, &order.quote_asset),
             )
         };
@@ -2087,6 +2095,7 @@ impl EncryptedMarketplace {
             target_jurors,
             &buyer_label,
             &seller_label,
+            excluded_guild_id.as_deref(),
             now_ms,
         )?;
         let seat_len = seats.len();
@@ -2330,13 +2339,16 @@ impl EncryptedMarketplace {
                     *tallies.entry(r).or_insert(0) += s.seat_weight;
                 }
             }
-            // Prevent permanent dispute & juror-stake deadlock if zero jurors revealed past grace window.
-            let winning = if tallies.is_empty() {
+            // Prevent permanent dispute & juror-stake deadlock on zero reveals or exact ties
+            // (neutral RefuseToArbitrate instead of biasing toward RefundBuyer).
+            let max_weight = tallies.values().copied().max().unwrap_or(0);
+            let top_count = tallies.values().filter(|&&w| w == max_weight).count();
+            let winning = if tallies.is_empty() || top_count > 1 {
                 CourtRuling::RefuseToArbitrate
             } else {
                 tallies
                     .into_iter()
-                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .find(|(_, w)| *w == max_weight)
                     .map(|(r, _)| r)
                     .unwrap_or(CourtRuling::RefuseToArbitrate)
             };
@@ -2552,6 +2564,10 @@ impl EncryptedMarketplace {
         };
 
         // Draw next-round jurors BEFORE mutating appeal funding state so `NoEligibleJurors` is atomic.
+        let excluded_guild_id = self
+            .orders
+            .get(order_id)
+            .and_then(|o| o.guild_id.clone());
         let drawn_next = if let Some((next_round, subcourt_id, buyer_label, seller_label, price_um)) =
             pending_trigger
         {
@@ -2564,6 +2580,7 @@ impl EncryptedMarketplace {
                 target_jurors,
                 &buyer_label,
                 &seller_label,
+                excluded_guild_id.as_deref(),
                 now_ms,
             )?;
             Some((next_round, subcourt_id, target_jurors, fee_bps, fee_um, duration_ms, seats))
@@ -3232,9 +3249,40 @@ mod tests {
             );
         }
         let seats = mkt
-            .draw_jurors("ord-1", "general", 1, 3, "buyer", "seller", 1_700_000_000_000)
+            .draw_jurors("ord-1", "general", 1, 3, "buyer", "seller", None, 1_700_000_000_000)
             .expect("draw 3 seats");
         let total_seats: usize = seats.iter().map(|s| s.seat_weight).sum();
         assert_eq!(total_seats, 3, "whale must not collapse panel to 1 seat");
+    }
+
+    #[test]
+    fn draw_jurors_excludes_disputed_guild_desk_and_ties_refuse_to_arbitrate() {
+        let mut mkt = EncryptedMarketplace::new(ZodaConfig { k: 2, n: 4 });
+        mkt.jurors.clear();
+        for (id, guild_id) in [("guild-desk", Some("guild-a")), ("indep-1", None), ("indep-2", None)] {
+            mkt.jurors.insert(
+                id.to_string(),
+                JurorProfile {
+                    juror_id: id.to_string(),
+                    handle: id.to_string(),
+                    subcourts: vec!["general".to_string()],
+                    staked_um_micro: 10 * JUROR_SEAT_LOCK_UM,
+                    locked_um_micro: 0,
+                    cases_voted: 0,
+                    cases_coherent: 0,
+                    cases_slashed: 0,
+                    fees_earned_um_micro: 0,
+                    slashed_um_micro: 0,
+                    is_validator_desk: false,
+                    guild_id: guild_id.map(str::to_string),
+                    active: true,
+                    registered_at_ms: 0,
+                },
+            );
+        }
+        let seats = mkt
+            .draw_jurors("ord-g", "general", 1, 3, "buyer", "seller-member", Some("guild-a"), 100)
+            .unwrap();
+        assert!(seats.iter().all(|s| s.juror_id != "guild-desk"));
     }
 }

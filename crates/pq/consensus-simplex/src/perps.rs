@@ -378,6 +378,11 @@ impl ShieldedPerpEngine {
         }
         let size_base_micro = size_base_u128 as u64;
         let liq_bucket = compute_liq_bucket(is_long, entry, notional, net_margin);
+        if (is_long && liq_bucket >= entry) || (!is_long && liq_bucket <= entry) {
+            return Err(PerpError::InvalidParams(
+                "entry price or leverage leaves zero liquidation buffer".into(),
+            ));
+        }
 
         let mut blinding = [0u8; 32];
         OsRng.fill_bytes(&mut blinding);
@@ -996,5 +1001,24 @@ mod tests {
             eng2.markets["FLIP-USDC"].cumulative_funding_micro, 0,
             "new -50 bps/8h rate must NOT retroactively bill prior 279s sub-micro window"
         );
+    }
+
+    #[test]
+    fn open_position_rejects_zero_buffer_liquidation_bucket() {
+        let mut eng = ShieldedPerpEngine::new();
+        eng.register_market("PENNY-USDC", "PENNY", "USDC", 50, 16, None);
+        assert!(matches!(
+            eng.open_position_at("PENNY-USDC", true, 1_000_000, 15.0, 1, 1_000),
+            Err(PerpError::InvalidParams(_))
+        ));
+        eng.register_market("MICRO-USDC", "MICRO", "USDC", 1, 10, None);
+        assert!(matches!(
+            eng.open_position_at("MICRO-USDC", true, 1_000_000, 2.0, 1, 1_000),
+            Err(PerpError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            eng.open_position_at("MICRO-USDC", false, 1_000_000, 2.0, 1, 1_000),
+            Err(PerpError::InvalidParams(_))
+        ));
     }
 }

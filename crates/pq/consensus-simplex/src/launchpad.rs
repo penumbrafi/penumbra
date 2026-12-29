@@ -994,6 +994,13 @@ impl TokenLaunchpad {
             .tokens
             .get_mut(token_id)
             .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?;
+        if token.charter_mode == CharterMode::PermanentCapital
+            && token.voc_charter.as_ref().map(|v| v.subscription_open) == Some(true)
+        {
+            return Err(LaunchpadError::InvalidParams(
+                "cannot add market-maker LP while permanent-capital IPO is open".into(),
+            ));
+        }
         let next_idx = token
             .tranches
             .iter()
@@ -1489,6 +1496,7 @@ impl TokenLaunchpad {
         let max_avail: u64 = token
             .tranches
             .iter()
+            .filter(|t| t.is_burned_curve)
             .map(|t| t.token_reserve)
             .fold(0u64, |acc, r| acc.saturating_add(r));
         let alloc_shares = shares.min(max_avail);
@@ -1496,15 +1504,18 @@ impl TokenLaunchpad {
             return Err(LaunchpadError::InsufficientLiquidity);
         }
         let actual_quote = alloc_shares.saturating_mul(price);
-        // Allocate shares from lowest tranches so secondary-market supply stays exact
+        // Allocate shares strictly from burned curve tranches so secondary-market supply stays exact
         let mut remaining = alloc_shares;
-        for tr in &mut token.tranches {
+        for tr in token.tranches.iter_mut().filter(|t| t.is_burned_curve) {
             if remaining == 0 {
                 break;
             }
             let take = tr.token_reserve.min(remaining);
             tr.token_reserve -= take;
             remaining -= take;
+        }
+        if remaining > 0 {
+            return Err(LaunchpadError::InsufficientLiquidity);
         }
         token.circulating_supply = token.circulating_supply.saturating_add(alloc_shares);
         voc.raised_quote_micro = voc.raised_quote_micro.saturating_add(actual_quote);
@@ -1514,7 +1525,7 @@ impl TokenLaunchpad {
             ((actual_quote as u128) * (voc.permanent_treasury_bps as u128) / 10_000) as u64;
         let to_liquidity = actual_quote.saturating_sub(to_treasury);
         token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(to_treasury);
-        if let Some(first_tr) = token.tranches.first_mut() {
+        if let Some(first_tr) = token.tranches.iter_mut().find(|t| t.is_burned_curve) {
             first_tr.quote_reserve = first_tr.quote_reserve.saturating_add(to_liquidity);
         }
         token.spot_price_micro = token
@@ -1592,7 +1603,9 @@ impl TokenLaunchpad {
         } else {
             strike_price_micro
         };
-        let notional_u128 = (shares as u128) * (strike as u128);
+        // Anchor notional to `spot.max(strike)` uniformly across all derivative kinds
+        // so low caller-chosen strikes cannot evade collateral minimums or the 50 bps fee.
+        let notional_u128 = (shares as u128) * (spot.max(strike) as u128);
         if notional_u128 > u64::MAX as u128 {
             return Err(LaunchpadError::InvalidParams("derivative notional overflows u64".into()));
         }
@@ -1600,12 +1613,11 @@ impl TokenLaunchpad {
         // Enforce strict isolated collateral minimums (zero under-collateralized systemic insolvency!)
         let min_collateral_u128 = match kind {
             // 150% isolated initial margin on short sales (1609 Bear Raid, limited liability!)
-            DerivativeKind::ShortSale => (shares as u128) * (spot.max(strike) as u128) * 3 / 2,
+            DerivativeKind::ShortSale => notional_u128 * 3 / 2,
             // 100% fully cash-secured put / covered call
             DerivativeKind::CashSecuredPut | DerivativeKind::CoveredCall => notional_u128,
             // 50% isolated margin on forwards
-            DerivativeKind::ForwardLong => (notional_u128 / 2).max(1),
-            DerivativeKind::ForwardShort => ((shares as u128) * (spot.max(strike) as u128) / 2).max(1),
+            DerivativeKind::ForwardLong | DerivativeKind::ForwardShort => (notional_u128 / 2).max(1),
         }
         .max(1);
         if min_collateral_u128 > u64::MAX as u128 {
@@ -1633,13 +1645,14 @@ impl TokenLaunchpad {
             })?;
         token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(treasury_fee);
 
-        // Exact isolated liquidation price where loss == locked_collateral (strict limited liability!)
+        // Exact isolated liquidation price where loss == locked_collateral (anchored to entry_spot_micro
+        // to match `settle_derivative`!).
         let per_share_margin = locked_collateral / shares;
         let liquidation_price_micro = match kind {
             DerivativeKind::ShortSale | DerivativeKind::ForwardShort => {
-                strike.saturating_add(per_share_margin)
+                spot.saturating_add(per_share_margin)
             }
-            DerivativeKind::ForwardLong => strike.saturating_sub(per_share_margin),
+            DerivativeKind::ForwardLong => spot.saturating_sub(per_share_margin),
             DerivativeKind::CoveredCall | DerivativeKind::CashSecuredPut => 0,
         };
 
@@ -2437,5 +2450,44 @@ mod tests {
         assert_eq!(t.tranches[0].quote_reserve, 40);
         assert_eq!(t.tranches[1].token_reserve, 1);
         assert_eq!(t.tranches[1].quote_reserve, 0);
+    }
+
+    #[test]
+    fn derivative_notional_blocks_low_strike_bypass_and_mm_lp_blocked_during_open_ipo() {
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "SecTest".into(),
+                    symbol: "SECT".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 1_000_000,
+                    start_price_micro: 1_000_000,
+                    end_price_micro: 2_000_000,
+                    curve: CurveType::Linear,
+                    num_positions: 4,
+                    fee_bps: 0,
+                    charter_mode: CharterMode::PermanentCapital,
+                    subscription_target_quote: Some(50_000_000),
+                    permanent_treasury_bps: Some(5_000),
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        // Low-strike ForwardLong must still enforce spot-based 50% collateral minimum.
+        assert!(matches!(
+            lp.open_derivative(&tok.token_id, DerivativeKind::ForwardLong, "tr".into(), 100, 1, 500, 100, 1),
+            Err(LaunchpadError::InsufficientCollateral { needed, .. }) if needed >= 50_000_000
+        ));
+        let pos = lp
+            .open_derivative(&tok.token_id, DerivativeKind::ForwardLong, "tr".into(), 100, 1, 60_000_000, 100, 1)
+            .unwrap();
+        assert!(pos.treasury_fee_paid_micro >= 500_000, "50 bps fee must use spot notional");
+        assert!(pos.liquidation_price_micro < tok.spot_price_micro && pos.liquidation_price_micro > 0);
+        // Market-maker LP insertion must be rejected while permanent-capital IPO is open.
+        assert!(matches!(
+            lp.add_market_maker_lp(&tok.token_id, "mm".into(), 1, 100_000, 0),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
     }
 }

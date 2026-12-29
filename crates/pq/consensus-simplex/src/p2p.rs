@@ -33,7 +33,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::pq_transport::{BonsaiKeyPair, PqAuthSession, BONSAI_PK_BYTES};
-use crate::qmdb::QmdbStore;
+use crate::qmdb::{QmdbOp, QmdbStore};
 use crate::replicated::validator_bonsai_keypair_from_seed;
 use crate::simplex::{
     ConsensusApp, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexValidatorNode,
@@ -1132,6 +1132,10 @@ impl SimplexP2pActor {
         };
 
         self.proposed_views.insert(view, true);
+        if self.persist_vote_wal().is_err() {
+            self.proposed_views.remove(&view);
+            return;
+        }
 
         for (i, &peer_addr) in self.peers.iter().enumerate() {
             if i == self.my_index {
@@ -1452,15 +1456,37 @@ impl SimplexP2pActor {
             .unwrap_or(0);
         let count = self.nullifies.get(&view).map(|m| m.len()).unwrap_or(0);
         if power >= self.quorum_power {
-            self.view += 1;
-            self.nullified_slots += 1;
+            let next_view = self.view + 1;
+            let next_nullified = self.nullified_slots + 1;
+            let cp = PersistedCheckpoint {
+                app: self.app.clone(),
+                height: self.height,
+                view: next_view,
+                last_header_digest: self.last_header_digest,
+                last_zoda_root: self.last_zoda_root,
+                last_block_time_ms: self.last_block_time_ms,
+                last_block_tx_count: self.last_block_tx_count,
+                nullified_slots: next_nullified,
+                last_notarize_bytes: self.last_notarize_bytes,
+                last_finalize_bytes: self.last_finalize_bytes,
+            };
+            if let Err(e) = self.persist_checkpoint_values(&cp, None) {
+                tracing::error!(
+                    validator = self.my_index,
+                    nullified_view = view,
+                    error = %e,
+                    "failed to persist nullify checkpoint; refusing to advance or prune views"
+                );
+                return;
+            }
+            self.view = next_view;
+            self.nullified_slots = next_nullified;
             self.view_tx_pending_since_ms = if self.mempool.is_empty() {
                 None
             } else {
                 Some(now_unix_ms())
             };
             self.prune_old_views();
-            self.persist_checkpoint_if_configured(None);
             self.refresh_snapshot();
             if let Some((hdr, blobs, sh)) = self.buffered_proposals.remove(&self.view) {
                 let leader = (hdr.view as usize) % self.peers.len();
@@ -1490,47 +1516,53 @@ impl SimplexP2pActor {
         self.proposed_views.retain(|&v, _| v >= self.view);
     }
 
-    fn persist_checkpoint_if_configured(&mut self, new_shard: Option<(u64, &ZodaShard)>) {
+    fn persist_checkpoint_values(
+        &mut self,
+        cp: &PersistedCheckpoint,
+        new_shard: Option<(u64, &ZodaShard)>,
+    ) -> Result<(), String> {
         let Some(ref mut db) = self.qmdb else {
-            return;
+            return Ok(());
         };
-        let cp = PersistedCheckpoint {
-            app: self.app.clone(),
-            height: self.height,
-            view: self.view,
-            last_header_digest: self.last_header_digest,
-            last_zoda_root: self.last_zoda_root,
-            last_block_time_ms: self.last_block_time_ms,
-            last_block_tx_count: self.last_block_tx_count,
-            nullified_slots: self.nullified_slots,
-            last_notarize_bytes: self.last_notarize_bytes,
-            last_finalize_bytes: self.last_finalize_bytes,
-        };
-        if let Ok(cp_bytes) = postcard::to_allocvec(&cp) {
-            let _ = db.put(b"checkpoint".to_vec(), cp_bytes);
-            let _ = db.put(b"state_root".to_vec(), self.app.pool.state_root().to_vec());
-            let _ = db.put(b"zoda_root".to_vec(), self.last_zoda_root.to_vec());
-            // Commit every outbound IBC v2 EVM packet under `ibcv2/packets/<evm_chain_id>/<seq>`
-            // so Ethereum / L2 / BNB light clients can verify BLAKE3 MMR inclusion proofs directly!
-            for pkt in &self.app.pool.pending_ibcv2_packets {
-                let key = pkt.qmdb_key();
-                if db.get(&key).is_none() {
-                    if let Ok(val) = postcard::to_allocvec(pkt) {
-                        let _ = db.put(key, val);
-                    }
-                }
+        let cp_bytes = postcard::to_allocvec(cp).map_err(|e| format!("encode checkpoint: {e:?}"))?;
+        let mut ops = Vec::with_capacity(3 + cp.app.pool.pending_ibcv2_packets.len());
+        ops.push(QmdbOp::Put {
+            key: b"checkpoint".to_vec(),
+            value: cp_bytes,
+        });
+        ops.push(QmdbOp::Put {
+            key: b"state_root".to_vec(),
+            value: cp.app.pool.state_root().to_vec(),
+        });
+        ops.push(QmdbOp::Put {
+            key: b"zoda_root".to_vec(),
+            value: cp.last_zoda_root.to_vec(),
+        });
+        // Commit every outbound IBC v2 EVM packet under `ibcv2/packets/<evm_chain_id>/<seq>`
+        // atomically alongside the checkpoint so Ethereum / L2 / BNB light clients can verify
+        // BLAKE3 MMR inclusion proofs without partial-checkpoint divergence.
+        for pkt in &cp.app.pool.pending_ibcv2_packets {
+            let key = pkt.qmdb_key();
+            if db.get(&key).is_none() {
+                let val = postcard::to_allocvec(pkt)
+                    .map_err(|e| format!("encode ibcv2 packet: {e:?}"))?;
+                ops.push(QmdbOp::Put { key, value: val });
             }
-            let _ = db.commit();
-            // Auto-compact superseded QMDB records on epoch boundaries so disk stays bounded!
-            if self.height > 0 && self.height % self.app.blocks_per_epoch == 0 {
-                if let Err(e) = db.prune_inactive() {
-                    tracing::error!(height = self.height, error = %e, "QMDB prune_inactive failed");
-                }
+        }
+        db.commit_batch(&ops)
+            .map_err(|e| format!("QMDB commit_batch checkpoint failed: {e}"))?;
+        // Auto-compact superseded QMDB records on epoch boundaries only after checkpoint commit succeeds!
+        if cp.height > 0 && cp.height % cp.app.blocks_per_epoch == 0 {
+            if let Err(e) = db.prune_inactive() {
+                tracing::error!(height = cp.height, error = %e, "QMDB prune_inactive failed");
             }
         }
         if let Some((h, shard)) = new_shard {
-            let _ = db.save_zoda_shard(h, shard, self.zoda_retain_blocks);
+            if let Err(e) = db.save_zoda_shard(h, shard, self.zoda_retain_blocks) {
+                tracing::warn!(height = h, error = %e, "save_zoda_shard failed after checkpoint commit");
+            }
         }
+        Ok(())
     }
 
     fn refresh_snapshot(&self) {
@@ -1632,22 +1664,51 @@ impl SimplexP2pActor {
                 let block_ms = staged.started_at.elapsed().as_secs_f64() * 1000.0;
                 let slot_time_ms = self.slot_open_ms(view);
                 let block_tx_count = staged.tx_placements.len();
+                let next_height = staged.header.height;
+                let next_view = self.view + 1;
+                let path_bytes = self.identities[self.my_index].registration.path_len() * 16;
+                let notarize_bytes =
+                    notarize_count * (ligerito_wots::consensus::NOTARIZE_BODY_BYTES + path_bytes);
+                let finalize_bytes =
+                    finalize_count * (ligerito_wots::consensus::FINALIZE_FAST_BODY_BYTES + path_bytes);
+                let cp = PersistedCheckpoint {
+                    app: staged.staged_app.clone(),
+                    height: next_height,
+                    view: next_view,
+                    last_header_digest: staged.header_digest,
+                    last_zoda_root: staged.header.zoda_root,
+                    last_block_time_ms: slot_time_ms,
+                    last_block_tx_count: block_tx_count,
+                    nullified_slots: self.nullified_slots,
+                    last_notarize_bytes: notarize_bytes,
+                    last_finalize_bytes: finalize_bytes,
+                };
+                if let Err(e) =
+                    self.persist_checkpoint_values(&cp, Some((next_height, &staged.my_shard)))
+                {
+                    tracing::error!(
+                        validator = self.my_index,
+                        height = next_height,
+                        view,
+                        error = %e,
+                        "failed to persist committed block checkpoint; refusing to advance or prune views"
+                    );
+                    self.proposals.insert(view, staged);
+                    return;
+                }
 
                 self.app = staged.staged_app;
-                self.height = staged.header.height;
-                self.view += 1;
+                self.height = next_height;
+                self.view = next_view;
                 self.last_header_digest = staged.header_digest;
                 self.last_zoda_root = staged.header.zoda_root;
                 self.last_block_time_ms = slot_time_ms;
                 self.last_block_tx_count = block_tx_count;
-                let path_bytes = self.identities[self.my_index].registration.path_len() * 16;
-                self.last_notarize_bytes =
-                    notarize_count * (ligerito_wots::consensus::NOTARIZE_BODY_BYTES + path_bytes);
-                self.last_finalize_bytes =
-                    finalize_count * (ligerito_wots::consensus::FINALIZE_FAST_BODY_BYTES + path_bytes);
+                self.last_notarize_bytes = notarize_bytes;
+                self.last_finalize_bytes = finalize_bytes;
                 self.last_block_ms = block_ms;
                 let committed_shard = staged.my_shard;
-                self.last_shard = Some(committed_shard.clone());
+                self.last_shard = Some(committed_shard);
 
                 // Remove committed txs from mempool; keep any newly queued txs for next slot.
                 let committed_keys: HashSet<Hash32> =
@@ -1663,7 +1724,6 @@ impl SimplexP2pActor {
                 };
 
                 self.prune_old_views();
-                self.persist_checkpoint_if_configured(Some((self.height, &committed_shard)));
                 self.refresh_snapshot();
 
                 tracing::info!(

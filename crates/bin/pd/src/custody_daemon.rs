@@ -175,6 +175,28 @@ fn withdrawal_digest(
 
 fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bool {
     let Some(expected) = expected_token.as_deref() else {
+        // In tokenless loopback mode, reject reverse-proxy and cross-origin browser requests.
+        const PROXY_HEADERS: &[&str] = &[
+            "x-forwarded-for",
+            "forwarded",
+            "cf-connecting-ip",
+            "x-real-ip",
+            "true-client-ip",
+        ];
+        if PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+            return false;
+        }
+        if headers.contains_key("origin") {
+            return false;
+        }
+        if headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.eq_ignore_ascii_case("cross-site"))
+            .unwrap_or(false)
+        {
+            return false;
+        }
         return true;
     };
     let Some(val) = headers.get("authorization").and_then(|h| h.to_str().ok()) else {
@@ -1493,6 +1515,7 @@ pub fn build_signer_router_with_committee(
         .route("/partial-sign", post(handle_signer_partial_sign))
         .route("/frost/round1", post(handle_signer_frost_round1))
         .route("/frost/round2", post(handle_signer_frost_round2))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(st))
 }
 
@@ -1511,9 +1534,9 @@ pub async fn run_custody_signer(
     let auth_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    if !bind.ip().is_loopback() && auth_token.is_none() {
+    if !bind.ip().is_loopback() && auth_token.as_deref().map(|t| t.len() >= 8).unwrap_or(false) == false {
         return Err(anyhow!(
-            "refusing to bind custody-signer on non-loopback address {bind} without PENUMBRA_CUSTODY_RPC_TOKEN"
+            "refusing to bind custody-signer on non-loopback address {bind} without PENUMBRA_CUSTODY_RPC_TOKEN (>= 8 bytes)"
         ));
     }
     let effective_ledger = ledger_file.unwrap_or_else(|| default_ledger_path(&share_file));
@@ -2507,6 +2530,7 @@ pub fn build_coordinator_router_with_manifest(
         .route("/info", get(handle_coordinator_info))
         .route("/deposit-address", get(handle_coordinator_deposit_address))
         .route("/sign-withdrawal", post(handle_coordinator_sign_withdrawal))
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(st))
 }
 
@@ -2554,9 +2578,9 @@ pub async fn run_custody_coordinator(
     let auth_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    if !bind.ip().is_loopback() && auth_token.is_none() {
+    if !bind.ip().is_loopback() && auth_token.as_deref().map(|t| t.len() >= 8).unwrap_or(false) == false {
         return Err(anyhow!(
-            "refusing to bind custody-coordinator on non-loopback address {bind} without PENUMBRA_CUSTODY_RPC_TOKEN"
+            "refusing to bind custody-coordinator on non-loopback address {bind} without PENUMBRA_CUSTODY_RPC_TOKEN (>= 8 bytes)"
         ));
     }
     let pinned = manifest.is_some();

@@ -494,6 +494,10 @@ impl LendingMarginEngine {
         if price_micro == 0 {
             return;
         }
+        const MIN_TWAP_PRINT_QUOTE_MICRO: u64 = 10_000;
+        if quote_vol_micro < MIN_TWAP_PRINT_QUOTE_MICRO {
+            return;
+        }
         // Snapshot a per-block mark anchor so N wash trades within the same block cannot
         // compound ±15% into 1.15^N. Also refresh when height == 0 so unheighted updates
         // never permanently pin an outdated anchor.
@@ -506,9 +510,29 @@ impl LendingMarginEngine {
         }
         let vol = quote_vol_micro.max(1);
         m.spot_price_micro = price_micro;
-        m.price_window.push_back((price_micro, vol));
-        while m.price_window.len() > 20 {
-            m.price_window.pop_front();
+        if m.price_window.len() >= 20 {
+            let total_vol: u128 = m.price_window.iter().map(|&(_, v)| v as u128).sum();
+            let avg_vol = total_vol / (m.price_window.len() as u128);
+            if (vol as u128) < avg_vol / 100 {
+                // Fold tiny prints into the latest slot instead of evicting legitimate high-volume prints.
+                if let Some((last_px, last_v)) = m.price_window.back_mut() {
+                    let prev_v = *last_v as u128;
+                    let add_v = vol as u128;
+                    let merged_v = prev_v.saturating_add(add_v).min(u64::MAX as u128);
+                    let num = (*last_px as u128)
+                        .saturating_mul(prev_v)
+                        .saturating_add((price_micro as u128).saturating_mul(add_v));
+                    *last_px = (num / prev_v.saturating_add(add_v).max(1)).max(1) as u64;
+                    *last_v = merged_v as u64;
+                }
+            } else {
+                m.price_window.push_back((price_micro, vol));
+                while m.price_window.len() > 20 {
+                    m.price_window.pop_front();
+                }
+            }
+        } else {
+            m.price_window.push_back((price_micro, vol));
         }
         let ref_mark = m.block_anchor_price_micro.max(1) as u128;
         let low_cap = ref_mark.saturating_mul(85) / 100;
@@ -1203,20 +1227,21 @@ impl LendingMarginEngine {
                     challenger: format!("offer#{oid}"),
                 });
             }
-        } else if !challenger_label.trim().is_empty()
-            && !self.positions[pos_idx].matched_loans.is_empty()
-        {
+        } else if !self.positions[pos_idx].matched_loans.is_empty() {
             let lbl = challenger_label.trim();
-            if lbl != "keeper"
-                && lbl != "protocol"
-                && !self.positions[pos_idx]
+            if lbl.is_empty()
+                || !self.positions[pos_idx]
                     .matched_loans
                     .iter()
                     .any(|l| l.lender_label == lbl)
             {
                 return Err(MarginError::UnauthorizedChallenger {
                     position_id,
-                    challenger: lbl.to_string(),
+                    challenger: if lbl.is_empty() {
+                        "<empty>".to_string()
+                    } else {
+                        lbl.to_string()
+                    },
                 });
             }
         }
@@ -2599,5 +2624,37 @@ mod tests {
         // Both lenders matched equal-rate offers; lender-a (100M) must get strictly >= lender-b (50M)
         // and neither may receive more than their full owed amount.
         assert!(paid1 >= paid2, "first lender must not be underpaid relative to last lender");
+    }
+
+    #[test]
+    fn test_challenge_blocks_empty_keeper_protocol_and_twap_resists_tiny_eviction() {
+        let mut eng = LendingMarginEngine::new();
+        eng.post_offer("UM-USDC", "real_lender".into(), "USDC".into(), 200_000_000, 1200, 3.0, 30, 1)
+            .unwrap();
+        let (pos, _) = eng
+            .open_margin("UM-USDC", true, 100_000_000, 2.0, 1_500, "alice".into(), 2)
+            .unwrap();
+        for bad in ["", "keeper", "protocol", "griefer"] {
+            assert!(
+                matches!(
+                    eng.challenge_position_as_lender(pos.id, bad.into(), None, 5, 30),
+                    Err(MarginError::UnauthorizedChallenger { .. })
+                ),
+                "challenger '{bad}' must be rejected without matching lender loan"
+            );
+        }
+        assert!(eng
+            .challenge_position_as_lender(pos.id, "real_lender".into(), None, 5, 30)
+            .is_ok());
+
+        for i in 0..20 {
+            eng.update_spot_execution_at_height("UM-USDC", 1_000_000, 10_000_000_000, 100 + i);
+        }
+        for i in 0..30 {
+            eng.update_spot_execution_at_height("UM-USDC", 10_000_000, 10_000, 200 + i);
+            eng.update_spot_execution_at_height("UM-USDC", 10_000_000, 1, 300 + i);
+        }
+        let mark = eng.markets["UM-USDC"].mark_price_micro;
+        assert!(mark < 1_050_000, "tiny prints must not evict organic TWAP volume: got {mark}");
     }
 }
