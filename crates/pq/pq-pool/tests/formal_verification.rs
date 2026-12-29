@@ -210,10 +210,11 @@ fn fv_r1cs_zero_free_wires_across_shapes_and_slots() {
     let imt = penumbra_pq_pool::IndexedNullifierTree::new();
     let v_nf = penumbra_pq_pool::vision::digest_to_bytes(nullifier(&alice.nk, &vote_note.commitment()));
     let nm = imt.non_membership_witness(&v_nf).expect("unspent");
+    let r_auth = d(0x4141, 0x4242);
     let p3 = TxPublic {
         anchor: vote_anchor,
         nullifiers: vec![],
-        auth_comms: vec![],
+        auth_comms: vec![penumbra_pq_pool::tx_circuit::auth_commitment(&alice.ak(), &r_auth)],
         outputs: vec![],
         items: vec![],
         n_slots: 0,
@@ -232,7 +233,7 @@ fn fv_r1cs_zero_free_wires_across_shapes_and_slots() {
             spend: SpendWitness {
                 note: vote_note,
                 viewing: alice.viewing(),
-                auth_randomizer: d(0, 0),
+                auth_randomizer: r_auth,
                 position: 3,
                 siblings: sibs,
             },

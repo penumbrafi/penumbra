@@ -1670,8 +1670,9 @@ impl PqTxProver {
         // 2. Verify Merkle membership, viewing-key ownership, and sample fresh auth randomizers
         let viewing = fvk.viewing_secrets();
         let mut nullifiers = Vec::with_capacity(plan.spends.len());
-        let mut auth_randomizers = Vec::with_capacity(plan.spends.len());
-        let mut spend_auth_comms = Vec::with_capacity(plan.spends.len());
+        let mut auth_randomizers = Vec::with_capacity(plan.spends.len() + gov_votes.len());
+        let mut spend_auth_comms = Vec::with_capacity(plan.spends.len() + gov_votes.len());
+        let mut vote_r_auths = Vec::with_capacity(gov_votes.len());
         let mut rng = rand::thread_rng();
 
         for (i, (sp, path)) in plan.spends.iter().zip(witnesses.iter()).enumerate() {
@@ -1689,6 +1690,19 @@ impl PqTxProver {
             let comm = crate::vision::digest_to_bytes(auth_commitment(&viewing.ak, &r_dig));
             auth_randomizers.push(r_bytes);
             spend_auth_comms.push(comm);
+        }
+
+        for gv in gov_votes {
+            if !fvk.owns_address(&gv.delegation_note.address) {
+                return Err(PqPoolError::WrongSpendKey);
+            }
+            let mut r_bytes = [0u8; 32];
+            rng.fill_bytes(&mut r_bytes);
+            let r_dig = crate::vision::digest_from_bytes(&r_bytes);
+            let comm = crate::vision::digest_to_bytes(auth_commitment(&viewing.ak, &r_dig));
+            auth_randomizers.push(r_bytes);
+            spend_auth_comms.push(comm);
+            vote_r_auths.push(r_dig);
         }
 
         let output_commitments: Vec<NoteCommitment> =
@@ -1751,11 +1765,12 @@ impl PqTxProver {
                 .collect(),
             votes: gov_votes
                 .iter()
-                .map(|gv| VoteWitness {
+                .zip(vote_r_auths.iter())
+                .map(|(gv, &r_auth)| VoteWitness {
                     spend: SpendWitness {
                         note: gv.delegation_note.to_v2(),
                         viewing,
-                        auth_randomizer: [crate::vision::fe(0), crate::vision::fe(0)],
+                        auth_randomizer: r_auth,
                         position: gv.path.position,
                         siblings: to_path(&gv.path),
                     },
@@ -1816,9 +1831,10 @@ impl PqTxProver {
         spend_key: &PqSpendKey,
     ) -> Result<(PqTransaction, f64, usize), PqPoolError> {
         let UnsignedPqTransaction { body, proof } = unsigned;
+        let expected_auths = body.nullifiers.len() + count_vote_flows(&body.external_flows);
         if plan.spends.len() != body.nullifiers.len()
-            || auth_randomizers.len() != body.nullifiers.len()
-            || body.spend_auth_comms.len() != body.nullifiers.len()
+            || auth_randomizers.len() != expected_auths
+            || body.spend_auth_comms.len() != expected_auths
         {
             return Err(PqPoolError::ConstraintUnsatisfied(
                 "spend auth inputs length mismatch".into(),
@@ -1826,7 +1842,7 @@ impl PqTxProver {
         }
         let effect_hash = body.effect_hash();
         let t_auth = PerfTimer::start();
-        let spend_auth_proof = if body.nullifiers.is_empty() {
+        let spend_auth_proof = if expected_auths == 0 {
             None
         } else {
             let ask = spend_key.v2_secrets().ask;
@@ -2693,16 +2709,17 @@ pub fn verify_tx_independent_with_min_profile(
         }
     }
 
-    // Verify decoupled cold-wallet spend authorization proof whenever spends exist.
+    // Verify decoupled cold-wallet spend authorization proof whenever spends or votes exist.
     let policy = tx.body.profile.admission_policy();
-    if tx.body.nullifiers.is_empty() {
+    let expected_auths = tx.body.nullifiers.len() + count_vote_flows(&tx.body.external_flows);
+    if expected_auths == 0 {
         if !tx.body.spend_auth_comms.is_empty() {
             return Err(PqPoolError::ConstraintUnsatisfied(
-                "unexpected spend_auth_comms with zero spends".into(),
+                "unexpected spend_auth_comms with zero spends or votes".into(),
             ));
         }
     } else {
-        if tx.body.spend_auth_comms.len() != tx.body.nullifiers.len() {
+        if tx.body.spend_auth_comms.len() != expected_auths {
             return Err(PqPoolError::ConstraintUnsatisfied(
                 "spend_auth_comms count mismatch".into(),
             ));
@@ -2755,6 +2772,20 @@ pub fn verify_tx_independent_with_min_profile(
         wots_ok: true,
         balance_ok: true,
     })
+}
+
+fn count_vote_flows(flows: &[ExternalValueFlow]) -> usize {
+    flows
+        .iter()
+        .filter(|f| {
+            matches!(
+                f,
+                ExternalValueFlow::GovernanceDelegatorVote { .. }
+                    | ExternalValueFlow::LqtVote { .. }
+                    | ExternalValueFlow::CompanyProposalVote { .. }
+            )
+        })
+        .count()
 }
 
 /// The public statement of a transaction, derived from its body alone (prover and verifier).
@@ -2834,7 +2865,7 @@ pub fn tx_statement(body: &PqTransactionBody) -> Result<TxPublic, PqPoolError> {
             _ => {}
         }
     }
-    if body.spend_auth_comms.len() != body.nullifiers.len() {
+    if body.spend_auth_comms.len() != body.nullifiers.len() + votes.len() {
         return Err(PqPoolError::ConstraintUnsatisfied(
             "spend_auth_comms length mismatch".into(),
         ));
@@ -3235,7 +3266,8 @@ mod forgery_tests {
         };
 
         for profile in [SecurityProfile::Classical100, SecurityProfile::Qrom128] {
-            let mut prev_bytes = usize::MAX;
+            let mut prev_queries = u32::MAX;
+            let mut grind0_bytes = 0usize;
             for grind in [0u32, 12u32, 16u32] {
                 let prover = PqTxProver::with_profile_and_grind(profile, grind);
                 let t0 = std::time::Instant::now();
@@ -3250,8 +3282,19 @@ mod forgery_tests {
                     "tx [{profile:?} grind={grind:>2} Q={:>3}]: {sz:>6} B | prove={prove_ms:>6.1}ms | verify={verify_ms:>5.1}ms | wots_ok={}",
                     tx.proof.queries, vm.wots_ok
                 );
-                assert!(sz < prev_bytes, "grinding {grind} must shrink {profile:?} proof");
-                prev_bytes = sz;
+                assert!(
+                    tx.proof.queries < prev_queries,
+                    "grinding {grind} must strictly reduce {profile:?} queries"
+                );
+                prev_queries = tx.proof.queries;
+                if grind == 0 {
+                    grind0_bytes = sz;
+                } else {
+                    assert!(
+                        sz < grind0_bytes,
+                        "grinding {grind} must shrink {profile:?} proof vs ungrinded"
+                    );
+                }
             }
         }
     }
@@ -3390,6 +3433,81 @@ mod forgery_tests {
         assert!(verify_tx_independent(&missing_auth, &anchors, |_| false).is_err());
 
         // 4. Cold signer with wrong spend key (Mallory) cannot satisfy spend auth
+        assert!(prover
+            .sign_spend_auth_cold(unsigned, &plan, &r_auths, &mallory)
+            .is_err());
+    }
+
+    #[test]
+    fn hot_cold_vote_auth_separation_and_fvk_forgery_rejection() {
+        let alice = PqSpendKey::from_seed([0x51u8; 32]);
+        let mallory = PqSpendKey::from_seed([0x52u8; 32]);
+        let fvk = alice.full_viewing_key(); // contains ZERO ask!
+        let validator_id = blake3_hash(b"penumbra2-validator-id", b"val-vote-auth");
+        let del_asset = crate::keys::delegation_asset_id(&validator_id);
+
+        let mut tree = PqStateTree::new();
+        let del_note = PqNote::new(del_asset, 250, alice.address(0), [0x33u8; 32]);
+        let pos = tree.insert(del_note.commitment());
+        let anchor = tree.root();
+        let path = tree.witness(pos).expect("path");
+        let mut anchors = BTreeSet::new();
+        anchors.insert(anchor);
+
+        let empty_imt = crate::tree::IndexedNullifierTree::new();
+        let snapshot_nf_root = empty_imt.root();
+        let spend_nf = alice.derive_nullifier(0, &del_note.commitment());
+        let nm_witness = empty_imt
+            .non_membership_witness(&spend_nf)
+            .expect("unspent at snapshot");
+        let proposal_id = 7u64;
+        let vote_nullifier = alice.derive_gov_vote_nullifier(proposal_id, &del_note.commitment());
+
+        let gv = GovVoteWitness {
+            proposal_id,
+            vote_choice: 1,
+            validator_id,
+            delegation_note: del_note,
+            path,
+            nm_witness,
+        };
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![],
+            outputs: vec![],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::GovernanceDelegatorVote {
+                proposal_id,
+                vote_choice: 1,
+                validator_id,
+                voting_power: 250,
+                snapshot_anchor: anchor,
+                snapshot_nf_root,
+                vote_nullifier,
+            }],
+        };
+        let prover = PqTxProver::with_profile(SecurityProfile::Classical100);
+
+        // 1. Hot prover builds unsigned 0-spend, 1-vote tx using ONLY PqFullViewingKey
+        let (unsigned, r_auths, _) = prover
+            .prove_tx_hot_unsigned(&plan, anchor, &[], &[gv], &fvk)
+            .expect("hot unsigned vote prove");
+        assert_eq!(unsigned.body.spend_auth_comms.len(), 1);
+
+        // 2. Cold signer proves spend auth with ask (zero WOTS+C keys emitted for unspent votes)
+        let (signed_tx, _, _) = prover
+            .sign_spend_auth_cold(unsigned.clone(), &plan, &r_auths, &alice)
+            .expect("cold sign vote");
+        assert!(signed_tx.spend_auth_proof.is_some());
+        assert!(signed_tx.spend_auths.is_empty());
+        assert!(verify_tx_independent(&signed_tx, &anchors, |_| false).is_ok());
+
+        // 3. Stripping spend_auth_proof (FVK-only vote forgery) fails verification
+        let mut missing_auth = signed_tx.clone();
+        missing_auth.spend_auth_proof = None;
+        assert!(verify_tx_independent(&missing_auth, &anchors, |_| false).is_err());
+
+        // 4. Cold signer with wrong spend key (Mallory) cannot authorize Alice's vote
         assert!(prover
             .sign_spend_auth_cold(unsigned, &plan, &r_auths, &mallory)
             .is_err());

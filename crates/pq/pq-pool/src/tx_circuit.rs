@@ -396,7 +396,11 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
     let mut items: Vec<ValueItem> = Vec::new();
 
     let anchor_lc = [Lc::var(anchor[0]), Lc::var(anchor[1])];
-    assert_eq!(public.auth_comms.len(), nfs.len(), "auth_comms must match spends");
+    assert_eq!(
+        public.auth_comms.len(),
+        nfs.len() + public.votes.len(),
+        "auth_comms must match spends + votes"
+    );
     for (i, nf_pub) in nfs.iter().enumerate() {
         let sw = w.map(|w| &w.spends[i]);
         let owned = owned_note(cs, sw, &anchor_lc);
@@ -419,6 +423,15 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
         let vw = w.map(|w| &w.votes[i]);
         let vote_anchor = public_digest_late(cs, v.anchor);
         let owned = owned_note(cs, vw.map(|x| &x.spend), &vote_anchor);
+        // Bind viewing key `ak` to blinded `auth_comms[nfs.len() + i]` proven separately on the cold signer!
+        let r_auth = witness_digest(cs, vw.map(|x| x.spend.auth_randomizer));
+        let auth_comm = gadgets::hash_elems(
+            cs,
+            D_AUTH_COMM,
+            &[owned.ak[0].clone(), owned.ak[1].clone(), r_auth[0].clone(), r_auth[1].clone()],
+        );
+        let auth_comm_pub = public_digest_late(cs, public.auth_comms[nfs.len() + i]);
+        enforce_digest_eq_lc(cs, &auth_comm, &auth_comm_pub);
         // amount == public voting power
         enforce_bits_eq(cs, &owned.bits, &const_bits(v.power as u128, 64));
         // asset ∈ allowed_assets: asset = Σ sel_k·allowed_k with strict one-hot selectors
@@ -668,11 +681,12 @@ mod tests {
         let spend_nf_bytes = vision::digest_to_bytes(nullifier(&alice.nk, &note.commitment()));
         let nm = imt.non_membership_witness(&spend_nf_bytes).expect("unspent at snapshot");
         let snap_nf_root = vision::digest_from_bytes(&imt.root());
+        let r_auth = d(0x4141, 0x4242);
         Fixture {
             public: TxPublic {
                 anchor,
                 nullifiers: vec![],
-                auth_comms: vec![],
+                auth_comms: vec![auth_commitment(&alice.ak(), &r_auth)],
                 outputs: vec![],
                 items: vec![],
                 n_slots: 0,
@@ -691,7 +705,7 @@ mod tests {
                     spend: SpendWitness {
                         note,
                         viewing: alice.viewing(),
-                        auth_randomizer: d(0, 0),
+                        auth_randomizer: r_auth,
                         position,
                         siblings,
                     },

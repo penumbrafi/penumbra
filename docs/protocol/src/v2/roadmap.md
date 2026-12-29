@@ -128,13 +128,12 @@ flowchart LR
   `pd migrate simplex-upgrade`, migrating existing `v2.0` state into NOMT/QMDB
   and verifying identical root commitments across all validators.
 
-#### 2.1.2 Commitment Tree Scaling (`TREE_DEPTH = 24` → Depth 32 / Rolling Epoch Trees)
+#### 2.1.2 Commitment Tree Scaling (Rolling Epoch Subtrees)
 
-- `v2.0`'s `PqStateTree` uses `TREE_DEPTH = 24` (`16,777,216` leaves). At a
-  sustained `100 TPS × 2 outputs/tx`, a depth-24 tree fills in roughly **23
-  hours**.
-- `v2.1` upgrades note storage to either a **depth-32** tree (`4.29B` leaves)
-  or **rolling per-epoch subtrees** anchored into a QMDB epoch-root accumulator,
+- `v2.0` already ships `TREE_DEPTH = 32` (`4.29B` leaves) for both
+  `PqStateTree` and `IndexedNullifierTree`.
+- `v2.1` optionally layers **rolling per-epoch subtrees** anchored into a QMDB
+  epoch-root accumulator to bound incremental proof/witness state even further,
   preserving full backward spendability of every `v2.0` note commitment with no
   user migration step.
 
@@ -215,7 +214,7 @@ flowchart LR
 | Dimension | `v2.0` (Current / Launch) | `v2.1` (Next Major Milestone) | `v2.2+` (Horizon) |
 |---|---|---|---|
 | **Storage Engine** | Cnidarium JMT + RocksDB + atomic `nonverifiable_put_raw` snapshots | **NOMT + QMDB** (+ thin JMT shim for IBC v1) | Pure-Rust **NOMT + QMDB** (RocksDB/JMT retired) |
-| **Commitment Tree** | `PqStateTree` depth `24` (`16.7M` leaves) | Depth `32` (`4.29B`) or rolling epoch trees | Rolling / recursively aggregated trees |
+| **Commitment Tree** | `PqStateTree` depth `32` (`4.29B` leaves) | Rolling per-epoch subtrees / QMDB accumulation | Recursively aggregated trees |
 | **Nullifier State** | Linear `spent_canonical_nullifiers` | Disk-backed NOMT + Tachyon `O(1 epoch)` path | Full `O(1 epoch)` bounded state |
 | **Proof Aggregation** | Per-tx Ligerito HVZK (`~99.5 KB`) | Single block-level Ligerito proof (`~200–250 KB`) | Recursive genesis-to-tip chain proofs |
 | **Throughput Caps** | Default `64 tx / 8 MiB` (`32 TPS`), env-overridable (`105+ TPS` measured) | Governance-bounded on-chain caps + unified DEX circuit | Dynamically tuned for `100+` validators |

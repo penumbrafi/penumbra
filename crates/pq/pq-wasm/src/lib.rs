@@ -2022,16 +2022,18 @@ pub fn pq_prove_syndicate_subscribe(
     .map_err(err_js)
 }
 
-/// Derive the wallet's public 1184-byte FIPS 203 ML-KEM-768 memo encapsulation key hex.
+/// Derive the wallet's diversified 1184-byte FIPS 203 ML-KEM-768 memo encapsulation key hex
+/// for payment address index `address_index` (bound to `(ivk, diversifier)`).
 #[wasm_bindgen]
-pub fn pq_derive_memo_ek(seed_hex: &str) -> Result<String, JsValue> {
+pub fn pq_derive_memo_ek(seed_hex: &str, address_index: u32) -> Result<String, JsValue> {
     let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
     let sk = PqSpendKey::from_seed(seed);
-    Ok(sk.memo_encapsulation_key_hex())
+    let addr = sk.address(address_index);
+    Ok(sk.diversified_memo_encapsulation_key_hex(&addr.diversifier))
 }
 
 /// Encrypt a `WasmNoteDto` for a third-party recipient using FIPS 203 **ML-KEM-768** +
-/// BLAKE3-CTR Encrypt-then-MAC (`P2KM` envelope hex).
+/// BLAKE3-CTR Encrypt-then-MAC (`P2K2` diversified, `H(ek)`-bound envelope hex).
 #[wasm_bindgen]
 pub fn pq_encrypt_note_memo_mlkem768(
     recipient_ek_hex: &str,
@@ -2050,14 +2052,14 @@ pub fn pq_encrypt_note_memo_mlkem768(
         note_hex: hex::encode(postcard::to_allocvec(&note).map_err(|e| err_js(format!("{e:?}")))?),
     })
     .map_err(err_js)?;
-    let env = penumbra_pq_pool::PqKemEncryptedMemo::encrypt_to_ek(
+    let env = penumbra_pq_pool::PqKemEncryptedMemo::encrypt_to_ek_v2(
         &ek,
         DaMemoTier::Standard512,
         &payload,
         &cm,
     )
     .map_err(err_js)?;
-    let bytes = env.to_envelope_bytes().map_err(err_js)?;
+    let bytes = env.to_v2_envelope_bytes().map_err(err_js)?;
     Ok(hex::encode(bytes))
 }
 
@@ -2096,26 +2098,31 @@ pub fn pq_try_decrypt_note_memo(
     let sk = PqSpendKey::from_seed(seed);
     let expected_cm = hex_decode_32(expected_commitment_hex.trim()).map_err(err_js)?;
     let memo_bytes = hex::decode(memo_hex.trim()).map_err(err_js)?;
-    // 1. Prefer FIPS 203 ML-KEM-768 (`P2KM` envelope) third-party encrypted memo.
-    if let Some(kem_res) = penumbra_pq_pool::PqKemEncryptedMemo::from_envelope_bytes(&memo_bytes) {
+    // 1. Prefer FIPS 203 ML-KEM-768 (`P2K2` diversified, `H(ek)`-bound envelope) third-party encrypted memo.
+    if let Some(kem_res) = penumbra_pq_pool::PqKemEncryptedMemo::from_v2_envelope_bytes(&memo_bytes)
+    {
         let kem_memo = kem_res.map_err(err_js)?;
-        if let Ok(plain) = kem_memo.decrypt_with_ivk(sk.ivk(), &expected_cm) {
-            if let Ok(payload) = serde_json::from_slice::<EncryptedNotePayload>(&plain) {
-                if let Ok(note_raw) = hex::decode(&payload.note_hex) {
-                    if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
-                        if note.commitment() == expected_cm && sk.owns_address(&note.address) {
-                            let safe_denom = if asset_id_from_denom(&payload.denom) == note.asset_id {
-                                payload.denom
-                            } else {
-                                format!("unknown_{}", hex::encode(note.asset_id))
-                            };
-                            let dto = encode_note_dto(&safe_denom, &note, position)?;
-                            return serde_json::to_string(&serde_json::json!({
-                                "matched": true,
-                                "scheme": "ml-kem-768",
-                                "note": dto,
-                            }))
-                            .map_err(err_js);
+        for idx in 0..8u32 {
+            let div = sk.address(idx).diversifier;
+            if let Ok(plain) = kem_memo.decrypt_with_ivk_diversified(sk.ivk(), &div, &expected_cm) {
+                if let Ok(payload) = serde_json::from_slice::<EncryptedNotePayload>(&plain) {
+                    if let Ok(note_raw) = hex::decode(&payload.note_hex) {
+                        if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
+                            if note.commitment() == expected_cm && sk.owns_address(&note.address) {
+                                let safe_denom =
+                                    if asset_id_from_denom(&payload.denom) == note.asset_id {
+                                        payload.denom
+                                    } else {
+                                        format!("unknown_{}", hex::encode(note.asset_id))
+                                    };
+                                let dto = encode_note_dto(&safe_denom, &note, position)?;
+                                return serde_json::to_string(&serde_json::json!({
+                                    "matched": true,
+                                    "scheme": "ml-kem-768-p2k2",
+                                    "note": dto,
+                                }))
+                                .map_err(err_js);
+                            }
                         }
                     }
                 }

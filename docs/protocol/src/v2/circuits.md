@@ -1,8 +1,8 @@
-# R1CS Circuits & Shielded Escrow
+# R1CS Circuits
 
 This chapter specifies the shielded transaction circuit
-(`STATEMENT = b"penumbra2-tx-v2"`), non-spending private governance and
-liquidity-tournament voting, and programmable shielded escrow.
+(`STATEMENT = b"penumbra2-tx-v2"`) and non-spending private governance,
+liquidity-tournament, and permanent-company voting.
 
 Constants:
 
@@ -26,7 +26,7 @@ public external value items, and the asset-slot count `n_slots`.
    diversified public key `pk_d` derived from the prover's secret spending
    material `(ask, nk)`.
 2. **Inclusion.** Every spent note and every voting note exists as a leaf in the
-   depth-24 Vision-4 note commitment tree rooted at the public `anchor`.
+   depth-32 Vision-4 note commitment tree rooted at the public `anchor`.
 3. **Uniqueness.** Each spend reveals a deterministic nullifier `nf` bound to
    `(nk, cm)`. Each vote reveals a deterministic proposal-scoped nullifier
    `nf_vote` bound to `(nk, scope, cm)`.
@@ -61,10 +61,13 @@ public external value items, and the asset-slot count `n_slots`.
 
 1. `anchor: [F; 2]` — note commitment tree root.
 2. `nullifiers: Vec<[F; 2]>` — one spend nullifier per spent note.
-3. `outputs: Vec<[F; 2]>` — one note commitment per created output note.
-4. Public external value items `items: Vec<{ asset, amount, inflow }>`, folded
+3. `spend_auth_comms: Vec<[F; 2]>` — one blinded spend-authorization commitment
+   `Vision4(D_AUTH_COMM, ak, r_auth)` per spent note and per non-spending vote
+   (spends first, then votes).
+4. `outputs: Vec<[F; 2]>` — one note commitment per created output note.
+5. Public external value items `items: Vec<{ asset, amount, inflow }>`, folded
    in as verifier-known constants.
-5. Public vote descriptors `votes: Vec<VotePublic>`, each containing:
+6. Public vote descriptors `votes: Vec<VotePublic>`, each containing:
    - `scope: u64` — proposal or gauge epoch scope (`COMPANY_VOTE_SCOPE_BASE ^ proposal_id` for company votes).
    - `anchor: Digest` — proposal/epoch-specific `snapshot_anchor` Merkle root.
    - `snapshot_nf_root: Digest` — depth-32 `IndexedNullifierTree` root at
@@ -73,15 +76,18 @@ public external value items, and the asset-slot count `n_slots`.
    - `allowed_assets: Vec<Digest>` — non-empty eligible asset ID set.
    - `power: u64` — note amount / voting weight.
    - `nullifier: Digest` — proposal-scoped vote nullifier (`nf_vote`).
-6. `n_slots: usize` — upper bound on distinct asset types balanced in the
+7. `n_slots: usize` — upper bound on distinct asset types balanced in the
    transaction.
 
 ### Private Witnesses
 
-- For each spend and vote (`SpendWitness`):
-  - Secret material: `ask: [F; 2]`, `nk: [F; 2]`.
+- **Hot prover** (for each spend and vote, `SpendWitness` / `VoteWitness` — **zero `ask`**):
+  - Viewing-only key material: `ak: [F; 2]`, `nk: [F; 2]`.
+  - Auth blinding randomizer: `auth_randomizer: [F; 2]`.
   - Note fields: `asset: [F; 2]`, `amount` (64 bits), `d: F`, `rseed: [F; 2]`.
-  - Merkle opening: `position` (24 bits), `siblings: [[F; 2]; 24]`.
+  - Merkle opening: `position` (32 bits), `siblings: [[F; 2]; 32]`.
+- **Cold signer** (separate `SpendAuthProof`, `SpendAuthWitness` — **holds `ask`**):
+  - Spend secret: `ask: [F; 2]`, paired with the hot prover's fresh `auth_randomizer: [F; 2]` for each spend and vote commitment in `spend_auth_comms`.
 - For each output (`NoteV2`):
   - `asset: [F; 2]`, `amount` (64 bits), `d: F`, `pk_d: [F; 2]`, `rseed: [F; 2]`.
 - For value balance:
@@ -106,22 +112,28 @@ Given a viewing-only note witness (`ak`, `nk`, **zero `ask`**) and public
    - $\text{cur}_{\ell+1} = \mathsf{Compress}(L_\ell, R_\ell)$
 6. Enforce $\text{cur}_{32} = \mathsf{anchor}$.
 
-#### Spend Check & Decoupled Cold-Wallet Spend Authorization (`SpendAuthProof`)
+#### Spend & Vote Check & Decoupled Cold-Wallet Authorization (`SpendAuthProof`)
 
 For each spend $i$: execute `owned_note` (using only `ak`, `nk`), enforce
 $$\mathsf{Vision}_4(D_{\text{NF}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{cm}_0, \mathsf{cm}_1) = \mathsf{nf}_i$$
 and bind `ak` to a blinded public commitment `spend_auth_comms[i]`:
 $$\mathsf{Vision}_4(D_{\text{AUTH\_COMM}},\; \mathsf{ak}_0, \mathsf{ak}_1, r_{\text{auth},i,0}, r_{\text{auth},i,1}) = \mathsf{auth\_comm}_i$$
 
+Each non-spending vote $j$ (Governance, LQT, and Permanent Company votes) emits
+an analogous blinded commitment at `spend_auth_comms[nfs.len() + j]` inside the
+same `owned_note` step, so an FVK holder (`ak`, `nk`) cannot forge votes without
+`ask`.
+
 A separate cold signer holding `ask` proves `synthesize_spend_auth`
 (`STATEMENT = b"penumbra2-spend-auth-v1"`), bound via Ligerito HVZK to
 `body.effect_hash()`, demonstrating knowledge of `ask` such that
 $\mathsf{ak} = \mathsf{Vision}_4(D_{\text{AK}}, \mathsf{ask})$ matches every
-`auth_comm_i`. The hot prover (`prove_tx_hot_unsigned`) accepts only
-`&PqFullViewingKey` and never touches `ask`. Outside R1CS, each spent note
-also carries a per-note 272-byte BLAKE3 **WOTS+C** one-time signature
-(`NoteWotsAuth`, verified via `ligerito_wots::verify_one` against
-`tx_effect_hash`).
+entry in `spend_auth_comms` (spends and votes alike). The hot prover
+(`prove_tx_hot_unsigned`) accepts only `&PqFullViewingKey` and never touches
+`ask`. Outside R1CS, each **spent** note also carries a per-note 272-byte
+BLAKE3 **WOTS+C** one-time signature (`NoteWotsAuth`, verified via
+`ligerito_wots::verify_one` against `tx_effect_hash`); unspent voting notes do
+not emit WOTS+C signatures so one-time keys are never reused.
 
 #### Multi-Asset Value Balance
 
@@ -149,7 +161,9 @@ in domain `scope` without spending the underlying note, achieving Penumbra v1
 `DelegatorVoteProof` parity:
 
 1. Execute `owned_note` against the vote's own public `v.anchor`
-   (`snapshot_anchor`, **not** an arbitrary recent pool anchor).
+   (`snapshot_anchor`, **not** an arbitrary recent pool anchor) and bind
+   `owned.ak` to `spend_auth_comms[nfs.len() + i]` for cold-signer
+   authorization in `spend_auth_proof`.
 2. Enforce bit-for-bit equality between the note's 64-bit `amount` and public
    `power`.
 3. Enforce membership of the note's `asset` in the non-empty public set
@@ -200,41 +214,8 @@ scope = COMPANY_VOTE_SCOPE_BASE ^ proposal_id;
 
 > **Mainnet Status.** Under `TxApplyPolicy::mainnet()`
 > (`allow_experimental_defi_flows: false`), `GovernanceDelegatorVote`,
-> `LqtVote`, `CompanyProposalVote`, `StakeUndelegateClaim`, `Escrow*`,
-> `Margin*`, `LoanOffer*`, `Syndicate*`, `DexPosition*`, and `DutchAuction*`
-> remain **hard-gated OFF** pending final consensus governance rollout and
-> external audit sign-off. The `pq-wasm` wallet exposes `pq_prove_gov_vote`,
+> `LqtVote`, `CompanyProposalVote`, `StakeUndelegateClaim`, `Margin*`,
+> `LoanOffer*`, `Syndicate*`, `DexPosition*`, and `DutchAuction*` remain
+> **hard-gated OFF** pending final consensus governance rollout and external
+> audit sign-off. The `pq-wasm` wallet exposes `pq_prove_gov_vote`,
 > `pq_prove_lqt_vote`, and `pq_prove_company_vote`.
-
-## Programmable Shielded Escrow
-
-Penumbra v2 supports shielded escrow contracts backed directly by spent
-post-quantum notes and tracked in `active_escrows` and `settled_escrows`.
-
-### State Record (`ShieldedEscrowRecord`)
-
-Each open escrow commits to:
-
-- `escrow_id: Hash32` — unique identifier derived from the opening flow.
-- `asset_id: AssetId`, `amount: u64` — locked collateral.
-- `party_a_pk: Hash32`, `party_b_pk: Hash32` — counterparty identities.
-- `program_id: Hash32`, `initial_state_hash: Hash32` — program binding for
-  dispute settlement.
-- `deadline_height: u64` — timeout height.
-- `escrow_nft_id: AssetId` — receipt asset representing the escrow position.
-
-### Settlement Paths
-
-An active escrow settles at most once through either path:
-
-1. **Cooperative release (`EscrowRelease`).** Mutual counterparty authorization
-   releases the locked value into output notes with zero protocol fee.
-2. **Verified program settlement (`EscrowZkSettle`).** When counterparties do
-   not cooperate, settlement accepts a `VerifiedZkVmVerdict` whose
-   `(escrow_id, program_id, initial_state_hash)` matches the on-chain
-   `ShieldedEscrowRecord`. Settlement fails closed if any binding mismatches or
-   if `escrow_id` is already present in `settled_escrows`.
-
-> **Mainnet Status.** All `Escrow*` actions are gated OFF in
-> `TxApplyPolicy::mainnet()` (`allow_experimental_defi_flows: false`) pending
-> final consensus review and external audit.

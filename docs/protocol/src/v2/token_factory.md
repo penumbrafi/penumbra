@@ -105,7 +105,7 @@ Holders govern the treasury using `ExternalValueFlow::CompanyProposalVote`:
 > proving non-membership of the private `spend_nf` inside the proposal's
 > depth-32 `IndexedNullifierTree` root (`snapshot_nf_root`) without publishing
 > `spend_nullifier`. See
-> [R1CS Circuits & Shielded Escrow](./circuits.md#private-governance--lqt-voting).
+> [R1CS Circuits](./circuits.md#private-governance--lqt-voting).
 
 ---
 

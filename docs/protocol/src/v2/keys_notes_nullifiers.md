@@ -141,7 +141,7 @@ Penumbra v2 supports third-party recipient encrypted memos using pure-Rust
 FIPS 203 **ML-KEM-768** (`ml-kem 0.3.2`, `no_std` + `alloc` + `zeroize`,
 verified on `wasm32-unknown-unknown`) wrapped in a `PqKemEncryptedMemo` envelope.
 
-- **Preferred diversified `P2K2` envelope (`MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC = b"P2K2"`):**
+- **Diversified `P2K2` envelope (`MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC = b"P2K2"`):**
   - Derives a unique 64-byte ML-KEM-768 decapsulation seed (`d || z`) bound to
     **both** `ivk` and the payment address's 16-byte `diversifier`:
     $$d = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-div-d-v2"},\; \mathsf{ivk} \parallel \mathsf{diversifier}), \qquad z = \mathsf{BLAKE3}(\text{"penumbra2-mlkem768-div-z-v2"},\; \mathsf{ivk} \parallel \mathsf{diversifier})$$
@@ -157,13 +157,7 @@ verified on `wasm32-unknown-unknown`) wrapped in a `PqKemEncryptedMemo` envelope
   - **Decapsulation (`decrypt_with_ivk_diversified`):** Re-derives the
     diversified `dk` from `(ivk, diversifier)`, verifies `tag` over
     `aad || ct || h_ek` in constant time, and decrypts.
-- **Legacy `P2KM` envelope (deprecated for unlinkability):** Earlier static-`ivk`
-  memos (`MLKEM768_ENVELOPE_MAGIC = b"P2KM"`, `encrypt_to_ek`,
-  `decrypt_with_ivk`) derive one shared `ek` from `ivk` without mixing in the
-  diversifier and do not bind `H(ek)` into the KDF. Exchanging a static `ek`
-  out-of-band links diversified addresses belonging to the same wallet; `P2KM`
-  is retained only for decrypting older memos.
-- **Traffic-analysis note:** Both `P2KM` and `P2K2` carry a 4-byte magic prefix
-  plus a 1,088-byte ML-KEM-768 ciphertext alongside the 512 B or 2,048 B memo
-  bucket, making third-party KEM memos distinguishable in wire size and header
-  from shorter legacy symmetric self-send memos.
+- **Traffic-analysis note:** `P2K2` carries a 4-byte magic prefix plus a
+  1,088-byte ML-KEM-768 ciphertext alongside the 512 B or 2,048 B memo bucket,
+  making third-party KEM memos distinguishable in wire size and header from
+  shorter symmetric self-send memos.

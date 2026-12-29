@@ -131,9 +131,8 @@ for the full pipeline architecture, benchmark tables, and state-growth roadmap.
 
 - [Binary Fields & Vision-4](./binary_fields_vision.md) — $\mathbb{F}_{2^{128}}$ representation, multiplication, inversion, and the Vision-4 permutation and sponges.
 - [Ligerito HVZK & Query Grinding](./ligerito_hvzk.md) — masked zerocheck, virtual blinding rows, `eval_rounds` blinding, Fiat-Shamir grinding, and soundness accounting.
-- [R1CS Circuits & Shielded Escrow](./circuits.md) — invariants, justifications, witnesses, public inputs, and constraints for transactions, governance votes, and escrows.
+- [R1CS Circuits](./circuits.md) — invariants, justifications, witnesses, public inputs, and constraints for transactions, cold-signed spends, and shielded governance/LQT/company votes.
 - [Keys, Notes, Memos & Nullifiers](./keys_notes_nullifiers.md) — domain tags, address encoding, fee-tiered encrypted memos, commitment trees, and nullifier semantics.
 - [Migration & Rolling Turnstile](./migration_turnstile.md) — `penumbra-1` migration notes, `TxApplyPolicy::mainnet()`, and velocity circuit breakers.
-- [Compute Market & ZODA Verification](./compute.md) — PayWord compute credits, `RouterPool` LP vaults, ZODA $\mathbb{F}_{2^{32}}$ 1-layer SwiGLU MLP auditing, and Simplex-slot Proof-of-Throughput.
 - [Permanent Capital & Token Factory](./token_factory.md) — minimal 1602 VOC permanent-capital charters, keyless treasuries, snapshot-anchored community voting, and hard `≤ 25%` epoch spend caps.
 - [Protocol Roadmap (v2.0 → v2.1+)](./roadmap.md) — v2.0 launch gates, v2.1 NOMT + QMDB dual storage engine, commitment-tree scaling, Tachyon bounded nullifiers, and block proof aggregation.
