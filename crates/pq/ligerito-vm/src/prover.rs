@@ -19,10 +19,11 @@
 use std::sync::OnceLock;
 
 use ligerito::{
-    admit, prove_grinded_with_post_commit_linear_claims, prover_config_narrow_r8,
-    queries_for_bits_udr_grinded, verifier_config_narrow_r8,
+    admit, prove_grinded_with_post_commit_linear_claims, prover_config_custom,
+    prover_config_narrow_r8, queries_for_bits_udr_grinded, verifier_config_narrow_r8,
     verify_grinded_with_post_commit_linear_claims, AdmissionPolicy, FiatShamir,
-    GrindedLigeritoProof, LinearClaim, Transcript, VerifierConfig, ZkLayout, MAX_GRIND_BITS,
+    GrindedLigeritoProof, LinearClaim, ProverConfig, Transcript, VerifierConfig, ZkLayout,
+    MAX_GRIND_BITS,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
 use rand::rngs::OsRng;
@@ -254,13 +255,53 @@ fn select_queries(policy: AdmissionPolicy, grind_bits: u32) -> Result<usize, VmE
         .ok_or_else(|| VmError::PcsError("invalid query parameters".into()))?;
     // Ensure admission holds at MIN_LOG (and bump by 1 if boundary rounding misses).
     for _ in 0..8 {
-        let vcfg = verifier_config_narrow_r8(MIN_LOG, q);
+        let vcfg = vm_verifier_config(MIN_LOG, q);
         if admit(&vcfg, grind_bits, policy).is_ok() {
             return Ok(q);
         }
         q += 1;
     }
     Ok(q)
+}
+
+fn vm_verifier_config(log: u32, queries: usize) -> VerifierConfig {
+    match log {
+        ..=20 => verifier_config_narrow_r8(log, queries),
+        21 => VerifierConfig {
+            recursive_steps: 1,
+            initial_dim: 14,
+            log_dims: vec![10],
+            initial_k: 7,
+            ks: vec![4],
+            num_queries: queries,
+            log_inv_rate: LOG_INV_RATE,
+        },
+        22..=26 => VerifierConfig {
+            recursive_steps: 1,
+            initial_dim: 13,
+            log_dims: vec![9],
+            initial_k: (log as usize) - 13,
+            ks: vec![4],
+            num_queries: queries,
+            log_inv_rate: LOG_INV_RATE,
+        },
+        _ => verifier_config_narrow_r8(log, queries),
+    }
+}
+
+fn vm_prover_config(log: u32, queries: usize) -> ProverConfig<T, F> {
+    match log {
+        ..=20 => prover_config_narrow_r8::<T, F>(log, queries),
+        21 => prover_config_custom::<T, F>(14, 7, &[(10, 4)], LOG_INV_RATE, queries),
+        22..=26 => prover_config_custom::<T, F>(
+            13,
+            (log as usize) - 13,
+            &[(9, 4)],
+            LOG_INV_RATE,
+            queries,
+        ),
+        _ => prover_config_narrow_r8::<T, F>(log, queries),
+    }
 }
 
 struct CmLayout {
@@ -278,6 +319,7 @@ fn select_cm_layout(
     mask_polys: usize,
     queries: usize,
     mode: ZkMode,
+    grind_bits: u32,
 ) -> Result<CmLayout, VmError> {
     match mode {
         ZkMode::Fast => {
@@ -285,7 +327,7 @@ fn select_cm_layout(
             let log = (MIN_LOG..=MAX_LOG)
                 .find(|&l| (1usize << l) >= needed)
                 .ok_or_else(|| VmError::PcsError("Fast witness exceeds MAX_LOG".into()))?;
-            let vcfg = verifier_config_narrow_r8(log, queries);
+            let vcfg = vm_verifier_config(log, queries);
             Ok(CmLayout {
                 log,
                 vcfg,
@@ -298,8 +340,8 @@ fn select_cm_layout(
         }
         ZkMode::Hvzk => {
             for log in MIN_LOG..=MAX_LOG {
-                let vcfg = verifier_config_narrow_r8(log, queries);
-                let Ok(zk) = ZkLayout::for_config(&vcfg, PUBLIC_ROWS) else {
+                let vcfg = vm_verifier_config(log, queries);
+                let Ok(zk) = ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, grind_bits) else {
                     continue;
                 };
                 let dc = zk.data_cols();
@@ -635,8 +677,12 @@ where
     let rows = 1usize << m;
     let queries = select_queries(policy, grind_bits)?;
     let mask_polys = if mode == ZkMode::Hvzk { m } else { 0 };
-    let cm1 = select_cm_layout(n1_shape, mask_polys, queries, mode)?;
-    let cm2 = select_cm_layout(n2_shape, 0, queries, mode)?;
+    let cm1 = select_cm_layout(n1_shape, mask_polys, queries, mode, grind_bits)?;
+    let cm2 = select_cm_layout(n2_shape, 0, queries, mode, grind_bits)?;
+    admit(&cm1.vcfg, grind_bits, policy)
+        .map_err(|e| VmError::PcsError(format!("cm1 rejected by admission policy: {e:?}")))?;
+    admit(&cm2.vcfg, grind_bits, policy)
+        .map_err(|e| VmError::PcsError(format!("cm2 rejected by admission policy: {e:?}")))?;
     let hvzk = mode == ZkMode::Hvzk;
 
     let mut cs = Cs::new(true);
@@ -648,8 +694,8 @@ where
     let mut rng = OsRng;
     let (mut poly1, mut eval_u1, blind1, mut mask_coeffs) =
         pack_witness(&cm1, &cs.values[1..=n1], mask_polys, &mut rng)?;
-    let cfg1 = prover_config_narrow_r8::<T, F>(cm1.log, queries);
-    let cfg2 = prover_config_narrow_r8::<T, F>(cm2.log, queries);
+    let cfg1 = vm_prover_config(cm1.log, queries);
+    let cfg2 = vm_prover_config(cm2.log, queries);
 
     let fs1 = init_transcript(stmt, mode, cm1.log, cm2.log, queries, grind_bits, m);
     let res = prove_grinded_with_post_commit_linear_claims(
@@ -927,10 +973,11 @@ pub fn verify_vm(
     }
     let hvzk = proof.mode == ZkMode::Hvzk;
     let mask_polys = if hvzk { m } else { 0 };
-    let Ok(cm1) = select_cm_layout(n1_shape, mask_polys, queries, proof.mode) else {
+    let Ok(cm1) = select_cm_layout(n1_shape, mask_polys, queries, proof.mode, proof.grind_bits)
+    else {
         return Ok(false);
     };
-    let Ok(cm2) = select_cm_layout(n2_shape, 0, queries, proof.mode) else {
+    let Ok(cm2) = select_cm_layout(n2_shape, 0, queries, proof.mode, proof.grind_bits) else {
         return Ok(false);
     };
     if cm1.log != proof.log1 || cm2.log != proof.log2 {
@@ -1076,4 +1123,26 @@ pub fn verify_vm(
         },
     );
     Ok(matches!(ok, Ok(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release128_admission_and_zk_layout_all_logs() {
+        let q = select_queries(AdmissionPolicy::Release128, 12).unwrap();
+        for log in MIN_LOG..=MAX_LOG {
+            let vcfg = vm_verifier_config(log, q);
+            assert!(vcfg.is_shape_valid(), "shape invalid for log={log}");
+            assert!(
+                admit(&vcfg, 12, AdmissionPolicy::Release128).is_ok(),
+                "Release128 admission failed for log={log}"
+            );
+            assert!(
+                ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, 12).is_ok(),
+                "ZkLayout failed for log={log}"
+            );
+        }
+    }
 }

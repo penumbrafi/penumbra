@@ -695,8 +695,10 @@ impl QmdbStore {
         }
         let mut raw = Vec::new();
         File::open(path)?.read_to_end(&mut raw)?;
-        let shard: ZodaShard =
-            postcard::from_bytes(&raw).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
+        let shard: ZodaShard = match postcard::from_bytes(&raw) {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
         Ok(Some(shard))
     }
 }

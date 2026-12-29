@@ -2817,6 +2817,18 @@ impl PqShieldedPool {
         Ok(pos)
     }
 
+    /// Append a consensus-verified note commitment into the state tree without recomputing
+    /// intermediate internal nodes or recording an anchor root. Callers must pair this with
+    /// `flush_deferred_state_tree` at end-of-block so the single canonical root is recorded.
+    pub fn insert_bridge_note_commitment_deferred(
+        &mut self,
+        note_commitment: Hash32,
+    ) -> Result<u64, PqPoolError> {
+        self.state_tree
+            .push_leaf_deferred(note_commitment)
+            .ok_or(PqPoolError::TreeFull)
+    }
+
     pub fn record_batch_swap_output(&mut self, bsod: &BatchSwapOutputData) -> u64 {
         self.swap_outputs.record(bsod)
     }

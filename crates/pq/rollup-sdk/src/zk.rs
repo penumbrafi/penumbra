@@ -1,14 +1,16 @@
-//! ZK-proved Syndicate Rollup support (`ligerito-vm` RV32I HVZK proofs over `PENUMBRA_ROLLUP_VM_ABI_V1`).
+//! ZK-proved Syndicate Rollup support (`ligerito-vm` RV32I HVZK proofs over `PENUMBRA_ROLLUP_VM_ABI_V2`).
 //!
 //! Provides:
 //! - A label-resolved RV32I [`Asm`] builder for writing clean sovereign rollup STFs.
-//! - Two real ZK-proved Syndicate Rollup programs:
+//! - Three real ZK-proved Syndicate Rollup programs:
 //!   - [`embroidery_rsi_zk_program`]: exact 20% royalty floor (`5 * royalty <= price < 5 * (royalty + 1)`),
-//!     128-bit recipient lock, 128-bit USDC denom lock, treasury cap check, overflow guards, and
+//!     256-bit recipient lock, 256-bit USDC denom lock, treasury cap check, overflow guards, and
 //!     automatic RSI champion score promotion (`cand_score >= active_score + 100 bps`).
 //!   - [`compute_market_zk_program`]: strict SLA drift slashing (if `measured_drift > max_drift`,
 //!     payout MUST be `0` and `deltas.len() == 0`; else exact payout locked to host + USDC + cap).
-//! - Client-side helpers to register `zk_required: true` rollups and submit real `LigeritoRv32i`
+//!   - [`inbox_vault_zk_program`]: reads authoritative L1 inbox entries directly from `INBOX_BASE`,
+//!     rejects `force_exited` entries, enforces denom & recipient match, and emits `(x14, x15)`.
+//! - Client-side helpers to register rollups and submit real `LigeritoRv32i`
 //!   `ZkMode::Hvzk` `AdmissionPolicy::Release128` proofs to `/syndicates/rollups/submit-block`.
 
 use std::collections::BTreeMap;
@@ -16,15 +18,16 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use ligerito_vm::{AdmissionPolicy, Instr, Program, ZkMode};
 use penumbra_consensus_simplex::syndicate_rollup::{
-    compute_rollup_header_hash, CollatorEntry, CollatorWotsKeypair, RollupBlockHeader,
+    compute_rollup_header_hash_v2, CollatorEntry, CollatorWotsKeypair, RollupBlockHeader,
     RollupInboxEntry, SettlementDelta,
 };
 use penumbra_consensus_simplex::syndicate_rollup_zk::{
-    prove_rollup_zk_block, simulate_rollup_vm, simulate_rollup_vm_with_inbox, zk_da_blob_hash_hex,
+    prove_rollup_zk_block, simulate_rollup_vm_with_domain_and_inbox, zk_da_blob_hash_hex,
     zk_governance_hash_words, zk_state_root_hex, RollupZkVerifyContext, HDR_OFF_CAP_HI,
     HDR_OFF_CAP_LO, HDR_OFF_DELTAS_LEN, HDR_OFF_DELTA_HI, HDR_OFF_DELTA_LO, HDR_OFF_DENOM_HASH,
-    HDR_OFF_GOV_HASH, HDR_OFF_INBOX_COUNT, HDR_OFF_NEW_INBOX_SEQ, HDR_OFF_PREV_INBOX_SEQ,
-    HDR_OFF_RECIP_HASH,
+    HDR_OFF_GOV_HASH, HDR_OFF_INBOX_COUNT, HDR_OFF_NEW_INBOX_SEQ, HDR_OFF_NEW_INBOX_SEQ_HI,
+    HDR_OFF_PREV_INBOX_SEQ, HDR_OFF_PREV_INBOX_SEQ_HI, HDR_OFF_RECIP_HASH, INBOX_OFF_DENOM_HASH,
+    INBOX_OFF_EFF_AMOUNT_HI, INBOX_OFF_EFF_AMOUNT_LO, INBOX_OFF_FLAGS, INBOX_OFF_SENDER_HASH,
 };
 
 /// Default execution budget (power-of-two cycles) for the built-in Syndicate ZK programs.
@@ -135,8 +138,8 @@ impl Asm {
 
 /// Sovereign RV32I program for the **Embroidery RSI Guild** ZK rollup.
 ///
-/// State (`STATE_BASE`, 8 words):
-/// `[order_count, treasury_rev, royalties_paid, active_score_bps, author_hash[0..4]]`
+/// State (`STATE_BASE`, 12 words):
+/// `[order_count, treasury_rev, royalties_paid, active_score_bps, author_hash[0..8]]`
 ///
 /// Batch (`BATCH_BASE`, 2 words):
 /// `[order_price_micro, candidate_score_bps]`
@@ -227,12 +230,13 @@ pub fn embroidery_rsi_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.emit(Instr::Sw { rs1: 2, rs2: 6, offset: 12 });
     a.label("no_promo");
 
-    // Accept ABI: x10 = 1, x11 = royalty, x12 = 0, x13 = 0 (no gov), x14 = 0 (no inbox).
+    // Accept ABI: x10 = 1, x11 = royalty, x12 = 0, x13 = 0 (no gov), x14 = 0, x15 = 0 (no inbox).
     a.emit(Instr::Addi { rd: 10, rs1: 0, imm: 1 });
     a.emit(Instr::Add { rd: 11, rs1: 7, rs2: 0 });
     a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 14, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 15, rs1: 0, rs2: 0 });
     a.emit(Instr::Halt);
 
     a.label("fail");
@@ -244,8 +248,8 @@ pub fn embroidery_rsi_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
 
 /// Sovereign RV32I program for the **Compute Market** ZK rollup.
 ///
-/// State (`STATE_BASE`, 8 words):
-/// `[settled_sessions, total_units, total_payout, max_drift_ppm, host_hash[0..4]]`
+/// State (`STATE_BASE`, 12 words):
+/// `[settled_sessions, total_units, total_payout, max_drift_ppm, host_hash[0..8]]`
 ///
 /// Batch (`BATCH_BASE`, 3 words):
 /// `[units_served, gross_payout_micro, measured_drift_ppm]`
@@ -334,6 +338,7 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 14, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 15, rs1: 0, rs2: 0 });
     a.emit(Instr::Halt);
 
     a.label("fail");
@@ -345,32 +350,54 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
 
 /// Sovereign RV32I program for a **funded-vault inbox rollup**.
 ///
-/// State (`STATE_BASE`, 2 words): `[last_inbox_seq, total_credited_micro]`
-/// Batch (`BATCH_BASE`, 2 words): `[deposit_amount_micro, payout_amount_micro]`
+/// Reads authoritative L1 inbox fields directly from `INBOX_BASE` (`x5`):
+/// - Enforces `prev_inbox_seq_hi == 0`, `new_inbox_seq_hi == 0`, `new_seq == prev_seq + 1`, `inbox_count == 1`
+/// - Rejects any `force_exited` entry (`flags != 0`)
+/// - Uses L1-populated `eff_amount_lo` (never proposer-supplied `BATCH_BASE`) as deposit amount
+/// - Enforces `payout <= eff_amount_lo`, `deltas_len == 1`, `delta_lo == payout`, `delta_hi == 0`, `cap >= payout`
+/// - Enforces full 256-bit denom match (`INBOX_OFF_DENOM_HASH == HDR_OFF_DENOM_HASH == denom_hash`)
+/// - Enforces full 256-bit recipient authorization (`HDR_OFF_RECIP_HASH == INBOX_OFF_SENDER_HASH`)
+/// - Locks governance (`HDR_OFF_GOV_HASH == empty_gov`)
+/// - Emits `x14 = new_inbox_seq_lo, x15 = 0`.
 ///
-/// Enforces:
-/// - `new_inbox_seq == prev_inbox_seq + 1` and `inbox_count == 1`
-/// - `payout_amount_micro <= deposit_amount_micro`
-/// - `delta_hi == 0`, `delta_lo == payout_amount_micro`, `cap >= payout_amount_micro`
-/// - Full 256-bit denom lock and governance lock (rejects unapproved upgrades)
-/// - Emits `x14 = new_inbox_seq` consent register required by L1.
+/// State (`STATE_BASE`, 2 words): `[last_inbox_seq, total_credited_micro]`
+/// Batch (`BATCH_BASE`, 1 word): `[payout_amount_micro]` (or `[ignored, payout_amount_micro]` if 2 words)
 pub fn inbox_vault_zk_program(denom_hash: [u32; 8]) -> Result<Program, String> {
     let mut a = Asm::new();
 
-    a.emit(Instr::Lw { rd: 5, rs1: 1, offset: HDR_OFF_PREV_INBOX_SEQ });
+    // Preserve x5 (INBOX_BASE) in x16 before using scratch registers.
+    a.emit(Instr::Add { rd: 16, rs1: 5, rs2: 0 });
+
+    a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_PREV_INBOX_SEQ_HI });
+    a.bne(13, 0, "fail");
+    a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_NEW_INBOX_SEQ_HI });
+    a.bne(13, 0, "fail");
+
+    a.emit(Instr::Lw { rd: 17, rs1: 1, offset: HDR_OFF_PREV_INBOX_SEQ });
     a.emit(Instr::Lw { rd: 6, rs1: 1, offset: HDR_OFF_NEW_INBOX_SEQ });
     a.emit(Instr::Lw { rd: 7, rs1: 1, offset: HDR_OFF_INBOX_COUNT });
-    a.emit(Instr::Addi { rd: 13, rs1: 5, imm: 1 });
+    a.emit(Instr::Addi { rd: 13, rs1: 17, imm: 1 });
     a.bne(6, 13, "fail");
     a.emit(Instr::Addi { rd: 13, rs1: 0, imm: 1 });
     a.bne(7, 13, "fail");
 
-    // Load batch deposit and payout amounts.
-    a.emit(Instr::Lw { rd: 8, rs1: 3, offset: 0 }); // deposit_amount_micro
-    a.emit(Instr::Lw { rd: 9, rs1: 3, offset: 4 }); // payout_amount_micro
-    a.bltu(8, 9, "fail"); // payout <= deposit
+    // Reject force-exited inbox entries (flags != 0).
+    a.emit(Instr::Lw { rd: 13, rs1: 16, offset: INBOX_OFF_FLAGS });
+    a.bne(13, 0, "fail");
 
-    // Verify L1 settlement delta header matches payout_amount_micro.
+    // Read L1-authoritative effective deposit amount (never trust BATCH_BASE for deposit amount!).
+    a.emit(Instr::Lw { rd: 13, rs1: 16, offset: INBOX_OFF_EFF_AMOUNT_HI });
+    a.bne(13, 0, "fail");
+    a.emit(Instr::Lw { rd: 8, rs1: 16, offset: INBOX_OFF_EFF_AMOUNT_LO });
+
+    // Read requested payout amount from BATCH_BASE[0].
+    a.emit(Instr::Lw { rd: 9, rs1: 3, offset: 0 });
+    a.bltu(8, 9, "fail"); // payout <= L1 eff_amount_lo
+
+    // Verify L1 settlement delta header: exactly 1 delta of `payout_amount_micro`.
+    a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DELTAS_LEN });
+    a.emit(Instr::Addi { rd: 14, rs1: 0, imm: 1 });
+    a.bne(13, 14, "fail");
     a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DELTA_HI });
     a.bne(13, 0, "fail");
     a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DELTA_LO });
@@ -381,12 +408,25 @@ pub fn inbox_vault_zk_program(denom_hash: [u32; 8]) -> Result<Program, String> {
     a.bltu(13, 9, "fail");
     a.label("cap_ok");
 
-    // Full 256-bit denom lock & governance lock.
+    // Full 256-bit denom lock: header == inbox == pinned denom_hash.
     for i in 0..8 {
-        a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DENOM_HASH + (i as i32) * 4 });
+        let off = (i as i32) * 4;
+        a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DENOM_HASH + off });
         a.emit(Instr::Lui { rd: 14, imm: denom_hash[i] as i32 });
         a.bne(13, 14, "fail");
+        a.emit(Instr::Lw { rd: 13, rs1: 16, offset: INBOX_OFF_DENOM_HASH + off });
+        a.bne(13, 14, "fail");
     }
+
+    // Full 256-bit recipient lock: settlement recipient == L1 inbox sender.
+    for i in 0..8 {
+        let off = (i as i32) * 4;
+        a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_RECIP_HASH + off });
+        a.emit(Instr::Lw { rd: 14, rs1: 16, offset: INBOX_OFF_SENDER_HASH + off });
+        a.bne(13, 14, "fail");
+    }
+
+    // Full 256-bit governance lock.
     let empty_gov = zk_governance_hash_words(None, None);
     for i in 0..8 {
         a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_GOV_HASH + (i as i32) * 4 });
@@ -394,19 +434,20 @@ pub fn inbox_vault_zk_program(denom_hash: [u32; 8]) -> Result<Program, String> {
         a.bne(13, 14, "fail");
     }
 
-    // Update state[0] = new_inbox_seq, state[1] += deposit_amount_micro.
+    // Update state[0] = new_inbox_seq, state[1] += eff_amount_lo.
     a.emit(Instr::Sw { rs1: 2, rs2: 6, offset: 0 });
     a.emit(Instr::Lw { rd: 13, rs1: 2, offset: 4 });
     a.emit(Instr::Add { rd: 14, rs1: 13, rs2: 8 });
     a.bltu(14, 13, "fail");
     a.emit(Instr::Sw { rs1: 2, rs2: 14, offset: 4 });
 
-    // Accept ABI: x10=1, x11=payout, x12=0, x13=0, x14=new_inbox_seq.
+    // Accept ABI: x10=1, x11=payout, x12=0, x13=0, x14=new_inbox_seq_lo, x15=0.
     a.emit(Instr::Addi { rd: 10, rs1: 0, imm: 1 });
     a.emit(Instr::Add { rd: 11, rs1: 9, rs2: 0 });
     a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 14, rs1: 6, rs2: 0 });
+    a.emit(Instr::Add { rd: 15, rs1: 0, rs2: 0 });
     a.emit(Instr::Halt);
 
     a.label("fail");
@@ -447,7 +488,9 @@ pub fn prepare_zk_rollup_block(
     let prev_root = zk_state_root_hex(prev_state_words);
     let da_hash = zk_da_blob_hash_hex(batch_words);
 
-    let (new_state_words, final_regs) = simulate_rollup_vm(
+    let (new_state_words, final_regs) = simulate_rollup_vm_with_domain_and_inbox(
+        "",
+        rollup_id,
         &program,
         num_cycles,
         rollup_height,
@@ -455,6 +498,9 @@ pub fn prepare_zk_rollup_block(
         &settlement_deltas,
         next_program_id_hex.as_deref(),
         next_collators.as_deref(),
+        0,
+        0,
+        &[],
         prev_state_words,
         batch_words,
         private_advice,
@@ -465,6 +511,8 @@ pub fn prepare_zk_rollup_block(
     let new_root = zk_state_root_hex(&new_state_words);
 
     let ctx = RollupZkVerifyContext {
+        chain_id: "",
+        rollup_id,
         expected_program_id_hex: &prog_hex,
         expected_prev_state_root_hex: &prev_root,
         new_state_root_hex: &new_root,
@@ -493,7 +541,8 @@ pub fn prepare_zk_rollup_block(
         DEFAULT_SYNDICATE_GRIND_BITS,
     )?;
 
-    let hh = compute_rollup_header_hash(
+    let hh = compute_rollup_header_hash_v2(
+        "",
         rollup_id,
         rollup_height,
         l1_height,
@@ -561,7 +610,9 @@ pub fn prepare_permissionless_zk_block(
     let prev_root = zk_state_root_hex(prev_state_words);
     let da_hash = zk_da_blob_hash_hex(batch_words);
 
-    let (new_state_words, final_regs) = simulate_rollup_vm_with_inbox(
+    let (new_state_words, final_regs) = simulate_rollup_vm_with_domain_and_inbox(
+        "",
+        rollup_id,
         &program,
         num_cycles,
         rollup_height,
@@ -582,6 +633,8 @@ pub fn prepare_permissionless_zk_block(
     let new_root = zk_state_root_hex(&new_state_words);
 
     let ctx = RollupZkVerifyContext {
+        chain_id: "",
+        rollup_id,
         expected_program_id_hex: &prog_hex,
         expected_prev_state_root_hex: &prev_root,
         new_state_root_hex: &new_root,
@@ -864,9 +917,12 @@ mod tests {
             denom: "USDC".to_string(),
             amount_micro: 2_000_000,
             memo: "rsi-royalty-zk".to_string(),
+            recipient_ek_hex: None,
         }];
 
-        let (new_state, final_regs) = simulate_rollup_vm(
+        let (new_state, final_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
             &prog,
             DEFAULT_SYNDICATE_VM_CYCLES,
             1,
@@ -874,6 +930,9 @@ mod tests {
             &deltas,
             None,
             None,
+            0,
+            0,
+            &[],
             &prev_state,
             &batch,
             &[2_000_000],
@@ -891,6 +950,8 @@ mod tests {
         let new_root = zk_state_root_hex(&new_state);
         let da_hash = zk_da_blob_hash_hex(&batch);
         let ctx = RollupZkVerifyContext {
+            chain_id: "",
+            rollup_id: "",
             expected_program_id_hex: &prog_hex,
             expected_prev_state_root_hex: &prev_root,
             new_state_root_hex: &new_root,
@@ -925,7 +986,9 @@ mod tests {
         // Forged royalty (2_000_001 instead of 2_000_000) MUST be rejected by guest program.
         let mut bad_royalty = deltas.clone();
         bad_royalty[0].amount_micro = 2_000_001;
-        let (_, bad_regs) = simulate_rollup_vm(
+        let (_, bad_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
             &prog,
             DEFAULT_SYNDICATE_VM_CYCLES,
             1,
@@ -933,6 +996,9 @@ mod tests {
             &bad_royalty,
             None,
             None,
+            0,
+            0,
+            &[],
             &prev_state,
             &batch,
             &[2_000_001],
@@ -943,7 +1009,9 @@ mod tests {
         // Forged recipient address MUST be rejected by guest program.
         let mut bad_recip = deltas.clone();
         bad_recip[0].recipient_pq_addr = "penumbra21attacker".to_string();
-        let (_, bad_r_regs) = simulate_rollup_vm(
+        let (_, bad_r_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
             &prog,
             DEFAULT_SYNDICATE_VM_CYCLES,
             1,
@@ -951,6 +1019,9 @@ mod tests {
             &bad_recip,
             None,
             None,
+            0,
+            0,
+            &[],
             &prev_state,
             &batch,
             &[2_000_000],
@@ -960,7 +1031,9 @@ mod tests {
 
         // Governance hijack attempt (smuggling next_program_id_hex) MUST be rejected by BOTH guest and L1!
         let evil_prog = hex::encode([0x77u8; 32]);
-        let (_, bad_gov_regs) = simulate_rollup_vm(
+        let (_, bad_gov_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
             &prog,
             DEFAULT_SYNDICATE_VM_CYCLES,
             1,
@@ -968,6 +1041,9 @@ mod tests {
             &deltas,
             Some(&evil_prog),
             None,
+            0,
+            0,
+            &[],
             &prev_state,
             &batch,
             &[2_000_000],
@@ -999,8 +1075,11 @@ mod tests {
             denom: "USDC".to_string(),
             amount_micro: 4_500_000,
             memo: "compute-sla-ok".to_string(),
+            recipient_ek_hex: None,
         }];
-        let (ns_ok, fr_ok) = simulate_rollup_vm(
+        let (ns_ok, fr_ok) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
             &prog,
             DEFAULT_SYNDICATE_VM_CYCLES,
             1,
@@ -1008,6 +1087,9 @@ mod tests {
             &deltas_ok,
             None,
             None,
+            0,
+            0,
+            &[],
             &prev_state,
             &batch_ok,
             &[],
@@ -1024,6 +1106,8 @@ mod tests {
         let nr = zk_state_root_hex(&ns_ok);
         let dh = zk_da_blob_hash_hex(&batch_ok);
         let ctx_ok = RollupZkVerifyContext {
+            chain_id: "",
+            rollup_id: "",
             expected_program_id_hex: &prog_hex,
             expected_prev_state_root_hex: &pr,
             new_state_root_hex: &nr,
@@ -1055,7 +1139,9 @@ mod tests {
 
         // 2. Drift exceeded (20_000 > 15_000): 0 payout accepted.
         let batch_drift = vec![100_000u32, 4_500_000u32, 20_000u32];
-        let (ns_slashed, fr_slashed) = simulate_rollup_vm(
+        let (ns_slashed, fr_slashed) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
             &prog,
             DEFAULT_SYNDICATE_VM_CYCLES,
             1,
@@ -1063,6 +1149,9 @@ mod tests {
             &[],
             None,
             None,
+            0,
+            0,
+            &[],
             &prev_state,
             &batch_drift,
             &[],
@@ -1073,7 +1162,9 @@ mod tests {
         assert_eq!(ns_slashed[2], 0);
 
         // 3. Forged payout on drifted session MUST be rejected by guest program.
-        let (_, fr_forged) = simulate_rollup_vm(
+        let (_, fr_forged) = simulate_rollup_vm_with_domain_and_inbox(
+            "",
+            "",
             &prog,
             DEFAULT_SYNDICATE_VM_CYCLES,
             1,
@@ -1081,6 +1172,9 @@ mod tests {
             &deltas_ok,
             None,
             None,
+            0,
+            0,
+            &[],
             &prev_state,
             &batch_drift,
             &[],
@@ -1102,18 +1196,22 @@ mod tests {
             deposited_l1_height: 50,
             deposit_tx_hash: "0xdep1".into(),
             force_exited: false,
+            sender_ek_hex: None,
         }];
         let prev_state = vec![0u32, 0u32];
-        let batch = vec![1_000_000u32, 600_000u32];
+        let batch = vec![600_000u32];
         let deltas = vec![SettlementDelta {
-            recipient_pq_addr: "penumbra21bob".into(),
+            recipient_pq_addr: "penumbra21alice".into(),
             denom: "USDC".into(),
             amount_micro: 600_000,
             memo: "payout".into(),
+            recipient_ek_hex: None,
         }];
-        let (new_state, final_regs) = simulate_rollup_vm_with_inbox(
+        let (new_state, final_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "penumbra-2-test",
+            "inbox-r",
             &prog,
-            DEFAULT_SYNDICATE_VM_CYCLES,
+            256,
             1,
             1_000_000,
             &deltas,
@@ -1129,6 +1227,7 @@ mod tests {
         .unwrap();
         assert_eq!(final_regs[10], 1);
         assert_eq!(final_regs[14], 1);
+        assert_eq!(final_regs[15], 0);
         assert_eq!(new_state, vec![1, 1_000_000]);
 
         let prog_hex = hex::encode(prog.program_digest());
@@ -1136,6 +1235,8 @@ mod tests {
         let nr = zk_state_root_hex(&new_state);
         let dh = zk_da_blob_hash_hex(&batch);
         let ctx = RollupZkVerifyContext {
+            chain_id: "penumbra-2-test",
+            rollup_id: "inbox-r",
             expected_program_id_hex: &prog_hex,
             expected_prev_state_root_hex: &pr,
             new_state_root_hex: &nr,
@@ -1152,7 +1253,7 @@ mod tests {
         let (_, proof_bytes) = prove_rollup_zk_block(
             &ctx,
             prog.clone(),
-            DEFAULT_SYNDICATE_VM_CYCLES,
+            256,
             prev_state.clone(),
             new_state,
             batch.clone(),
@@ -1166,17 +1267,14 @@ mod tests {
         let ok = verify_rollup_zk_proof(&ctx, &proof_bytes, AdmissionPolicy::Release128).unwrap();
         assert_eq!(ok.batch_words, batch);
 
-        // Tampered inbox entry rejected by L1.
-        let mut bad_inbox = inbox.clone();
-        bad_inbox[0].amount_micro = 42;
-        let mut bad_ctx = ctx.clone();
-        bad_ctx.consumed_inbox_entries = &bad_inbox;
-        assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
-
-        // Over-payout batch rejected by guest program.
-        let (_, bad_regs) = simulate_rollup_vm_with_inbox(
+        // Honest re-execution against a smaller 42-micro deposit MUST reject 600_000 payout in-guest!
+        let mut small_inbox = inbox.clone();
+        small_inbox[0].amount_micro = 42;
+        let (_, small_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "penumbra-2-test",
+            "inbox-r",
             &prog,
-            DEFAULT_SYNDICATE_VM_CYCLES,
+            256,
             1,
             1_000_000,
             &deltas,
@@ -1184,17 +1282,63 @@ mod tests {
             None,
             0,
             1,
-            &inbox,
+            &small_inbox,
             &prev_state,
-            &[500_000u32, 600_000u32],
+            &batch,
             &[],
         )
         .unwrap();
-        assert_eq!(bad_regs[10], 0);
+        assert_eq!(small_regs[10], 0);
+
+        // Force-exited inbox entry MUST be rejected in-guest (prevents double credit)!
+        let mut exited_inbox = inbox.clone();
+        exited_inbox[0].force_exited = true;
+        let (_, exited_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "penumbra-2-test",
+            "inbox-r",
+            &prog,
+            256,
+            1,
+            1_000_000,
+            &deltas,
+            None,
+            None,
+            0,
+            1,
+            &exited_inbox,
+            &prev_state,
+            &batch,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(exited_regs[10], 0);
+
+        // Redirected recipient (not inbox sender) MUST be rejected in-guest!
+        let mut stolen_deltas = deltas.clone();
+        stolen_deltas[0].recipient_pq_addr = "penumbra21attacker".into();
+        let (_, stolen_regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "penumbra-2-test",
+            "inbox-r",
+            &prog,
+            256,
+            1,
+            1_000_000,
+            &stolen_deltas,
+            None,
+            None,
+            0,
+            1,
+            &inbox,
+            &prev_state,
+            &batch,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(stolen_regs[10], 0);
     }
 
     #[test]
-    fn elf32_rollup_guest_executes_and_proves_under_abi_v1() {
+    fn elf32_rollup_guest_executes_and_proves_under_abi_v2() {
         use ligerito_vm::{build_minimal_rv32i_elf, encode_rv32i_word, Instr};
         let guest = [
             Instr::Lw { rd: 5, rs1: 2, offset: 0 }, // state[0]
@@ -1206,12 +1350,15 @@ mod tests {
             Instr::Add { rd: 12, rs1: 0, rs2: 0 },
             Instr::Add { rd: 13, rs1: 0, rs2: 0 },
             Instr::Add { rd: 14, rs1: 0, rs2: 0 },
+            Instr::Add { rd: 15, rs1: 0, rs2: 0 },
             Instr::Halt,
         ];
         let words: Vec<u32> = guest.iter().map(|&i| encode_rv32i_word(i).unwrap()).collect();
         let elf = build_minimal_rv32i_elf(&words);
         let prog = Program::from_elf(&elf).unwrap();
-        let (ns, regs) = simulate_rollup_vm(&prog, 32, 1, 0, &[], None, None, &[10], &[32], &[]).unwrap();
+        let (ns, regs) = simulate_rollup_vm_with_domain_and_inbox(
+            "", "", &prog, 32, 1, 0, &[], None, None, 0, 0, &[], &[10], &[32], &[],
+        ).unwrap();
         assert_eq!(ns, vec![42]);
         assert_eq!(regs[10], 1);
     }

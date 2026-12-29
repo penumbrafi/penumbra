@@ -3322,7 +3322,7 @@ impl ReplicatedSimplexActor {
             return;
         }
 
-        let vote = match self.node.verify_da_and_notarize(&header, &shard) {
+        let vote = match self.node.verify_da_and_notarize(&header, &shard, self.zoda_cfg) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(validator = self.my_index, "notarize failed: {e}");
@@ -4676,7 +4676,7 @@ mod tests {
         let mut not_votes = Vec::new();
         let mut fin_votes = Vec::new();
         for (i, node) in nodes.iter_mut().enumerate() {
-            let nv = node.verify_da_and_notarize(&header, &encoded.shards[i]).unwrap();
+            let nv = node.verify_da_and_notarize(&header, &encoded.shards[i], zoda_cfg).unwrap();
             let (fv, _) = node.sign_finalize_fast(&header);
             not_votes.push((i, nv.to_bytes()));
             fin_votes.push((i, fv.to_bytes()));

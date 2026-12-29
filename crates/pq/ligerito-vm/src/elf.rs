@@ -347,10 +347,22 @@ impl Program {
     }
 
     /// Load a standard little-endian RV32I ELF32 binary's executable `PT_LOAD` segment.
-    ///
-    /// If `e_entry > p_vaddr`, a single `JAL x0` trampoline is prepended at VM `pc = 0`
-    /// so execution starts at `e_entry` while preserving all intra-segment relative offsets.
+    /// Rejects non-executable `PT_LOAD` segments so `.rodata`/`.data`/`.bss` are never silently dropped.
+    /// Use [`Program::from_elf_with_ram`] when the binary carries initialized data segments.
     pub fn from_elf(elf_bytes: &[u8]) -> Result<Self, VmError> {
+        let (prog, ram) = Self::from_elf_with_ram(elf_bytes)?;
+        if !ram.is_empty() {
+            return Err(VmError::InvalidProgram(
+                "ELF contains non-executable PT_LOAD data segment; use Program::from_elf_with_ram"
+                    .into(),
+            ));
+        }
+        Ok(prog)
+    }
+
+    /// Load a standard little-endian RV32I `ET_EXEC` ELF32 binary's executable `PT_LOAD` segment
+    /// plus any non-executable `PT_LOAD` data segments (4-byte aligned, zero-filling `.bss`).
+    pub fn from_elf_with_ram(elf_bytes: &[u8]) -> Result<(Self, Vec<(u32, u32)>), VmError> {
         if elf_bytes.len() < 52 {
             return Err(VmError::InvalidProgram("ELF32 header shorter than 52 bytes".into()));
         }
@@ -362,6 +374,12 @@ impl Program {
         }
         if elf_bytes[5] != ELFDATA2LSB {
             return Err(VmError::InvalidProgram("only little-endian ELF32 is supported".into()));
+        }
+        let e_type = read_u16_le(elf_bytes, 16)?;
+        if e_type != 2 {
+            return Err(VmError::InvalidProgram(format!(
+                "unsupported ELF e_type={e_type} (expected 2 ET_EXEC)"
+            )));
         }
         let e_machine = read_u16_le(elf_bytes, 18)?;
         if e_machine != EM_RISCV {
@@ -382,7 +400,8 @@ impl Program {
             )));
         }
 
-        let mut exec_seg: Option<(u32, u32, usize, usize)> = None;
+        let mut exec_seg: Option<(u32, usize, usize, usize)> = None;
+        let mut data_segs: Vec<(u32, usize, usize, usize)> = Vec::new();
         for i in 0..e_phnum {
             let off = e_phoff
                 .checked_add(i.checked_mul(e_phentsize).ok_or_else(|| {
@@ -396,19 +415,29 @@ impl Program {
             let p_offset = read_u32_le(elf_bytes, off + 4)? as usize;
             let p_vaddr = read_u32_le(elf_bytes, off + 8)?;
             let p_filesz = read_u32_le(elf_bytes, off + 16)? as usize;
+            let p_memsz = read_u32_le(elf_bytes, off + 20)? as usize;
             let p_flags = read_u32_le(elf_bytes, off + 24)?;
-            if p_type == PT_LOAD && (p_flags & PF_X) != 0 {
-                if exec_seg.is_some() {
-                    return Err(VmError::InvalidProgram(
-                        "multiple executable PT_LOAD segments not supported".into(),
-                    ));
+            if p_type == PT_LOAD {
+                if (p_flags & PF_X) != 0 {
+                    if exec_seg.is_some() {
+                        return Err(VmError::InvalidProgram(
+                            "multiple executable PT_LOAD segments not supported".into(),
+                        ));
+                    }
+                    exec_seg = Some((p_vaddr, p_offset, p_filesz, p_memsz));
+                } else if p_memsz > 0 {
+                    data_segs.push((p_vaddr, p_offset, p_filesz, p_memsz));
                 }
-                exec_seg = Some((p_vaddr, p_flags, p_offset, p_filesz));
             }
         }
 
-        let (p_vaddr, _flags, p_offset, p_filesz) = exec_seg
+        let (p_vaddr, p_offset, p_filesz, p_memsz) = exec_seg
             .ok_or_else(|| VmError::InvalidProgram("no executable PT_LOAD segment found".into()))?;
+        if p_memsz != p_filesz {
+            return Err(VmError::InvalidProgram(format!(
+                "executable segment p_memsz ({p_memsz}) != p_filesz ({p_filesz})"
+            )));
+        }
         if p_filesz == 0 || (p_filesz & 3) != 0 {
             return Err(VmError::InvalidProgram(format!(
                 "executable segment size {p_filesz} must be non-zero and 4-byte aligned"
@@ -432,22 +461,79 @@ impl Program {
         let need_trampoline = e_entry > p_vaddr;
         let word_count = p_filesz / 4;
         let mut instrs = Vec::with_capacity(word_count + usize::from(need_trampoline));
-        let base_vm_pc: u32 = if need_trampoline {
+        if need_trampoline {
             let entry_off = e_entry - p_vaddr;
             instrs.push(Instr::Jal {
                 rd: 0,
                 offset: (entry_off.wrapping_add(4)) as i32,
             });
-            4
-        } else {
-            0
-        };
+        }
         for (i, chunk) in seg_bytes.chunks_exact(4).enumerate() {
             let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let vm_pc = base_vm_pc.wrapping_add((i as u32).wrapping_mul(4));
-            instrs.push(decode_rv32i_word(word, vm_pc)?);
+            let opcode = word & 0x7f;
+            if opcode == 0x67 && p_vaddr != 0 {
+                return Err(VmError::InvalidProgram(
+                    "JALR in executable segment linked at non-zero p_vaddr is unsupported".into(),
+                ));
+            }
+            let linked_vaddr = p_vaddr.wrapping_add((i as u32).wrapping_mul(4));
+            if opcode == 0x17 && need_trampoline {
+                let target = linked_vaddr.wrapping_add(word & 0xffff_f000);
+                if target >= p_vaddr && target < seg_vaddr_end {
+                    return Err(VmError::InvalidProgram(
+                        "AUIPC targeting shifted executable segment is unsupported with entry trampoline".into(),
+                    ));
+                }
+            }
+            instrs.push(decode_rv32i_word(word, linked_vaddr)?);
         }
-        Self::new(instrs)
+
+        let mut ram_map = std::collections::BTreeMap::<u32, u32>::new();
+        for (dvaddr, doff, dfilesz, dmemsz) in data_segs {
+            if (dvaddr & 3) != 0 {
+                return Err(VmError::InvalidProgram(format!(
+                    "data segment vaddr {dvaddr:#x} is not 4-byte aligned"
+                )));
+            }
+            if dfilesz > dmemsz {
+                return Err(VmError::InvalidProgram(
+                    "data segment p_filesz exceeds p_memsz".into(),
+                ));
+            }
+            if dmemsz > 1024 * 1024 {
+                return Err(VmError::InvalidProgram(
+                    "data segment exceeds 1 MiB loader limit".into(),
+                ));
+            }
+            let dend = doff
+                .checked_add(dfilesz)
+                .ok_or_else(|| VmError::InvalidProgram("ELF data segment offset overflow".into()))?;
+            let dbytes = elf_bytes
+                .get(doff..dend)
+                .ok_or_else(|| VmError::InvalidProgram("ELF data segment out of bounds".into()))?;
+            let padded_words = dmemsz.div_ceil(4);
+            for w_idx in 0..padded_words {
+                let addr = dvaddr
+                    .checked_add((w_idx as u32).checked_mul(4).ok_or_else(|| {
+                        VmError::InvalidProgram("ELF data vaddr overflow".into())
+                    })?)
+                    .ok_or_else(|| VmError::InvalidProgram("ELF data vaddr overflow".into()))?;
+                let mut wb = [0u8; 4];
+                let byte_off = w_idx * 4;
+                for j in 0..4 {
+                    if let Some(&b) = dbytes.get(byte_off + j) {
+                        wb[j] = b;
+                    }
+                }
+                if ram_map.insert(addr, u32::from_le_bytes(wb)).is_some() {
+                    return Err(VmError::InvalidProgram(format!(
+                        "overlapping data segment address {addr:#x}"
+                    )));
+                }
+            }
+        }
+        let ram: Vec<(u32, u32)> = ram_map.into_iter().collect();
+        Ok((Self::new(instrs)?, ram))
     }
 }
 
@@ -523,6 +609,78 @@ mod tests {
         let lb_word = (0u32 << 20) | (1 << 15) | (0 << 12) | (2 << 7) | 0x03;
         let bad_op = build_minimal_rv32i_elf(&[lb_word, 0x0000_0073]);
         assert!(Program::from_elf(&bad_op).is_err());
+
+        // Non-ET_EXEC must be rejected.
+        let mut bad_type = build_minimal_rv32i_elf(&[0x0000_0073]);
+        bad_type[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        assert!(Program::from_elf(&bad_type).is_err());
+    }
+
+    #[test]
+    fn elf_loads_data_segment_and_validates_statement_bounds() {
+        // Build ELF32 with 1 exec segment and 1 data segment (.rodata + .bss).
+        let ehdr_len = 52usize;
+        let phdr_len = 32usize;
+        let code_off = ehdr_len + 2 * phdr_len;
+        let code_words = [0x0000_0073u32]; // ECALL
+        let data_off = code_off + 4;
+        let data_bytes = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let mut out = vec![0u8; data_off + data_bytes.len()];
+        out[0..4].copy_from_slice(&ELF_MAGIC);
+        out[4] = ELFCLASS32;
+        out[5] = ELFDATA2LSB;
+        out[6] = 1;
+        out[16..18].copy_from_slice(&2u16.to_le_bytes());
+        out[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+        out[20..24].copy_from_slice(&1u32.to_le_bytes());
+        out[28..32].copy_from_slice(&(ehdr_len as u32).to_le_bytes());
+        out[40..42].copy_from_slice(&(ehdr_len as u16).to_le_bytes());
+        out[42..44].copy_from_slice(&(phdr_len as u16).to_le_bytes());
+        out[44..46].copy_from_slice(&2u16.to_le_bytes());
+        // phdr 0: exec
+        let ph0 = &mut out[ehdr_len..ehdr_len + phdr_len];
+        ph0[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        ph0[4..8].copy_from_slice(&(code_off as u32).to_le_bytes());
+        ph0[16..20].copy_from_slice(&4u32.to_le_bytes());
+        ph0[20..24].copy_from_slice(&4u32.to_le_bytes());
+        ph0[24..28].copy_from_slice(&(PF_X | 4).to_le_bytes());
+        ph0[28..32].copy_from_slice(&4u32.to_le_bytes());
+        // phdr 1: data (.rodata 5B + .bss 3B => 2 words)
+        let ph1 = &mut out[ehdr_len + phdr_len..ehdr_len + 2 * phdr_len];
+        ph1[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        ph1[4..8].copy_from_slice(&(data_off as u32).to_le_bytes());
+        ph1[8..12].copy_from_slice(&0x3000u32.to_le_bytes());
+        ph1[12..16].copy_from_slice(&0x3000u32.to_le_bytes());
+        ph1[16..20].copy_from_slice(&(data_bytes.len() as u32).to_le_bytes());
+        ph1[20..24].copy_from_slice(&8u32.to_le_bytes());
+        ph1[24..28].copy_from_slice(&6u32.to_le_bytes()); // R|W
+        ph1[28..32].copy_from_slice(&4u32.to_le_bytes());
+        out[code_off..code_off + 4].copy_from_slice(&code_words[0].to_le_bytes());
+        out[data_off..data_off + data_bytes.len()].copy_from_slice(&data_bytes);
+
+        // from_elf must reject rather than silently dropping data segment.
+        assert!(Program::from_elf(&out).is_err());
+        let (prog, ram) = Program::from_elf_with_ram(&out).unwrap();
+        assert_eq!(ram, vec![(0x3000, 0x4433_2211), (0x3004, 0x0000_0055)]);
+
+        // Statement::validate must reject overflowing advice_words and invalid register indices.
+        let mut stmt = Statement {
+            program_digest: prog.program_digest(),
+            num_cycles: 4,
+            initial_regs: [0u32; 32],
+            public_initial_ram: vec![],
+            expected_final_regs: [0u32; 32],
+            expected_public_final_ram: vec![],
+            advice_base_addr: 0x2000,
+            advice_words: 1usize << 32,
+        };
+        assert!(stmt.validate(&prog).is_err());
+        stmt.advice_words = 1;
+        let bad_prog = Program {
+            instrs: vec![Instr::Add { rd: 65, rs1: 0, rs2: 3 }],
+        };
+        stmt.program_digest = bad_prog.program_digest();
+        assert!(stmt.validate(&bad_prog).is_err());
     }
 
     #[test]

@@ -226,7 +226,7 @@ mod tests {
         // 4. Tampered ZODA shard MUST be rejected before notarizing!
         let mut bad_shard = da1.shards[0].clone();
         bad_shard.words[0] ^= 1;
-        assert!(nodes[0].verify_da_and_notarize(&cert1.header, &bad_shard).is_err());
+        assert!(nodes[0].verify_da_and_notarize(&cert1.header, &bad_shard, ZodaConfig::validators_7()).is_err());
 
         // 5. Block 2: spend note_um -> DEX swap + FROST burn + triggers Tachyon epoch pruning at height=2!
         let plan2 = PqTransactionPlan {
@@ -506,7 +506,7 @@ mod tests {
             da_payload_bytes: 20,
             tx_count: 1,
         };
-        let n0 = nodes[0].verify_da_and_notarize(&hdr, &da.shards[0]).unwrap();
+        let n0 = nodes[0].verify_da_and_notarize(&hdr, &da.shards[0], ZodaConfig::validators_7()).unwrap();
         let (f0, _) = nodes[0].sign_finalize_fast(&hdr);
         let stuffed_cert = SimplexFinalityCert {
             header: hdr.clone(),

@@ -46,8 +46,17 @@ async fn main() {
         "[compute-market-zk] MPP 402 Session: {}",
         format_www_authenticate(&sch)
     );
-    mpp.register_verified_channel(&hex::encode(ch_id), &client.root_hex(), 100, now_unix + 600)
-        .expect("register verified channel");
+    mpp.register_verified_channel_bound(
+        &hex::encode(ch_id),
+        &client.root_hex(),
+        100,
+        now_unix + 600,
+        Some("USDC"),
+        Some(10_000),
+        Some(&host_addr),
+        1_000,
+    )
+    .expect("register verified channel");
     let auth_hdr = client
         .next_voucher_header(sch, 10)
         .expect("next voucher header");
@@ -90,6 +99,8 @@ async fn main() {
         bond_note_hex: None,
         bond_position: None,
         bond_tx_hash: None,
+        bond_locked_on_l1: false,
+        used_wots_slots: [0u64; 4],
     };
 
     let reg_body = serde_json::json!({
@@ -98,8 +109,10 @@ async fn main() {
         "share_token_id": "CMP",
         "program_id_hex": prog_hex,
         "genesis_state_root_hex": genesis_root,
+        "genesis_state_words": genesis_state,
         "min_collator_bond_micro": 5_000_000,
         "treasury_escrow_cap_micro": 250_000_000,
+        "require_funded_vault": false,
         "initial_collators": [col],
     });
     let _ = http
@@ -141,6 +154,7 @@ async fn main() {
             denom: "USDC".to_string(),
             amount_micro: 4_500_000,
             memo: "compute-sla-ok".to_string(),
+            recipient_ek_hex: None,
         }],
         None,
         None,

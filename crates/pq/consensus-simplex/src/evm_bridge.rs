@@ -854,7 +854,7 @@ mod tests {
         assert!(parse_evm_address("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48").is_ok());
         assert!(parse_evm_address("not_an_evm_address").is_err());
         let chains = supported_evm_testnets();
-        assert_eq!(chains.len(), 6);
+        assert_eq!(chains.len(), 7);
         assert!(chains.iter().all(|c| c.supported_assets.iter().any(|a| a == "UM")));
     }
 

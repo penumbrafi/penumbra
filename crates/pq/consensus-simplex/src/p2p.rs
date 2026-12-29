@@ -1294,7 +1294,7 @@ impl SimplexP2pActor {
             self.notarized_views.remove(&header.view);
             return;
         }
-        let vote = match self.node.verify_da_and_notarize(&header, &shard) {
+        let vote = match self.node.verify_da_and_notarize(&header, &shard, self.zoda_cfg) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(validator = self.my_index, "notarize failed: {e}");

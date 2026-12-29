@@ -94,6 +94,8 @@ async fn main() {
         bond_note_hex: None,
         bond_position: None,
         bond_tx_hash: None,
+        bond_locked_on_l1: false,
+        used_wots_slots: [0u64; 4],
     };
 
     let reg_body = serde_json::json!({
@@ -102,8 +104,10 @@ async fn main() {
         "share_token_id": "STITCH",
         "program_id_hex": prog_hex,
         "genesis_state_root_hex": genesis_root,
+        "genesis_state_words": genesis_state,
         "min_collator_bond_micro": 5_000_000,
         "treasury_escrow_cap_micro": 500_000_000,
+        "require_funded_vault": false,
         "permissionless_fallback_blocks": 2,
         "initial_collators": [col],
     });
@@ -178,6 +182,7 @@ async fn main() {
         denom: "USDC".to_string(),
         amount_micro: 2_000_000,
         memo: "rsi-royalty-zk-live".to_string(),
+        recipient_ek_hex: None,
     }];
     let t0 = std::time::Instant::now();
     let prepared = prepare_zk_rollup_block(
@@ -277,6 +282,7 @@ async fn main() {
         denom: "USDC".to_string(),
         amount_micro: 3_000_000,
         memo: "rsi-royalty-permissionless-fallback".to_string(),
+        recipient_ek_hex: None,
     }];
     let t1 = std::time::Instant::now();
     let prepared2 = prepare_permissionless_zk_block(

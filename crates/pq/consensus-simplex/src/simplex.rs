@@ -16,7 +16,9 @@ use penumbra_pq_pool::{blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard};
+use crate::zoda::{
+    encode_block_da, verify_shard_for_config, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard,
+};
 
 #[derive(Debug, Error)]
 pub enum ConsensusError {
@@ -229,17 +231,16 @@ impl SimplexValidatorNode {
     }
 
     /// ZODA-gated Notarize: verifies this validator's ZODA shard against `header.zoda_root`
-    /// BEFORE signing a stateless PQ `NotarizeVote`!
+    /// and the validator set's `(k, n)` configuration BEFORE signing a stateless PQ `NotarizeVote`.
     pub fn verify_da_and_notarize(
         &mut self,
         header: &SimplexBlockHeader,
         my_shard: &ZodaShard,
+        expected_cfg: ZodaConfig,
     ) -> Result<NotarizeVote, ConsensusError> {
         if my_shard.index != self.index
-            || my_shard.k == 0
-            || my_shard.k > my_shard.n
             || my_shard.original_len as u64 != header.da_payload_bytes
-            || !verify_shard(&header.zoda_root, my_shard)
+            || !verify_shard_for_config(&header.zoda_root, my_shard, expected_cfg)
         {
             return Err(ConsensusError::InvalidZodaShard(self.index));
         }
@@ -430,7 +431,7 @@ pub fn run_simplex_block_round<A: ConsensusApp>(
     }
     let mut notarizations = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter_mut().enumerate() {
-        let vote = node.verify_da_and_notarize(&header, &encoded_da.shards[i])?;
+        let vote = node.verify_da_and_notarize(&header, &encoded_da.shards[i], zoda_cfg)?;
         notarizations.push((i, vote));
     }
 

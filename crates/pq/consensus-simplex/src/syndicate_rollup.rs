@@ -26,6 +26,14 @@ pub const COLLATOR_EPOCH_SLOTS: usize = 1 << COLLATOR_TREE_DEPTH; // 256
 pub const MAX_SYNDICATE_ROLLUPS: usize = 256;
 pub const MAX_RECENT_FINALIZED_BLOCKS: usize = 64;
 pub const MAX_SETTLEMENT_DELTAS_PER_BLOCK: usize = 64;
+pub const MAX_COLLATORS_PER_ROLLUP: usize = 32;
+pub const MAX_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 43_200;
+pub const MAX_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 1_000;
+pub const MAX_MEMO_BYTES: usize = 256;
+pub const MAX_STR_FIELD_BYTES: usize = 64;
+pub const MAX_RETAINED_CONSUMED_INBOX: usize = 256;
+pub const MAX_RETAINED_AUTHORED_HEIGHTS: usize = 1_024;
+pub const MAX_AUTH_L1_HEIGHT_LAG: u64 = 2;
 /// Wire prefix distinguishing Simplex-consensus rollup transactions inside `pq_txs`.
 pub const ROLLUP_CONSENSUS_TX_MAGIC: [u8; 4] = *b"P2RL";
 /// Default L1 block delay before an unconsumed inbox deposit can be force-exited.
@@ -34,6 +42,28 @@ pub const DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 100;
 pub const MAX_RECENT_DA_BATCHES: usize = 256;
 /// Default L1 idle window before anyone can advance a ZK rollup permissionlessly.
 pub const DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 16;
+
+fn default_true() -> bool {
+    true
+}
+
+fn push_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn has_nul(s: &str) -> bool {
+    s.as_bytes().contains(&0)
+}
+
+fn validate_clean_field(s: &str, max_len: usize, label: &'static str) -> Result<String, SyndicateRollupError> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || has_nul(trimmed) {
+        return Err(SyndicateRollupError::Invalid(label));
+    }
+    Ok(trimmed.to_string())
+}
 
 /// Derive the canonical keyless shielded vault `PqAddress` for a Syndicate Rollup.
 ///
@@ -60,10 +90,85 @@ pub fn rollup_vault_address(chain_id: &str, rollup_id: &str) -> PqAddress {
 }
 
 
+/// Derive the canonical keyless shielded bond escrow vault `PqAddress` for a Syndicate Rollup.
+///
+/// No spending key preimage exists for this address; locked collator share coins can only be
+/// released by consensus-verified `ClaimUnbond` (after unbonding delay) or `SubmitEquivocation`.
+pub fn rollup_bond_vault_address(chain_id: &str, rollup_id: &str) -> PqAddress {
+    let mut pre = Vec::with_capacity(chain_id.len() + rollup_id.len() + 8);
+    push_lp(&mut pre, chain_id.trim().as_bytes());
+    push_lp(&mut pre, rollup_id.trim().as_bytes());
+    let div_h = blake3_hash(b"penumbra2-rollup-bond-vault-div-v2", &pre);
+    let mut diversifier = [0u8; 16];
+    diversifier.copy_from_slice(&div_h[..16]);
+    let mut spend_tag = blake3_hash(b"penumbra2-rollup-bond-vault-pkd-v2", &pre);
+    if spend_tag == [0u8; 32] {
+        spend_tag[0] = 1;
+    }
+    PqAddress {
+        diversifier,
+        spend_tag,
+    }
+}
+
+/// Bind `(chain_id, rollup_id, sender_pq_addr, memo, user_nonce)` into a deposit note's `rseed`
+/// so outer `DepositInbox` metadata cannot be swapped or front-run in the mempool.
+pub fn derive_rollup_deposit_rseed(
+    chain_id: &str,
+    rollup_id: &str,
+    sender_pq_addr: &str,
+    memo: &str,
+    user_nonce: &[u8; 32],
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(chain_id.len() + rollup_id.len() + sender_pq_addr.len() + memo.len() + 48);
+    push_lp(&mut pre, chain_id.trim().as_bytes());
+    push_lp(&mut pre, rollup_id.trim().as_bytes());
+    push_lp(&mut pre, sender_pq_addr.trim().as_bytes());
+    push_lp(&mut pre, memo.as_bytes());
+    pre.extend_from_slice(user_nonce);
+    blake3_hash(b"penumbra2-rollup-deposit-rseed-v1", &pre)
+}
+
+/// Domain-separated digest signed by a collator's WOTS+C key to authorize `RequestUnbond`.
+pub fn compute_unbond_auth_hash(
+    chain_id: &str,
+    rollup_id: &str,
+    collator_id: &str,
+    wots_epoch: u64,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(chain_id.len() + rollup_id.len() + collator_id.len() + 20);
+    push_lp(&mut pre, chain_id.trim().as_bytes());
+    push_lp(&mut pre, rollup_id.trim().as_bytes());
+    push_lp(&mut pre, collator_id.trim().as_bytes());
+    pre.extend_from_slice(&wots_epoch.to_le_bytes());
+    blake3_hash(b"penumbra2-rollup-unbond-auth-v1", &pre)
+}
+
+/// Legacy domain constructor retained for helper compatibility; prefer [`collator_domain_for_rollup`].
 pub fn collator_domain(entity_id: u32, epoch: u64, slot_idx: u32) -> Domain {
     let mut eid = [0u8; 16];
     eid[0..4].copy_from_slice(&entity_id.to_le_bytes());
     eid[4..12].copy_from_slice(&epoch.to_le_bytes());
+    Domain::new(eid, slot_idx as u64)
+}
+
+/// Domain strictly bound to `(chain_id, rollup_id, entity_id, epoch, slot_idx)` preventing
+/// cross-chain and cross-rollup WOTS+C key reuse and signature replay.
+pub fn collator_domain_for_rollup(
+    chain_id: &str,
+    rollup_id: &str,
+    entity_id: u32,
+    epoch: u64,
+    slot_idx: u32,
+) -> Domain {
+    let mut pre = Vec::with_capacity(chain_id.len() + rollup_id.len() + 20);
+    push_lp(&mut pre, chain_id.trim().as_bytes());
+    push_lp(&mut pre, rollup_id.trim().as_bytes());
+    pre.extend_from_slice(&entity_id.to_le_bytes());
+    pre.extend_from_slice(&epoch.to_le_bytes());
+    let h = blake3_hash(b"penumbra2-rollup-collator-domain-v2", &pre);
+    let mut eid = [0u8; 16];
+    eid.copy_from_slice(&h[..16]);
     Domain::new(eid, slot_idx as u64)
 }
 
@@ -97,10 +202,33 @@ pub struct CollatorWotsKeypair {
 
 impl CollatorWotsKeypair {
     pub fn derive(seed: &[u8; 32], entity_id: u32, epoch: u64) -> Self {
+        Self::derive_with_domain(seed, entity_id, epoch, |slot| {
+            collator_domain(entity_id, epoch, slot)
+        })
+    }
+
+    pub fn derive_for_rollup(
+        seed: &[u8; 32],
+        chain_id: &str,
+        rollup_id: &str,
+        entity_id: u32,
+        epoch: u64,
+    ) -> Self {
+        Self::derive_with_domain(seed, entity_id, epoch, |slot| {
+            collator_domain_for_rollup(chain_id, rollup_id, entity_id, epoch, slot)
+        })
+    }
+
+    fn derive_with_domain(
+        seed: &[u8; 32],
+        entity_id: u32,
+        epoch: u64,
+        domain_fn: impl Fn(u32) -> Domain,
+    ) -> Self {
         let mut keys = Vec::with_capacity(COLLATOR_EPOCH_SLOTS);
         let mut leaves = Vec::with_capacity(COLLATOR_EPOCH_SLOTS);
         for slot in 0..COLLATOR_EPOCH_SLOTS as u32 {
-            let kp = WotsKeyPair::derive(seed, collator_domain(entity_id, epoch, slot));
+            let kp = WotsKeyPair::derive(seed, domain_fn(slot));
             leaves.push(wots_leaf_hash(&kp.pk.0));
             keys.push(kp);
         }
@@ -153,6 +281,24 @@ impl CollatorWotsKeypair {
     }
 }
 
+/// Verify a collator's XMSS-lite WOTS+C signature against `(chain_id, rollup_id, entity_id, epoch, expected_root)`.
+pub fn verify_collator_sig_for_rollup(
+    chain_id: &str,
+    rollup_id: &str,
+    entity_id: u32,
+    epoch: u64,
+    expected_root_hex: &str,
+    header_hash: &[u8; 32],
+    sig: &CollatorBlockSig,
+) -> bool {
+    verify_collator_sig_with_domain(
+        expected_root_hex,
+        header_hash,
+        sig,
+        collator_domain_for_rollup(chain_id, rollup_id, entity_id, epoch, sig.slot_idx),
+    )
+}
+
 /// Verify a collator's XMSS-lite WOTS+C signature against `(entity_id, epoch, expected_root)`.
 pub fn verify_collator_sig(
     entity_id: u32,
@@ -160,6 +306,20 @@ pub fn verify_collator_sig(
     expected_root_hex: &str,
     header_hash: &[u8; 32],
     sig: &CollatorBlockSig,
+) -> bool {
+    verify_collator_sig_with_domain(
+        expected_root_hex,
+        header_hash,
+        sig,
+        collator_domain(entity_id, epoch, sig.slot_idx),
+    )
+}
+
+fn verify_collator_sig_with_domain(
+    expected_root_hex: &str,
+    header_hash: &[u8; 32],
+    sig: &CollatorBlockSig,
+    domain: Domain,
 ) -> bool {
     if (sig.slot_idx as usize) >= COLLATOR_EPOCH_SLOTS
         || sig.merkle_siblings_hex.len() != COLLATOR_TREE_DEPTH
@@ -185,7 +345,6 @@ pub fn verify_collator_sig(
         return false;
     };
 
-    // 1. Verify depth-8 Merkle inclusion of WOTS public key in collator's epoch root.
     let mut cur = wots_leaf_hash(&pk);
     let mut pos = sig.slot_idx as usize;
     for sib_hex in &sig.merkle_siblings_hex {
@@ -206,14 +365,8 @@ pub fn verify_collator_sig(
         return false;
     }
 
-    // 2. Verify WOTS+C one-time signature over `header_hash`.
     let wots_sig = WotsSignature::from_bytes(&sig_arr);
-    ligerito_wots::verify_one(
-        &WotsPublicKey(pk),
-        &collator_domain(entity_id, epoch, sig.slot_idx),
-        header_hash,
-        &wots_sig,
-    )
+    ligerito_wots::verify_one(&WotsPublicKey(pk), &domain, header_hash, &wots_sig)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +376,8 @@ pub struct SettlementDelta {
     pub amount_micro: u64,
     #[serde(default)]
     pub memo: String,
+    #[serde(default)]
+    pub recipient_ek_hex: Option<String>,
 }
 
 /// L1-enforced inbound deposit queued for a Syndicate Rollup (monotonic `seq`, 1-indexed).
@@ -238,6 +393,8 @@ pub struct RollupInboxEntry {
     pub deposit_tx_hash: String,
     #[serde(default)]
     pub force_exited: bool,
+    #[serde(default)]
+    pub sender_ek_hex: Option<String>,
 }
 
 /// Receipt recorded when L1 disburses a shielded note from the rollup's keyless vault.
@@ -252,8 +409,69 @@ pub struct DisbursedSettlement {
 }
 
 /// Deterministic 32-byte rollup header commitment signed by the active Aura collator.
-/// Binds optional self-sovereign governance outputs (`next_program_id_hex`, `next_collators`)
-/// and the monotonic L1→Rollup inbox cursor (`consumed_inbox_seq`).
+/// Uses strict length-prefixed framing bound to `(chain_id, rollup_id)` with zero NUL delimiters,
+/// and binds all governance outputs (including `pq_payout_addr`) and `consumed_inbox_seq`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_rollup_header_hash_v2(
+    chain_id: &str,
+    rollup_id: &str,
+    rollup_height: u64,
+    l1_height: u64,
+    prev_state_root_hex: &str,
+    new_state_root_hex: &str,
+    da_blob_hash_hex: &str,
+    program_id_hex: &str,
+    collator_id: &str,
+    settlement_deltas: &[SettlementDelta],
+    next_program_id_hex: Option<&str>,
+    next_collators: Option<&[CollatorEntry]>,
+    consumed_inbox_seq: u64,
+) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(384 + settlement_deltas.len() * 112);
+    push_lp(&mut pre, chain_id.trim().as_bytes());
+    push_lp(&mut pre, rollup_id.trim().as_bytes());
+    pre.extend_from_slice(&rollup_height.to_le_bytes());
+    pre.extend_from_slice(&l1_height.to_le_bytes());
+    push_lp(&mut pre, prev_state_root_hex.trim().to_ascii_lowercase().as_bytes());
+    push_lp(&mut pre, new_state_root_hex.trim().to_ascii_lowercase().as_bytes());
+    push_lp(&mut pre, da_blob_hash_hex.trim().to_ascii_lowercase().as_bytes());
+    push_lp(&mut pre, program_id_hex.trim().to_ascii_lowercase().as_bytes());
+    push_lp(&mut pre, collator_id.trim().as_bytes());
+    pre.extend_from_slice(&(settlement_deltas.len() as u64).to_le_bytes());
+    for d in settlement_deltas {
+        push_lp(&mut pre, d.recipient_pq_addr.trim().as_bytes());
+        push_lp(&mut pre, d.denom.trim().as_bytes());
+        pre.extend_from_slice(&d.amount_micro.to_le_bytes());
+        push_lp(&mut pre, d.memo.as_bytes());
+    }
+    match next_program_id_hex {
+        Some(p) => {
+            pre.push(1);
+            push_lp(&mut pre, p.trim().to_ascii_lowercase().as_bytes());
+        }
+        None => pre.push(0),
+    }
+    match next_collators {
+        Some(cols) => {
+            pre.push(1);
+            pre.extend_from_slice(&(cols.len() as u64).to_le_bytes());
+            for c in cols {
+                push_lp(&mut pre, c.collator_id.trim().as_bytes());
+                pre.extend_from_slice(&c.entity_id.to_le_bytes());
+                pre.extend_from_slice(&c.wots_epoch.to_le_bytes());
+                push_lp(&mut pre, c.wots_root_hex.trim().to_ascii_lowercase().as_bytes());
+                push_lp(&mut pre, c.pq_payout_addr.trim().as_bytes());
+                pre.extend_from_slice(&c.bond_micro.to_le_bytes());
+            }
+        }
+        None => pre.push(0),
+    }
+    pre.push(1);
+    pre.extend_from_slice(&consumed_inbox_seq.to_le_bytes());
+    blake3_hash(b"penumbra2-syndicate-rollup-header-v2", &pre)
+}
+
+/// Compatibility wrapper calling [`compute_rollup_header_hash_v2`] with empty `chain_id`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_rollup_header_hash(
     rollup_id: &str,
@@ -269,58 +487,31 @@ pub fn compute_rollup_header_hash(
     next_collators: Option<&[CollatorEntry]>,
     consumed_inbox_seq: u64,
 ) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(320 + settlement_deltas.len() * 96);
-    pre.extend_from_slice(rollup_id.trim().as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(&rollup_height.to_le_bytes());
-    pre.extend_from_slice(&l1_height.to_le_bytes());
-    pre.extend_from_slice(prev_state_root_hex.trim().to_ascii_lowercase().as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(new_state_root_hex.trim().to_ascii_lowercase().as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(da_blob_hash_hex.trim().to_ascii_lowercase().as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(program_id_hex.trim().to_ascii_lowercase().as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(collator_id.trim().as_bytes());
-    pre.push(0);
-    pre.extend_from_slice(&(settlement_deltas.len() as u64).to_le_bytes());
-    for d in settlement_deltas {
-        pre.extend_from_slice(d.recipient_pq_addr.trim().as_bytes());
-        pre.push(0);
-        pre.extend_from_slice(d.denom.trim().as_bytes());
-        pre.push(0);
-        pre.extend_from_slice(&d.amount_micro.to_le_bytes());
-        pre.extend_from_slice(d.memo.as_bytes());
-        pre.push(0);
-    }
-    match next_program_id_hex {
-        Some(p) => {
-            pre.push(1);
-            pre.extend_from_slice(p.trim().to_ascii_lowercase().as_bytes());
-            pre.push(0);
-        }
-        None => pre.push(0),
-    }
-    match next_collators {
-        Some(cols) => {
-            pre.push(1);
-            pre.extend_from_slice(&(cols.len() as u64).to_le_bytes());
-            for c in cols {
-                pre.extend_from_slice(c.collator_id.trim().as_bytes());
-                pre.push(0);
-                pre.extend_from_slice(&c.entity_id.to_le_bytes());
-                pre.extend_from_slice(&c.wots_epoch.to_le_bytes());
-                pre.extend_from_slice(c.wots_root_hex.trim().to_ascii_lowercase().as_bytes());
-                pre.push(0);
-                pre.extend_from_slice(&c.bond_micro.to_le_bytes());
-            }
-        }
-        None => pre.push(0),
-    }
-    pre.push(1);
-    pre.extend_from_slice(&consumed_inbox_seq.to_le_bytes());
-    blake3_hash(b"penumbra2-voc-rollup-header-v1", &pre)
+    compute_rollup_header_hash_v2(
+        "",
+        rollup_id,
+        rollup_height,
+        l1_height,
+        prev_state_root_hex,
+        new_state_root_hex,
+        da_blob_hash_hex,
+        program_id_hex,
+        collator_id,
+        settlement_deltas,
+        next_program_id_hex,
+        next_collators,
+        consumed_inbox_seq,
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCollatorUnbond {
+    pub collator_id: String,
+    pub pq_payout_addr: String,
+    pub bond_micro: u64,
+    #[serde(default)]
+    pub bond_locked_on_l1: bool,
+    pub ready_l1_height: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,12 +525,40 @@ pub struct CollatorEntry {
     pub active: bool,
     pub slashed: bool,
     pub blocks_authored: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub bond_note_hex: Option<String>,
     #[serde(default)]
     pub bond_position: Option<u64>,
     #[serde(default)]
     pub bond_tx_hash: Option<String>,
+    #[serde(default)]
+    pub bond_locked_on_l1: bool,
+    #[serde(default)]
+    pub used_wots_slots: [u64; 4],
+}
+
+impl CollatorEntry {
+    pub fn is_slot_used(&self, slot_idx: u32) -> bool {
+        let idx = slot_idx as usize;
+        if idx >= COLLATOR_EPOCH_SLOTS {
+            return true;
+        }
+        (self.used_wots_slots[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    pub fn mark_slot_used(&mut self, slot_idx: u32) {
+        let idx = slot_idx as usize;
+        if idx < COLLATOR_EPOCH_SLOTS {
+            self.used_wots_slots[idx / 64] |= 1u64 << (idx % 64);
+        }
+    }
+
+    pub fn clear_private_bond_fields(&mut self) {
+        self.bond_note_hex = None;
+        self.bond_position = None;
+        self.bond_tx_hash = None;
+        self.bond_locked_on_l1 = false;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,7 +610,7 @@ pub struct EquivocationSlashRecord {
 pub struct SyndicateRollupRecord {
     pub rollup_id: String,
     pub slug: String,
-    #[serde(alias = "share_token_id")]
+    #[serde(alias = "voc_token_id")]
     pub share_token_id: String,
     pub program_id_hex: String,
     pub genesis_state_root_hex: String,
@@ -405,7 +624,7 @@ pub struct SyndicateRollupRecord {
     pub treasury_disbursed_micro: u64,
     #[serde(default)]
     pub treasury_pq_addr: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub require_funded_vault: bool,
     #[serde(default)]
     pub escape_hatch_delay_blocks: u64,
@@ -417,13 +636,24 @@ pub struct SyndicateRollupRecord {
     pub consumed_inbox_seq: u64,
     #[serde(default)]
     pub inbox: Vec<RollupInboxEntry>,
+    /// Legacy summary view of settled vault balances kept for RPC compatibility.
     #[serde(default)]
     pub vault_balances_micro: BTreeMap<String, u64>,
+    /// Disjoint escrow ledger strictly holding unconsumed, non-force-exited inbox deposits.
+    #[serde(default)]
+    pub pending_inbox_escrow_micro: BTreeMap<String, u128>,
+    /// Disjoint spendable vault ledger credited strictly upon consumption of non-exited inbox entries.
+    #[serde(default)]
+    pub settled_vault_balances_micro: BTreeMap<String, u128>,
     #[serde(default)]
     pub da_batches: BTreeMap<u64, Vec<u32>>,
     #[serde(default)]
     pub latest_state_words: Option<Vec<u32>>,
     pub collators: Vec<CollatorEntry>,
+    #[serde(default)]
+    pub pending_unbonds: Vec<PendingCollatorUnbond>,
+    #[serde(default)]
+    pub slashed_collators: BTreeMap<String, String>,
     pub finalized_blocks: Vec<RollupBlockHeader>,
     pub equivocation_slashes: Vec<EquivocationSlashRecord>,
     #[serde(default)]
@@ -440,20 +670,77 @@ impl SyndicateRollupRecord {
         self.collators.iter().filter(|c| c.active && !c.slashed).collect()
     }
 
-    /// Polkadot Aura primary slot leader + fallback leader (when primary missed a slot).
+    pub fn sync_vault_summary(&mut self) {
+        self.vault_balances_micro.clear();
+        for (d, &amt) in &self.settled_vault_balances_micro {
+            let pend = self.pending_inbox_escrow_micro.get(d).copied().unwrap_or(0);
+            let total = amt.saturating_add(pend);
+            self.vault_balances_micro
+                .insert(d.clone(), u64::try_from(total).unwrap_or(u64::MAX));
+        }
+        for (d, &pend) in &self.pending_inbox_escrow_micro {
+            self.vault_balances_micro
+                .entry(d.clone())
+                .or_insert_with(|| u64::try_from(pend).unwrap_or(u64::MAX));
+        }
+    }
+
+    pub fn migrate_legacy_balances(&mut self) {
+        if self.pending_inbox_escrow_micro.is_empty()
+            && self.settled_vault_balances_micro.is_empty()
+            && !self.vault_balances_micro.is_empty()
+        {
+            let mut pending: BTreeMap<String, u128> = BTreeMap::new();
+            for e in &self.inbox {
+                if e.seq > self.consumed_inbox_seq && !e.force_exited {
+                    *pending.entry(e.denom.clone()).or_insert(0) += e.amount_micro as u128;
+                }
+            }
+            for (d, &tot) in &self.vault_balances_micro {
+                let pend = pending.get(d).copied().unwrap_or(0).min(tot as u128);
+                if pend > 0 {
+                    self.pending_inbox_escrow_micro.insert(d.clone(), pend);
+                }
+                let settled = (tot as u128).saturating_sub(pend);
+                if settled > 0 {
+                    self.settled_vault_balances_micro.insert(d.clone(), settled);
+                }
+            }
+        }
+        for c in &self.collators {
+            if c.slashed {
+                self.slashed_collators
+                    .entry(c.collator_id.clone())
+                    .or_insert_with(|| c.wots_root_hex.clone());
+            }
+        }
+        self.sync_vault_summary();
+    }
+
+    /// Aura primary slot leader + fallback leader (when primary missed a slot).
     pub fn expected_collators(&self, l1_height: u64) -> (Option<String>, Option<String>) {
         let active = self.active_collators();
         if active.is_empty() {
             return (None, None);
         }
-        let k = active.len();
-        let primary = active[(l1_height as usize) % k].collator_id.clone();
+        let k = active.len() as u64;
+        let primary_idx = (l1_height % k) as usize;
+        let primary = active[primary_idx].collator_id.clone();
         let fallback = if k > 1 && l1_height > self.last_l1_height.saturating_add(1) {
-            Some(active[((l1_height as usize) + 1) % k].collator_id.clone())
+            let fb_idx = (((l1_height % k) + 1) % k) as usize;
+            Some(active[fb_idx].collator_id.clone())
         } else {
             None
         };
         (Some(primary), fallback)
+    }
+
+    pub fn effective_escape_hatch_delay_blocks(&self) -> u64 {
+        if self.escape_hatch_delay_blocks == 0 {
+            DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS
+        } else {
+            self.escape_hatch_delay_blocks
+        }
     }
 
     pub fn effective_permissionless_fallback_blocks(&self) -> u64 {
@@ -464,8 +751,20 @@ impl SyndicateRollupRecord {
         }
     }
 
+    /// Oldest unconsumed, non-force-exited inbox entry that has waited past the fallback delay.
+    pub fn overdue_inbox_seq(&self, current_l1_height: u64) -> Option<u64> {
+        let delay = self.effective_permissionless_fallback_blocks();
+        self.inbox
+            .iter()
+            .filter(|e| e.seq > self.consumed_inbox_seq && !e.force_exited)
+            .find(|e| current_l1_height >= e.deposited_l1_height.saturating_add(delay))
+            .map(|e| e.seq)
+    }
+
     pub fn is_permissionless_fallback_open(&self, l1_height: u64) -> bool {
-        l1_height >= self.last_l1_height.saturating_add(self.effective_permissionless_fallback_blocks())
+        let delay = self.effective_permissionless_fallback_blocks();
+        l1_height >= self.last_l1_height.saturating_add(delay)
+            || self.overdue_inbox_seq(l1_height).is_some()
     }
 
     fn header_key(rollup_height: u64, collator_id: &str) -> String {
@@ -540,6 +839,16 @@ pub enum SyndicateRollupError {
         mature_at: u64,
         current_l1_height: u64,
     },
+    #[error("collator '{0}' already unbonding")]
+    UnbondPending(String),
+    #[error("unbond for collator '{collator_id}' not ready until L1 height {ready_l1_height} (current {current_l1_height})")]
+    UnbondNotReady {
+        collator_id: String,
+        ready_l1_height: u64,
+        current_l1_height: u64,
+    },
+    #[error("WOTS+C one-time slot {slot_idx} already used by collator '{collator_id}'")]
+    WotsSlotReused { collator_id: String, slot_idx: u32 },
     #[error("permissionless ZK fallback not open yet: opens at L1 height {opens_at} (current {current_l1_height})")]
     PermissionlessFallbackNotOpen {
         opens_at: u64,
@@ -551,14 +860,14 @@ pub enum SyndicateRollupError {
 pub struct RegisterRollupInput {
     pub rollup_id: String,
     pub slug: String,
-    #[serde(alias = "share_token_id")]
+    #[serde(alias = "voc_token_id")]
     pub share_token_id: String,
     pub program_id_hex: String,
     pub genesis_state_root_hex: String,
     pub min_collator_bond_micro: u64,
     pub treasury_escrow_cap_micro: u64,
     pub treasury_pq_addr: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub require_funded_vault: bool,
     #[serde(default)]
     pub escape_hatch_delay_blocks: u64,
@@ -566,6 +875,8 @@ pub struct RegisterRollupInput {
     pub permissionless_fallback_blocks: u64,
     pub initial_collators: Vec<CollatorEntry>,
     pub l1_height: u64,
+    #[serde(default)]
+    pub genesis_state_words: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -608,10 +919,42 @@ pub enum RollupConsensusTx {
         deposit_pq_tx_bytes: Vec<u8>,
         deposit_note_bytes: Vec<u8>,
         deposit_output_index: usize,
+        #[serde(default)]
+        user_nonce_hex: Option<String>,
+        #[serde(default)]
+        sender_ek_hex: Option<String>,
     },
     ForceExit {
         rollup_id: String,
         inbox_seq: u64,
+    },
+    AddCollator {
+        rollup_id: String,
+        collator: CollatorEntry,
+        #[serde(default)]
+        bond_pq_tx_bytes: Option<Vec<u8>>,
+        #[serde(default)]
+        bond_note_bytes: Option<Vec<u8>>,
+        #[serde(default)]
+        bond_output_index: usize,
+    },
+    RequestUnbond {
+        rollup_id: String,
+        collator_id: String,
+        sig: CollatorBlockSig,
+    },
+    ClaimUnbond {
+        rollup_id: String,
+        collator_id: String,
+    },
+    SubmitEquivocation {
+        rollup_id: String,
+        rollup_height: u64,
+        collator_id: String,
+        header_a_hash_hex: String,
+        sig_a: CollatorBlockSig,
+        header_b_hash_hex: String,
+        sig_b: CollatorBlockSig,
     },
 }
 
@@ -639,10 +982,14 @@ fn normalize_collator_set(
     if cols.is_empty() {
         return Err(SyndicateRollupError::Invalid("collator set must be non-empty"));
     }
+    if cols.len() > MAX_COLLATORS_PER_ROLLUP {
+        return Err(SyndicateRollupError::Invalid("collator set exceeds maximum size"));
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::with_capacity(cols.len());
     for mut c in cols {
-        if c.collator_id.trim().is_empty() || !is_hex32(&c.wots_root_hex) {
+        c.collator_id = validate_clean_field(&c.collator_id, MAX_STR_FIELD_BYTES, "invalid collator_id")?;
+        if has_nul(&c.pq_payout_addr) || !is_hex32(&c.wots_root_hex) {
             return Err(SyndicateRollupError::Invalid("invalid collator entry"));
         }
         if !seen.insert(c.collator_id.clone()) {
@@ -657,30 +1004,81 @@ fn normalize_collator_set(
         c.active = true;
         c.slashed = false;
         c.wots_root_hex = c.wots_root_hex.trim().to_ascii_lowercase();
+        c.pq_payout_addr = c.pq_payout_addr.trim().to_string();
+        // Never accept caller-supplied escrow metadata.
+        c.clear_private_bond_fields();
         out.push(c);
     }
     Ok(out)
 }
 
-fn apply_sovereign_governance_outputs(rec: &mut SyndicateRollupRecord, blk: &RollupBlockHeader) {
+fn validate_sovereign_governance_rotation(
+    rec: &SyndicateRollupRecord,
+    next_cols: &[CollatorEntry],
+) -> Result<(), SyndicateRollupError> {
+    let prev_map: BTreeMap<&str, &CollatorEntry> = rec
+        .collators
+        .iter()
+        .map(|c| (c.collator_id.as_str(), c))
+        .collect();
+    for c in next_cols {
+        if rec.slashed_collators.contains_key(&c.collator_id) {
+            return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
+        }
+        if let Some(prev) = prev_map.get(c.collator_id.as_str()) {
+            if prev.slashed {
+                return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
+            }
+            if c.pq_payout_addr.trim() != prev.pq_payout_addr.trim() {
+                return Err(SyndicateRollupError::Invalid(
+                    "governance rotation cannot redirect an existing collator's pq_payout_addr",
+                ));
+            }
+        } else if rec.min_collator_bond_micro > 0 {
+            return Err(SyndicateRollupError::Invalid(
+                "new bonded collators must join via AddCollator with an L1 bond lock",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_sovereign_governance_outputs(
+    rec: &mut SyndicateRollupRecord,
+    blk: &RollupBlockHeader,
+    authoritative_l1_height: u64,
+) {
     if let Some(ref next_prog) = blk.next_program_id_hex {
         rec.program_id_hex = next_prog.trim().to_ascii_lowercase();
     }
     if let Some(ref next_cols) = blk.next_collators {
-        let prev_bonds: BTreeMap<String, (Option<String>, Option<u64>, Option<String>)> = rec
+        let prev_map: BTreeMap<String, CollatorEntry> = rec
             .collators
             .iter()
-            .map(|c| {
-                (
-                    c.collator_id.clone(),
-                    (
-                        c.bond_note_hex.clone(),
-                        c.bond_position,
-                        c.bond_tx_hash.clone(),
-                    ),
-                )
-            })
+            .cloned()
+            .map(|c| (c.collator_id.clone(), c))
             .collect();
+        let next_ids: std::collections::BTreeSet<&str> = next_cols
+            .iter()
+            .map(|c| c.collator_id.as_str())
+            .collect();
+        let unbond_delay = rec.effective_escape_hatch_delay_blocks();
+        for (old_id, old_col) in &prev_map {
+            if !next_ids.contains(old_id.as_str())
+                && old_col.active
+                && !old_col.slashed
+                && (old_col.bond_micro > 0 || old_col.bond_locked_on_l1)
+                && !rec.pending_unbonds.iter().any(|u| u.collator_id == *old_id)
+            {
+                rec.pending_unbonds.push(PendingCollatorUnbond {
+                    collator_id: old_col.collator_id.clone(),
+                    pq_payout_addr: old_col.pq_payout_addr.clone(),
+                    bond_micro: old_col.bond_micro,
+                    bond_locked_on_l1: old_col.bond_locked_on_l1,
+                    ready_l1_height: authoritative_l1_height.saturating_add(unbond_delay),
+                });
+            }
+        }
         rec.collators = next_cols
             .iter()
             .cloned()
@@ -688,16 +1086,23 @@ fn apply_sovereign_governance_outputs(rec: &mut SyndicateRollupRecord, blk: &Rol
                 c.active = true;
                 c.slashed = false;
                 c.wots_root_hex = c.wots_root_hex.trim().to_ascii_lowercase();
-                if let Some((prev_note, prev_pos, prev_tx)) = prev_bonds.get(&c.collator_id) {
-                    if c.bond_note_hex.is_none() {
-                        c.bond_note_hex = prev_note.clone();
+                c.clear_private_bond_fields();
+                if let Some(prev) = prev_map.get(&c.collator_id) {
+                    c.pq_payout_addr = prev.pq_payout_addr.clone();
+                    c.bond_note_hex = prev.bond_note_hex.clone();
+                    c.bond_position = prev.bond_position;
+                    c.bond_tx_hash = prev.bond_tx_hash.clone();
+                    c.bond_locked_on_l1 = prev.bond_locked_on_l1;
+                    c.bond_micro = prev.bond_micro;
+                    if prev.wots_epoch == c.wots_epoch && prev.wots_root_hex == c.wots_root_hex {
+                        c.used_wots_slots = prev.used_wots_slots;
+                    } else {
+                        c.used_wots_slots = [0u64; 4];
                     }
-                    if c.bond_position.is_none() {
-                        c.bond_position = *prev_pos;
-                    }
-                    if c.bond_tx_hash.is_none() {
-                        c.bond_tx_hash = prev_tx.clone();
-                    }
+                    c.blocks_authored = prev.blocks_authored;
+                } else {
+                    c.used_wots_slots = [0u64; 4];
+                    c.blocks_authored = 0;
                 }
                 c
             })
@@ -723,21 +1128,54 @@ fn sum_deltas(deltas: &[SettlementDelta]) -> Result<u64, SyndicateRollupError> {
 }
 
 impl SyndicateRollupStore {
-    pub fn load_or_init(path: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+    pub fn migrate_legacy_balances(&mut self) {
+        for rec in self.rollups.values_mut() {
+            rec.migrate_legacy_balances();
+        }
     }
 
+    /// Strictly load store from disk; returns empty store only when the file does not exist.
+    pub fn load_strict(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let mut store: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+        store.migrate_legacy_balances();
+        Ok(store)
+    }
+
+    pub fn load_or_init(path: &Path) -> Self {
+        match Self::load_strict(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("warning: {e}");
+                Self::default()
+            }
+        }
+    }
+
+    /// Crash-safe atomic write with file and parent-directory `fsync`.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
         std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
@@ -745,31 +1183,63 @@ impl SyndicateRollupStore {
         &mut self,
         input: RegisterRollupInput,
     ) -> Result<SyndicateRollupRecord, SyndicateRollupError> {
-        let id = input.rollup_id.trim().to_string();
-        if id.is_empty() || id.len() > 64 {
-            return Err(SyndicateRollupError::Invalid("rollup_id must be 1..=64 chars"));
-        }
+        let id = validate_clean_field(&input.rollup_id, MAX_STR_FIELD_BYTES, "rollup_id must be 1..=64 clean chars")?;
         if self.rollups.contains_key(&id) {
             return Err(SyndicateRollupError::AlreadyExists(id));
         }
         if self.rollups.len() >= MAX_SYNDICATE_ROLLUPS {
             return Err(SyndicateRollupError::CapacityReached);
         }
-        if input.share_token_id.trim().is_empty() {
-            return Err(SyndicateRollupError::Invalid("share_token_id is required"));
+        let slug = if input.slug.trim().is_empty() {
+            id.clone()
+        } else {
+            validate_clean_field(&input.slug, MAX_STR_FIELD_BYTES, "slug must be 1..=64 clean chars")?
+        };
+        let share_token_id = validate_clean_field(
+            &input.share_token_id,
+            MAX_STR_FIELD_BYTES,
+            "share_token_id is required",
+        )?;
+        if has_nul(&input.treasury_pq_addr) || input.treasury_pq_addr.len() > 256 {
+            return Err(SyndicateRollupError::Invalid("invalid treasury_pq_addr"));
         }
         if !is_hex32(&input.program_id_hex) || !is_hex32(&input.genesis_state_root_hex) {
             return Err(SyndicateRollupError::Invalid(
                 "program_id_hex and genesis_state_root_hex must be 32-byte hex",
             ));
         }
+        if input.escape_hatch_delay_blocks > MAX_ESCAPE_HATCH_DELAY_BLOCKS {
+            return Err(SyndicateRollupError::Invalid("escape_hatch_delay_blocks exceeds maximum"));
+        }
+        if input.permissionless_fallback_blocks > MAX_PERMISSIONLESS_FALLBACK_BLOCKS {
+            return Err(SyndicateRollupError::Invalid("permissionless_fallback_blocks exceeds maximum"));
+        }
+        let gen = input.genesis_state_root_hex.trim().to_ascii_lowercase();
+        let initial_state_words = match input.genesis_state_words {
+            Some(words) => {
+                if words.len() > crate::syndicate_rollup_zk::MAX_ROLLUP_STATE_WORDS {
+                    return Err(SyndicateRollupError::Invalid("genesis_state_words exceeds maximum"));
+                }
+                if crate::syndicate_rollup_zk::zk_state_root_hex(&words) != gen {
+                    return Err(SyndicateRollupError::Invalid(
+                        "genesis_state_words digest does not match genesis_state_root_hex",
+                    ));
+                }
+                Some(words)
+            }
+            None => None,
+        };
         if input.initial_collators.is_empty() {
             return Err(SyndicateRollupError::Invalid("at least one initial collator required"));
+        }
+        if input.initial_collators.len() > MAX_COLLATORS_PER_ROLLUP {
+            return Err(SyndicateRollupError::Invalid("initial_collators exceeds maximum size"));
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut cols = Vec::with_capacity(input.initial_collators.len());
         for mut c in input.initial_collators {
-            if c.collator_id.trim().is_empty() || !is_hex32(&c.wots_root_hex) {
+            c.collator_id = validate_clean_field(&c.collator_id, MAX_STR_FIELD_BYTES, "invalid collator entry")?;
+            if has_nul(&c.pq_payout_addr) || !is_hex32(&c.wots_root_hex) {
                 return Err(SyndicateRollupError::Invalid("invalid collator entry"));
             }
             if !seen.insert(c.collator_id.clone()) {
@@ -781,17 +1251,20 @@ impl SyndicateRollupStore {
                     min: input.min_collator_bond_micro,
                 });
             }
+            // Strip any caller-supplied escrow metadata at registration.
+            c.clear_private_bond_fields();
+            c.used_wots_slots = [0u64; 4];
             c.active = true;
             c.slashed = false;
             c.blocks_authored = 0;
             c.wots_root_hex = c.wots_root_hex.trim().to_ascii_lowercase();
+            c.pq_payout_addr = c.pq_payout_addr.trim().to_string();
             cols.push(c);
         }
-        let gen = input.genesis_state_root_hex.trim().to_ascii_lowercase();
         let rec = SyndicateRollupRecord {
             rollup_id: id.clone(),
-            slug: input.slug.trim().to_string(),
-            share_token_id: input.share_token_id.trim().to_string(),
+            slug,
+            share_token_id,
             program_id_hex: input.program_id_hex.trim().to_ascii_lowercase(),
             genesis_state_root_hex: gen.clone(),
             state_root_hex: gen.clone(),
@@ -818,9 +1291,13 @@ impl SyndicateRollupStore {
             consumed_inbox_seq: 0,
             inbox: Vec::new(),
             vault_balances_micro: BTreeMap::new(),
+            pending_inbox_escrow_micro: BTreeMap::new(),
+            settled_vault_balances_micro: BTreeMap::new(),
             da_batches: BTreeMap::new(),
-            latest_state_words: None,
+            latest_state_words: initial_state_words,
             collators: cols,
+            pending_unbonds: Vec::new(),
+            slashed_collators: BTreeMap::new(),
             finalized_blocks: Vec::new(),
             equivocation_slashes: Vec::new(),
             authored_headers_by_height: BTreeMap::new(),
@@ -838,8 +1315,15 @@ impl SyndicateRollupStore {
             .rollups
             .get_mut(rollup_id.trim())
             .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
-        if collator.collator_id.trim().is_empty() || !is_hex32(&collator.wots_root_hex) {
+        if rec.collators.len() >= MAX_COLLATORS_PER_ROLLUP {
+            return Err(SyndicateRollupError::Invalid("collator set exceeds maximum size"));
+        }
+        collator.collator_id = validate_clean_field(&collator.collator_id, MAX_STR_FIELD_BYTES, "invalid collator entry")?;
+        if has_nul(&collator.pq_payout_addr) || !is_hex32(&collator.wots_root_hex) {
             return Err(SyndicateRollupError::Invalid("invalid collator entry"));
+        }
+        if rec.slashed_collators.contains_key(&collator.collator_id) {
+            return Err(SyndicateRollupError::AlreadySlashed(collator.collator_id));
         }
         if rec
             .collators
@@ -857,13 +1341,26 @@ impl SyndicateRollupStore {
         collator.active = true;
         collator.slashed = false;
         collator.blocks_authored = 0;
+        collator.used_wots_slots = [0u64; 4];
         collator.wots_root_hex = collator.wots_root_hex.trim().to_ascii_lowercase();
+        collator.pq_payout_addr = collator.pq_payout_addr.trim().to_string();
         rec.collators.push(collator);
         Ok(rec.clone())
     }
 
     pub fn submit_block(
         &mut self,
+        input: SubmitRollupBlockInput,
+    ) -> Result<RollupBlockHeader, SyndicateRollupError> {
+        let auth_h = input.l1_height;
+        self.submit_block_with_context("", auth_h, input)
+    }
+
+    /// Execute a rollup block transition anchored to `(chain_id, authoritative_l1_height)`.
+    pub fn submit_block_with_context(
+        &mut self,
+        chain_id: &str,
+        authoritative_l1_height: u64,
         input: SubmitRollupBlockInput,
     ) -> Result<RollupBlockHeader, SyndicateRollupError> {
         let rec = self
@@ -877,20 +1374,75 @@ impl SyndicateRollupStore {
         {
             return Err(SyndicateRollupError::Invalid("state roots, da_blob_hash, and program_id must be 32-byte hex"));
         }
-        let header_hash = compute_rollup_header_hash(
-            &rec.rollup_id,
-            input.rollup_height,
-            input.l1_height,
-            &input.prev_state_root_hex,
-            &input.new_state_root_hex,
-            &input.da_blob_hash_hex,
-            &input.program_id_hex,
-            &input.collator_id,
-            &input.settlement_deltas,
-            input.next_program_id_hex.as_deref(),
-            input.next_collators.as_deref(),
-            input.consumed_inbox_seq,
-        );
+        if has_nul(&input.collator_id) || input.collator_id.len() > MAX_STR_FIELD_BYTES {
+            return Err(SyndicateRollupError::Invalid("invalid collator_id"));
+        }
+        // Validate all settlement deltas up front before mutating any state.
+        for d in &input.settlement_deltas {
+            if has_nul(&d.denom)
+                || d.denom.trim().is_empty()
+                || d.denom.len() > MAX_STR_FIELD_BYTES
+                || has_nul(&d.recipient_pq_addr)
+                || has_nul(&d.memo)
+                || d.memo.len() > MAX_MEMO_BYTES
+            {
+                return Err(SyndicateRollupError::Invalid("invalid settlement delta field"));
+            }
+            if d.amount_micro > 0
+                && !d.recipient_pq_addr.trim().is_empty()
+                && !chain_id.is_empty()
+                && PqAddress::from_penumbra2_string(d.recipient_pq_addr.trim()).is_none()
+            {
+                return Err(SyndicateRollupError::Invalid("invalid settlement recipient_pq_addr"));
+            }
+        }
+
+        let effective_header_l1_height = if input.permissionless_fallback {
+            authoritative_l1_height
+        } else {
+            if input.l1_height > authoritative_l1_height
+                || input.l1_height < authoritative_l1_height.saturating_sub(MAX_AUTH_L1_HEIGHT_LAG)
+                || input.l1_height < rec.last_l1_height
+            {
+                return Err(SyndicateRollupError::Invalid(
+                    "rollup l1_height outside allowed monotonic consensus window",
+                ));
+            }
+            input.l1_height
+        };
+
+        let header_hash = if chain_id.is_empty() {
+            compute_rollup_header_hash(
+                &rec.rollup_id,
+                input.rollup_height,
+                input.l1_height,
+                &input.prev_state_root_hex,
+                &input.new_state_root_hex,
+                &input.da_blob_hash_hex,
+                &input.program_id_hex,
+                &input.collator_id,
+                &input.settlement_deltas,
+                input.next_program_id_hex.as_deref(),
+                input.next_collators.as_deref(),
+                input.consumed_inbox_seq,
+            )
+        } else {
+            compute_rollup_header_hash_v2(
+                chain_id,
+                &rec.rollup_id,
+                input.rollup_height,
+                effective_header_l1_height,
+                &input.prev_state_root_hex,
+                &input.new_state_root_hex,
+                &input.da_blob_hash_hex,
+                &input.program_id_hex,
+                &input.collator_id,
+                &input.settlement_deltas,
+                input.next_program_id_hex.as_deref(),
+                input.next_collators.as_deref(),
+                input.consumed_inbox_seq,
+            )
+        };
         let header_hash_hex = hex::encode(header_hash);
         let hk = SyndicateRollupRecord::header_key(input.rollup_height, &input.collator_id);
 
@@ -905,14 +1457,24 @@ impl SyndicateRollupStore {
                     "permissionless fallback blocks cannot mutate program_id or collators",
                 ));
             }
-            let opens_at = rec
-                .last_l1_height
-                .saturating_add(rec.effective_permissionless_fallback_blocks());
-            if input.l1_height < opens_at {
+            let delay = rec.effective_permissionless_fallback_blocks();
+            let idle_open = authoritative_l1_height >= rec.last_l1_height.saturating_add(delay);
+            let overdue_seq = rec.overdue_inbox_seq(authoritative_l1_height);
+            if !idle_open && overdue_seq.is_none() {
+                let opens_at = rec.last_l1_height.saturating_add(delay);
                 return Err(SyndicateRollupError::PermissionlessFallbackNotOpen {
                     opens_at,
-                    current_l1_height: input.l1_height,
+                    current_l1_height: authoritative_l1_height,
                 });
+            }
+            if !idle_open {
+                if let Some(ov) = overdue_seq {
+                    if input.consumed_inbox_seq < ov {
+                        return Err(SyndicateRollupError::Invalid(
+                            "overdue-inbox fallback block must consume the overdue inbox entry",
+                        ));
+                    }
+                }
             }
             None
         } else {
@@ -925,27 +1487,45 @@ impl SyndicateRollupStore {
             let col_epoch = rec.collators[col_idx].wots_epoch;
             let col_root = rec.collators[col_idx].wots_root_hex.clone();
 
-            if !verify_collator_sig(col_entity, col_epoch, &col_root, &header_hash, &input.sig) {
+            let sig_ok = if chain_id.is_empty() {
+                verify_collator_sig(col_entity, col_epoch, &col_root, &header_hash, &input.sig)
+            } else {
+                verify_collator_sig_for_rollup(
+                    chain_id,
+                    &rec.rollup_id,
+                    col_entity,
+                    col_epoch,
+                    &col_root,
+                    &header_hash,
+                    &input.sig,
+                )
+            };
+            if !sig_ok {
                 return Err(SyndicateRollupError::InvalidSignature);
             }
 
-            // Objective equivocation check: double-signing the same (rollup_height, collator_id)
-            // with a different header hash slashes the collator immediately!
+            if rec.collators[col_idx].is_slot_used(input.sig.slot_idx) {
+                return Err(SyndicateRollupError::WotsSlotReused {
+                    collator_id: input.collator_id,
+                    slot_idx: input.sig.slot_idx,
+                });
+            }
+
             if let Some(prev_hash) = rec.authored_headers_by_height.get(&hk).cloned() {
                 if prev_hash != header_hash_hex {
                     let slashed_bond = rec.collators[col_idx].bond_micro;
+                    let wots_root = rec.collators[col_idx].wots_root_hex.clone();
                     rec.collators[col_idx].slashed = true;
                     rec.collators[col_idx].active = false;
                     rec.collators[col_idx].bond_micro = 0;
-                    rec.treasury_escrow_cap_micro =
-                        rec.treasury_escrow_cap_micro.saturating_add(slashed_bond);
+                    rec.slashed_collators.insert(input.collator_id.clone(), wots_root);
                     rec.equivocation_slashes.push(EquivocationSlashRecord {
                         rollup_height: input.rollup_height,
                         collator_id: input.collator_id.clone(),
                         first_header_hash_hex: prev_hash,
                         second_header_hash_hex: header_hash_hex,
                         slashed_bond_micro: slashed_bond,
-                        l1_height: input.l1_height,
+                        l1_height: authoritative_l1_height,
                         slash_tx_hash: None,
                     });
                     return Err(SyndicateRollupError::EquivocationSlashed {
@@ -956,14 +1536,13 @@ impl SyndicateRollupStore {
                 }
             }
 
-            // Enforce Aura slot leader (primary or fallback after missed L1 slot).
-            let (primary_opt, fallback_opt) = rec.expected_collators(input.l1_height);
+            let (primary_opt, fallback_opt) = rec.expected_collators(effective_header_l1_height);
             let primary = primary_opt.unwrap_or_default();
             let authorized = input.collator_id == primary
                 || fallback_opt.as_deref() == Some(input.collator_id.as_str());
             if !authorized {
                 return Err(SyndicateRollupError::WrongSlotLeader {
-                    l1_height: input.l1_height,
+                    l1_height: effective_header_l1_height,
                     got: input.collator_id,
                     primary,
                     fallback: fallback_opt,
@@ -1006,7 +1585,11 @@ impl SyndicateRollupStore {
             None => None,
         };
         let next_cols_norm = match input.next_collators {
-            Some(cols) => Some(normalize_collator_set(cols, rec.min_collator_bond_micro)?),
+            Some(cols) => {
+                let norm = normalize_collator_set(cols, rec.min_collator_bond_micro)?;
+                validate_sovereign_governance_rotation(rec, &norm)?;
+                Some(norm)
+            }
             None => None,
         };
 
@@ -1027,21 +1610,41 @@ impl SyndicateRollupStore {
         }
 
         let delta_sum = sum_deltas(&input.settlement_deltas)?;
-        if rec.require_funded_vault {
-            let mut per_denom: BTreeMap<&str, u64> = BTreeMap::new();
-            for d in &input.settlement_deltas {
-                let entry = per_denom.entry(d.denom.trim()).or_insert(0);
-                *entry = entry
-                    .checked_add(d.amount_micro)
-                    .ok_or(SyndicateRollupError::Invalid("settlement delta sum overflow"))?;
+        // Compute promoted inbox funds (unconsumed && !force_exited in `(prev, new]`).
+        let mut promoted: BTreeMap<String, u128> = BTreeMap::new();
+        for e in &rec.inbox {
+            if e.seq > rec.consumed_inbox_seq
+                && e.seq <= input.consumed_inbox_seq
+                && !e.force_exited
+            {
+                let cur = promoted.entry(e.denom.clone()).or_insert(0);
+                *cur = cur
+                    .checked_add(e.amount_micro as u128)
+                    .ok_or(SyndicateRollupError::Invalid("inbox promotion overflow"))?;
             }
-            for (denom, req) in per_denom {
-                let avail = rec.vault_balances_micro.get(denom).copied().unwrap_or(0);
+        }
+        // Check per-denom solvency against settled_vault_balances_micro + newly promoted inbox funds.
+        // Unconsumed pending_inbox_escrow_micro is strictly untouchable so ForceExit stays solvent.
+        let mut per_denom: BTreeMap<&str, u128> = BTreeMap::new();
+        for d in &input.settlement_deltas {
+            if d.amount_micro == 0 {
+                continue;
+            }
+            let entry = per_denom.entry(d.denom.trim()).or_insert(0);
+            *entry = entry
+                .checked_add(d.amount_micro as u128)
+                .ok_or(SyndicateRollupError::Invalid("settlement delta sum overflow"))?;
+        }
+        if rec.require_funded_vault {
+            for (&denom, &req) in &per_denom {
+                let settled = rec.settled_vault_balances_micro.get(denom).copied().unwrap_or(0);
+                let prom = promoted.get(denom).copied().unwrap_or(0);
+                let avail = settled.saturating_add(prom);
                 if req > avail {
                     return Err(SyndicateRollupError::VaultBalanceInsufficient {
                         denom: denom.to_string(),
-                        requested: req,
-                        available: avail,
+                        requested: u64::try_from(req).unwrap_or(u64::MAX),
+                        available: u64::try_from(avail).unwrap_or(u64::MAX),
                     });
                 }
             }
@@ -1054,11 +1657,47 @@ impl SyndicateRollupStore {
             });
         }
 
+        // Commit vault ledger promotion and settlement deductions atomically.
+        for (denom, amt) in promoted {
+            if let Some(pend) = rec.pending_inbox_escrow_micro.get_mut(&denom) {
+                *pend = pend.saturating_sub(amt);
+                if *pend == 0 {
+                    rec.pending_inbox_escrow_micro.remove(&denom);
+                }
+            }
+            let settled = rec.settled_vault_balances_micro.entry(denom).or_insert(0);
+            *settled = settled.saturating_add(amt);
+        }
+        for (denom, req) in per_denom {
+            if let Some(settled) = rec.settled_vault_balances_micro.get_mut(denom) {
+                if *settled >= req {
+                    *settled -= req;
+                    if *settled == 0 {
+                        rec.settled_vault_balances_micro.remove(denom);
+                    }
+                } else if !rec.require_funded_vault {
+                    return Err(SyndicateRollupError::VaultBalanceInsufficient {
+                        denom: denom.to_string(),
+                        requested: u64::try_from(req).unwrap_or(u64::MAX),
+                        available: u64::try_from(*settled).unwrap_or(u64::MAX),
+                    });
+                }
+            } else if req > 0 {
+                return Err(SyndicateRollupError::VaultBalanceInsufficient {
+                    denom: denom.to_string(),
+                    requested: u64::try_from(req).unwrap_or(u64::MAX),
+                    available: 0,
+                });
+            }
+        }
+        rec.sync_vault_summary();
+
         let new_norm = input.new_state_root_hex.trim().to_ascii_lowercase();
+        let slot_used = input.sig.slot_idx;
         let header = RollupBlockHeader {
             rollup_id: rec.rollup_id.clone(),
             rollup_height: input.rollup_height,
-            l1_height: input.l1_height,
+            l1_height: effective_header_l1_height,
             prev_state_root_hex: prev_norm,
             new_state_root_hex: new_norm.clone(),
             da_blob_hash_hex: input.da_blob_hash_hex.trim().to_ascii_lowercase(),
@@ -1081,16 +1720,27 @@ impl SyndicateRollupStore {
 
         if let Some(col_idx) = col_idx_opt {
             rec.authored_headers_by_height.insert(hk, header_hash_hex);
+            rec.collators[col_idx].mark_slot_used(slot_used);
             rec.collators[col_idx].blocks_authored += 1;
+            while rec.authored_headers_by_height.len() > MAX_RETAINED_AUTHORED_HEIGHTS {
+                if let Some(oldest_k) = rec.authored_headers_by_height.keys().next().cloned() {
+                    rec.authored_headers_by_height.remove(&oldest_k);
+                } else {
+                    break;
+                }
+            }
         }
         rec.rollup_height = input.rollup_height;
         rec.state_root_hex = new_norm.clone();
-        rec.last_l1_height = rec.last_l1_height.max(input.l1_height);
+        rec.last_l1_height = authoritative_l1_height;
         rec.treasury_disbursed_micro = rec.treasury_disbursed_micro.saturating_add(delta_sum);
         rec.consumed_inbox_seq = rec.consumed_inbox_seq.max(input.consumed_inbox_seq);
+        // Prune consumed inbox history beyond retention window.
+        let keep_from = rec.consumed_inbox_seq.saturating_sub(MAX_RETAINED_CONSUMED_INBOX as u64);
+        rec.inbox.retain(|e| e.seq > keep_from);
         rec.finalized_height = input.rollup_height;
         rec.finalized_state_root_hex = new_norm;
-        apply_sovereign_governance_outputs(rec, &header);
+        apply_sovereign_governance_outputs(rec, &header, authoritative_l1_height);
         rec.finalized_blocks.push(header.clone());
         if rec.finalized_blocks.len() > MAX_RECENT_FINALIZED_BLOCKS {
             let drop_n = rec.finalized_blocks.len() - MAX_RECENT_FINALIZED_BLOCKS;
@@ -1099,7 +1749,8 @@ impl SyndicateRollupStore {
         Ok(header)
     }
 
-    /// Record a verified L1→Rollup deposit in the monotonic inbox and credit the keyless vault.
+    /// Record a verified L1→Rollup deposit in the monotonic inbox and credit the disjoint
+    /// `pending_inbox_escrow_micro` ledger (untouchable by settlement deltas until consumed).
     #[allow(clippy::too_many_arguments)]
     pub fn deposit_inbox(
         &mut self,
@@ -1111,28 +1762,60 @@ impl SyndicateRollupStore {
         deposit_tx_hash: String,
         l1_height: u64,
     ) -> Result<RollupInboxEntry, SyndicateRollupError> {
+        self.deposit_inbox_with_ek(
+            rollup_id,
+            sender_pq_addr,
+            denom,
+            amount_micro,
+            memo,
+            deposit_tx_hash,
+            l1_height,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn deposit_inbox_with_ek(
+        &mut self,
+        rollup_id: &str,
+        sender_pq_addr: String,
+        denom: String,
+        amount_micro: u64,
+        memo: String,
+        deposit_tx_hash: String,
+        l1_height: u64,
+        sender_ek_hex: Option<String>,
+    ) -> Result<RollupInboxEntry, SyndicateRollupError> {
         if amount_micro == 0 {
             return Err(SyndicateRollupError::Invalid("deposit amount_micro must be > 0"));
         }
-        let denom_clean = denom.trim().to_string();
-        if denom_clean.is_empty() {
-            return Err(SyndicateRollupError::Invalid("deposit denom cannot be empty"));
+        let denom_clean = validate_clean_field(&denom, MAX_STR_FIELD_BYTES, "deposit denom invalid")?;
+        if has_nul(&sender_pq_addr) || has_nul(&memo) || memo.len() > MAX_MEMO_BYTES {
+            return Err(SyndicateRollupError::Invalid("deposit sender or memo invalid"));
         }
         let rec = self
             .rollups
             .get_mut(rollup_id.trim())
             .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
-        let seq = rec.next_inbox_seq.saturating_add(1);
-        rec.next_inbox_seq = seq;
-        let bal = rec
-            .vault_balances_micro
+        let seq = rec
+            .next_inbox_seq
+            .checked_add(1)
+            .ok_or(SyndicateRollupError::Invalid("inbox sequence overflow"))?;
+        let pend = rec
+            .pending_inbox_escrow_micro
             .entry(denom_clean.clone())
             .or_insert(0);
-        *bal = bal.saturating_add(amount_micro);
+        *pend = pend
+            .checked_add(amount_micro as u128)
+            .ok_or(SyndicateRollupError::Invalid("pending inbox escrow overflow"))?;
         if rec.require_funded_vault {
-            rec.treasury_escrow_cap_micro =
-                rec.treasury_escrow_cap_micro.saturating_add(amount_micro);
+            rec.treasury_escrow_cap_micro = rec
+                .treasury_escrow_cap_micro
+                .checked_add(amount_micro)
+                .ok_or(SyndicateRollupError::Invalid("treasury cap overflow"))?;
         }
+        rec.next_inbox_seq = seq;
+        rec.sync_vault_summary();
         let entry = RollupInboxEntry {
             seq,
             sender_pq_addr: sender_pq_addr.trim().to_string(),
@@ -1142,6 +1825,7 @@ impl SyndicateRollupStore {
             deposited_l1_height: l1_height,
             deposit_tx_hash,
             force_exited: false,
+            sender_ek_hex,
         };
         rec.inbox.push(entry.clone());
         Ok(entry)
@@ -1172,11 +1856,7 @@ impl SyndicateRollupStore {
         if entry.force_exited {
             return Err(SyndicateRollupError::InboxAlreadyForceExited(inbox_seq));
         }
-        let delay = if rec.escape_hatch_delay_blocks == 0 {
-            DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS
-        } else {
-            rec.escape_hatch_delay_blocks
-        };
+        let delay = rec.effective_escape_hatch_delay_blocks();
         let mature_at = entry.deposited_l1_height.saturating_add(delay);
         if current_l1_height < mature_at {
             return Err(SyndicateRollupError::EscapeHatchNotMature {
@@ -1186,21 +1866,21 @@ impl SyndicateRollupStore {
             });
         }
         let avail = rec
-            .vault_balances_micro
+            .pending_inbox_escrow_micro
             .get(&entry.denom)
             .copied()
             .unwrap_or(0);
-        if avail < entry.amount_micro {
+        if avail < entry.amount_micro as u128 {
             return Err(SyndicateRollupError::VaultBalanceInsufficient {
                 denom: entry.denom.clone(),
                 requested: entry.amount_micro,
-                available: avail,
+                available: u64::try_from(avail).unwrap_or(u64::MAX),
             });
         }
         Ok(entry.clone())
     }
 
-    /// Commit a matured escape hatch exit, deducting vault balance and marking `force_exited`.
+    /// Commit a matured escape hatch exit, deducting `pending_inbox_escrow_micro` and marking `force_exited`.
     pub fn commit_force_exit(
         &mut self,
         rollup_id: &str,
@@ -1212,19 +1892,23 @@ impl SyndicateRollupStore {
             .rollups
             .get_mut(rollup_id.trim())
             .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
-        let bal = rec
-            .vault_balances_micro
+        let pend = rec
+            .pending_inbox_escrow_micro
             .get_mut(&validated.denom)
             .ok_or_else(|| SyndicateRollupError::VaultBalanceInsufficient {
                 denom: validated.denom.clone(),
                 requested: validated.amount_micro,
                 available: 0,
             })?;
-        *bal = bal.saturating_sub(validated.amount_micro);
+        *pend = pend.saturating_sub(validated.amount_micro as u128);
+        if *pend == 0 {
+            rec.pending_inbox_escrow_micro.remove(&validated.denom);
+        }
         if rec.require_funded_vault {
             rec.treasury_escrow_cap_micro =
                 rec.treasury_escrow_cap_micro.saturating_sub(validated.amount_micro);
         }
+        rec.sync_vault_summary();
         let entry = rec
             .inbox
             .iter_mut()
@@ -1272,30 +1956,277 @@ impl SyndicateRollupStore {
         }
     }
 
-    /// Deterministic BLAKE3 state commitment across all registered rollups (for `app_state_root`).
+    /// Deterministic BLAKE3 commitment over all consensus-critical state across every rollup
+    /// (deliberately excluding post-finality `zoda_root_hex`).
     pub fn commitment(&self) -> [u8; 32] {
-        let mut pre = Vec::with_capacity(8 + self.rollups.len() * 128);
+        let mut pre = Vec::with_capacity(8 + self.rollups.len() * 256);
         pre.extend_from_slice(&(self.rollups.len() as u64).to_le_bytes());
         for (id, rec) in &self.rollups {
-            pre.extend_from_slice(&(id.len() as u32).to_le_bytes());
-            pre.extend_from_slice(id.as_bytes());
+            push_lp(&mut pre, id.as_bytes());
+            push_lp(&mut pre, rec.share_token_id.as_bytes());
+            push_lp(&mut pre, rec.program_id_hex.as_bytes());
             pre.extend_from_slice(&rec.finalized_height.to_le_bytes());
-            pre.extend_from_slice(rec.finalized_state_root_hex.as_bytes());
-            pre.push(0);
+            push_lp(&mut pre, rec.finalized_state_root_hex.as_bytes());
+            pre.extend_from_slice(&rec.last_l1_height.to_le_bytes());
+            pre.extend_from_slice(&rec.min_collator_bond_micro.to_le_bytes());
+            pre.extend_from_slice(&rec.treasury_escrow_cap_micro.to_le_bytes());
+            pre.extend_from_slice(&rec.treasury_disbursed_micro.to_le_bytes());
+            pre.push(u8::from(rec.require_funded_vault));
+            pre.extend_from_slice(&rec.escape_hatch_delay_blocks.to_le_bytes());
+            pre.extend_from_slice(&rec.permissionless_fallback_blocks.to_le_bytes());
             pre.extend_from_slice(&rec.consumed_inbox_seq.to_le_bytes());
             pre.extend_from_slice(&rec.next_inbox_seq.to_le_bytes());
-            pre.extend_from_slice(&(rec.vault_balances_micro.len() as u64).to_le_bytes());
-            for (d, amt) in &rec.vault_balances_micro {
-                pre.extend_from_slice(&(d.len() as u32).to_le_bytes());
-                pre.extend_from_slice(d.as_bytes());
+            pre.extend_from_slice(&(rec.pending_inbox_escrow_micro.len() as u64).to_le_bytes());
+            for (d, amt) in &rec.pending_inbox_escrow_micro {
+                push_lp(&mut pre, d.as_bytes());
                 pre.extend_from_slice(&amt.to_le_bytes());
             }
+            pre.extend_from_slice(&(rec.settled_vault_balances_micro.len() as u64).to_le_bytes());
+            for (d, amt) in &rec.settled_vault_balances_micro {
+                push_lp(&mut pre, d.as_bytes());
+                pre.extend_from_slice(&amt.to_le_bytes());
+            }
+            pre.extend_from_slice(&(rec.collators.len() as u64).to_le_bytes());
+            for c in &rec.collators {
+                push_lp(&mut pre, c.collator_id.as_bytes());
+                pre.extend_from_slice(&c.entity_id.to_le_bytes());
+                pre.extend_from_slice(&c.wots_epoch.to_le_bytes());
+                push_lp(&mut pre, c.wots_root_hex.as_bytes());
+                push_lp(&mut pre, c.pq_payout_addr.as_bytes());
+                pre.extend_from_slice(&c.bond_micro.to_le_bytes());
+                pre.push(u8::from(c.active));
+                pre.push(u8::from(c.slashed));
+                pre.push(u8::from(c.bond_locked_on_l1));
+                for &mask in &c.used_wots_slots {
+                    pre.extend_from_slice(&mask.to_le_bytes());
+                }
+            }
+            pre.extend_from_slice(&(rec.pending_unbonds.len() as u64).to_le_bytes());
+            for u in &rec.pending_unbonds {
+                push_lp(&mut pre, u.collator_id.as_bytes());
+                push_lp(&mut pre, u.pq_payout_addr.as_bytes());
+                pre.extend_from_slice(&u.bond_micro.to_le_bytes());
+                pre.push(u8::from(u.bond_locked_on_l1));
+                pre.extend_from_slice(&u.ready_l1_height.to_le_bytes());
+            }
+            pre.extend_from_slice(&(rec.slashed_collators.len() as u64).to_le_bytes());
+            for (cid, wroot) in &rec.slashed_collators {
+                push_lp(&mut pre, cid.as_bytes());
+                push_lp(&mut pre, wroot.as_bytes());
+            }
+            pre.extend_from_slice(&(rec.inbox.len() as u64).to_le_bytes());
+            for e in &rec.inbox {
+                pre.extend_from_slice(&e.seq.to_le_bytes());
+                push_lp(&mut pre, e.sender_pq_addr.as_bytes());
+                push_lp(&mut pre, e.denom.as_bytes());
+                pre.extend_from_slice(&e.amount_micro.to_le_bytes());
+                pre.extend_from_slice(&e.deposited_l1_height.to_le_bytes());
+                pre.push(u8::from(e.force_exited));
+            }
+            pre.extend_from_slice(&(rec.equivocation_slashes.len() as u64).to_le_bytes());
+            for s in &rec.equivocation_slashes {
+                pre.extend_from_slice(&s.rollup_height.to_le_bytes());
+                push_lp(&mut pre, s.collator_id.as_bytes());
+                pre.extend_from_slice(&s.slashed_bond_micro.to_le_bytes());
+            }
+            pre.extend_from_slice(&(rec.authored_headers_by_height.len() as u64).to_le_bytes());
+            for (hk, hh) in &rec.authored_headers_by_height {
+                push_lp(&mut pre, hk.as_bytes());
+                push_lp(&mut pre, hh.as_bytes());
+            }
+            match &rec.latest_state_words {
+                Some(sw) => {
+                    pre.push(1);
+                    pre.extend_from_slice(&(sw.len() as u32).to_le_bytes());
+                    for &w in sw {
+                        pre.extend_from_slice(&w.to_le_bytes());
+                    }
+                }
+                None => pre.push(0),
+            }
         }
-        blake3_hash(b"penumbra2-syndicate-rollups-root-v1", &pre)
+        blake3_hash(b"penumbra2-syndicate-rollups-root-v2", &pre)
     }
 
-    /// Gracefully unbond an active, unslashed collator.
-    /// Returns the pre-clear `CollatorEntry` so `pd` can refund any locked escrow note.
+    /// Initiate a WOTS+C-authenticated delayed collator unbond (consensus-executed).
+    pub fn request_unbond(
+        &mut self,
+        chain_id: &str,
+        rollup_id: &str,
+        collator_id: &str,
+        sig: &CollatorBlockSig,
+        current_l1_height: u64,
+    ) -> Result<PendingCollatorUnbond, SyndicateRollupError> {
+        let rec = self
+            .rollups
+            .get_mut(rollup_id.trim())
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
+        let cid = collator_id.trim();
+        if rec.pending_unbonds.iter().any(|u| u.collator_id == cid) {
+            return Err(SyndicateRollupError::UnbondPending(cid.to_string()));
+        }
+        let active_cnt = rec.active_collators().len();
+        let idx = rec
+            .collators
+            .iter()
+            .position(|c| c.collator_id == cid)
+            .ok_or_else(|| SyndicateRollupError::UnknownCollator(cid.to_string()))?;
+        if rec.collators[idx].slashed {
+            return Err(SyndicateRollupError::AlreadySlashed(cid.to_string()));
+        }
+        if !rec.collators[idx].active {
+            return Err(SyndicateRollupError::UnknownCollator(cid.to_string()));
+        }
+        if active_cnt <= 1 {
+            return Err(SyndicateRollupError::Invalid("cannot unbond last active collator"));
+        }
+        let auth_hash = compute_unbond_auth_hash(
+            chain_id,
+            &rec.rollup_id,
+            cid,
+            rec.collators[idx].wots_epoch,
+        );
+        if !verify_collator_sig_for_rollup(
+            chain_id,
+            &rec.rollup_id,
+            rec.collators[idx].entity_id,
+            rec.collators[idx].wots_epoch,
+            &rec.collators[idx].wots_root_hex,
+            &auth_hash,
+            sig,
+        ) {
+            return Err(SyndicateRollupError::InvalidSignature);
+        }
+        if rec.collators[idx].is_slot_used(sig.slot_idx) {
+            return Err(SyndicateRollupError::WotsSlotReused {
+                collator_id: cid.to_string(),
+                slot_idx: sig.slot_idx,
+            });
+        }
+        rec.collators[idx].mark_slot_used(sig.slot_idx);
+        rec.collators[idx].active = false;
+        let ready_l1_height =
+            current_l1_height.saturating_add(rec.effective_escape_hatch_delay_blocks());
+        let pending = PendingCollatorUnbond {
+            collator_id: cid.to_string(),
+            pq_payout_addr: rec.collators[idx].pq_payout_addr.clone(),
+            bond_micro: rec.collators[idx].bond_micro,
+            bond_locked_on_l1: rec.collators[idx].bond_locked_on_l1,
+            ready_l1_height,
+        };
+        rec.collators[idx].bond_micro = 0;
+        rec.collators[idx].clear_private_bond_fields();
+        rec.pending_unbonds.push(pending.clone());
+        Ok(pending)
+    }
+
+    /// Complete a matured unbond after the unbonding delay expires (consensus-executed).
+    pub fn claim_unbond(
+        &mut self,
+        rollup_id: &str,
+        collator_id: &str,
+        current_l1_height: u64,
+    ) -> Result<(String, PendingCollatorUnbond), SyndicateRollupError> {
+        let rec = self
+            .rollups
+            .get_mut(rollup_id.trim())
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
+        let cid = collator_id.trim();
+        let pos = rec
+            .pending_unbonds
+            .iter()
+            .position(|u| u.collator_id == cid)
+            .ok_or_else(|| SyndicateRollupError::UnknownCollator(cid.to_string()))?;
+        if current_l1_height < rec.pending_unbonds[pos].ready_l1_height {
+            return Err(SyndicateRollupError::UnbondNotReady {
+                collator_id: cid.to_string(),
+                ready_l1_height: rec.pending_unbonds[pos].ready_l1_height,
+                current_l1_height,
+            });
+        }
+        let share_token_id = rec.share_token_id.clone();
+        let entry = rec.pending_unbonds.remove(pos);
+        Ok((share_token_id, entry))
+    }
+
+    /// Process standalone objective equivocation evidence (no ZK proof or height==tip+1 required).
+    /// Returns `(share_token_id, treasury_pq_addr, slashed_bond_micro, bond_locked_on_l1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_equivocation(
+        &mut self,
+        chain_id: &str,
+        rollup_id: &str,
+        rollup_height: u64,
+        collator_id: &str,
+        header_a_hash_hex: &str,
+        sig_a: &CollatorBlockSig,
+        header_b_hash_hex: &str,
+        sig_b: &CollatorBlockSig,
+        current_l1_height: u64,
+    ) -> Result<(String, String, u64, bool), SyndicateRollupError> {
+        let ha_norm = header_a_hash_hex.trim().to_ascii_lowercase();
+        let hb_norm = header_b_hash_hex.trim().to_ascii_lowercase();
+        if !is_hex32(&ha_norm) || !is_hex32(&hb_norm) || ha_norm == hb_norm {
+            return Err(SyndicateRollupError::Invalid(
+                "equivocation evidence requires two distinct 32-byte header hashes",
+            ));
+        }
+        let ha_arr: [u8; 32] = hex::decode(&ha_norm).unwrap().try_into().unwrap();
+        let hb_arr: [u8; 32] = hex::decode(&hb_norm).unwrap().try_into().unwrap();
+
+        let rec = self
+            .rollups
+            .get_mut(rollup_id.trim())
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
+        let cid = collator_id.trim();
+        let idx = rec
+            .collators
+            .iter()
+            .position(|c| c.collator_id == cid)
+            .ok_or_else(|| SyndicateRollupError::UnknownCollator(cid.to_string()))?;
+        if rec.collators[idx].slashed {
+            return Err(SyndicateRollupError::AlreadySlashed(cid.to_string()));
+        }
+        let ent = rec.collators[idx].entity_id;
+        let ep = rec.collators[idx].wots_epoch;
+        let root = rec.collators[idx].wots_root_hex.clone();
+        let ok_a = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, &root, &ha_arr, sig_a);
+        let ok_b = verify_collator_sig_for_rollup(chain_id, &rec.rollup_id, ent, ep, &root, &hb_arr, sig_b);
+        if !ok_a || !ok_b {
+            return Err(SyndicateRollupError::InvalidSignature);
+        }
+        // Slash collator and cancel any pending unbond so equivocators cannot escape slashing.
+        let mut slashed_bond = rec.collators[idx].bond_micro;
+        let mut locked = rec.collators[idx].bond_locked_on_l1;
+        if let Some(u_pos) = rec.pending_unbonds.iter().position(|u| u.collator_id == cid) {
+            let u = rec.pending_unbonds.remove(u_pos);
+            slashed_bond = slashed_bond.saturating_add(u.bond_micro);
+            locked = locked || u.bond_locked_on_l1;
+        }
+        rec.collators[idx].slashed = true;
+        rec.collators[idx].active = false;
+        rec.collators[idx].bond_micro = 0;
+        rec.collators[idx].clear_private_bond_fields();
+        rec.slashed_collators.insert(cid.to_string(), root);
+        rec.equivocation_slashes.push(EquivocationSlashRecord {
+            rollup_height,
+            collator_id: cid.to_string(),
+            first_header_hash_hex: ha_norm,
+            second_header_hash_hex: hb_norm,
+            slashed_bond_micro: slashed_bond,
+            l1_height: current_l1_height,
+            slash_tx_hash: None,
+        });
+        Ok((
+            rec.share_token_id.clone(),
+            rec.treasury_pq_addr.clone(),
+            slashed_bond,
+            locked,
+        ))
+    }
+
+    /// Gracefully unbond an active, unslashed collator immediately (internal unit-test helper).
+    /// Production node paths use `request_unbond` + `claim_unbond` through Simplex consensus.
     pub fn unbond_collator(
         &mut self,
         rollup_id: &str,
@@ -1323,26 +2254,8 @@ impl SyndicateRollupStore {
         let snapshot = rec.collators[idx].clone();
         rec.collators[idx].active = false;
         rec.collators[idx].bond_micro = 0;
-        rec.collators[idx].bond_note_hex = None;
-        rec.collators[idx].bond_position = None;
+        rec.collators[idx].clear_private_bond_fields();
         Ok(snapshot)
-    }
-
-    /// Extract a slashed collator's locked escrow note exactly once so it can be swept
-    /// on-chain (prevents double-refund or double-slash).
-    pub fn take_slashed_bond_escrow(
-        &mut self,
-        rollup_id: &str,
-        collator_id: &str,
-    ) -> Option<(String, u64, String)> {
-        let rec = self.rollups.get_mut(rollup_id.trim())?;
-        let col = rec
-            .collators
-            .iter_mut()
-            .find(|c| c.collator_id == collator_id.trim() && c.slashed)?;
-        let note_hex = col.bond_note_hex.take()?;
-        let pos = col.bond_position.take()?;
-        Some((note_hex, pos, rec.treasury_pq_addr.clone()))
     }
 
     pub fn set_last_equivocation_slash_tx(&mut self, rollup_id: &str, tx_hash: String) {
@@ -1373,6 +2286,8 @@ mod tests {
             bond_note_hex: None,
             bond_position: None,
             bond_tx_hash: None,
+            bond_locked_on_l1: false,
+            used_wots_slots: [0u64; 4],
         };
         (entry, kp)
     }
@@ -1474,6 +2389,7 @@ mod tests {
                 permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1, c2],
                 l1_height: 99,
+                genesis_state_words: None,
             })
             .unwrap();
 
@@ -1522,6 +2438,7 @@ mod tests {
                 permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1],
                 l1_height: 99,
+                genesis_state_words: None,
             })
             .unwrap();
 
@@ -1531,19 +2448,24 @@ mod tests {
             denom: "USDC".into(),
             amount_micro: 60_000_000,
             memo: "drain".into(),
+            recipient_ek_hex: None,
         }];
         let bad_cap = sign_input("compute-dao", 1, 100, &gen, &s1, &da, &prog, "col-0", too_big, &kp0, 0, true);
-        assert!(matches!(store.submit_block(bad_cap), Err(SyndicateRollupError::BlastRadiusExceeded { .. })));
+        assert!(matches!(
+            store.submit_block(bad_cap),
+            Err(SyndicateRollupError::BlastRadiusExceeded { .. } | SyndicateRollupError::VaultBalanceInsufficient { .. })
+        ));
 
         // Submit valid ZK block 1 by col-0
         let ok = sign_input("compute-dao", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
         assert!(store.submit_block(ok).unwrap().finalized);
 
         // Double-sign height 1 with different state root -> objective equivocation slash!
+        // Bond is NOT added to treasury_escrow_cap_micro (share-coin bond vs vault asset cap).
         let eqv = sign_input("compute-dao", 1, 100, &gen, &s1_alt, &da, &prog, "col-0", vec![], &kp0, 1, true);
         assert!(matches!(store.submit_block(eqv), Err(SyndicateRollupError::EquivocationSlashed { .. })));
         assert!(store.rollups["compute-dao"].collators[0].slashed);
-        assert_eq!(store.rollups["compute-dao"].treasury_escrow_cap_micro, 60_000_000);
+        assert_eq!(store.rollups["compute-dao"].treasury_escrow_cap_micro, 50_000_000);
 
         // Remaining active collator col-1 advances cleanly with instant finality.
         let ok2 = sign_input("compute-dao", 2, 101, &s1, &s1_alt, &da, &prog, "col-1", vec![], &kp1, 0, true);
@@ -1570,7 +2492,7 @@ mod tests {
                 share_token_id: "STITCH".into(),
                 program_id_hex: prog_v1.clone(),
                 genesis_state_root_hex: gen.clone(),
-                min_collator_bond_micro: 5_000_000,
+                min_collator_bond_micro: 0,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 require_funded_vault: false,
@@ -1578,6 +2500,7 @@ mod tests {
                 permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1.clone()],
                 l1_height: 99,
+                genesis_state_words: None,
             })
             .unwrap();
 
@@ -1634,8 +2557,12 @@ mod tests {
                 permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1],
                 l1_height: 99,
+                genesis_state_words: None,
             })
             .unwrap();
+        // Simulate consensus-verified bond lock after registration.
+        store.rollups.get_mut("unbond-test").unwrap().collators[0].bond_note_hex = Some("deadbeef".into());
+        store.rollups.get_mut("unbond-test").unwrap().collators[0].bond_position = Some(42);
 
         let b1 = sign_input("unbond-test", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
         assert!(store.submit_block(b1).unwrap().finalized);
@@ -1679,6 +2606,7 @@ mod tests {
             permissionless_fallback_blocks: 0,
             initial_collators: vec![c0.clone()],
             l1_height: 99,
+            genesis_state_words: None,
         });
         assert!(matches!(bad, Err(SyndicateRollupError::Invalid("share_token_id is required"))));
 
@@ -1689,7 +2617,7 @@ mod tests {
                 share_token_id: "STITCH".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                min_collator_bond_micro: 5_000_000,
+                min_collator_bond_micro: 0,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 require_funded_vault: false,
@@ -1697,8 +2625,17 @@ mod tests {
                 permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1.clone()],
                 l1_height: 99,
+                genesis_state_words: None,
             })
             .unwrap();
+        // Simulate consensus-verified bond metadata on col-1 before governance rotation.
+        {
+            let col1 = &mut store.rollups.get_mut("bond-keep").unwrap().collators[1];
+            col1.bond_note_hex = Some("cafebabe".into());
+            col1.bond_position = Some(77);
+            col1.bond_tx_hash = Some("0xtx77".into());
+            col1.bond_locked_on_l1 = true;
+        }
 
         let mut c1_next = c1;
         c1_next.bond_note_hex = None;
@@ -1757,6 +2694,7 @@ mod tests {
                 permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0],
                 l1_height: 99,
+                genesis_state_words: None,
             })
             .unwrap();
 
@@ -1801,6 +2739,7 @@ mod tests {
                 permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0],
                 l1_height: 99,
+                genesis_state_words: None,
             })
             .unwrap();
 
@@ -1860,6 +2799,7 @@ mod tests {
             denom: "USDC".into(),
             amount_micro: 900,
             memo: "drain".into(),
+            recipient_ek_hex: None,
         }];
         let hh_over = compute_rollup_header_hash("vault-rollup", 1, 102, &gen, &s1, &da, &prog, "col-0", &over_deltas, None, None, 1);
         let over_blk = SubmitRollupBlockInput {
@@ -1883,12 +2823,43 @@ mod tests {
         };
         assert!(matches!(store.submit_block(over_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
 
+        // Cannot spend unconsumed deposit (seq 2 = 300) before consuming it!
+        let steal_unconsumed = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra2_alice".into(),
+            denom: "USDC".into(),
+            amount_micro: 600,
+            memo: "steal-pending".into(),
+            recipient_ek_hex: None,
+        }];
+        let hh_steal = compute_rollup_header_hash("vault-rollup", 1, 102, &gen, &s1, &da, &prog, "col-0", &steal_unconsumed, None, None, 1);
+        let steal_blk = SubmitRollupBlockInput {
+            rollup_id: "vault-rollup".into(),
+            rollup_height: 1,
+            l1_height: 102,
+            prev_state_root_hex: gen.clone(),
+            new_state_root_hex: s1.clone(),
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
+            collator_id: "col-0".into(),
+            settlement_deltas: steal_unconsumed,
+            sig: kp0.sign_header(0, &hh_steal).unwrap(),
+            zk_proof_verified: true,
+            zk_proof_mode: Some("test".into()),
+            zk_proof_bytes: Some(10),
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 1,
+            permissionless_fallback: false,
+        };
+        assert!(matches!(store.submit_block(steal_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
+
         // Valid block consumes seq 1 with 200 USDC payout.
         let ok_deltas = vec![SettlementDelta {
             recipient_pq_addr: "penumbra2_alice".into(),
             denom: "USDC".into(),
             amount_micro: 200,
             memo: "ok".into(),
+            recipient_ek_hex: None,
         }];
         let hh_ok = compute_rollup_header_hash("vault-rollup", 1, 102, &gen, &s1, &da, &prog, "col-0", &ok_deltas, None, None, 1);
         let ok_blk = SubmitRollupBlockInput {
@@ -1913,6 +2884,8 @@ mod tests {
         let hdr = store.submit_block(ok_blk.clone()).unwrap();
         assert!(hdr.finalized);
         assert_eq!(store.rollups["vault-rollup"].consumed_inbox_seq, 1);
+        assert_eq!(store.rollups["vault-rollup"].settled_vault_balances_micro["USDC"], 300);
+        assert_eq!(store.rollups["vault-rollup"].pending_inbox_escrow_micro["USDC"], 300);
 
         // Consumed seq 1 cannot be force-exited.
         assert!(matches!(
@@ -1924,10 +2897,11 @@ mod tests {
             store.validate_force_exit("vault-rollup", 2, 110),
             Err(SyndicateRollupError::EscapeHatchNotMature { .. })
         ));
-        // At L1 height 111, seq 2 force-exits cleanly.
+        // At L1 height 111, seq 2 force-exits cleanly leaving 300 settled intact.
         let exited = store.commit_force_exit("vault-rollup", 2, 111).unwrap();
         assert!(exited.force_exited);
-        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 500);
+        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 300);
+        assert!(store.rollups["vault-rollup"].pending_inbox_escrow_micro.is_empty());
         // Double exit rejected.
         assert!(matches!(
             store.commit_force_exit("vault-rollup", 2, 112),
@@ -1980,6 +2954,7 @@ mod tests {
                 permissionless_fallback_blocks: 4,
                 initial_collators: vec![c0],
                 l1_height: 100,
+                genesis_state_words: None,
             })
             .unwrap();
 
@@ -2025,5 +3000,150 @@ mod tests {
         assert_eq!(store.rollups["jam-zk"].finalized_height, 1);
         assert_eq!(store.rollups["jam-zk"].last_l1_height, 104);
         assert_eq!(store.rollups["jam-zk"].collators[0].blocks_authored, 0);
+    }
+
+    #[test]
+    fn header_hash_v2_prevents_nul_collision_and_wots_slot_reuse_and_delayed_unbond() {
+        let d_a = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra2_r".into(),
+            denom: "USDC".into(),
+            amount_micro: 1_000_000,
+            memo: "pay!".into(),
+            recipient_ek_hex: None,
+        }];
+        let d_b = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra2_r".into(),
+            denom: "USDC\0\x40\x42\x0f".into(),
+            amount_micro: 0x21796170_00000000,
+            memo: String::new(),
+            recipient_ek_hex: None,
+        }];
+        let prog = hex::encode([0xAAu8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let s1 = hex::encode([0x01u8; 32]);
+        let s2 = hex::encode([0x02u8; 32]);
+        let da = hex::encode([0xDDu8; 32]);
+        assert_ne!(
+            compute_rollup_header_hash_v2("c1", "r", 1, 10, &gen, &s1, &da, &prog, "col-0", &d_a, None, None, 0),
+            compute_rollup_header_hash_v2("c1", "r", 1, 10, &gen, &s1, &da, &prog, "col-0", &d_b, None, None, 0),
+        );
+
+        let chain = "penumbra-2-test";
+        let rid = "hardened-r";
+        let kp0 = CollatorWotsKeypair::derive_for_rollup(&[0x31u8; 32], chain, rid, 1, 0);
+        let kp1 = CollatorWotsKeypair::derive_for_rollup(&[0x32u8; 32], chain, rid, 2, 0);
+        let mk = |id: &str, eid: u32, root: String| CollatorEntry {
+            collator_id: id.into(),
+            entity_id: eid,
+            wots_epoch: 0,
+            wots_root_hex: root,
+            pq_payout_addr: format!("penumbra2_{id}"),
+            bond_micro: 100,
+            active: true,
+            slashed: false,
+            blocks_authored: 0,
+            bond_note_hex: None,
+            bond_position: None,
+            bond_tx_hash: None,
+            bond_locked_on_l1: true,
+            used_wots_slots: [0u64; 4],
+        };
+        let mut store = SyndicateRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: rid.into(),
+                slug: rid.into(),
+                share_token_id: "HRD".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                min_collator_bond_micro: 100,
+                treasury_escrow_cap_micro: 0,
+                treasury_pq_addr: "penumbra2_treasury".into(),
+                require_funded_vault: true,
+                escape_hatch_delay_blocks: 10,
+                permissionless_fallback_blocks: 4,
+                initial_collators: vec![mk("col-0", 1, kp0.root_hex()), mk("col-1", 2, kp1.root_hex())],
+                l1_height: 100,
+                genesis_state_words: None,
+            })
+            .unwrap();
+        // expected_collators must never panic on u64::MAX.
+        assert!(store.rollups[rid].expected_collators(u64::MAX).0.is_some());
+
+        // Block 1 signed with slot 0 succeeds.
+        let hh1 = compute_rollup_header_hash_v2(chain, rid, 1, 100, &gen, &s1, &da, &prog, "col-0", &[], None, None, 0);
+        let b1 = SubmitRollupBlockInput {
+            rollup_id: rid.into(),
+            rollup_height: 1,
+            l1_height: 100,
+            prev_state_root_hex: gen,
+            new_state_root_hex: s1.clone(),
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
+            collator_id: "col-0".into(),
+            settlement_deltas: vec![],
+            sig: kp0.sign_header(0, &hh1).unwrap(),
+            zk_proof_verified: true,
+            zk_proof_mode: Some("test".into()),
+            zk_proof_bytes: Some(10),
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 0,
+            permissionless_fallback: false,
+        };
+        assert!(store.submit_block_with_context(chain, 100, b1).unwrap().finalized);
+
+        // Reusing slot 0 on block 2 MUST be rejected.
+        let hh2 = compute_rollup_header_hash_v2(chain, rid, 2, 102, &s1, &s2, &da, &prog, "col-0", &[], None, None, 0);
+        let b2_reuse = SubmitRollupBlockInput {
+            rollup_id: rid.into(),
+            rollup_height: 2,
+            l1_height: 102,
+            prev_state_root_hex: s1,
+            new_state_root_hex: s2,
+            da_blob_hash_hex: da,
+            program_id_hex: prog,
+            collator_id: "col-0".into(),
+            settlement_deltas: vec![],
+            sig: kp0.sign_header(0, &hh2).unwrap(),
+            zk_proof_verified: true,
+            zk_proof_mode: Some("test".into()),
+            zk_proof_bytes: Some(10),
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 0,
+            permissionless_fallback: false,
+        };
+        assert!(matches!(
+            store.submit_block_with_context(chain, 102, b2_reuse),
+            Err(SyndicateRollupError::WotsSlotReused { .. })
+        ));
+
+        // Request delayed unbond with valid WOTS+C auth sig.
+        let auth = compute_unbond_auth_hash(chain, rid, "col-0", 0);
+        let bad_sig = kp1.sign_header(5, &auth).unwrap();
+        assert!(matches!(
+            store.request_unbond(chain, rid, "col-0", &bad_sig, 102),
+            Err(SyndicateRollupError::InvalidSignature)
+        ));
+        let ok_sig = kp0.sign_header(5, &auth).unwrap();
+        let pend = store.request_unbond(chain, rid, "col-0", &ok_sig, 102).unwrap();
+        assert_eq!(pend.ready_l1_height, 112);
+        assert!(matches!(
+            store.claim_unbond(rid, "col-0", 111),
+            Err(SyndicateRollupError::UnbondNotReady { .. })
+        ));
+
+        // Standalone equivocation evidence cancels pending unbond and slashes col-0!
+        let ha = hex::encode([0x11u8; 32]);
+        let hb = hex::encode([0x22u8; 32]);
+        let sa = kp0.sign_header(6, &[0x11u8; 32]).unwrap();
+        let sb = kp0.sign_header(7, &[0x22u8; 32]).unwrap();
+        let (_, _, slashed, _) = store
+            .submit_equivocation(chain, rid, 1, "col-0", &ha, &sa, &hb, &sb, 105)
+            .unwrap();
+        assert_eq!(slashed, 100);
+        assert!(store.rollups[rid].pending_unbonds.is_empty());
+        assert!(store.rollups[rid].collators[0].slashed);
     }
 }

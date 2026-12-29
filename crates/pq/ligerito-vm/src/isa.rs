@@ -115,9 +115,9 @@ impl Instr {
     pub fn encode_u128(self) -> u128 {
         let d = self.decode();
         (d.op as u128)
-            | ((d.rd as u128) << 5)
-            | ((d.rs1 as u128) << 10)
-            | ((d.rs2 as u128) << 15)
+            | (((d.rd & 0x1f) as u128) << 5)
+            | (((d.rs1 & 0x1f) as u128) << 10)
+            | (((d.rs2 & 0x1f) as u128) << 15)
             | ((d.imm as u128) << 20)
     }
 
@@ -197,12 +197,18 @@ pub struct Statement {
 
 impl Statement {
     pub fn validate(&self, program: &Program) -> Result<(), VmError> {
+        if program.instrs.is_empty() {
+            return Err(VmError::InvalidProgram("program cannot be empty".into()));
+        }
+        for ins in &program.instrs {
+            ins.validate()?;
+        }
         if self.program_digest != program.program_digest() {
             return Err(VmError::ProgramDigestMismatch);
         }
-        if self.num_cycles == 0 || !self.num_cycles.is_power_of_two() {
+        if self.num_cycles == 0 || !self.num_cycles.is_power_of_two() || self.num_cycles > (1 << 29) {
             return Err(VmError::InvalidStatement(
-                "num_cycles must be a positive power of two".into(),
+                "num_cycles must be a positive power of two <= 2^29".into(),
             ));
         }
         if self.initial_regs[0] != 0 || self.expected_final_regs[0] != 0 {
@@ -213,9 +219,13 @@ impl Statement {
                 "advice_base_addr must be 4-byte aligned".into(),
             ));
         }
+        let adv_bytes = u32::try_from(self.advice_words)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or_else(|| VmError::InvalidStatement("advice_words overflows u32 bytes".into()))?;
         let adv_end = self
             .advice_base_addr
-            .checked_add((self.advice_words as u32).saturating_mul(4))
+            .checked_add(adv_bytes)
             .ok_or_else(|| VmError::InvalidStatement("advice RAM region overflows u32".into()))?;
         let in_advice = |addr: u32| {
             self.advice_words > 0 && addr >= self.advice_base_addr && addr < adv_end

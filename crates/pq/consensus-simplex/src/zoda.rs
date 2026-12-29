@@ -15,6 +15,10 @@ use thiserror::Error;
 pub const MAX_ZODA_SHARDS: usize = 1_024;
 /// Hard upper bound on DA block / VSS secret payload size (64 MiB).
 pub const MAX_ZODA_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Number of independent `GF(2^32)` Fiat-Shamir RS consistency checks per DA shard (128-bit soundness).
+pub const ZODA_CHECK_POLY_COUNT: usize = 4;
+/// Hard upper bound on total degree-expansion words (`num_words * k`) allocated during VSS encoding.
+pub const MAX_ZODA_VSS_WORDS: usize = 16 * 1024 * 1024;
 
 #[inline(never)]
 fn zeroize_bytes(buf: &mut [u8]) {
@@ -76,7 +80,7 @@ impl ZodaConfig {
     }
 }
 
-/// One validator's ZODA DA shard + Merkle inclusion proof against `zoda_root`.
+/// One validator's ZODA DA shard + Merkle inclusion proof + degree-`(k-1)` RS consistency polynomials.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZodaShard {
     pub index: usize,
@@ -85,6 +89,10 @@ pub struct ZodaShard {
     pub n: usize,
     pub words: Vec<u32>,
     pub merkle_proof: Vec<(Hash32, bool)>, // (sibling, sibling_is_right)
+    #[serde(default)]
+    pub merkle_root: Hash32,
+    #[serde(default)]
+    pub check_polys: Vec<Vec<u32>>,
 }
 
 /// Complete ZODA-encoded DA block (`zoda_root` goes into the Simplex block header; shards go to validators).
@@ -181,6 +189,78 @@ fn build_shard_merkle(leaves: &[Hash32]) -> (Hash32, Vec<Vec<(Hash32, bool)>>) {
     (root, proofs)
 }
 
+fn zoda_meta_root(k: usize, n: usize, original_len: usize, merkle_root: &Hash32) -> Hash32 {
+    let mut buf = [0u8; 56];
+    buf[0..8].copy_from_slice(&(k as u64).to_le_bytes());
+    buf[8..16].copy_from_slice(&(n as u64).to_le_bytes());
+    buf[16..24].copy_from_slice(&(original_len as u64).to_le_bytes());
+    buf[24..56].copy_from_slice(merkle_root);
+    blake3_hash(b"penumbra2-zoda-meta-v2", &buf)
+}
+
+fn zoda_da_root(meta_root: &Hash32, check_polys: &[Vec<u32>]) -> Hash32 {
+    let mut pre = Vec::with_capacity(32 + 4 + check_polys.len() * 32);
+    pre.extend_from_slice(meta_root);
+    pre.extend_from_slice(&(check_polys.len() as u32).to_le_bytes());
+    for poly in check_polys {
+        pre.extend_from_slice(&(poly.len() as u32).to_le_bytes());
+        for &w in poly {
+            pre.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    blake3_hash(b"penumbra2-zoda-da-root-v2", &pre)
+}
+
+#[inline]
+fn da_check_challenge_block(meta_root: &Hash32, check_idx: usize, block_idx: u64) -> [u32; 16] {
+    let mut msg = [0u8; 16];
+    msg[..8].copy_from_slice(&(check_idx as u64).to_le_bytes());
+    msg[8..16].copy_from_slice(&block_idx.to_le_bytes());
+    let h = blake2b_simd::Params::new()
+        .hash_length(64)
+        .key(meta_root)
+        .personal(b"p2-zda-chal-v2\0\0")
+        .hash(&msg);
+    let raw = h.as_bytes();
+    let mut out = [0u32; 16];
+    for i in 0..16 {
+        out[i] = u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+    }
+    out
+}
+
+fn eval_sys_poly_at(sys_evals: &[u32], idx: usize) -> BinaryElem32 {
+    if idx < sys_evals.len() {
+        return BinaryElem32::from(sys_evals[idx]);
+    }
+    let sys_points: Vec<BinaryElem32> = (0..sys_evals.len()).map(eval_point).collect();
+    let weights = lagrange_weights(&sys_points, eval_point(idx));
+    let mut acc = BinaryElem32::zero();
+    for (j, &val) in sys_evals.iter().enumerate() {
+        acc = acc.add(&weights[j].mul(&BinaryElem32::from(val)));
+    }
+    acc
+}
+
+fn check_systematic_padding(shard_index: usize, original_len: usize, words: &[u32]) -> bool {
+    let row_byte_start = shard_index.saturating_mul(words.len()).saturating_mul(4);
+    for (col, &w) in words.iter().enumerate() {
+        let off = row_byte_start.saturating_add(col.saturating_mul(4));
+        if off >= original_len {
+            if w != 0 {
+                return false;
+            }
+        } else if off + 4 > original_len {
+            let valid_bytes = original_len - off;
+            let mask = (1u32 << (valid_bytes * 8)) - 1;
+            if (w & !mask) != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Systematic MDS Reed-Solomon encode `payload` into `n` ZODA shards over `GF(2^32)` (any `k` reconstruct).
 pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlock, ZodaError> {
     cfg.validate()?;
@@ -217,37 +297,37 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
         raw_shards.push(row.iter().map(|e| e.poly().value()).collect());
     }
 
-    // Parity shards (k..n): parallelize across shards AND column chunks on large blocks
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 32);
+
+    // Parity shards (k..n): bounded thread pool chunked across work items.
     let n_parity = cfg.n - cfg.k;
     if n_parity > 0 {
         let weights: Vec<Vec<BinaryElem32>> = (cfg.k..cfg.n)
             .map(|i| lagrange_weights(&sys_points, eval_point(i)))
             .collect();
         let mut parity_shards: Vec<Vec<u32>> = vec![vec![0u32; shard_words]; n_parity];
-        if shard_words >= 4096 {
-            let n_cores = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .max(1);
-            let chunks_per_shard = (n_cores / n_parity).max(1);
-            let chunk_cols = shard_words.div_ceil(chunks_per_shard);
+        if shard_words >= 4096 && max_workers > 1 {
+            let chunk_size = n_parity.div_ceil(max_workers);
             let data_ref = &data_rows;
+            let weights_ref = &weights;
             std::thread::scope(|s| {
-                for (p_idx, out) in parity_shards.iter_mut().enumerate() {
-                    let w = &weights[p_idx];
-                    for (c_idx, slice) in out.chunks_mut(chunk_cols).enumerate() {
-                        let col_start = c_idx * chunk_cols;
-                        s.spawn(move || {
-                            for (offset, dst) in slice.iter_mut().enumerate() {
-                                let col = col_start + offset;
+                for (g_idx, out_group) in parity_shards.chunks_mut(chunk_size).enumerate() {
+                    let base = g_idx * chunk_size;
+                    s.spawn(move || {
+                        for (local_i, out) in out_group.iter_mut().enumerate() {
+                            let w = &weights_ref[base + local_i];
+                            for (col, dst) in out.iter_mut().enumerate() {
                                 let mut acc = BinaryElem32::zero();
                                 for j in 0..cfg.k {
                                     acc = acc.add(&w[j].mul(&data_ref[j][col]));
                                 }
                                 *dst = acc.poly().value();
                             }
-                        });
-                    }
+                        }
+                    });
                 }
             });
         } else {
@@ -265,14 +345,18 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
         raw_shards.extend(parity_shards);
     }
 
-    let leaves: Vec<Hash32> = if shard_words >= 4096 {
+    let leaves: Vec<Hash32> = if shard_words >= 4096 && max_workers > 1 {
         let mut out = vec![[0u8; 32]; cfg.n];
+        let chunk_size = cfg.n.div_ceil(max_workers);
         let shards_ref = &raw_shards;
         std::thread::scope(|s| {
-            for (i, dst) in out.iter_mut().enumerate() {
-                let words = &shards_ref[i];
+            for (g_idx, dst_group) in out.chunks_mut(chunk_size).enumerate() {
+                let base = g_idx * chunk_size;
                 s.spawn(move || {
-                    *dst = shard_leaf_hash(i, original_len, cfg.k, cfg.n, words);
+                    for (local_i, dst) in dst_group.iter_mut().enumerate() {
+                        let i = base + local_i;
+                        *dst = shard_leaf_hash(i, original_len, cfg.k, cfg.n, &shards_ref[i]);
+                    }
                 });
             }
         });
@@ -284,7 +368,27 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
             .map(|(i, words)| shard_leaf_hash(i, original_len, cfg.k, cfg.n, words))
             .collect()
     };
-    let (zoda_root, proofs) = build_shard_merkle(&leaves);
+    let (merkle_root, proofs) = build_shard_merkle(&leaves);
+    let meta_root = zoda_meta_root(cfg.k, cfg.n, original_len, &merkle_root);
+
+    // Derive 4 independent Fiat-Shamir random linear combinations and evaluate their
+    // degree-(k-1) RS check polynomials at the systematic domain 0..k.
+    let mut check_polys: Vec<Vec<u32>> = Vec::with_capacity(ZODA_CHECK_POLY_COUNT);
+    for m in 0..ZODA_CHECK_POLY_COUNT {
+        let mut q_sys = vec![BinaryElem32::zero(); cfg.k];
+        let mut blk = [0u32; 16];
+        for col in 0..shard_words {
+            if col & 15 == 0 {
+                blk = da_check_challenge_block(&meta_root, m, (col / 16) as u64);
+            }
+            let alpha = BinaryElem32::from(blk[col & 15]);
+            for j in 0..cfg.k {
+                q_sys[j] = q_sys[j].add(&alpha.mul(&data_rows[j][col]));
+            }
+        }
+        check_polys.push(q_sys.into_iter().map(|e| e.poly().value()).collect());
+    }
+    let zoda_root = zoda_da_root(&meta_root, &check_polys);
 
     let shards = raw_shards
         .into_iter()
@@ -297,6 +401,8 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
             n: cfg.n,
             words,
             merkle_proof,
+            merkle_root,
+            check_polys: check_polys.clone(),
         })
         .collect();
 
@@ -308,8 +414,8 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
     })
 }
 
-/// Verify a single validator's ZODA shard against the block header's `zoda_root`
-/// (executed by every validator BEFORE casting a Simplex `NotarizeVote`!).
+/// Verify a single validator's ZODA shard against `zoda_root` AND verify all 4 Fiat-Shamir
+/// degree-`(k-1)` RS consistency polynomials before casting a Simplex `NotarizeVote`.
 pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
     if shard.k == 0
         || shard.k > shard.n
@@ -331,6 +437,16 @@ pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
     if shard.merkle_proof.len() != expected_depth {
         return false;
     }
+    if shard.check_polys.len() != ZODA_CHECK_POLY_COUNT
+        || shard.check_polys.iter().any(|p| p.len() != shard.k)
+    {
+        return false;
+    }
+    if shard.index < shard.k
+        && !check_systematic_padding(shard.index, shard.original_len, &shard.words)
+    {
+        return false;
+    }
 
     let mut cur = shard_leaf_hash(shard.index, shard.original_len, shard.k, shard.n, &shard.words);
     let mut idx = shard.index;
@@ -346,7 +462,37 @@ pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
         };
         idx >>= 1;
     }
-    &cur == zoda_root
+    if cur != shard.merkle_root {
+        return false;
+    }
+    let meta_root = zoda_meta_root(shard.k, shard.n, shard.original_len, &shard.merkle_root);
+    if zoda_da_root(&meta_root, &shard.check_polys) != *zoda_root {
+        return false;
+    }
+    for m in 0..ZODA_CHECK_POLY_COUNT {
+        let mut lhs = BinaryElem32::zero();
+        let mut blk = [0u32; 16];
+        for (col, &w) in shard.words.iter().enumerate() {
+            if col & 15 == 0 {
+                blk = da_check_challenge_block(&meta_root, m, (col / 16) as u64);
+            }
+            lhs = lhs.add(&BinaryElem32::from(blk[col & 15]).mul(&BinaryElem32::from(w)));
+        }
+        let rhs = eval_sys_poly_at(&shard.check_polys[m], shard.index);
+        if lhs != rhs {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verify a ZODA shard against both `zoda_root` and the expected validator-set `ZodaConfig`.
+pub fn verify_shard_for_config(
+    zoda_root: &Hash32,
+    shard: &ZodaShard,
+    expected_cfg: ZodaConfig,
+) -> bool {
+    shard.k == expected_cfg.k && shard.n == expected_cfg.n && verify_shard(zoda_root, shard)
 }
 
 /// Reconstruct 100% of the original DA payload from ANY `k` valid shards, then re-encode and
@@ -578,6 +724,17 @@ pub fn encode_vss_with_seed(
     let num_words = secret_len.div_ceil(4).max(1);
 
     let k = cfg.k;
+    let total_poly_words = num_words.checked_mul(k).ok_or(ZodaError::PayloadTooLarge {
+        len: secret_len,
+        max: MAX_ZODA_PAYLOAD_BYTES,
+    })?;
+    if total_poly_words > MAX_ZODA_VSS_WORDS {
+        zeroize_bytes(&mut seed);
+        return Err(ZodaError::PayloadTooLarge {
+            len: total_poly_words,
+            max: MAX_ZODA_VSS_WORDS,
+        });
+    }
     let make_rng = |tag: u8| {
         let mut block_idx = 0u64;
         let mut pos = 16usize;
@@ -597,7 +754,7 @@ pub fn encode_vss_with_seed(
     // 1. Build flattened degree-(k-1) Shamir polynomials P_c(x) with P_c(0) = secret_word[c].
     //    Single contiguous allocation: coefficient `d` of word `c` lives at `secret_polys[c * k + d]`.
     let mut next_secret_u32 = make_rng(1);
-    let mut secret_polys: Vec<u32> = Vec::with_capacity(num_words * k);
+    let mut secret_polys: Vec<u32> = Vec::with_capacity(total_poly_words);
     for c in 0..num_words {
         let off = c * 4;
         let mut b = [0u8; 4];
@@ -925,6 +1082,8 @@ mod vss_tests {
             n: 7,
             words: vec![0u32],
             merkle_proof: vec![],
+            merkle_root: [0u8; 32],
+            check_polys: vec![],
         };
         assert!(!verify_shard(&[0u8; 32], &bad_shard));
 
@@ -935,6 +1094,8 @@ mod vss_tests {
             n: MAX_ZODA_SHARDS + 1,
             words: vec![0u32; 4],
             merkle_proof: vec![],
+            merkle_root: [0u8; 32],
+            check_polys: vec![],
         };
         assert!(!verify_shard(&[0u8; 32], &over_shard));
 
@@ -956,5 +1117,43 @@ mod vss_tests {
             reconstruct_vss(&over_vss_comm, &[]),
             Err(ZodaError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn test_zoda_da_rejects_inconsistent_parity_and_bad_config() {
+        let cfg = ZodaConfig::validators_7();
+        let payload = b"penumbra2-zoda-da-consistency-payload-0123456789";
+        let enc = encode_block_da(payload, cfg).unwrap();
+        for s in &enc.shards {
+            assert!(verify_shard_for_config(&enc.zoda_root, s, cfg));
+        }
+        // Config mismatch must fail.
+        assert!(!verify_shard_for_config(
+            &enc.zoda_root,
+            &enc.shards[0],
+            ZodaConfig::validators_11(),
+        ));
+        // Corrupted parity shard committed into a valid Merkle tree must fail RS check.
+        let mut raw_shards: Vec<Vec<u32>> = enc.shards.iter().map(|s| s.words.clone()).collect();
+        raw_shards[cfg.k][0] ^= 0x1234_5678;
+        let leaves: Vec<Hash32> = raw_shards
+            .iter()
+            .enumerate()
+            .map(|(i, w)| shard_leaf_hash(i, enc.original_len, cfg.k, cfg.n, w))
+            .collect();
+        let (bad_merkle_root, bad_proofs) = build_shard_merkle(&leaves);
+        let bad_meta = zoda_meta_root(cfg.k, cfg.n, enc.original_len, &bad_merkle_root);
+        let bad_root = zoda_da_root(&bad_meta, &enc.shards[0].check_polys);
+        let forged_parity = ZodaShard {
+            index: cfg.k,
+            original_len: enc.original_len,
+            k: cfg.k,
+            n: cfg.n,
+            words: raw_shards[cfg.k].clone(),
+            merkle_proof: bad_proofs[cfg.k].clone(),
+            merkle_root: bad_merkle_root,
+            check_polys: enc.shards[0].check_polys.clone(),
+        };
+        assert!(!verify_shard(&bad_root, &forged_parity));
     }
 }
