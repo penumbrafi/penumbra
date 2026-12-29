@@ -2310,7 +2310,9 @@ impl PqShieldedPool {
         if let Some(next) = compute_next {
             self.compute = next;
         }
-        self.ensure_spent_nf_tree_synced();
+        if !tx.body.nullifiers.is_empty() {
+            self.ensure_spent_nf_tree_synced();
+        }
         for &nf in &tx.body.nullifiers {
             self.nullifiers.insert(nf);
             self.spent_canonical_nullifiers.insert(nf);

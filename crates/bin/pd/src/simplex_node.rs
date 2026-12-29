@@ -12656,6 +12656,7 @@ pub async fn run_simplex_node(
             }
         }
     };
+    pq_pool.ensure_spent_nf_tree_synced();
     let da_pins_dir = data_dir.join("da_pins");
     let _ = std::fs::create_dir_all(&da_pins_dir);
     let initial_da_stored_bytes: u64 = std::fs::read_dir(&da_pins_dir)

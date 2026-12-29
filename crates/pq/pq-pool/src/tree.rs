@@ -724,13 +724,101 @@ impl IndexedNullifierTree {
         })
     }
 
-    /// Rebuild an indexed tree deterministically from a spent-nullifier set.
+    /// Rebuild an indexed tree deterministically from a spent-nullifier set using bit-exact
+    /// bulk bottom-up parallel hashing (matching sequential `insert()` order & root exactly).
     pub fn from_spent_set(set: &BTreeSet<Nullifier>) -> Self {
-        let mut imt = Self::new();
+        let min_val = [0x00u8; 32];
+        let max_val = [0xFFu8; 32];
+        let mut by_key: BTreeMap<U256Key, (u64, Hash32)> = BTreeMap::new();
+        by_key.insert(U256Key::from_bytes(&min_val), (0, min_val));
+        let mut next_pos = 1u64;
         for &nf in set {
-            let _ = imt.insert(nf);
+            if nf == min_val || nf == max_val {
+                continue;
+            }
+            let key = U256Key::from_bytes(&nf);
+            if !by_key.contains_key(&key) {
+                by_key.insert(key, (next_pos, nf));
+                next_pos += 1;
+            }
         }
-        imt
+        let sorted: Vec<(U256Key, u64, Hash32)> = by_key
+            .into_iter()
+            .map(|(k, (pos, val))| (k, pos, val))
+            .collect();
+        let n_leaves = sorted.len();
+        let mut entries: BTreeMap<U256Key, (u64, Hash32)> = BTreeMap::new();
+        let mut leaf_specs: Vec<(usize, Hash32, Hash32)> = Vec::with_capacity(n_leaves);
+        for i in 0..n_leaves {
+            let (key, pos, val) = sorted[i];
+            let next_val = if i + 1 < n_leaves {
+                sorted[i + 1].2
+            } else {
+                max_val
+            };
+            entries.insert(key, (pos, next_val));
+            leaf_specs.push((pos as usize, val, next_val));
+        }
+
+        // Compute interval leaf hashes in parallel with std::thread::scope (zero extra deps).
+        let hashed_leaves: Vec<(usize, Hash32)> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if leaf_specs.len() >= 64 {
+                    let n_workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(leaf_specs.len() / 16)
+                        .max(1);
+                    if n_workers > 1 {
+                        let chunk_size = (leaf_specs.len() + n_workers - 1) / n_workers;
+                        let mut out = Vec::with_capacity(leaf_specs.len());
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = leaf_specs
+                                .chunks(chunk_size)
+                                .map(|chunk| {
+                                    s.spawn(move || {
+                                        chunk
+                                            .iter()
+                                            .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            for h in handles {
+                                out.extend(h.join().expect("IMT leaf hash worker panicked"));
+                            }
+                        });
+                        out
+                    } else {
+                        leaf_specs
+                            .iter()
+                            .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                            .collect()
+                    }
+                } else {
+                    leaf_specs
+                        .iter()
+                        .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                        .collect()
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                leaf_specs
+                    .iter()
+                    .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                    .collect()
+            }
+        };
+
+        let mut leaves = vec![[0u8; 32]; n_leaves];
+        for (pos, h) in hashed_leaves {
+            leaves[pos] = h;
+        }
+        let mut tree = PqStateTree::new();
+        let _ = tree.try_insert_batch(&leaves);
+        Self { tree, entries }
     }
 }
 
@@ -787,5 +875,30 @@ mod non_membership_tests {
             right_proof: prove_sorted_inclusion(&sorted, 2).expect("right"),
         };
         assert!(!verify_epoch_non_membership(&root, count, &nf_b, &fake));
+    }
+
+    #[test]
+    fn test_from_spent_set_matches_sequential_insert_exact() {
+        let mut set = BTreeSet::new();
+        set.insert([0x00u8; 32]);
+        set.insert([0xFFu8; 32]);
+        for i in 1u64..=200 {
+            set.insert(blake3_hash(b"imt-bulk-test", &i.to_le_bytes()));
+        }
+        let mut seq = IndexedNullifierTree::new();
+        for &nf in &set {
+            let _ = seq.insert(nf);
+        }
+        let bulk = IndexedNullifierTree::from_spent_set(&set);
+        assert_eq!(bulk.root(), seq.root(), "bulk IMT root must match sequential insert exactly");
+        assert_eq!(bulk.entries, seq.entries);
+
+        for probe in 1000u64..1020 {
+            let unspent = blake3_hash(b"imt-bulk-probe", &probe.to_le_bytes());
+            assert_eq!(
+                bulk.non_membership_witness(&unspent),
+                seq.non_membership_witness(&unspent),
+            );
+        }
     }
 }
