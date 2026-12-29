@@ -2613,6 +2613,178 @@ impl LocalVolOverlay {
     }
 }
 
+#[derive(Clone, Debug)]
+struct VaultProbeSpec {
+    rpc_url: &'static str,
+    vault_address: &'static str,
+    target_balance: f64,
+    floor_balance: f64,
+}
+
+async fn fetch_evm_vault_balance(
+    http: &reqwest::Client,
+    probe: &VaultProbeSpec,
+) -> Result<f64, String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getBalance",
+        "params": [probe.vault_address, "latest"],
+    });
+    let resp = http
+        .post(probe.rpc_url)
+        .header("User-Agent", "penumbra2-scarcity-bot/1.0")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("rpc send {}: {e}", probe.rpc_url))?;
+    if !resp.status().is_success() {
+        return Err(format!("rpc status {}: {}", probe.rpc_url, resp.status()));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("rpc json {}: {e}", probe.rpc_url))?;
+    let hex_str = val
+        .get("result")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("rpc missing result from {}: {val}", probe.rpc_url))?;
+    let trimmed = hex_str.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let wei = if trimmed.is_empty() {
+        0u128
+    } else {
+        u128::from_str_radix(trimmed, 16)
+            .map_err(|e| format!("bad hex balance '{hex_str}': {e}"))?
+    };
+    Ok(wei as f64 / 1e18)
+}
+
+/// Real testnet-scarcity pricing engine driven by live EVM bridge vault availability
+/// (`(target / actual).powf(0.18)` clamped to `[0.55, 2.25]`) plus energetic multi-regime swings.
+struct TestnetScarcityEngine {
+    base_price: f64,
+    min_price: f64,
+    max_price: f64,
+    scarcity_mult: f64,
+    fair: f64,
+    macro_anchor: f64,
+    regime: MarketRegime,
+    regime_ticks_left: u32,
+    tick_count: u64,
+    vol_scale: f64,
+    rng: Rng64,
+}
+
+impl TestnetScarcityEngine {
+    fn new(
+        base_price: f64,
+        min_price: f64,
+        max_price: f64,
+        vol_scale: f64,
+        rng_seed: u64,
+    ) -> Self {
+        let mut rng = Rng64::new(rng_seed);
+        let init = base_price.clamp(min_price, max_price);
+        let ticks = rng.next_range_u64(10, 28) as u32;
+        Self {
+            base_price,
+            min_price,
+            max_price,
+            scarcity_mult: 1.0,
+            fair: init,
+            macro_anchor: init,
+            regime: MarketRegime::ChoppyMeanRevert,
+            regime_ticks_left: ticks,
+            tick_count: 0,
+            vol_scale: vol_scale.max(0.1),
+            rng,
+        }
+    }
+
+    fn apply_vault_balance(&mut self, actual_balance: f64, probe: &VaultProbeSpec) -> f64 {
+        let mult = (probe.target_balance / actual_balance.max(probe.floor_balance))
+            .powf(0.18)
+            .clamp(0.55, 2.25);
+        self.scarcity_mult = mult;
+        let target_anchor = (self.base_price * mult).clamp(self.min_price, self.max_price);
+        // Smoothly pull fair & macro_anchor toward the updated scarcity target without jarring jumps.
+        if self.tick_count == 0 {
+            self.macro_anchor = target_anchor;
+            self.fair = target_anchor;
+        } else {
+            self.macro_anchor = (self.macro_anchor * 0.7 + target_anchor * 0.3)
+                .clamp(self.min_price, self.max_price);
+        }
+        mult
+    }
+
+    fn pick_next_regime(&mut self) {
+        let r = self.rng.next_f64();
+        self.regime = if r < 0.28 {
+            MarketRegime::TrendingUp
+        } else if r < 0.56 {
+            MarketRegime::TrendingDown
+        } else if r < 0.78 {
+            MarketRegime::ChoppyMeanRevert
+        } else {
+            MarketRegime::VolBurst
+        };
+        self.regime_ticks_left = if self.regime == MarketRegime::VolBurst {
+            self.rng.next_range_u64(8, 18) as u32
+        } else {
+            self.rng.next_range_u64(12, 32) as u32
+        };
+    }
+
+    fn step(&mut self) -> (f64, f64) {
+        let prev = self.fair;
+        self.tick_count = self.tick_count.wrapping_add(1);
+        if self.regime_ticks_left == 0 {
+            self.pick_next_regime();
+        } else {
+            self.regime_ticks_left -= 1;
+        }
+
+        let target_anchor =
+            (self.base_price * self.scarcity_mult).clamp(self.min_price, self.max_price);
+        let lo_anchor = (target_anchor * 0.75).max(self.min_price);
+        let hi_anchor = (target_anchor * 1.35).min(self.max_price);
+        let anchor_step = self.rng.next_normal() * (0.0014 * self.vol_scale);
+        let anchor_pull = -0.006 * (self.macro_anchor / target_anchor).ln();
+        self.macro_anchor =
+            (self.macro_anchor * (anchor_step + anchor_pull).exp()).clamp(lo_anchor, hi_anchor);
+
+        let (drift_bps, vol_bps, revert_gain) = match self.regime {
+            MarketRegime::TrendingUp => (self.rng.next_range(12.0, 30.0), 32.0, 0.008),
+            MarketRegime::TrendingDown => (self.rng.next_range(-30.0, -12.0), 32.0, 0.008),
+            MarketRegime::ChoppyMeanRevert => (0.0, 44.0, 0.022),
+            MarketRegime::VolBurst => {
+                let sign = if self.tick_count % 2 == 0 { 1.0 } else { -1.0 };
+                (sign * 28.0, 80.0, 0.010)
+            }
+        };
+
+        let ou_pull = -revert_gain * (self.fair / self.macro_anchor).ln();
+        let noise = self.rng.next_normal() * (vol_bps * self.vol_scale * 1e-4);
+        let drift = drift_bps * self.vol_scale * 1e-4;
+        let log_ret = (drift + noise + ou_pull).clamp(-0.045, 0.045);
+        self.fair = (self.fair * log_ret.exp()).clamp(self.min_price, self.max_price);
+        let ret_bps = (self.fair - prev) / prev.max(1e-9) * 10_000.0;
+        (self.fair, ret_bps)
+    }
+
+    fn buy_bias(&self, last_ret_bps: f64) -> f64 {
+        let base = match self.regime {
+            MarketRegime::TrendingUp => 0.68,
+            MarketRegime::TrendingDown => 0.32,
+            MarketRegime::ChoppyMeanRevert => 0.50,
+            MarketRegime::VolBurst => 0.50,
+        };
+        let momentum_adj = (last_ret_bps / 150.0).clamp(-0.15, 0.15);
+        (base + momentum_adj).clamp(0.22, 0.78)
+    }
+}
+
 #[derive(Clone)]
 struct NonceStore {
     path: PathBuf,
@@ -2717,7 +2889,10 @@ struct LiveMarketConfig {
     quote_symbol: &'static str,
     base_decimals: u32,
     quote_decimals: u32,
-    binance_symbol: Option<&'static str>,
+    base_scarcity_price: f64,
+    min_price: f64,
+    max_price: f64,
+    vault_probe: Option<VaultProbeSpec>,
     local_vol_scale: f64,
     maker_fees_bps: Vec<f64>,
     levels: usize,
@@ -3347,59 +3522,45 @@ async fn run_live_market_loop(
     let taker_seed_base_units = (cfg.taker_seed_base * base_unit as f64).round().max(1.0) as u64;
     let taker_seed_quote_units = (cfg.taker_seed_quote * quote_unit as f64).round().max(1.0) as u64;
 
-    let mut um_engine = if cfg.binance_symbol.is_none() {
-        let start_mid = client
-            .fetch_book_touch(&veil_url, cfg.base_symbol, cfg.quote_symbol)
-            .await
-            .ok()
-            .and_then(|(_, _, m)| m)
-            .unwrap_or(0.515);
-        Some(UmFairValueEngine::new(start_mid, now_ms() ^ 0xA5A5_5A5A_1234_5678))
-    } else {
-        None
-    };
+    let seed_hash = blake3_hash(b"p2-arena-scarcity-seed", cfg.label.as_bytes());
+    let seed_u64 = u64::from_le_bytes(seed_hash[..8].try_into().unwrap());
+    let mut scarcity_eng = TestnetScarcityEngine::new(
+        cfg.base_scarcity_price,
+        cfg.min_price,
+        cfg.max_price,
+        cfg.local_vol_scale,
+        now_ms() ^ seed_u64,
+    );
 
-    let mut local_overlay = cfg.binance_symbol.map(|sym| {
-        let seed_hash = blake3_hash(b"p2-arena-local-vol", sym.as_bytes());
-        let seed_u64 = u64::from_le_bytes(seed_hash[..8].try_into().unwrap());
-        LocalVolOverlay::new(cfg.local_vol_scale, now_ms() ^ seed_u64)
-    });
-
-    let (mut base_bid, mut base_ask, mut base_mid) = if let Some(sym) = cfg.binance_symbol {
-        let mut attempts = 0u32;
-        loop {
-            match fetch_binance_book_ticker(&binance_http, sym).await {
-                Ok(v) => break v,
-                Err(e) => {
-                    attempts += 1;
-                    eprintln!("[live-bots][{}] waiting for Binance {sym} (attempt {attempts}): {e}", cfg.label);
-                    if attempts >= 4 {
-                        if let Ok((Some(bb), Some(ba), Some(bm))) =
-                            client.fetch_book_touch(&veil_url, cfg.base_symbol, cfg.quote_symbol).await
-                        {
-                            eprintln!("[live-bots][{}] falling back to live book touch mid={bm:.6}", cfg.label);
-                            break (bb, ba, bm);
-                        }
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                        _ = shutdown.changed() => return Ok(()),
-                    }
-                }
+    if let Some(ref probe) = cfg.vault_probe {
+        match fetch_evm_vault_balance(&binance_http, probe).await {
+            Ok(bal) => {
+                let mult = scarcity_eng.apply_vault_balance(bal, probe);
+                println!(
+                    "[live-bots][{}] live vault={bal:.6} {} -> scarcity_mult={mult:.2}x anchor=${:.2}",
+                    cfg.label, cfg.base_symbol, scarcity_eng.macro_anchor
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[live-bots][{}] initial vault probe warn (defaulting 1.00x): {e}",
+                    cfg.label
+                );
             }
         }
-    } else {
-        let mid = um_engine.as_ref().map(|e| e.fair).unwrap_or(0.515);
-        (mid * 0.999, mid * 1.001, mid)
-    };
-    let (mut live_bid, mut live_ask, mut live_mid) = (base_bid, base_ask, base_mid);
+    }
+
+    let mut live_mid = scarcity_eng.fair;
+    let mut live_bid = live_mid * 0.999;
+    let mut live_ask = live_mid * 1.001;
+    let mut last_vault_probe_at = Instant::now();
 
     let pair = PairSpec {
         base_denom: cfg.base_denom.to_string(),
         base_unit,
         quote_unit,
-        range_min: live_mid * 0.45,
-        range_max: live_mid * 1.95,
+        range_min: cfg.min_price * 0.5,
+        range_max: cfg.max_price * 1.5,
     };
     let mut book = ArenaBook::new(live_mid, pair.range_min, pair.range_max);
     book.best_bid = live_bid;
@@ -3483,62 +3644,39 @@ async fn run_live_market_loop(
         }
         cycle = cycle.wrapping_add(1);
 
-        // 1. Update fair value.
-        if let Some(sym) = cfg.binance_symbol {
-            let mut ext_ret_bps = 0.0;
-            match fetch_binance_book_ticker(&binance_http, sym).await {
-                Ok((b, a, m)) => {
-                    ext_ret_bps = (m - base_mid) / base_mid.max(1e-9) * 10_000.0;
-                    base_bid = b;
-                    base_ask = a;
-                    base_mid = m;
-                }
-                Err(e) => {
-                    eprintln!("[live-bots][{}] Binance {sym} warn: {e}", cfg.label);
+        // 1. Refresh live EVM vault scarcity multiplier every 60s and step fair value.
+        if let Some(ref probe) = cfg.vault_probe {
+            if last_vault_probe_at.elapsed().as_secs() >= 60 {
+                last_vault_probe_at = Instant::now();
+                match fetch_evm_vault_balance(&binance_http, probe).await {
+                    Ok(bal) => {
+                        let prev_mult = scarcity_eng.scarcity_mult;
+                        let mult = scarcity_eng.apply_vault_balance(bal, probe);
+                        if (mult - prev_mult).abs() >= 0.01 {
+                            println!(
+                                "[live-bots][{}] live vault={bal:.6} {} -> scarcity_mult={mult:.2}x anchor=${:.2}",
+                                cfg.label, cfg.base_symbol, scarcity_eng.macro_anchor
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[live-bots][{}] vault probe warn: {e}", cfg.label);
+                    }
                 }
             }
-            let (mult, ov_ret_bps) = local_overlay
-                .as_mut()
-                .map(|ov| ov.step())
-                .unwrap_or((1.0, 0.0));
-            let prev_mid = live_mid;
-            live_bid = base_bid * mult;
-            live_ask = base_ask * mult;
-            live_mid = base_mid * mult;
-            last_ret_bps = if prev_mid > 0.0 {
-                (live_mid - prev_mid) / prev_mid * 10_000.0
-            } else {
-                ext_ret_bps + ov_ret_bps
-            };
-            book.best_bid = live_bid;
-            book.best_ask = live_ask;
-            book.mid = live_mid;
-            book.vol_ewma_bps = 0.75 * book.vol_ewma_bps + 0.25 * last_ret_bps.abs().max(8.0);
-        } else if let Some(ref mut eng) = um_engine {
-            let eth_mid = fetch_binance_book_ticker(&binance_http, "ETHUSDT")
-                .await
-                .ok()
-                .map(|(_, _, m)| m);
-            let zec_mid = fetch_binance_book_ticker(&binance_http, "ZECUSDT")
-                .await
-                .ok()
-                .map(|(_, _, m)| m);
-            let (fair, ret) = eng.step(eth_mid, zec_mid);
-            last_ret_bps = ret;
-            live_mid = fair;
-            live_bid = fair * 0.9992;
-            live_ask = fair * 1.0008;
-            book.best_bid = live_bid;
-            book.best_ask = live_ask;
-            book.mid = fair;
-            book.vol_ewma_bps = 0.75 * book.vol_ewma_bps + 0.25 * ret.abs().max(10.0);
         }
 
-        let buy_bias = um_engine
-            .as_ref()
-            .map(|e| e.buy_bias(last_ret_bps))
-            .or_else(|| local_overlay.as_ref().map(|ov| ov.buy_bias(last_ret_bps)))
-            .unwrap_or_else(|| (0.5 + (last_ret_bps / 120.0).clamp(-0.18, 0.18)).clamp(0.30, 0.70));
+        let (fair, ret) = scarcity_eng.step();
+        last_ret_bps = ret;
+        live_mid = fair;
+        live_bid = fair * 0.9992;
+        live_ask = fair * 1.0008;
+        book.best_bid = live_bid;
+        book.best_ask = live_ask;
+        book.mid = fair;
+        book.vol_ewma_bps = 0.75 * book.vol_ewma_bps + 0.25 * ret.abs().max(10.0);
+
+        let buy_bias = scarcity_eng.buy_bias(last_ret_bps);
         let _ = fair_tx.send(FairState {
             fair: live_mid,
             bid: live_bid,
@@ -3557,11 +3695,7 @@ async fn run_live_market_loop(
         };
 
         if need_reprice {
-            let regime_tag = um_engine
-                .as_ref()
-                .map(|e| format!(" {}", e.regime.label()))
-                .or_else(|| local_overlay.as_ref().map(|ov| format!(" {}", ov.regime.label())))
-                .unwrap_or_default();
+            let regime_tag = format!(" {} {:.2}x", scarcity_eng.regime.label(), scarcity_eng.scarcity_mult);
             let prev_makers = std::mem::take(&mut makers);
             let mut m_handles = Vec::with_capacity(prev_makers.len());
             for ag in prev_makers {
@@ -3661,32 +3795,39 @@ async fn run_live_market(
 
     let configs = vec![
         LiveMarketConfig {
-            label: "UM/USDC",
-            base_denom: "upenumbra",
+            label: "BNB/USDC",
+            base_denom: "BNB",
             quote_denom: "USDC",
-            base_symbol: "UM",
+            base_symbol: "BNB",
             quote_symbol: "USDC",
             base_decimals: 6,
             quote_decimals: 6,
-            binance_symbol: None,
-            local_vol_scale: 1.0,
+            base_scarcity_price: 180.0,
+            min_price: 80.0,
+            max_price: 650.0,
+            vault_probe: Some(VaultProbeSpec {
+                rpc_url: "https://bsc-testnet-rpc.publicnode.com",
+                vault_address: "0xe22b4d203b36729ab58686bcd648b85ded3e141b",
+                target_balance: 0.25,
+                floor_balance: 0.001,
+            }),
+            local_vol_scale: 1.15,
             maker_fees_bps: vec![8.0, 15.0, 25.0],
             levels: 5,
-            maker_seed_base: 250_000.0,
-            maker_seed_quote: 125_000.0,
-            reprice_bps: 4.0,
-            max_age_secs: 12,
-            taker_seed_base: 100_000.0,
-            taker_seed_quote: 50_000.0,
-            taker_names: vec!["um-arb", "um-momentum", "um-meanrev", "um-hft", "um-whale"],
+            maker_seed_base: 500.0,
+            maker_seed_quote: 200_000.0,
+            reprice_bps: 5.0,
+            max_age_secs: 17,
+            taker_seed_base: 180.0,
+            taker_seed_quote: 70_000.0,
+            taker_names: vec!["bnb-arb", "bnb-momentum", "bnb-meanrev", "bnb-whale"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 1500, clip_min: 150.0, clip_max: 1200.0 },
-                TakerKind::Flow { min_ms: 1200, max_ms: 2800, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 1500, max_ms: 3400, clip_min: 100.0, clip_max: 1200.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 1000, max_ms: 2200, clip_min: 60.0, clip_max: 600.0, bias_mode: 0 },
-                TakerKind::Flow { min_ms: 2800, max_ms: 6500, clip_min: 500.0, clip_max: 3500.0, bias_mode: 1 },
+                TakerKind::ArbOnly { poll_ms: 1800, clip_min: 150.0, clip_max: 1600.0 },
+                TakerKind::Flow { min_ms: 1600, max_ms: 3600, clip_min: 150.0, clip_max: 2200.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 150.0, clip_max: 1600.0, bias_mode: -1 },
+                TakerKind::Flow { min_ms: 3500, max_ms: 8000, clip_min: 600.0, clip_max: 4500.0, bias_mode: 0 },
             ],
-            arb_edge_bps: 10.0,
+            arb_edge_bps: 12.0,
             poll_secs: 2,
             start_delay_secs: 0,
         },
@@ -3698,22 +3839,30 @@ async fn run_live_market(
             quote_symbol: "USDC",
             base_decimals: 6,
             quote_decimals: 6,
-            binance_symbol: Some("ETHUSDT"),
-            local_vol_scale: 0.9,
+            base_scarcity_price: 60.0,
+            min_price: 25.0,
+            max_price: 220.0,
+            vault_probe: Some(VaultProbeSpec {
+                rpc_url: "https://ethereum-sepolia-rpc.publicnode.com",
+                vault_address: "0x982494c173b3482821d8b2e845f044704d24fb57",
+                target_balance: 0.50,
+                floor_balance: 0.005,
+            }),
+            local_vol_scale: 1.05,
             maker_fees_bps: vec![8.0, 15.0, 24.0],
             levels: 5,
-            maker_seed_base: 80.0,
+            maker_seed_base: 1_800.0,
             maker_seed_quote: 200_000.0,
             reprice_bps: 5.0,
-            max_age_secs: 15,
-            taker_seed_base: 30.0,
+            max_age_secs: 19,
+            taker_seed_base: 650.0,
             taker_seed_quote: 75_000.0,
             taker_names: vec!["eth-arb", "eth-momentum", "eth-meanrev", "eth-whale"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 1800, clip_min: 200.0, clip_max: 1800.0 },
-                TakerKind::Flow { min_ms: 1600, max_ms: 3600, clip_min: 150.0, clip_max: 2200.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 150.0, clip_max: 1600.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 3500, max_ms: 8000, clip_min: 600.0, clip_max: 4500.0, bias_mode: 0 },
+                TakerKind::ArbOnly { poll_ms: 1900, clip_min: 200.0, clip_max: 1800.0 },
+                TakerKind::Flow { min_ms: 1700, max_ms: 3800, clip_min: 150.0, clip_max: 2200.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2100, max_ms: 4600, clip_min: 150.0, clip_max: 1600.0, bias_mode: -1 },
+                TakerKind::Flow { min_ms: 3800, max_ms: 8200, clip_min: 600.0, clip_max: 4200.0, bias_mode: 0 },
             ],
             arb_edge_bps: 12.0,
             poll_secs: 2,
@@ -3727,54 +3876,29 @@ async fn run_live_market(
             quote_symbol: "USDC",
             base_decimals: 8,
             quote_decimals: 6,
-            binance_symbol: Some("BTCUSDT"),
-            local_vol_scale: 0.85,
+            base_scarcity_price: 35.0,
+            min_price: 14.0,
+            max_price: 110.0,
+            vault_probe: None,
+            local_vol_scale: 1.0,
             maker_fees_bps: vec![8.0, 15.0, 24.0],
             levels: 5,
-            maker_seed_base: 4.0,
-            maker_seed_quote: 350_000.0,
+            maker_seed_base: 5_000.0,
+            maker_seed_quote: 180_000.0,
             reprice_bps: 5.0,
-            max_age_secs: 15,
-            taker_seed_base: 1.5,
-            taker_seed_quote: 120_000.0,
+            max_age_secs: 21,
+            taker_seed_base: 1_800.0,
+            taker_seed_quote: 65_000.0,
             taker_names: vec!["btc-arb", "btc-momentum", "btc-meanrev", "btc-whale"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 2000, clip_min: 300.0, clip_max: 2500.0 },
-                TakerKind::Flow { min_ms: 1800, max_ms: 4000, clip_min: 250.0, clip_max: 3000.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2200, max_ms: 4800, clip_min: 200.0, clip_max: 2200.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 4000, max_ms: 9000, clip_min: 1000.0, clip_max: 6000.0, bias_mode: 0 },
+                TakerKind::ArbOnly { poll_ms: 2100, clip_min: 200.0, clip_max: 2000.0 },
+                TakerKind::Flow { min_ms: 1900, max_ms: 4200, clip_min: 180.0, clip_max: 2400.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2300, max_ms: 5000, clip_min: 150.0, clip_max: 1800.0, bias_mode: -1 },
+                TakerKind::Flow { min_ms: 4200, max_ms: 9200, clip_min: 600.0, clip_max: 4500.0, bias_mode: 0 },
             ],
             arb_edge_bps: 12.0,
             poll_secs: 2,
             start_delay_secs: 2,
-        },
-        LiveMarketConfig {
-            label: "BNB/USDC",
-            base_denom: "BNB",
-            quote_denom: "USDC",
-            base_symbol: "BNB",
-            quote_symbol: "USDC",
-            base_decimals: 6,
-            quote_decimals: 6,
-            binance_symbol: Some("BNBUSDT"),
-            local_vol_scale: 1.1,
-            maker_fees_bps: vec![10.0, 18.0],
-            levels: 5,
-            maker_seed_base: 300.0,
-            maker_seed_quote: 180_000.0,
-            reprice_bps: 5.0,
-            max_age_secs: 18,
-            taker_seed_base: 100.0,
-            taker_seed_quote: 60_000.0,
-            taker_names: vec!["bnb-arb", "bnb-momentum", "bnb-flow"],
-            taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 2200, clip_min: 150.0, clip_max: 1400.0 },
-                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 150.0, clip_max: 1800.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2500, max_ms: 5500, clip_min: 100.0, clip_max: 1200.0, bias_mode: -1 },
-            ],
-            arb_edge_bps: 14.0,
-            poll_secs: 2,
-            start_delay_secs: 3,
         },
         LiveMarketConfig {
             label: "INJ/USDC",
@@ -3784,23 +3908,64 @@ async fn run_live_market(
             quote_symbol: "USDC",
             base_decimals: 6,
             quote_decimals: 6,
-            binance_symbol: Some("INJUSDT"),
-            local_vol_scale: 1.25,
+            base_scarcity_price: 8.0,
+            min_price: 3.0,
+            max_price: 30.0,
+            vault_probe: Some(VaultProbeSpec {
+                rpc_url: "https://injectiveevm-testnet-rpc.polkachu.com",
+                vault_address: "0xe22b4d203b36729ab58686bcd648b85ded3e141b",
+                target_balance: 0.50,
+                floor_balance: 0.001,
+            }),
+            local_vol_scale: 1.2,
             maker_fees_bps: vec![10.0, 20.0],
             levels: 5,
-            maker_seed_base: 25_000.0,
+            maker_seed_base: 10_000.0,
             maker_seed_quote: 150_000.0,
             reprice_bps: 5.0,
-            max_age_secs: 18,
-            taker_seed_base: 10_000.0,
-            taker_seed_quote: 50_000.0,
+            max_age_secs: 23,
+            taker_seed_base: 3_500.0,
+            taker_seed_quote: 55_000.0,
             taker_names: vec!["inj-arb", "inj-momentum", "inj-flow"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 2200, clip_min: 120.0, clip_max: 1200.0 },
-                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2500, max_ms: 5500, clip_min: 100.0, clip_max: 1000.0, bias_mode: -1 },
+                TakerKind::ArbOnly { poll_ms: 2300, clip_min: 120.0, clip_max: 1200.0 },
+                TakerKind::Flow { min_ms: 2100, max_ms: 4600, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2600, max_ms: 5600, clip_min: 100.0, clip_max: 1000.0, bias_mode: -1 },
             ],
             arb_edge_bps: 14.0,
+            poll_secs: 2,
+            start_delay_secs: 3,
+        },
+        LiveMarketConfig {
+            label: "UM/USDC",
+            base_denom: "upenumbra",
+            quote_denom: "USDC",
+            base_symbol: "UM",
+            quote_symbol: "USDC",
+            base_decimals: 6,
+            quote_decimals: 6,
+            base_scarcity_price: 1.00,
+            min_price: 0.40,
+            max_price: 3.00,
+            vault_probe: None,
+            local_vol_scale: 1.15,
+            maker_fees_bps: vec![8.0, 15.0, 25.0],
+            levels: 5,
+            maker_seed_base: 200_000.0,
+            maker_seed_quote: 200_000.0,
+            reprice_bps: 4.0,
+            max_age_secs: 15,
+            taker_seed_base: 75_000.0,
+            taker_seed_quote: 75_000.0,
+            taker_names: vec!["um-arb", "um-momentum", "um-meanrev", "um-hft", "um-whale"],
+            taker_kinds: vec![
+                TakerKind::ArbOnly { poll_ms: 1600, clip_min: 150.0, clip_max: 1200.0 },
+                TakerKind::Flow { min_ms: 1300, max_ms: 3000, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 1600, max_ms: 3500, clip_min: 100.0, clip_max: 1200.0, bias_mode: -1 },
+                TakerKind::Flow { min_ms: 1100, max_ms: 2400, clip_min: 60.0, clip_max: 600.0, bias_mode: 0 },
+                TakerKind::Flow { min_ms: 3000, max_ms: 6800, clip_min: 500.0, clip_max: 3500.0, bias_mode: 1 },
+            ],
+            arb_edge_bps: 10.0,
             poll_secs: 2,
             start_delay_secs: 4,
         },
@@ -3812,16 +3977,24 @@ async fn run_live_market(
             quote_symbol: "USDC",
             base_decimals: 6,
             quote_decimals: 6,
-            binance_symbol: Some("DOTUSDT"),
-            local_vol_scale: 1.3,
+            base_scarcity_price: 0.25,
+            min_price: 0.08,
+            max_price: 1.00,
+            vault_probe: Some(VaultProbeSpec {
+                rpc_url: "https://eth-rpc-testnet.polkadot.io/",
+                vault_address: "0x982494c173b3482821d8b2e845f044704d24fb57",
+                target_balance: 2.0,
+                floor_balance: 0.01,
+            }),
+            local_vol_scale: 1.25,
             maker_fees_bps: vec![12.0, 22.0],
             levels: 5,
-            maker_seed_base: 120_000.0,
-            maker_seed_quote: 120_000.0,
+            maker_seed_base: 250_000.0,
+            maker_seed_quote: 125_000.0,
             reprice_bps: 6.0,
-            max_age_secs: 20,
-            taker_seed_base: 40_000.0,
-            taker_seed_quote: 40_000.0,
+            max_age_secs: 25,
+            taker_seed_base: 90_000.0,
+            taker_seed_quote: 45_000.0,
             taker_names: vec!["pas-arb", "pas-momentum", "pas-flow"],
             taker_kinds: vec![
                 TakerKind::ArbOnly { poll_ms: 2500, clip_min: 100.0, clip_max: 1000.0 },
@@ -4021,6 +4194,68 @@ mod tests {
             max_m = max_m.max(m);
         }
         assert!(max_m > min_m * 1.015, "expected overlay volatility: min={min_m} max={max_m}");
+    }
+
+    #[test]
+    fn scarcity_engine_scales_price_with_vault_availability_and_keeps_tbnb_highest() {
+        let bnb_probe = VaultProbeSpec {
+            rpc_url: "unused",
+            vault_address: "0x0",
+            target_balance: 0.25,
+            floor_balance: 0.001,
+        };
+        let mut bnb = TestnetScarcityEngine::new(180.0, 80.0, 650.0, 1.15, 7);
+        let scarce_mult = bnb.apply_vault_balance(0.002, &bnb_probe);
+        assert!((scarce_mult - 2.25).abs() < 1e-6, "expected max scarcity mult at 0.002 tBNB, got {scarce_mult}");
+        let scarce_anchor = bnb.macro_anchor;
+        assert!(scarce_anchor > 350.0, "expected tBNB > $350 when scarce, got {scarce_anchor}");
+
+        let mut bnb_plentiful = TestnetScarcityEngine::new(180.0, 80.0, 650.0, 1.15, 7);
+        let plenty_mult = bnb_plentiful.apply_vault_balance(5.0, &bnb_probe);
+        assert!(plenty_mult < 0.7, "expected discount when vault is plentiful, got {plenty_mult}");
+        assert!(bnb_plentiful.macro_anchor < scarce_anchor);
+
+        // Verify live scarcity price ordering: tBNB > Sepolia ETH > pBTC > INJ > UM > PAS
+        let eth_probe = VaultProbeSpec {
+            rpc_url: "unused",
+            vault_address: "0x0",
+            target_balance: 0.50,
+            floor_balance: 0.005,
+        };
+        let mut eth = TestnetScarcityEngine::new(60.0, 25.0, 220.0, 1.05, 8);
+        eth.apply_vault_balance(0.021, &eth_probe);
+
+        let inj_probe = VaultProbeSpec {
+            rpc_url: "unused",
+            vault_address: "0x0",
+            target_balance: 0.50,
+            floor_balance: 0.001,
+        };
+        let mut inj = TestnetScarcityEngine::new(8.0, 3.0, 30.0, 1.2, 9);
+        inj.apply_vault_balance(0.001, &inj_probe);
+
+        let pas_probe = VaultProbeSpec {
+            rpc_url: "unused",
+            vault_address: "0x0",
+            target_balance: 2.0,
+            floor_balance: 0.01,
+        };
+        let mut pas = TestnetScarcityEngine::new(0.25, 0.08, 1.0, 1.25, 10);
+        pas.apply_vault_balance(0.01, &pas_probe);
+
+        let pbtc = TestnetScarcityEngine::new(35.0, 14.0, 110.0, 1.0, 11);
+        let um = TestnetScarcityEngine::new(1.0, 0.4, 3.0, 1.15, 12);
+
+        assert!(bnb.macro_anchor > eth.macro_anchor);
+        assert!(eth.macro_anchor > pbtc.macro_anchor);
+        assert!(pbtc.macro_anchor > inj.macro_anchor);
+        assert!(inj.macro_anchor > um.macro_anchor);
+        assert!(um.macro_anchor > pas.macro_anchor);
+
+        for _ in 0..100 {
+            let (p, _) = bnb.step();
+            assert!((80.0..=650.0).contains(&p), "bnb out of bounds: {p}");
+        }
     }
 
     #[test]

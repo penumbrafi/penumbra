@@ -1969,35 +1969,35 @@ async fn seed_initial_dex_liquidity(
 
     let mut count = 0usize;
 
-    // 1. UM / USDC orderbook (6 decimals each): bids $0.36..$0.45, asks $0.46..$0.55
+    // 1. UM / USDC wide backstop (6 dec each, base ~$1.00): bids $0.80..$0.44, asks $1.20..$1.65
     let um_to_usdc = DirectedTradingPair::new(um.id(), usdc.id());
     for i in 0..10u128 {
-        let bid_cents = 45 - i;
-        let bid = next_pos(um_to_usdc, 15, bid_cents, 100, 0, (25_000 + i * 10_000) * 1_000_000);
+        let bid_cents = 80 - i * 4;
+        let bid = next_pos(um_to_usdc, 15, bid_cents, 100, 0, (5_000 + i * 2_000) * 1_000_000);
         app.seed_dex_position(bid).await?;
 
-        let ask_cents = 46 + i;
-        let ask = next_pos(um_to_usdc, 15, ask_cents, 100, (50_000 + i * 20_000) * 1_000_000, 0);
+        let ask_cents = 120 + i * 5;
+        let ask = next_pos(um_to_usdc, 15, ask_cents, 100, (5_000 + i * 2_000) * 1_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
 
-    // 2. opZEC / USDC orderbook (8-dec opZEC vs 6-dec USDC -> $47 = 47/100 uusdc/zat): bids $44..$47, asks $49..$52
+    // 2. opZEC / USDC wide backstop (8-dec opZEC vs 6-dec USDC, base ~$22): bids $19..$16, asks $25..$28
     let pzec_to_usdc = DirectedTradingPair::new(pzec.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = next_pos(pzec_to_usdc, 20, 47 - i, 100, 0, 50_000 * 1_000_000);
+        let bid = next_pos(pzec_to_usdc, 20, 19 - i, 100, 0, 10_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = next_pos(pzec_to_usdc, 20, 49 + i, 100, 1_000 * 100_000_000, 0);
+        let ask = next_pos(pzec_to_usdc, 20, 25 + i, 100, 400 * 100_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
 
-    // 3. pBTC / USDC orderbook (8-dec pBTC vs 6-dec USDC -> $94k = 94_000/100 uusdc/sat): bids $91k..$94k, asks $96k..$99k
+    // 3. pBTC / USDC wide backstop (8-dec pBTC vs 6-dec USDC, base ~$35): bids $30..$24, asks $40..$46
     let pbtc_to_usdc = DirectedTradingPair::new(pbtc.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = next_pos(pbtc_to_usdc, 20, 94_000 - i * 1_000, 100, 0, 200_000 * 1_000_000);
+        let bid = next_pos(pbtc_to_usdc, 20, 30 - i * 2, 100, 0, 12_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = next_pos(pbtc_to_usdc, 20, 96_000 + i * 1_000, 100, 5 * 100_000_000, 0);
+        let ask = next_pos(pbtc_to_usdc, 20, 40 + i * 2, 100, 300 * 100_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
@@ -2010,8 +2010,8 @@ async fn seed_initial_dex_liquidity(
     Ok(())
 }
 
-/// Idempotently register bridged EVM assets (`INJ`, `PAS`, `ETH`, `BNB`) and seed concentrated
-/// `ASSET/USDC` orderbooks (all 6-decimal micro units) when absent from state.
+/// Idempotently register bridged EVM assets (`INJ`, `PAS`, `ETH`, `BNB`) and seed wide
+/// testnet-scarcity `ASSET/USDC` backstop orderbooks (all 6-decimal micro units) when absent.
 async fn ensure_evm_bridge_dex_liquidity(
     app: &mut App,
     snap: Option<&cnidarium::Snapshot>,
@@ -2046,12 +2046,13 @@ async fn ensure_evm_bridge_dex_liquidity(
         }
     };
 
+    // Wide testnet-scarcity backstops (tBNB #1 > Sepolia ETH #2 > pBTC #3 > opZEC #4 > INJ #5 > UM #6 > PAS #7).
     // (symbol, bid_top_cents, bid_step_cents, ask_base_cents, ask_step_cents, base_reserve_units, quote_reserve_usdc)
     let specs: [(&str, u128, u128, u128, u128, u128, u128); 4] = [
-        ("INJ", 1225, 25, 1250, 25, 2_000 * 1_000_000, 25_000 * 1_000_000),
-        ("PAS", 450, 10, 460, 10, 5_000 * 1_000_000, 22_000 * 1_000_000),
-        ("ETH", 301_000, 2_000, 303_000, 2_000, 20 * 1_000_000, 60_000 * 1_000_000),
-        ("BNB", 60_000, 500, 60_500, 500, 100 * 1_000_000, 60_000 * 1_000_000),
+        ("INJ", 650, 40, 2_200, 100, 600 * 1_000_000, 8_000 * 1_000_000),
+        ("PAS", 18, 2, 75, 5, 15_000 * 1_000_000, 5_000 * 1_000_000),
+        ("ETH", 4_800, 300, 16_000, 500, 120 * 1_000_000, 12_000 * 1_000_000),
+        ("BNB", 15_500, 1_000, 46_000, 2_000, 50 * 1_000_000, 15_000 * 1_000_000),
     ];
 
     let mut count = 0usize;
@@ -2079,7 +2080,7 @@ async fn ensure_evm_bridge_dex_liquidity(
         }
     }
 
-    // Seed wide opZEC/ETH backstop book when ETH is newly registered.
+    // Seed wide opZEC/ETH backstop book when ETH is newly registered (scarcity ratio ~$22 / $60..$110 ≈ 0.20..0.37).
     // Display price P (ETH per opZEC) -> raw p/q = P * 10^(6-8) = P/100; with q = 100_000_000, p = P * 1_000_000.
     if eth_newly_registered {
         if let (Some(opzec), Some(eth)) = (REGISTRY.parse_denom("opZEC"), REGISTRY.parse_denom("ETH")) {
@@ -2087,15 +2088,15 @@ async fn ensure_evm_bridge_dex_liquidity(
             app.register_asset_denom(&eth).await;
             let opzec_to_eth = DirectedTradingPair::new(opzec.id(), eth.id());
             for i in 0..4u128 {
-                let bid_p = 400_000 - i * 4_000; // 0.400, 0.396, 0.392, 0.388 ETH/opZEC
-                let bid = next_pos(opzec_to_eth, 25, bid_p, 100_000_000, 0, 25 * 1_000_000);
+                let bid_p = 150_000 - i * 10_000; // 0.150, 0.140, 0.130, 0.120 ETH/opZEC
+                let bid = next_pos(opzec_to_eth, 25, bid_p, 100_000_000, 0, 15 * 1_000_000);
                 app.seed_dex_position(bid).await?;
-                let ask_p = 424_000 + i * 4_000; // 0.424, 0.428, 0.432, 0.436 ETH/opZEC
-                let ask = next_pos(opzec_to_eth, 25, ask_p, 100_000_000, 60 * 100_000_000, 0);
+                let ask_p = 420_000 + i * 20_000; // 0.420, 0.440, 0.460, 0.480 ETH/opZEC
+                let ask = next_pos(opzec_to_eth, 25, ask_p, 100_000_000, 40 * 100_000_000, 0);
                 app.seed_dex_position(ask).await?;
                 count += 2;
             }
-            tracing::info!("seeded wide opZEC/ETH backstop DEX liquidity (0.388..0.400 / 0.424..0.436)");
+            tracing::info!("seeded wide opZEC/ETH backstop DEX liquidity (0.120..0.150 / 0.420..0.480)");
         }
     }
 
