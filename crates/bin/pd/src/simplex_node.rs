@@ -1394,51 +1394,36 @@ fn reconcile_pending_qmdb_batch(
             .unwrap_or(0);
         let raw_batch_ops =
             build_ordered_qmdb_batch_ops(&wal.ibcv2_ops, last_app_hash, &wal.post_jmt_ops);
-        let mut safe_batch_ops = Vec::with_capacity(raw_batch_ops.len());
-        let mut needs_qmdb_replay = false;
-        for op in raw_batch_ops {
-            match &op {
-                penumbra_consensus_simplex::QmdbOp::Put { key, value }
-                    if key.as_slice() == b"ibcv2/meta/next_seq" =>
-                {
-                    let wal_seq: u64 = value
-                        .as_slice()
-                        .try_into()
-                        .ok()
-                        .map(u64::from_be_bytes)
-                        .unwrap_or(0);
-                    // Never rewind `ibcv2/meta/next_seq` backwards on stale WAL replay.
-                    if wal_seq > cur_next_seq {
-                        needs_qmdb_replay = true;
-                        safe_batch_ops.push(op);
-                    }
-                }
-                penumbra_consensus_simplex::QmdbOp::Put { key, value } => {
-                    if qmdb.get(key) != Some(value.as_slice()) {
-                        needs_qmdb_replay = true;
-                    }
-                    safe_batch_ops.push(op);
-                }
-                penumbra_consensus_simplex::QmdbOp::Delete { key } => {
-                    if qmdb.get(key).is_some() {
-                        needs_qmdb_replay = true;
-                    }
-                    safe_batch_ops.push(op);
-                }
-            }
-        }
-        let qmdb_root = if needs_qmdb_replay {
-            let root = qmdb
-                .commit_batch(&safe_batch_ops)
-                .map_err(|e| anyhow!("reconcile evm_qmdb WAL at height {current_height}: {e}"))?;
+        let stale_next_seq = wal.new_next_seq > 0 && cur_next_seq > wal.new_next_seq;
+        let qmdb_root = if stale_next_seq {
             tracing::warn!(
                 height = current_height,
-                ops = safe_batch_ops.len(),
-                "reconciled pending_qmdb_batch WAL into evm_qmdb after interrupted commit"
+                cur_next_seq,
+                wal_next_seq = wal.new_next_seq,
+                "skipping stale WAL QMDB replay because ibcv2/meta/next_seq already advanced; recovering receipts only"
             );
-            root
-        } else {
             qmdb.root()
+        } else {
+            let needs_qmdb_replay = raw_batch_ops.iter().any(|op| match op {
+                penumbra_consensus_simplex::QmdbOp::Put { key, value } => {
+                    qmdb.get(key) != Some(value.as_slice())
+                }
+                penumbra_consensus_simplex::QmdbOp::Delete { key } => qmdb.get(key).is_some(),
+            });
+            if needs_qmdb_replay {
+                // Replay exact ordered batch verbatim so MMR leaf positions match normal commit.
+                let root = qmdb.commit_batch(&raw_batch_ops).map_err(|e| {
+                    anyhow!("reconcile evm_qmdb WAL at height {current_height}: {e}")
+                })?;
+                tracing::warn!(
+                    height = current_height,
+                    ops = raw_batch_ops.len(),
+                    "reconciled pending_qmdb_batch WAL into evm_qmdb after interrupted commit"
+                );
+                root
+            } else {
+                qmdb.root()
+            }
         };
         if !wal.pending_ibcv2.is_empty() {
             let ts_path = data_dir.join("interop_turnstile.json");
@@ -3838,8 +3823,11 @@ async fn handle_escrow_deposit(
 
 async fn handle_escrow_withdraw(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<EscrowWithdrawRequest>,
 ) -> std::result::Result<Json<EscrowWithdrawReceipt>, (StatusCode, String)> {
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     if st.mainnet_mode || st.external_custody_only {
         return Err((
             StatusCode::FORBIDDEN,
@@ -4535,6 +4523,12 @@ async fn handle_evm_deposit(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.block_commit_in_flight {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "block commit in progress; retry EVM deposit".to_string(),
+        ));
+    }
     let replay_key = (spec.chain_id, tx_hash.clone());
     let qmdb_key = format!("ibcv2/deposits/{}/{}", spec.chain_id, tx_hash).into_bytes();
     if g.seen_evm_deposits.contains(&replay_key) || g.evm_qmdb.get(&qmdb_key).is_some() {
@@ -14261,7 +14255,7 @@ async fn handle_market_juror_commit(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let ord = g
         .marketplace
-        .juror_commit_vote(&req.order_id, &req.juror_id, req.commit_hash)
+        .juror_commit_vote(&req.order_id, &req.juror_id, req.commit_hash, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     persist_marketplace(&g);
     Ok(Json(ord))
@@ -22348,7 +22342,8 @@ pub async fn run_simplex_node(
                                     remove_wal_durable(wp);
                                 }
                             } else {
-                                tracing::error!(height = current_height, "retaining pending_qmdb_batch WAL because receipt persistence failed");
+                                tracing::error!(height = current_height, "FATAL: receipt persistence failed after evm_qmdb commit; halting so startup WAL reconciles before H+1");
+                                panic!("fatal: receipt persistence failed at height {current_height}; pending_qmdb_batch WAL preserved for recovery");
                             }
                             if let Some(ep) = bg.evm_qmdb.prove_inclusion(&exec_key) {
                                 archived_dto.executed_rollup_tx_hashes = Some(executed_rollup_tx_hashes.clone());
@@ -22478,7 +22473,8 @@ pub async fn run_simplex_node(
                                             remove_wal_durable(wp);
                                         }
                                     } else {
-                                        tracing::error!(height = current_height, "retaining pending_qmdb_batch WAL because receipt persistence failed");
+                                        tracing::error!(height = current_height, "FATAL: receipt persistence failed after evm_qmdb commit; halting so startup WAL reconciles before H+1");
+                                        panic!("fatal: receipt persistence failed at height {current_height}; pending_qmdb_batch WAL preserved for recovery");
                                     }
                                     let ep = bg.evm_qmdb.prove_inclusion(&exec_key_pre);
                                     if block_had_rollup_tx {
@@ -23317,7 +23313,6 @@ pub async fn run_simplex_node(
     // mutation routes are mounted EXCLUSIVELY on the loopback admin listener (`admin_router`).
     if !mainnet_mode {
         public_router = public_router
-            .route("/escrow/withdraw", post(handle_escrow_withdraw))
             .route("/evm/withdraw", post(handle_evm_withdraw))
             .route("/migrate/pool", post(handle_migrate_pool))
             .route("/gov/proposals", post(handle_gov_create_proposal))
@@ -23447,6 +23442,7 @@ pub async fn run_simplex_node(
             .route("/faucet", post(handle_testnet_faucet))
             .route("/sign_withdrawal", post(handle_pq_sign_withdrawal))
             .route("/escrow/deposit", post(handle_escrow_deposit))
+            .route("/escrow/withdraw", post(handle_escrow_withdraw))
             .route("/escrow/proxy/rotate", post(handle_escrow_proxy_rotate))
             .route("/escrow/proxy/slash", post(handle_escrow_proxy_slash))
             .route("/evm/deposit", post(handle_evm_deposit))

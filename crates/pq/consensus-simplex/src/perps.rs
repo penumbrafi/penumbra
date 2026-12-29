@@ -627,10 +627,10 @@ impl ShieldedPerpEngine {
             .ok_or_else(|| PerpError::MarketNotFound(market_id.to_string()))?;
         mkt.mark_price_micro = mark;
         mkt.index_price_micro = mark;
-        // Accrue 1 tick of funding (proportional to funding_rate_bps_8h)
+        // Accrue 1 tick of funding (scale bps [1e-4] -> micro [1e-6] via * 100).
         mkt.cumulative_funding_micro = mkt
             .cumulative_funding_micro
-            .saturating_add(mkt.funding_rate_bps_8h as i64);
+            .saturating_add((mkt.funding_rate_bps_8h as i64).saturating_mul(100));
 
         let mut liquidated_ids = Vec::new();
         for pos in &mut self.positions {
@@ -664,7 +664,7 @@ impl ShieldedPerpEngine {
                 // Compute actual equity at mark price; debit bad debt from insurance fund instead of
                 // unconditionally inflating insurance on underwater gap liquidations!
                 if equity > 0 {
-                    let residual = (equity as u64).min(pos.margin_micro / 20);
+                    let residual = equity as u64;
                     mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_add(residual);
                 } else {
                     let bad_debt = equity.unsigned_abs().min(u64::MAX as u128) as u64;
@@ -821,7 +821,7 @@ mod tests {
         // Keep mark flat while forcing heavy positive funding accrual against longs.
         let mut liquidated = false;
         for _ in 0..10 {
-            engine.markets.get_mut("FUND-USDC").unwrap().funding_rate_bps_8h = 50_000;
+            engine.markets.get_mut("FUND-USDC").unwrap().funding_rate_bps_8h = 500;
             let liqs = engine.update_mark_and_sweep("FUND-USDC", 1_000_000).unwrap();
             if liqs.contains(&pos.id) {
                 liquidated = true;

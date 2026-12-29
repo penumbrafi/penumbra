@@ -1334,6 +1334,7 @@ pub async fn spawn_replicated_simplex_driver(
                 std::fs::read(p)
                     .ok()
                     .and_then(|raw| postcard::from_bytes::<ArchivedReplicatedBlock>(&raw).ok())
+                    .filter(|blk| blk.header.height == cfg.initial_height)
             })
         });
         if let Some(blk) = archived_at_init {
@@ -2496,14 +2497,21 @@ impl ReplicatedSimplexActor {
             self.handle_epoch_announce(ann, max_ep);
         }
 
-        // 2. Store bounded verified nullify quorum certs (used after synced blocks catch up).
+        // 2. Store bounded verified nullify quorum certs (keeping ONLY verified signers).
         for (v, cert) in nullify_certs.into_iter().take(128) {
             if v >= self.view {
-                if let Some(valid_signers) = self.verify_nullify_cert_signers(v, &cert) {
-                    for idx in valid_signers {
-                        self.record_peer_verified_view(idx, v);
+                if let Some(verified_cert) = self.verify_nullify_cert_entries(v, &cert) {
+                    for (idx, _) in &verified_cert {
+                        self.record_peer_verified_view(*idx, v);
                     }
-                    self.nullify_certs.entry(v).or_insert(cert);
+                    self.nullify_certs.entry(v).or_insert(verified_cert);
+                    while self.nullify_certs.len() > 128 {
+                        if let Some(&oldest) = self.nullify_certs.keys().next() {
+                            self.nullify_certs.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2536,11 +2544,16 @@ impl ReplicatedSimplexActor {
         }
     }
 
-    fn verify_nullify_cert_signers(&self, view: u64, cert: &[(usize, Vec<u8>)]) -> Option<Vec<usize>> {
+    fn verify_nullify_cert_entries(
+        &self,
+        view: u64,
+        cert: &[(usize, Vec<u8>)],
+    ) -> Option<Vec<(usize, Vec<u8>)>> {
         if cert.len() > self.peers.len() {
             return None;
         }
         let mut valid_signers = HashSet::new();
+        let mut verified_entries = Vec::new();
         for (idx, vbytes) in cert {
             if *idx >= self.peers.len() || valid_signers.contains(idx) {
                 continue;
@@ -2553,18 +2566,19 @@ impl ReplicatedSimplexActor {
             };
             if verify_nullify(&id.registration, view, &vote) {
                 valid_signers.insert(*idx);
+                verified_entries.push((*idx, vbytes.clone()));
             }
         }
-        let power = self.sum_voting_power_u128(valid_signers.clone());
+        let power = self.sum_voting_power_u128(valid_signers);
         if power >= self.quorum_power_u128() {
-            Some(valid_signers.into_iter().collect())
+            Some(verified_entries)
         } else {
             None
         }
     }
 
     fn verify_nullify_cert(&self, view: u64, cert: &[(usize, Vec<u8>)]) -> bool {
-        self.verify_nullify_cert_signers(view, cert).is_some()
+        self.verify_nullify_cert_entries(view, cert).is_some()
     }
 
     fn verify_archived_block(&self, blk: &ArchivedReplicatedBlock) -> Option<(Hash32, ZodaShard)> {

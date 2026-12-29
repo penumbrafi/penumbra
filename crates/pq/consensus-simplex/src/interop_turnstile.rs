@@ -432,7 +432,10 @@ impl InteropTurnstile {
         denom: &str,
         amount_micro: u64,
     ) -> bool {
-        if seq > 0 && seq <= self.recorded_outbound_hwm {
+        if seq == 0 {
+            return false;
+        }
+        if seq <= self.recorded_outbound_hwm {
             return false;
         }
         if !self.recorded_outbound_seqs.insert(seq) {

@@ -1995,10 +1995,20 @@ impl ZcashHeaderChain {
             verify_zip221_node_inclusion_with_work_offset(&proof.mmr_root_node, cp_leaf, cp_path)?;
         }
 
-        // 4. Check Fiat-Shamir work-weighted samples.
-        if proof.sampled_leaves.len() != self.flyclient_samples {
+        // 4. Check Fiat-Shamir work-weighted samples (scale required sample count with
+        // `effective_delta_log2` so soundness never degrades below baseline at `FLYCLIENT_DELTA_LOG2`).
+        let required_samples = if effective_delta_log2 > FLYCLIENT_DELTA_LOG2 {
+            let base_rate = -(1.0 - 1.0 / (FLYCLIENT_DELTA_LOG2 as f64)).log2();
+            let eff_rate = -(1.0 - 1.0 / (effective_delta_log2 as f64)).log2();
+            (((self.flyclient_samples.max(1) as f64) * (base_rate / eff_rate)).ceil() as usize)
+                .max(self.flyclient_samples)
+                .max(1)
+        } else {
+            self.flyclient_samples.max(1)
+        };
+        if proof.sampled_leaves.len() < required_samples {
             return Err(ZcashLightClientError::InsufficientFlyClientSamples {
-                required: self.flyclient_samples,
+                required: required_samples,
                 got: proof.sampled_leaves.len(),
             });
         }

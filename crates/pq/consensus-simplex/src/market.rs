@@ -2124,6 +2124,7 @@ impl EncryptedMarketplace {
         order_id: &str,
         juror_id: &str,
         commit_hash_hex: String,
+        now_ms: u64,
     ) -> Result<MarketOrder, MarketError> {
         let clean_hash = commit_hash_hex.trim().to_lowercase();
         if clean_hash.len() != 64 || hex::decode(&clean_hash).is_err() {
@@ -2150,6 +2151,18 @@ impl EncryptedMarketplace {
         let round_state = dispute.rounds.last_mut().ok_or_else(|| {
             MarketError::InvalidOrderState(order_id.to_string(), order.status.as_str().to_string())
         })?;
+        if now_ms >= round_state.deadline_ms {
+            return Err(MarketError::InvalidOrderState(
+                order_id.to_string(),
+                "commit phase deadline expired".to_string(),
+            ));
+        }
+        if round_state.seats.iter().any(|s| s.revealed_ruling.is_some()) {
+            return Err(MarketError::InvalidOrderState(
+                order_id.to_string(),
+                "cannot commit after reveal phase has started".to_string(),
+            ));
+        }
         let round_num = round_state.round;
         let seat = round_state
             .seats
@@ -2297,10 +2310,11 @@ impl EncryptedMarketplace {
             })?;
 
             let all_revealed = round_state.seats.iter().all(|s| s.revealed_ruling.is_some());
-            if !all_revealed && now_ms < round_state.deadline_ms {
+            const REVEAL_GRACE_MS: u64 = 12 * 3600 * 1000;
+            if !all_revealed && now_ms < round_state.deadline_ms.saturating_add(REVEAL_GRACE_MS) {
                 return Err(MarketError::InvalidOrderState(
                     order_id.to_string(),
-                    "court round deadline not reached and not all jurors revealed".to_string(),
+                    "reveal grace window still open and not all jurors revealed".to_string(),
                 ));
             }
             let mut tallies: BTreeMap<CourtRuling, usize> = BTreeMap::new();
@@ -2309,14 +2323,16 @@ impl EncryptedMarketplace {
                     *tallies.entry(r).or_insert(0) += s.seat_weight;
                 }
             }
-            if tallies.is_empty() {
-                return Err(MarketError::NoVotesRevealed(round_state.round));
-            }
-            let winning = tallies
-                .into_iter()
-                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                .map(|(r, _)| r)
-                .unwrap_or(CourtRuling::RefuseToArbitrate);
+            // Prevent permanent dispute & juror-stake deadlock if zero jurors revealed past grace window.
+            let winning = if tallies.is_empty() {
+                CourtRuling::RefuseToArbitrate
+            } else {
+                tallies
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                    .map(|(r, _)| r)
+                    .unwrap_or(CourtRuling::RefuseToArbitrate)
+            };
 
             let coherent_weight: usize = round_state
                 .seats
@@ -2463,10 +2479,10 @@ impl EncryptedMarketplace {
             funder.trim().to_string()
         };
 
-        let trigger_next: Option<(u8, String, String, String, u64)> = {
+        let pending_trigger: Option<(u8, String, String, String, u64)> = {
             let order = self
                 .orders
-                .get_mut(order_id)
+                .get(order_id)
                 .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
             if order.status != MarketOrderStatus::AppealWindow {
                 return Err(MarketError::InvalidOrderState(
@@ -2475,16 +2491,13 @@ impl EncryptedMarketplace {
                 ));
             }
             let price_um = swap_to_um_micro(order.price_micro, &order.quote_asset);
-            let subcourt_id = order.subcourt_id.clone();
-            let buyer_label = order.buyer_label.clone();
-            let seller_label = order.seller_label.clone();
-            let dispute = order.dispute.as_mut().ok_or_else(|| {
+            let dispute = order.dispute.as_ref().ok_or_else(|| {
                 MarketError::InvalidOrderState(
                     order_id.to_string(),
                     order.status.as_str().to_string(),
                 )
             })?;
-            let round_state = dispute.rounds.last_mut().ok_or_else(|| {
+            let round_state = dispute.rounds.last().ok_or_else(|| {
                 MarketError::InvalidOrderState(
                     order_id.to_string(),
                     order.status.as_str().to_string(),
@@ -2492,7 +2505,7 @@ impl EncryptedMarketplace {
             })?;
             let appeal = round_state
                 .appeal
-                .as_mut()
+                .as_ref()
                 .ok_or_else(|| MarketError::MaxRoundReached(order_id.to_string()))?;
             if now_ms >= appeal.deadline_ms {
                 return Err(MarketError::InvalidOrderState(
@@ -2500,23 +2513,23 @@ impl EncryptedMarketplace {
                     "appeal window expired".to_string(),
                 ));
             }
-            if side_norm == "winner" {
-                appeal.winner_funded_um_micro =
-                    appeal.winner_funded_um_micro.saturating_add(amount_um_micro);
-                appeal.winner_funders.push((funder_clean, amount_um_micro));
+            let next_w = if side_norm == "winner" {
+                appeal.winner_funded_um_micro.saturating_add(amount_um_micro)
             } else {
-                appeal.loser_funded_um_micro =
-                    appeal.loser_funded_um_micro.saturating_add(amount_um_micro);
-                appeal.loser_funders.push((funder_clean, amount_um_micro));
-            }
-            if appeal.winner_funded_um_micro >= appeal.winner_required_um_micro
-                && appeal.loser_funded_um_micro >= appeal.loser_required_um_micro
+                appeal.winner_funded_um_micro
+            };
+            let next_l = if side_norm == "loser" {
+                appeal.loser_funded_um_micro.saturating_add(amount_um_micro)
+            } else {
+                appeal.loser_funded_um_micro
+            };
+            if next_w >= appeal.winner_required_um_micro && next_l >= appeal.loser_required_um_micro
             {
                 Some((
                     appeal.next_round,
-                    subcourt_id,
-                    buyer_label,
-                    seller_label,
+                    order.subcourt_id.clone(),
+                    order.buyer_label.clone(),
+                    order.seller_label.clone(),
                     price_um,
                 ))
             } else {
@@ -2524,7 +2537,10 @@ impl EncryptedMarketplace {
             }
         };
 
-        if let Some((next_round, subcourt_id, buyer_label, seller_label, price_um)) = trigger_next {
+        // Draw next-round jurors BEFORE mutating appeal funding state so `NoEligibleJurors` is atomic.
+        let drawn_next = if let Some((next_round, subcourt_id, buyer_label, seller_label, price_um)) =
+            pending_trigger
+        {
             let (target_jurors, fee_bps, fee_um, duration_ms) =
                 round_parameters(next_round, price_um);
             let seats = self.draw_jurors(
@@ -2536,12 +2552,40 @@ impl EncryptedMarketplace {
                 &seller_label,
                 now_ms,
             )?;
-            let seat_len = seats.len();
-            let order = self
-                .orders
-                .get_mut(order_id)
-                .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
-            if let Some(dispute) = order.dispute.as_mut() {
+            Some((next_round, subcourt_id, target_jurors, fee_bps, fee_um, duration_ms, seats))
+        } else {
+            None
+        };
+
+        let next_status = drawn_next.as_ref().map(|(nr, ..)| {
+            if *nr == 2 {
+                MarketOrderStatus::InCourtR2
+            } else {
+                MarketOrderStatus::InCourtR3
+            }
+        });
+        let order = self
+            .orders
+            .get_mut(order_id)
+            .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
+        if let Some(dispute) = order.dispute.as_mut() {
+            if let Some(round_state) = dispute.rounds.last_mut() {
+                if let Some(appeal) = round_state.appeal.as_mut() {
+                    if side_norm == "winner" {
+                        appeal.winner_funded_um_micro =
+                            appeal.winner_funded_um_micro.saturating_add(amount_um_micro);
+                        appeal.winner_funders.push((funder_clean, amount_um_micro));
+                    } else {
+                        appeal.loser_funded_um_micro =
+                            appeal.loser_funded_um_micro.saturating_add(amount_um_micro);
+                        appeal.loser_funders.push((funder_clean, amount_um_micro));
+                    }
+                }
+            }
+            if let Some((next_round, subcourt_id, target_jurors, fee_bps, fee_um, duration_ms, seats)) =
+                drawn_next
+            {
+                let seat_len = seats.len();
                 for ev in &mut dispute.evidence {
                     ev.encrypted_for_jurors = seat_len;
                 }
@@ -2564,11 +2608,9 @@ impl EncryptedMarketplace {
                     appeal: None,
                 });
             }
-            order.status = if next_round == 2 {
-                MarketOrderStatus::InCourtR2
-            } else {
-                MarketOrderStatus::InCourtR3
-            };
+        }
+        if let Some(st) = next_status {
+            order.status = st;
         }
 
         self.orders
@@ -2988,7 +3030,7 @@ mod tests {
         for (i, seat) in r1_seats.iter().enumerate() {
             let salt = format!("salt-{i}");
             let commit = compute_juror_vote_commit(&oid, 1, &seat.juror_id, 1, &salt);
-            mkt.juror_commit_vote(&oid, &seat.juror_id, commit)
+            mkt.juror_commit_vote(&oid, &seat.juror_id, commit, t0 + 3_500)
                 .expect("commit");
             r1_salts.push(salt);
         }
@@ -3027,7 +3069,7 @@ mod tests {
         for (i, seat) in r2_seats.iter().enumerate() {
             let salt = format!("r2-salt-{i}");
             let commit = compute_juror_vote_commit(&oid, 2, &seat.juror_id, 1, &salt);
-            mkt.juror_commit_vote(&oid, &seat.juror_id, commit)
+            mkt.juror_commit_vote(&oid, &seat.juror_id, commit, t0 + 6_500)
                 .expect("commit r2");
             r2_salts.push(salt);
         }

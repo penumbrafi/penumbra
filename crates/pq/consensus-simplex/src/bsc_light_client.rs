@@ -519,48 +519,14 @@ impl BscLightClientState {
             });
         }
 
-        // Validate quorum, optional epoch rotation, AND full ancestor header chain BEFORE
-        // mutating `self` so any rejected update leaves state bit-for-bit unchanged.
-        // Once past the Parlia handoff block of `next_epoch`, require `next_validators`.
-        let past_next_handoff = self.next_validators.as_ref().is_some_and(|(next_ep, _)| {
-            let handoff_block = next_ep
-                .saturating_mul(self.epoch_length)
-                .saturating_add((self.current_validators.len() as u64) / 2 + 1);
-            att.data.source_number >= handoff_block
-        });
-        let (participants, total_validators, promoted_next) = if past_next_handoff {
-            let (next_ep, ref next_vals) = self.next_validators.as_ref().expect("checked");
-            let n = verify_bsc_bls_attestation(next_vals, &att)?;
-            let total = next_vals.len();
-            (n, total, Some((*next_ep, next_vals.clone())))
-        } else {
-            match verify_bsc_bls_attestation(&self.current_validators, &att) {
-                Ok(n) => (n, self.current_validators.len(), None),
-                Err(cur_err) => {
-                    if let Some((next_ep, ref next_vals)) = self.next_validators {
-                        if att.data.target_number / self.epoch_length >= next_ep {
-                            let n = verify_bsc_bls_attestation(next_vals, &att)?;
-                            let total = next_vals.len();
-                            (n, total, Some((next_ep, next_vals.clone())))
-                        } else {
-                            return Err(cur_err);
-                        }
-                    } else {
-                        return Err(cur_err);
-                    }
-                }
-            }
-        };
-
+        // Decode authenticated descending ancestor chain BEFORE BLS verification so an
+        // epoch-boundary block arriving in `ancestor_headers_desc` can supply `next_validators`
+        // without wedging the light client when the exact boundary was skipped.
         let decoded_ancestors = if !ancestor_headers_desc.is_empty() {
             Self::decode_desc_chain(src_hdr.header.parent_hash, ancestor_headers_desc)?
         } else {
             Vec::new()
         };
-
-        // If the finalized source block skipped an exact epoch boundary, scan the
-        // authenticated descending ancestor chain for the highest epoch-boundary header
-        // carrying validator rotation data so the client never wedges on missed boundaries.
         let ancestor_next_validators: Option<(u64, Vec<BscValidator>)> =
             if src_hdr.header.block_number % self.epoch_length != 0 && !ancestor_headers_desc.is_empty()
             {
@@ -568,7 +534,7 @@ impl BscLightClientState {
                 for (raw, decoded) in ancestor_headers_desc.iter().zip(decoded_ancestors.iter()) {
                     if decoded.block_number % self.epoch_length == 0 {
                         let ep = decoded.block_number / self.epoch_length;
-                        if ep >= self.current_epoch {
+                        if ep > self.current_epoch {
                             if let Ok(parsed) = parse_bsc_header(raw, self.epoch_length) {
                                 if let Some(vals) = parsed.epoch_validators {
                                     if !vals.is_empty()
@@ -586,6 +552,47 @@ impl BscLightClientState {
                 None
             };
 
+        // Always enforce the Parlia handoff deadline against `self.current_epoch + 1`
+        // regardless of whether `self.next_validators` was already populated so a retired
+        // validator set cannot keep signing past handoff or permanently wedge the client.
+        let expected_next_ep = self.current_epoch.saturating_add(1);
+        let handoff_block = expected_next_ep
+            .saturating_mul(self.epoch_length)
+            .saturating_add((self.current_validators.len() as u64) / 2 + 1);
+        let past_next_handoff = att.data.source_number >= handoff_block;
+        let candidate_next = self
+            .next_validators
+            .as_ref()
+            .filter(|(ep, _)| *ep > self.current_epoch)
+            .or_else(|| ancestor_next_validators.as_ref());
+
+        let (participants, total_validators, promoted_next) = if past_next_handoff {
+            let (next_ep, ref next_vals) = candidate_next.ok_or(BscLcError::EpochSkipped {
+                got: expected_next_ep,
+                current: self.current_epoch,
+            })?;
+            let n = verify_bsc_bls_attestation(next_vals, &att)?;
+            let total = next_vals.len();
+            (n, total, Some((*next_ep, next_vals.clone())))
+        } else {
+            match verify_bsc_bls_attestation(&self.current_validators, &att) {
+                Ok(n) => (n, self.current_validators.len(), None),
+                Err(cur_err) => {
+                    if let Some((next_ep, ref next_vals)) = candidate_next {
+                        if att.data.target_number / self.epoch_length >= *next_ep {
+                            let n = verify_bsc_bls_attestation(next_vals, &att)?;
+                            let total = next_vals.len();
+                            (n, total, Some((*next_ep, next_vals.clone())))
+                        } else {
+                            return Err(cur_err);
+                        }
+                    } else {
+                        return Err(cur_err);
+                    }
+                }
+            }
+        };
+
         // All fallible checks passed — commit state transition atomically.
         let mut epoch_rotated = false;
         if let Some((next_ep, next_vals)) = promoted_next {
@@ -596,12 +603,12 @@ impl BscLightClientState {
         }
         if src_hdr.header.block_number % self.epoch_length == 0 {
             if let Some(next_vals) = src_hdr.epoch_validators {
-                if src_epoch >= self.current_epoch && !next_vals.is_empty() {
+                if src_epoch > self.current_epoch && !next_vals.is_empty() {
                     self.next_validators = Some((src_epoch, next_vals));
                 }
             }
         } else if let Some((anc_ep, anc_vals)) = ancestor_next_validators {
-            if anc_ep >= self.current_epoch
+            if anc_ep > self.current_epoch
                 && self.next_validators.as_ref().is_none_or(|(cur_ep, _)| anc_ep > *cur_ep)
             {
                 self.next_validators = Some((anc_ep, anc_vals));

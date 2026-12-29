@@ -1183,6 +1183,16 @@ fn validate_sovereign_governance_rotation(
                     "governance rotation cannot redirect an existing collator's pq_payout_addr",
                 ));
             }
+            if c.entity_id != prev.entity_id {
+                return Err(SyndicateRollupError::Invalid(
+                    "governance rotation cannot change an existing collator's entity_id in-place",
+                ));
+            }
+            if c.wots_epoch != prev.wots_epoch {
+                return Err(SyndicateRollupError::Invalid(
+                    "governance rotation cannot change an existing collator's wots_epoch in-place",
+                ));
+            }
             if cand_wots != prev.wots_root_hex.trim().to_ascii_lowercase() {
                 return Err(SyndicateRollupError::Invalid(
                     "governance rotation cannot replace an existing collator's wots_root_hex in-place",
@@ -2104,6 +2114,16 @@ impl SyndicateRollupStore {
         rec.last_l1_height = authoritative_l1_height;
         rec.treasury_disbursed_micro = rec.treasury_disbursed_micro.saturating_add(delta_sum);
         rec.consumed_inbox_seq = rec.consumed_inbox_seq.max(input.consumed_inbox_seq);
+        // Also advance past any contiguous already-force_exited entries immediately after `consumed_inbox_seq`.
+        if let Some(start_idx) = rec.inbox.iter().position(|e| e.seq == rec.consumed_inbox_seq + 1) {
+            for e in &rec.inbox[start_idx..] {
+                if e.seq == rec.consumed_inbox_seq + 1 && e.force_exited {
+                    rec.consumed_inbox_seq += 1;
+                } else {
+                    break;
+                }
+            }
+        }
         // Prune consumed inbox history beyond retention window.
         let keep_from = rec.consumed_inbox_seq.saturating_sub(MAX_RETAINED_CONSUMED_INBOX as u64);
         rec.inbox.retain(|e| e.seq > keep_from);
@@ -2298,13 +2318,14 @@ impl SyndicateRollupStore {
             .ok_or(SyndicateRollupError::InboxEntryNotFound(inbox_seq))?;
         entry.force_exited = true;
         let out_entry = entry.clone();
-        // Advance `consumed_inbox_seq` past contiguous leading force-exited entries so stalled
-        // rollups never wedge deposits behind refunded tombstones.
-        while let Some(next_e) = rec.inbox.iter().find(|e| e.seq == rec.consumed_inbox_seq + 1) {
-            if next_e.force_exited {
-                rec.consumed_inbox_seq += 1;
-            } else {
-                break;
+        // Advance `consumed_inbox_seq` past contiguous leading force-exited entries in O(N).
+        if let Some(start_idx) = rec.inbox.iter().position(|e| e.seq == rec.consumed_inbox_seq + 1) {
+            for e in &rec.inbox[start_idx..] {
+                if e.seq == rec.consumed_inbox_seq + 1 && e.force_exited {
+                    rec.consumed_inbox_seq += 1;
+                } else {
+                    break;
+                }
             }
         }
         let keep_from = rec.consumed_inbox_seq.saturating_sub(MAX_RETAINED_CONSUMED_INBOX as u64);
