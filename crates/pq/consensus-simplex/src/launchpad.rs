@@ -554,6 +554,15 @@ impl TokenLaunchpad {
         if params.fee_bps > 1_000 {
             return Err(LaunchpadError::InvalidParams("fee_bps must be <= 1000 (10%)".into()));
         }
+        if self
+            .tokens
+            .values()
+            .any(|t| t.symbol.eq_ignore_ascii_case(&sym))
+        {
+            return Err(LaunchpadError::InvalidParams(format!(
+                "token symbol '{sym}' is already registered"
+            )));
+        }
         let num_pos = params.num_positions.clamp(4, 64);
 
         let token_id_bytes = blake3_hash(

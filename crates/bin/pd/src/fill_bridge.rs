@@ -594,11 +594,9 @@ async fn try_fill_intent(
     let asset_id = asset_id_from_denom(&it.denom);
     let recipient_note = PqNote::new(asset_id, net_amount, recipient_addr, random_32());
     let mut outputs = vec![recipient_note.clone()];
-    let mut encrypted_memos = vec![encrypt_note_memo(
-        &address_memo_key(&recipient_addr),
-        &it.denom,
-        &recipient_note,
-    )?];
+    // Never encrypt third-party recipient memos under a publicly derivable address_memo_key.
+    let mut encrypted_memos = vec![String::new()];
+    let _ = address_memo_key;
     let change = total_in.saturating_sub(net_amount);
     if change > 0 {
         let change_note = PqNote::new(asset_id, change, *filler_addr, random_32());

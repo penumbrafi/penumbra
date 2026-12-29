@@ -140,9 +140,13 @@ pub fn validate_origin_allowlist(chain_id: u64, denom: &str) -> Result<(), Inter
         _ => {
             if let Some(rest) = d.strip_prefix("erc20/") {
                 if let Some((cid_str, addr)) = rest.split_once('/') {
-                    cid_str.parse::<u64>().ok() == Some(chain_id)
+                    cid_str == chain_id.to_string()
                         && addr.starts_with("0x")
                         && addr.len() == 42
+                        && addr
+                            .bytes()
+                            .skip(2)
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 } else {
                     false
                 }

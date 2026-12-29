@@ -675,11 +675,15 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         ((2 * n) / 3 + 1) as u128
     };
     let wal_path = cfg.data_dir.as_ref().map(|d| d.join("vote_wal.postcard"));
-    let restored_wal: PersistedVoteWal = wal_path
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| postcard::from_bytes(&b).ok())
-        .unwrap_or_default();
+    let restored_wal: PersistedVoteWal = match wal_path.as_ref() {
+        Some(p) if p.exists() => {
+            let bytes = std::fs::read(p)
+                .map_err(|e| format!("read vote_wal {}: {e}", p.display()))?;
+            postcard::from_bytes(&bytes)
+                .map_err(|e| format!("decode vote_wal {}: {e:?}", p.display()))?
+        }
+        _ => PersistedVoteWal::default(),
+    };
     let mut actor = SimplexP2pActor {
         my_index: cfg.validator_index,
         peers: cfg.peers,

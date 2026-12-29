@@ -256,6 +256,10 @@ pub fn verify_base_l2_update(
             )?
             .ok_or(L2LcError::MissingAnchorSlot)?;
             let word = decode_eip1186_storage_word(&raw)?;
+            // Reject non-zero GameType (upper 32 bits of OP Stack GameId) — only CANNON (0) is allowed.
+            if word[0..4] != [0u8; 4] {
+                return Err(L2LcError::MissingAnchorSlot);
+            }
             let mut addr = [0u8; 20];
             addr.copy_from_slice(&word[12..32]);
             addr
@@ -276,6 +280,10 @@ pub fn verify_base_l2_update(
             )?
             .ok_or(L2LcError::MissingAnchorSlot)?;
             let word = decode_eip1186_storage_word(&raw)?;
+            // Reject non-zero GameType (upper 32 bits of OP Stack GameId) — only CANNON (0) is allowed.
+            if word[0..4] != [0u8; 4] {
+                return Err(L2LcError::MissingAnchorSlot);
+            }
             let mut addr = [0u8; 20];
             addr.copy_from_slice(&word[12..32]);
 

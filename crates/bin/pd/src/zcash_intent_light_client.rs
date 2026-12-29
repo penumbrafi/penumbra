@@ -491,6 +491,34 @@ pub fn compute_nu5_block_commitments(
     out
 }
 
+fn is_allowed_zcash_branch_id(network: &str, branch_id: u32) -> bool {
+    const NU6_BRANCH_ID: u32 = 0xc8e7_1055;
+    const NU6_1_BRANCH_ID: u32 = 0x4dec_4df0;
+    match network {
+        "main" | "mainnet" => matches!(branch_id, NU5_MAINNET_BRANCH_ID | NU6_BRANCH_ID | NU6_1_BRANCH_ID),
+        _ => matches!(branch_id, NU5_TESTNET_BRANCH_ID | NU6_BRANCH_ID | NU6_1_BRANCH_ID),
+    }
+}
+
+fn u256_shr_le(a: &[u8; 32], shift: u32) -> [u8; 32] {
+    if shift >= 256 {
+        return [0u8; 32];
+    }
+    let byte_shift = (shift / 8) as usize;
+    let bit_shift = shift % 8;
+    let mut out = [0u8; 32];
+    for i in 0..(32 - byte_shift) {
+        let lo = a[i + byte_shift] >> bit_shift;
+        let hi = if bit_shift > 0 && i + byte_shift + 1 < 32 {
+            a[i + byte_shift + 1] << (8 - bit_shift)
+        } else {
+            0
+        };
+        out[i] = lo | hi;
+    }
+    out
+}
+
 /// Verify ZIP-244 `hashBlockCommitments`.
 pub fn verify_nu5_block_commitments(
     block_commitments: &[u8; 32],
@@ -1576,6 +1604,12 @@ impl ZcashHeaderChain {
             }
         }
 
+        if !is_allowed_zcash_branch_id(&self.network, nu5_proof.branch_id) {
+            return Err(ZcashLightClientError::InvalidZip221Node(format!(
+                "unsupported consensus branch_id {:#x} for network '{}'",
+                nu5_proof.branch_id, self.network
+            )));
+        }
         if !verify_nu5_block_commitments(
             &header.block_commitments,
             &nu5_proof.chain_history_root,
@@ -1591,10 +1625,15 @@ impl ZcashHeaderChain {
             &nu5_proof.orchard_anchor,
             &nu5_proof.mmr_steps,
         )?;
-
-        let ironwood_root = Zip221NodeV2::from_bytes(nu5_proof.branch_id, &nu5_proof.leaf_preimage_bytes)
-            .ok()
-            .and_then(|node| node.ironwood.map(|iw| iw.end_ironwood_root));
+        let node = Zip221NodeV2::from_bytes(nu5_proof.branch_id, &nu5_proof.leaf_preimage_bytes)?;
+        let expected_leaf_height = height.saturating_sub(1) as u64;
+        if node.start_height != expected_leaf_height || node.end_height != expected_leaf_height {
+            return Err(ZcashLightClientError::InvalidZip221Node(format!(
+                "ZIP-221 leaf height range {}..={} does not match previous block {expected_leaf_height}",
+                node.start_height, node.end_height
+            )));
+        }
+        let ironwood_root = node.ironwood.map(|iw| iw.end_ironwood_root);
         if let Ok(work) = block_work_from_bits(header.bits) {
             if let Ok(next_work) = u256_checked_add_le(&self.tip_total_work, &work) {
                 self.tip_total_work = next_work;
@@ -1629,6 +1668,12 @@ impl ZcashHeaderChain {
                 required: min_trailing,
                 got: proof.trailing_headers.len(),
             });
+        }
+        if !is_allowed_zcash_branch_id(&self.network, proof.branch_id) {
+            return Err(ZcashLightClientError::InvalidZip221Node(format!(
+                "unsupported consensus branch_id {:#x} for network '{}'",
+                proof.branch_id, self.network
+            )));
         }
         if proof.mmr_root_node.consensus_branch_id != proof.branch_id {
             return Err(ZcashLightClientError::InvalidZip221Node(
@@ -1689,6 +1734,15 @@ impl ZcashHeaderChain {
                 got: 0,
             })?;
         let tip_hash = trailing_hashes[trailing_hashes.len() - 1];
+        // Bind MMR root's tip metadata to the header immediately preceding the tip block.
+        let prev_tip_hdr = &proof.trailing_headers[proof.trailing_headers.len() - 2];
+        if proof.mmr_root_node.end_target != prev_tip_hdr.bits
+            || proof.mmr_root_node.end_time != prev_tip_hdr.time
+        {
+            return Err(ZcashLightClientError::FlyClientLeafMismatch(
+                "mmr_root_node end_target/end_time does not match tip parent header".to_string(),
+            ));
+        }
 
         // 2. Bind tip header's ZIP-244 hashBlockCommitments to mmr_root_node.hash().
         let mmr_root_hash = proof.mmr_root_node.hash();
@@ -1802,6 +1856,43 @@ impl ZcashHeaderChain {
                 leaf_height: proof.finalized_leaf.end_height,
                 max_allowed: max_confirmed_height,
             });
+        }
+        // Defend against low-work trailing-tail anchor forgery: enforce that trailing headers
+        // and the requested finalized leaf maintain work consistent with the work-weighted samples.
+        let fin_work = block_work_from_bits(proof.finalized_leaf.end_target)?;
+        if proof.finalized_leaf.subtree_total_work != fin_work
+            || proof.finalized_leaf.start_target != proof.finalized_leaf.end_target
+        {
+            return Err(ZcashLightClientError::FlyClientLeafMismatch(
+                "finalized_leaf subtree_total_work does not match target bits".to_string(),
+            ));
+        }
+        if self.verify_pow {
+            let mut sample_works: Vec<[u8; 32]> = proof
+                .sampled_leaves
+                .iter()
+                .map(|s| s.leaf.subtree_total_work)
+                .collect();
+            sample_works.sort_by(|a, b| u256_cmp_le(a, b));
+            let ref_work = sample_works[sample_works.len() / 2];
+            let min_allowed_work = u256_shr_le(&ref_work, 2); // >= ref_work / 4
+            let mut prev_hdr_work: Option<[u8; 32]> = None;
+            for hdr in &proof.trailing_headers {
+                let w = block_work_from_bits(hdr.bits)?;
+                if u256_cmp_le(&w, &min_allowed_work) == core::cmp::Ordering::Less {
+                    return Err(ZcashLightClientError::PowTargetNotMet);
+                }
+                if let Some(pw) = prev_hdr_work {
+                    let max_drop_floor = u256_shr_le(&pw, 1); // Digishield step bound: <= 50% drop
+                    if u256_cmp_le(&w, &max_drop_floor) == core::cmp::Ordering::Less {
+                        return Err(ZcashLightClientError::PowTargetNotMet);
+                    }
+                }
+                prev_hdr_work = Some(w);
+            }
+            if u256_cmp_le(&fin_work, &min_allowed_work) == core::cmp::Ordering::Less {
+                return Err(ZcashLightClientError::PowTargetNotMet);
+            }
         }
         verify_zip221_node_inclusion_with_work_offset(
             &proof.mmr_root_node,
@@ -2089,21 +2180,42 @@ impl ZcashIntentEscrow {
         let Some(ref path) = self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+        use std::io::Write as _;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent_dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent_dir)
                 .map_err(|e| ZcashLightClientError::Io(e.to_string()))?;
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| ZcashLightClientError::Io(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes())
-            .map_err(|e| ZcashLightClientError::Io(e.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        let res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            if let Ok(dir) = std::fs::File::open(parent_dir) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ZcashLightClientError::Io(e.to_string()));
         }
-        std::fs::rename(&tmp, path).map_err(|e| ZcashLightClientError::Io(e.to_string()))?;
         Ok(())
     }
 
@@ -2330,7 +2442,7 @@ mod tests {
         (cur.to_bytes(), path)
     }
 
-    fn build_nu5_anchor_proof(orchard_anchor: [u8; 32]) -> (Nu5OrchardAnchorProof, [u8; 32]) {
+    fn build_nu5_anchor_proof(orchard_anchor: [u8; 32], leaf_height: u64) -> (Nu5OrchardAnchorProof, [u8; 32]) {
         let branch_id = NU5_TESTNET_BRANCH_ID;
         let node = Zip221NodeV2 {
             consensus_branch_id: branch_id,
@@ -2342,8 +2454,8 @@ mod tests {
             start_sapling_root: [0xbb; 32],
             end_sapling_root: [0xbb; 32],
             subtree_total_work: [0x01; 32],
-            start_height: 11,
-            end_height: 11,
+            start_height: leaf_height,
+            end_height: leaf_height,
             sapling_tx: 0,
             start_orchard_root: orchard_anchor,
             end_orchard_root: orchard_anchor,
@@ -2392,7 +2504,7 @@ mod tests {
         height: u32,
         anchor: [u8; 32],
     ) {
-        let (nu5, block_commitments) = build_nu5_anchor_proof(anchor);
+        let (nu5, block_commitments) = build_nu5_anchor_proof(anchor, height.saturating_sub(1) as u64);
         let hdr = ZcashBlockHeader {
             version: 5,
             prev_block_hash: chain.tip_block_hash,
@@ -2682,7 +2794,7 @@ mod tests {
         let mut strict_chain =
             ZcashHeaderChain::from_checkpoint("test", 10, [0x01; 32], [0x02; 32], 6);
         assert!(strict_chain.verify_pow);
-        let (nu5, block_commitments) = build_nu5_anchor_proof([0x03; 32]);
+        let (nu5, block_commitments) = build_nu5_anchor_proof([0x03; 32], 10);
         let bad_hdr = ZcashBlockHeader {
             version: 5,
             prev_block_hash: [0x01; 32],
@@ -3062,6 +3174,34 @@ mod tests {
             make_chain(false).submit_flyclient_proof(&bad_count),
             Err(ZcashLightClientError::InsufficientFlyClientSamples { .. })
         ));
+
+        // Wrong consensus branch_id rejected.
+        let mut bad_branch = valid_fly.clone();
+        bad_branch.branch_id = 0xdead_beef;
+        assert!(matches!(
+            make_chain(false).submit_flyclient_proof(&bad_branch),
+            Err(ZcashLightClientError::InvalidZip221Node(_))
+        ));
+
+        // Forged MMR root end_target / end_time detached from tip parent header rejected.
+        let mut bad_parent_meta = valid_fly.clone();
+        bad_parent_meta.mmr_root_node.end_time ^= 1;
+        assert!(matches!(
+            make_chain(false).submit_flyclient_proof(&bad_parent_meta),
+            Err(ZcashLightClientError::FlyClientLeafMismatch(_))
+        ));
+
+        // Forged finalized_leaf work mismatch rejected.
+        let mut bad_fin_work = valid_fly.clone();
+        bad_fin_work.finalized_leaf.subtree_total_work[0] ^= 1;
+        assert!(matches!(
+            make_chain(false).submit_flyclient_proof(&bad_fin_work),
+            Err(ZcashLightClientError::FlyClientLeafMismatch(_))
+        ));
+
+        // Check work floor helper: ref_work / 4 strictly rejects PowLimit tail drop.
+        assert_eq!(u256_shr_le(&[0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2)[0], 0x02);
+        assert_eq!(u256_shr_le(&[0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1)[0], 0x80);
 
         let mut missing_cp = valid_fly.clone();
         missing_cp.checkpoint_proof = None;

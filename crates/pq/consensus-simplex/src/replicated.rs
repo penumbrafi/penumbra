@@ -494,6 +494,10 @@ enum DriverCmd {
     EpochAnnounceReady(u64, SimplexValidatorNode, EpochAnnouncePayload),
     UpdateVotingPowers(Vec<(usize, u64)>),
     ApplyEpochValidatorSet(EpochValidatorSetSchedule),
+    EvictRejectedTxs {
+        v1_keys: Vec<Hash32>,
+        pq_keys: Vec<Hash32>,
+    },
     Shutdown,
 }
 
@@ -526,6 +530,16 @@ impl ReplicatedConsensusHandle {
 
     pub fn gossip_pq_tx(&self, tx_bytes: Vec<u8>) {
         let _ = self.tx.try_send(DriverCmd::GossipPq(tx_bytes));
+    }
+
+    /// Evict rejected transaction keys from local mempools and quarantine them briefly so
+    /// failing transactions cannot permanently wedge block proposals.
+    pub fn evict_rejected_txs(&self, v1_keys: Vec<Hash32>, pq_keys: Vec<Hash32>) {
+        if !v1_keys.is_empty() || !pq_keys.is_empty() {
+            let _ = self
+                .tx
+                .try_send(DriverCmd::EvictRejectedTxs { v1_keys, pq_keys });
+        }
     }
 
     /// Apply dynamic on-chain staking validator voting-power updates from `App::cometbft_validator_updates()`.
@@ -861,7 +875,7 @@ fn default_replicated_seed(index: usize) -> Hash32 {
     [0x10u8.wrapping_add(index as u8); 32]
 }
 
-fn tx_dedup_key(kind: u8, bytes: &[u8]) -> Hash32 {
+pub fn tx_dedup_key(kind: u8, bytes: &[u8]) -> Hash32 {
     let mut pre = Vec::with_capacity(1 + bytes.len());
     pre.push(kind);
     pre.extend_from_slice(bytes);
@@ -1604,6 +1618,9 @@ pub async fn spawn_replicated_simplex_driver(
         pq_mempool: Vec::new(),
         pq_mempool_bytes: 0,
         pq_seen: HashSet::new(),
+        rejected_seen: HashSet::new(),
+        rejected_order: std::collections::VecDeque::new(),
+        proposal_attempts: BTreeMap::new(),
         proposals: BTreeMap::new(),
         buffered_proposals: BTreeMap::new(),
         notarizes: BTreeMap::new(),
@@ -1736,6 +1753,9 @@ struct ReplicatedSimplexActor {
     pq_mempool: Vec<(Hash32, Vec<u8>)>,
     pq_mempool_bytes: usize,
     pq_seen: HashSet<Hash32>,
+    rejected_seen: HashSet<Hash32>,
+    rejected_order: std::collections::VecDeque<Hash32>,
+    proposal_attempts: BTreeMap<Hash32, u8>,
     proposals: BTreeMap<u64, StagedReplicatedProposal>,
     /// Early proposals arriving 1..=4 views ahead of our local view (e.g. while our 3rd Nullify
     /// vote is still in flight) are buffered and replayed the instant `self.view` advances!
@@ -1793,6 +1813,9 @@ impl ReplicatedSimplexActor {
                         }
                         DriverCmd::Net { from_peer, msg } => {
                             self.handle_net(from_peer, msg);
+                        }
+                        DriverCmd::EvictRejectedTxs { v1_keys, pq_keys } => {
+                            self.evict_rejected_txs(v1_keys, pq_keys);
                         }
                         DriverCmd::UpdateVotingPowers(updates) => {
                             let mut candidate = self.voting_powers.clone();
@@ -2740,11 +2763,49 @@ impl ReplicatedSimplexActor {
         }
     }
 
+    fn record_rejected_key(&mut self, key: Hash32) {
+        const REJECTED_SEEN_CAP: usize = 4_096;
+        if self.rejected_seen.insert(key) {
+            self.rejected_order.push_back(key);
+            while self.rejected_order.len() > REJECTED_SEEN_CAP {
+                if let Some(old) = self.rejected_order.pop_front() {
+                    self.rejected_seen.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn evict_rejected_txs(&mut self, v1_keys: Vec<Hash32>, pq_keys: Vec<Hash32>) {
+        if !v1_keys.is_empty() {
+            let drop_set: HashSet<Hash32> = v1_keys.into_iter().collect();
+            self.v1_mempool.retain(|(k, _)| !drop_set.contains(k));
+            self.v1_mempool_bytes = self.v1_mempool.iter().map(|(_, b)| b.len()).sum();
+            for k in drop_set {
+                self.v1_seen.remove(&k);
+                self.proposal_attempts.remove(&k);
+                self.record_rejected_key(k);
+            }
+        }
+        if !pq_keys.is_empty() {
+            let drop_set: HashSet<Hash32> = pq_keys.into_iter().collect();
+            self.pq_mempool.retain(|(k, _)| !drop_set.contains(k));
+            self.pq_mempool_bytes = self.pq_mempool.iter().map(|(_, b)| b.len()).sum();
+            for k in drop_set {
+                self.pq_seen.remove(&k);
+                self.proposal_attempts.remove(&k);
+                self.record_rejected_key(k);
+            }
+        }
+    }
+
     fn enqueue_tx(&mut self, kind: u8, tx_bytes: Vec<u8>) -> bool {
         if tx_bytes.is_empty() || tx_bytes.len() > MAX_SINGLE_TX_BYTES {
             return false;
         }
         let key = tx_dedup_key(kind, &tx_bytes);
+        if self.rejected_seen.contains(&key) {
+            return false;
+        }
         match kind {
             1 => {
                 if self.v1_mempool.len() >= MAX_MEMPOOL_TXS_PER_KIND
@@ -3182,6 +3243,29 @@ impl ReplicatedSimplexActor {
             pq_bytes = pq_bytes.saturating_add(b.len());
             combined_bytes = combined_bytes.saturating_add(b.len());
             pq_txs.push(b.clone());
+        }
+        // Track proposal inclusion attempts so txs that keep failing execution are auto-evicted
+        // after 3 uncommitted proposals even if the host fails to explicitly report rejections.
+        let mut stale_v1 = Vec::new();
+        for b in &v1_txs {
+            let k = tx_dedup_key(1, b);
+            let c = self.proposal_attempts.entry(k).or_insert(0);
+            *c = c.saturating_add(1);
+            if *c > 3 {
+                stale_v1.push(k);
+            }
+        }
+        let mut stale_pq = Vec::new();
+        for b in &pq_txs {
+            let k = tx_dedup_key(2, b);
+            let c = self.proposal_attempts.entry(k).or_insert(0);
+            *c = c.saturating_add(1);
+            if *c > 3 {
+                stale_pq.push(k);
+            }
+        }
+        if !stale_v1.is_empty() || !stale_pq.is_empty() {
+            self.evict_rejected_txs(stale_v1, stale_pq);
         }
 
         let Ok(da_payload) = encode_replicated_da_payload(slot_time_ms, &v1_txs, &pq_txs) else {
@@ -3864,6 +3948,10 @@ impl ReplicatedSimplexActor {
                 self.pq_mempool_bytes = self.pq_mempool.iter().map(|(_, b)| b.len()).sum();
                 for k in &committed_pq {
                     self.pq_seen.remove(k);
+                    self.proposal_attempts.remove(k);
+                }
+                for k in &committed_v1 {
+                    self.proposal_attempts.remove(k);
                 }
                 self.pending_commit = Some(PendingCommitState {
                     height: committed.header.height,
@@ -4940,5 +5028,102 @@ mod tests {
         for i in 0..3 {
             handles[i].shutdown();
         }
+    }
+
+    #[tokio::test]
+    async fn evict_rejected_txs_prevents_mempool_wedge() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(8);
+        let (block_tx, _block_rx) = mpsc::channel(1);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+        let kp = validator_bonsai_keypair_from_seed(&[1u8; 32]);
+        let pk = validator_bonsai_pk_from_seed(&[1u8; 32]);
+        let peer_pool = PeerOutboxPool::spawn(0, &[], &kp, &[pk], &cmd_tx);
+        let mut actor = ReplicatedSimplexActor {
+            my_index: 0,
+            my_seed: [1u8; 32],
+            my_bonsai_kp: kp,
+            peers: vec![],
+            peer_pool,
+            bonsai_pks: vec![pk],
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            quorum: 3,
+            voting_powers: vec![1],
+            shared_voting_powers: Arc::new(RwLock::new(vec![1])),
+            slot_ms: 500,
+            genesis_unix_ms: 0,
+            nullify_timeout_ms: 300,
+            upper_depth: EPOCH_UPPER_DEPTH,
+            views_per_epoch: 1u64 << EPOCH_UPPER_DEPTH,
+            epoch_index: 0,
+            node: SimplexValidatorNode::new(0, [1u8; 32], 0, EPOCH_UPPER_DEPTH),
+            next_epoch_node: None,
+            next_epoch_announce: None,
+            next_epoch_preparing: None,
+            self_cmd_tx: cmd_tx,
+            identities: vec![],
+            shared_current_identities: Arc::new(RwLock::new(Vec::new())),
+            epoch_registrations: BTreeMap::new(),
+            verified_epoch_announces: BTreeMap::new(),
+            shared_epoch_announces: Arc::new(RwLock::new(Vec::new())),
+            pending_epoch_schedules: BTreeMap::new(),
+            shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
+            hwm_path: None,
+            blocks_dir: None,
+            hwm: PersistedReplicatedHwm::default(),
+            height: 0,
+            view: 0,
+            view_entered_at_ms: 0,
+            last_header_digest: [0u8; 32],
+            last_app_hash: [0u8; 32],
+            last_slot_time_ms: 0,
+            nullified_slots: 0,
+            nullified_counter: Arc::new(AtomicU64::new(0)),
+            epoch_counter: Arc::new(AtomicU64::new(0)),
+            detected_faults: Arc::new(RwLock::new(Vec::new())),
+            seen_fault_keys: HashSet::new(),
+            pending_block_faults: Vec::new(),
+            v1_mempool: Vec::new(),
+            v1_mempool_bytes: 0,
+            v1_seen: HashSet::new(),
+            pq_mempool: Vec::new(),
+            pq_mempool_bytes: 0,
+            pq_seen: HashSet::new(),
+            rejected_seen: HashSet::new(),
+            rejected_order: std::collections::VecDeque::new(),
+            proposal_attempts: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            nullify_certs: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            block_archive: BTreeMap::new(),
+            shared_archive: Arc::new(RwLock::new(BTreeMap::new())),
+            sync_queue: VecDeque::new(),
+            peer_verified_views: BTreeMap::new(),
+            sync_grace_until_ms: 0,
+            last_sync_request_ms: 0,
+            last_stall_rebroadcast_ms: 0,
+            last_epoch_broadcast_ms: 0,
+            pending_commit: None,
+            block_tx,
+            shutdown_listener: Some(shutdown_tx),
+        };
+        let bad_v1 = b"bad-v1-tx".to_vec();
+        let bad_key = tx_dedup_key(1, &bad_v1);
+        assert!(actor.enqueue_tx(1, bad_v1.clone()));
+        assert_eq!(actor.v1_mempool.len(), 1);
+        assert_eq!(actor.v1_mempool_bytes, bad_v1.len());
+        actor.evict_rejected_txs(vec![bad_key], vec![]);
+        assert!(actor.v1_mempool.is_empty());
+        assert_eq!(actor.v1_mempool_bytes, 0);
+        // Quarantined in rejected_seen so immediate re-gossip is dropped.
+        assert!(!actor.enqueue_tx(1, bad_v1));
+        // Fresh valid tx still admitted.
+        assert!(actor.enqueue_tx(1, b"good-v1-tx".to_vec()));
     }
 }

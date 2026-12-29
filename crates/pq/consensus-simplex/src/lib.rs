@@ -88,7 +88,7 @@ pub use p2p::{
 };
 pub use replicated::{
     encode_replicated_da_payload, epoch_announce_digest, epoch_seed_for,
-    spawn_replicated_simplex_driver, validate_epoch_validator_set_schedule, validator_bonsai_keypair_from_seed,
+    spawn_replicated_simplex_driver, tx_dedup_key, validate_epoch_validator_set_schedule, validator_bonsai_keypair_from_seed,
     validator_bonsai_pk_from_seed, verify_consensus_fault, verify_epoch_announce,
     verify_observer_block_qc, ArchivedReplicatedBlock, ConsensusFaultEvidence,
     EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec, PersistedReplicatedHwm,

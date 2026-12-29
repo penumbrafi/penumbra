@@ -706,6 +706,12 @@ pub struct SyndicateRollupRecord {
     pub equivocation_slashes: Vec<EquivocationSlashRecord>,
     #[serde(default)]
     pub authored_headers_by_height: BTreeMap<String, String>,
+    /// Pinned L1 bond asset denom/id recorded at rollup creation or first bond lock so later
+    /// launchpad token additions can never redirect unbond/slash payouts.
+    #[serde(default)]
+    pub bond_denom: Option<String>,
+    #[serde(default)]
+    pub bond_asset_id_hex: Option<String>,
 }
 
 impl SyndicateRollupRecord {
@@ -1185,6 +1191,121 @@ impl SyndicateRollupStore {
         }
     }
 
+    /// Decode a postcard-encoded `SyndicateRollupStore` with fallback for the pre-upgrade
+    /// schema (`PendingCollatorUnbond` without WOTS fields and `SyndicateRollupRecord` without
+    /// pinned bond asset fields).
+    pub fn from_postcard_compat(bytes: &[u8]) -> Result<Self, String> {
+        if let Ok(store) = postcard::from_bytes::<Self>(bytes) {
+            return Ok(store);
+        }
+        #[derive(Deserialize)]
+        struct PendingCollatorUnbondV1 {
+            collator_id: String,
+            pq_payout_addr: String,
+            bond_micro: u64,
+            bond_locked_on_l1: bool,
+            ready_l1_height: u64,
+        }
+        #[derive(Deserialize)]
+        struct SyndicateRollupRecordV1 {
+            rollup_id: String,
+            slug: String,
+            share_token_id: String,
+            program_id_hex: String,
+            genesis_state_root_hex: String,
+            state_root_hex: String,
+            finalized_state_root_hex: String,
+            rollup_height: u64,
+            finalized_height: u64,
+            last_l1_height: u64,
+            min_collator_bond_micro: u64,
+            treasury_escrow_cap_micro: u64,
+            treasury_disbursed_micro: u64,
+            treasury_pq_addr: String,
+            require_funded_vault: bool,
+            escape_hatch_delay_blocks: u64,
+            permissionless_fallback_blocks: u64,
+            next_inbox_seq: u64,
+            consumed_inbox_seq: u64,
+            inbox: Vec<RollupInboxEntry>,
+            vault_balances_micro: BTreeMap<String, u64>,
+            pending_inbox_escrow_micro: BTreeMap<String, u128>,
+            settled_vault_balances_micro: BTreeMap<String, u128>,
+            da_batches: BTreeMap<u64, Vec<u32>>,
+            latest_state_words: Option<Vec<u32>>,
+            collators: Vec<CollatorEntry>,
+            pending_unbonds: Vec<PendingCollatorUnbondV1>,
+            slashed_collators: BTreeMap<String, String>,
+            finalized_blocks: Vec<RollupBlockHeader>,
+            equivocation_slashes: Vec<EquivocationSlashRecord>,
+            authored_headers_by_height: BTreeMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct SyndicateRollupStoreV1 {
+            rollups: BTreeMap<String, SyndicateRollupRecordV1>,
+        }
+        let v1: SyndicateRollupStoreV1 = postcard::from_bytes(bytes)
+            .map_err(|e| format!("decode SyndicateRollupStore (current & V1 postcard): {e:?}"))?;
+        let mut rollups = BTreeMap::new();
+        for (k, r) in v1.rollups {
+            let pending_unbonds = r
+                .pending_unbonds
+                .into_iter()
+                .map(|u| PendingCollatorUnbond {
+                    collator_id: u.collator_id,
+                    entity_id: 0,
+                    wots_epoch: 0,
+                    wots_root_hex: String::new(),
+                    pq_payout_addr: u.pq_payout_addr,
+                    bond_micro: u.bond_micro,
+                    bond_locked_on_l1: u.bond_locked_on_l1,
+                    ready_l1_height: u.ready_l1_height,
+                })
+                .collect();
+            rollups.insert(
+                k,
+                SyndicateRollupRecord {
+                    rollup_id: r.rollup_id,
+                    slug: r.slug,
+                    share_token_id: r.share_token_id,
+                    program_id_hex: r.program_id_hex,
+                    genesis_state_root_hex: r.genesis_state_root_hex,
+                    state_root_hex: r.state_root_hex,
+                    finalized_state_root_hex: r.finalized_state_root_hex,
+                    rollup_height: r.rollup_height,
+                    finalized_height: r.finalized_height,
+                    last_l1_height: r.last_l1_height,
+                    min_collator_bond_micro: r.min_collator_bond_micro,
+                    treasury_escrow_cap_micro: r.treasury_escrow_cap_micro,
+                    treasury_disbursed_micro: r.treasury_disbursed_micro,
+                    treasury_pq_addr: r.treasury_pq_addr,
+                    require_funded_vault: r.require_funded_vault,
+                    escape_hatch_delay_blocks: r.escape_hatch_delay_blocks,
+                    permissionless_fallback_blocks: r.permissionless_fallback_blocks,
+                    next_inbox_seq: r.next_inbox_seq,
+                    consumed_inbox_seq: r.consumed_inbox_seq,
+                    inbox: r.inbox,
+                    vault_balances_micro: r.vault_balances_micro,
+                    pending_inbox_escrow_micro: r.pending_inbox_escrow_micro,
+                    settled_vault_balances_micro: r.settled_vault_balances_micro,
+                    da_batches: r.da_batches,
+                    latest_state_words: r.latest_state_words,
+                    collators: r.collators,
+                    pending_unbonds,
+                    slashed_collators: r.slashed_collators,
+                    finalized_blocks: r.finalized_blocks,
+                    equivocation_slashes: r.equivocation_slashes,
+                    authored_headers_by_height: r.authored_headers_by_height,
+                    bond_denom: None,
+                    bond_asset_id_hex: None,
+                },
+            );
+        }
+        let mut store = Self { rollups };
+        store.migrate_legacy_balances();
+        Ok(store)
+    }
+
     /// Strictly load store from disk; returns empty store only when the file does not exist.
     pub fn load_strict(path: &Path) -> Result<Self, String> {
         if !path.exists() {
@@ -1352,6 +1473,8 @@ impl SyndicateRollupStore {
             finalized_blocks: Vec::new(),
             equivocation_slashes: Vec::new(),
             authored_headers_by_height: BTreeMap::new(),
+            bond_denom: None,
+            bond_asset_id_hex: None,
         };
         self.rollups.insert(id, rec.clone());
         Ok(rec)
@@ -1672,18 +1795,19 @@ impl SyndicateRollupStore {
                 .checked_add(d.amount_micro as u128)
                 .ok_or(SyndicateRollupError::Invalid("settlement delta sum overflow"))?;
         }
-        if rec.require_funded_vault {
-            for (&denom, &req) in &per_denom {
-                let settled = rec.settled_vault_balances_micro.get(denom).copied().unwrap_or(0);
-                let prom = promoted.get(denom).copied().unwrap_or(0);
-                let avail = settled.saturating_add(prom);
-                if req > avail {
-                    return Err(SyndicateRollupError::VaultBalanceInsufficient {
-                        denom: denom.to_string(),
-                        requested: u64::try_from(req).unwrap_or(u64::MAX),
-                        available: u64::try_from(avail).unwrap_or(u64::MAX),
-                    });
-                }
+        // Check per-denom solvency unconditionally BEFORE mutating either map so
+        // `Err(VaultBalanceInsufficient)` is strictly side-effect-free even when
+        // `require_funded_vault == false`.
+        for (&denom, &req) in &per_denom {
+            let settled = rec.settled_vault_balances_micro.get(denom).copied().unwrap_or(0);
+            let prom = promoted.get(denom).copied().unwrap_or(0);
+            let avail = settled.saturating_add(prom);
+            if req > avail {
+                return Err(SyndicateRollupError::VaultBalanceInsufficient {
+                    denom: denom.to_string(),
+                    requested: u64::try_from(req).unwrap_or(u64::MAX),
+                    available: u64::try_from(avail).unwrap_or(u64::MAX),
+                });
             }
         }
         let available = rec.remaining_cap_micro();
@@ -3392,5 +3516,171 @@ mod tests {
             .unwrap();
         assert_eq!(slashed_rot, 777);
         assert!(locked_rot);
+    }
+
+    #[test]
+    fn v1_postcard_compat_decodes_pending_unbond_without_wots_fields() {
+        #[derive(Serialize)]
+        struct PendingCollatorUnbondV1 {
+            collator_id: String,
+            pq_payout_addr: String,
+            bond_micro: u64,
+            bond_locked_on_l1: bool,
+            ready_l1_height: u64,
+        }
+        #[derive(Serialize)]
+        struct SyndicateRollupRecordV1 {
+            rollup_id: String,
+            slug: String,
+            share_token_id: String,
+            program_id_hex: String,
+            genesis_state_root_hex: String,
+            state_root_hex: String,
+            finalized_state_root_hex: String,
+            rollup_height: u64,
+            finalized_height: u64,
+            last_l1_height: u64,
+            min_collator_bond_micro: u64,
+            treasury_escrow_cap_micro: u64,
+            treasury_disbursed_micro: u64,
+            treasury_pq_addr: String,
+            require_funded_vault: bool,
+            escape_hatch_delay_blocks: u64,
+            permissionless_fallback_blocks: u64,
+            next_inbox_seq: u64,
+            consumed_inbox_seq: u64,
+            inbox: Vec<RollupInboxEntry>,
+            vault_balances_micro: BTreeMap<String, u64>,
+            pending_inbox_escrow_micro: BTreeMap<String, u128>,
+            settled_vault_balances_micro: BTreeMap<String, u128>,
+            da_batches: BTreeMap<u64, Vec<u32>>,
+            latest_state_words: Option<Vec<u32>>,
+            collators: Vec<CollatorEntry>,
+            pending_unbonds: Vec<PendingCollatorUnbondV1>,
+            slashed_collators: BTreeMap<String, String>,
+            finalized_blocks: Vec<RollupBlockHeader>,
+            equivocation_slashes: Vec<EquivocationSlashRecord>,
+            authored_headers_by_height: BTreeMap<String, String>,
+        }
+        #[derive(Serialize)]
+        struct SyndicateRollupStoreV1 {
+            rollups: BTreeMap<String, SyndicateRollupRecordV1>,
+        }
+        let mut rollups = BTreeMap::new();
+        rollups.insert(
+            "legacy".to_string(),
+            SyndicateRollupRecordV1 {
+                rollup_id: "legacy".into(),
+                slug: "legacy".into(),
+                share_token_id: "LEG".into(),
+                program_id_hex: hex::encode([0x11u8; 32]),
+                genesis_state_root_hex: hex::encode([0x00u8; 32]),
+                state_root_hex: hex::encode([0x00u8; 32]),
+                finalized_state_root_hex: hex::encode([0x00u8; 32]),
+                rollup_height: 0,
+                finalized_height: 0,
+                last_l1_height: 10,
+                min_collator_bond_micro: 100,
+                treasury_escrow_cap_micro: 0,
+                treasury_disbursed_micro: 0,
+                treasury_pq_addr: String::new(),
+                require_funded_vault: true,
+                escape_hatch_delay_blocks: 10,
+                permissionless_fallback_blocks: 10,
+                next_inbox_seq: 0,
+                consumed_inbox_seq: 0,
+                inbox: vec![],
+                vault_balances_micro: BTreeMap::new(),
+                pending_inbox_escrow_micro: BTreeMap::new(),
+                settled_vault_balances_micro: BTreeMap::new(),
+                da_batches: BTreeMap::new(),
+                latest_state_words: None,
+                collators: vec![],
+                pending_unbonds: vec![PendingCollatorUnbondV1 {
+                    collator_id: "col-old".into(),
+                    pq_payout_addr: "penumbra2_old".into(),
+                    bond_micro: 555,
+                    bond_locked_on_l1: true,
+                    ready_l1_height: 99,
+                }],
+                slashed_collators: BTreeMap::new(),
+                finalized_blocks: vec![],
+                equivocation_slashes: vec![],
+                authored_headers_by_height: BTreeMap::new(),
+            },
+        );
+        let raw = postcard::to_allocvec(&SyndicateRollupStoreV1 { rollups }).unwrap();
+        let decoded = SyndicateRollupStore::from_postcard_compat(&raw).expect("v1 compat decode");
+        let u = &decoded.rollups["legacy"].pending_unbonds[0];
+        assert_eq!(u.collator_id, "col-old");
+        assert_eq!(u.pq_payout_addr, "penumbra2_old");
+        assert_eq!(u.bond_micro, 555);
+        assert!(u.bond_locked_on_l1);
+        assert_eq!(u.ready_l1_height, 99);
+        assert!(decoded.rollups["legacy"].bond_denom.is_none());
+    }
+
+    #[test]
+    fn submit_block_vault_insufficient_is_side_effect_free_when_unfunded_mode() {
+        let (c0, kp0) = mk_collator("col-0", 0x61, 51, 1000);
+        let prog = hex::encode([0x22u8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let s1 = hex::encode([0x01u8; 32]);
+        let da = hex::encode([0x33u8; 32]);
+        let mut store = SyndicateRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "unfunded".into(),
+                slug: "unfunded".into(),
+                share_token_id: "TST".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                min_collator_bond_micro: 100,
+                treasury_escrow_cap_micro: 1_000_000,
+                treasury_pq_addr: String::new(),
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 10,
+                permissionless_fallback_blocks: 10,
+                initial_collators: vec![c0],
+                l1_height: 10,
+                genesis_state_words: None,
+            })
+            .unwrap();
+        store
+            .deposit_inbox("unfunded", "penumbra2_a".into(), "USDC".into(), 500, "m".into(), "tx1".into(), 11)
+            .unwrap();
+        let before_pending = store.rollups["unfunded"].pending_inbox_escrow_micro.clone();
+        let before_settled = store.rollups["unfunded"].settled_vault_balances_micro.clone();
+        let deltas = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra2_b".into(),
+            denom: "USDC".into(),
+            amount_micro: 900,
+            memo: "too-much".into(),
+            recipient_ek_hex: None,
+        }];
+        let hh = compute_rollup_header_hash("unfunded", 1, 12, &gen, &s1, &da, &prog, "col-0", &deltas, None, None, 1);
+        let bad = SubmitRollupBlockInput {
+            rollup_id: "unfunded".into(),
+            rollup_height: 1,
+            l1_height: 12,
+            prev_state_root_hex: gen,
+            new_state_root_hex: s1,
+            da_blob_hash_hex: da,
+            program_id_hex: prog,
+            collator_id: "col-0".into(),
+            settlement_deltas: deltas,
+            sig: kp0.sign_header(0, &hh).unwrap(),
+            zk_proof_verified: true,
+            zk_proof_mode: Some("ligerito-rv32i-hvzk".into()),
+            zk_proof_bytes: Some(250_000),
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 1,
+            permissionless_fallback: false,
+        };
+        let res = store.submit_block_with_context("", 12, bad);
+        assert!(matches!(res, Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
+        assert_eq!(store.rollups["unfunded"].pending_inbox_escrow_micro, before_pending);
+        assert_eq!(store.rollups["unfunded"].settled_vault_balances_micro, before_settled);
     }
 }

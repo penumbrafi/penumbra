@@ -193,12 +193,46 @@ impl FastBridgeStore {
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
+    /// Strictly load from disk; returns an empty store only when the file does not exist.
+    pub fn load_strict(path: &Path) -> Result<Self, FastBridgeError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|e| FastBridgeError::Io(format!("read {}: {e}", path.display())))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| FastBridgeError::Io(format!("decode {}: {e}", path.display())))
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), FastBridgeError> {
+        use std::io::Write as _;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent_dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent_dir);
+        }
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| FastBridgeError::Io(format!("serialize: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| FastBridgeError::Io(format!("write tmp: {e}")))?;
-        std::fs::rename(&tmp, path).map_err(|e| FastBridgeError::Io(format!("rename: {e}")))?;
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        let res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            if let Ok(dir) = std::fs::File::open(parent_dir) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FastBridgeError::Io(format!("save {}: {e}", path.display())));
+        }
         Ok(())
     }
 

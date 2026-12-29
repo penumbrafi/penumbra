@@ -407,6 +407,7 @@ fn escape_auth_value(s: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '\r' | '\n' => {}
             c => out.push(c),
         }
     }
@@ -727,14 +728,40 @@ pub struct MppServer {
     channels: BTreeMap<String, MppSessionState>,
 }
 
+const MPP_MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_bounded_json(mut resp: reqwest::Response) -> Result<serde_json::Value, MppError> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > MPP_MAX_HTTP_RESPONSE_BYTES {
+            return Err(MppError::Rpc("HTTP response exceeded 2 MiB limit".into()));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MppError::Rpc(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MPP_MAX_HTTP_RESPONSE_BYTES {
+            return Err(MppError::Rpc("HTTP response exceeded 2 MiB limit".into()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| MppError::Rpc(format!("invalid JSON response: {e}")))
+}
+
 impl MppServer {
     pub fn new(realm: impl Into<String>, secret_key: [u8; 32], rpc_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             realm: realm.into(),
             network: "penumbra-2".to_string(),
             rpc_url: rpc_url.into().trim_end_matches('/').to_string(),
             secret_key,
-            http: reqwest::Client::new(),
+            http,
             spent_challenge_ids: BTreeMap::new(),
             spent_note_commitments: BTreeSet::new(),
             spent_tempo_txs: BTreeSet::new(),
@@ -743,19 +770,28 @@ impl MppServer {
         }
     }
 
-    /// Attach a persistent replay-protection snapshot file (loaded if present, atomically saved on redemption).
-    pub fn with_replay_path(mut self, path: impl Into<PathBuf>) -> Self {
+    /// Fallibly attach a persistent replay-protection snapshot file; fails closed if the file
+    /// exists and cannot be read or decoded so spent vouchers can never become replayable.
+    pub fn try_with_replay_path(mut self, path: impl Into<PathBuf>) -> Result<Self, MppError> {
         let p = path.into();
-        if let Ok(raw) = std::fs::read_to_string(&p) {
-            if let Ok(snap) = serde_json::from_str::<MppReplaySnapshot>(&raw) {
-                self.spent_challenge_ids = snap.spent_challenge_ids;
-                self.spent_note_commitments = snap.spent_note_commitments;
-                self.spent_tempo_txs = snap.spent_tempo_txs;
-                self.channels = snap.channels;
-            }
+        if p.exists() {
+            let raw = std::fs::read_to_string(&p)
+                .map_err(|e| MppError::Rpc(format!("read replay state {}: {e}", p.display())))?;
+            let snap: MppReplaySnapshot = serde_json::from_str(&raw)
+                .map_err(|e| MppError::Rpc(format!("corrupt replay state {}: {e}", p.display())))?;
+            self.spent_challenge_ids = snap.spent_challenge_ids;
+            self.spent_note_commitments = snap.spent_note_commitments;
+            self.spent_tempo_txs = snap.spent_tempo_txs;
+            self.channels = snap.channels;
         }
         self.replay_path = Some(p);
-        self
+        Ok(self)
+    }
+
+    /// Attach a persistent replay-protection snapshot file (fails closed on corrupt files).
+    pub fn with_replay_path(self, path: impl Into<PathBuf>) -> Self {
+        self.try_with_replay_path(path)
+            .expect("failed to load MPP replay protection state")
     }
 
     /// Evict expired challenge IDs and expired session channels so replay storage stays bounded.
@@ -770,8 +806,12 @@ impl MppServer {
         let Some(ref path) = self.replay_path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if !parent_dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent_dir);
         }
         let snap = MppReplaySnapshot {
             spent_challenge_ids: self.spent_challenge_ids.clone(),
@@ -783,19 +823,20 @@ impl MppServer {
             .map_err(|e| MppError::Rpc(format!("serialize replay state: {e}")))?;
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| MppError::Rpc(format!("create replay tmp: {e}")))?;
-        f.write_all(&bytes)
-            .map_err(|e| MppError::Rpc(format!("write replay tmp: {e}")))?;
-        f.sync_all()
-            .map_err(|e| MppError::Rpc(format!("sync replay tmp: {e}")))?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-            .map_err(|e| MppError::Rpc(format!("rename replay state: {e}")))?;
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            if let Ok(dir) = std::fs::File::open(parent_dir) {
                 let _ = dir.sync_all();
             }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(MppError::Rpc(format!("persist replay state: {e}")));
         }
         Ok(())
     }
@@ -899,17 +940,15 @@ impl MppServer {
         let cid = channel_id_hex.trim().to_ascii_lowercase();
         let _ = decode_hex32(&cid, "channel_id_hex")?;
         let url = format!("{}/compute/market", self.rpc_url);
-        let resp: serde_json::Value = self
+        let resp_raw = self
             .http
             .get(&url)
             .send()
             .await
             .map_err(|e| MppError::Rpc(e.to_string()))?
             .error_for_status()
-            .map_err(|e| MppError::Rpc(e.to_string()))?
-            .json()
-            .await
             .map_err(|e| MppError::Rpc(e.to_string()))?;
+        let resp = read_bounded_json(resp_raw).await?;
         let ch = resp["channels"]
             .as_array()
             .and_then(|arr| {
@@ -941,13 +980,14 @@ impl MppServer {
             .or_else(|| sku_obj.and_then(|s| s["price_um"].as_u64()))
             .filter(|&p| p > 0)
             .ok_or_else(|| MppError::Rpc("missing or zero price_um on L1 channel".into()))?;
-        if let Some(ch_provider) = ch["provider_id"]
+        let ch_provider = ch["provider_id"]
             .as_str()
             .or_else(|| sku_obj.and_then(|s| s["provider_id"].as_str()))
-        {
-            if !ch_provider.trim().eq_ignore_ascii_case(expected_recipient.trim()) {
-                return Err(MppError::BadRecipient);
-            }
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MppError::Rpc("missing provider_id on L1 channel".into()))?;
+        if !ch_provider.eq_ignore_ascii_case(expected_recipient.trim()) {
+            return Err(MppError::BadRecipient);
         }
         self.register_verified_channel_bound(
             &cid,
@@ -1271,17 +1311,15 @@ impl MppServer {
             _ => return Err(MppError::WrongPayload("expected charge payload")),
         };
         let url = format!("{}/pq/notes?since={output_pos}&limit=1", self.rpc_url);
-        let resp: serde_json::Value = self
+        let resp_raw = self
             .http
             .get(&url)
             .send()
             .await
             .map_err(|e| MppError::Rpc(e.to_string()))?
             .error_for_status()
-            .map_err(|e| MppError::Rpc(e.to_string()))?
-            .json()
-            .await
             .map_err(|e| MppError::Rpc(e.to_string()))?;
+        let resp = read_bounded_json(resp_raw).await?;
         let note_entry = resp["notes"]
             .as_array()
             .and_then(|arr| arr.iter().find(|n| n["position"].as_u64() == Some(output_pos)))
@@ -1440,7 +1478,7 @@ impl MppServer {
             "method": "eth_chainId",
             "params": [],
         });
-        let cid_resp: serde_json::Value = self
+        let cid_resp_raw = self
             .http
             .post(tempo_rpc_url)
             .json(&cid_body)
@@ -1448,10 +1486,8 @@ impl MppServer {
             .await
             .map_err(|e| MppError::Rpc(e.to_string()))?
             .error_for_status()
-            .map_err(|e| MppError::Rpc(e.to_string()))?
-            .json()
-            .await
             .map_err(|e| MppError::Rpc(e.to_string()))?;
+        let cid_resp = read_bounded_json(cid_resp_raw).await?;
         let got_chain_id = cid_resp["result"]
             .as_str()
             .and_then(|s| parse_u128_hex_quantity(s).ok())
@@ -1469,7 +1505,7 @@ impl MppServer {
             "method": "eth_getTransactionReceipt",
             "params": [tx_hash],
         });
-        let resp: serde_json::Value = self
+        let resp_raw = self
             .http
             .post(tempo_rpc_url)
             .json(&body)
@@ -1477,10 +1513,8 @@ impl MppServer {
             .await
             .map_err(|e| MppError::Rpc(e.to_string()))?
             .error_for_status()
-            .map_err(|e| MppError::Rpc(e.to_string()))?
-            .json()
-            .await
             .map_err(|e| MppError::Rpc(e.to_string()))?;
+        let resp = read_bounded_json(resp_raw).await?;
         let receipt = resp
             .get("result")
             .filter(|v| !v.is_null())
@@ -2099,5 +2133,17 @@ mod tests {
             Err(MppError::WrongPayload(_))
         ));
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn corrupt_replay_file_fails_closed_and_crlf_stripped() {
+        let tmp_path = std::env::temp_dir().join(format!("mpp-corrupt-{}.json", std::process::id()));
+        std::fs::write(&tmp_path, b"{not valid json").unwrap();
+        let res = MppServer::new("test", [7u8; 32], "http://127.0.0.1:9")
+            .try_with_replay_path(&tmp_path);
+        assert!(res.is_err());
+        let _ = std::fs::remove_file(&tmp_path);
+        assert!(!escape_auth_value("a\r\nb").contains('\r'));
+        assert!(!escape_auth_value("a\r\nb").contains('\n'));
     }
 }

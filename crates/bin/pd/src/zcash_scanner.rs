@@ -281,6 +281,20 @@ impl ZcashVaultRuntime {
 
         let (sk, last_scanned_height, routes_hex, seen_nullifiers, minted_notes) =
             if path.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        let mode = meta.permissions().mode() & 0o777;
+                        if (mode & 0o077) != 0 {
+                            return Err(format!(
+                                "refusing to load vault {} with overly permissive mode {:o}; expected 0600",
+                                path.display(),
+                                mode
+                            ));
+                        }
+                    }
+                }
                 let raw = std::fs::read_to_string(&path)
                     .map_err(|e| format!("read {}: {e}", path.display()))?;
                 let persisted: PersistedZcashVault = serde_json::from_str(&raw)
@@ -493,6 +507,12 @@ impl ZcashVaultRuntime {
             .iter()
             .filter(|n| n.recipient_pq_addr == clean)
             .cloned()
+            .map(|mut n| {
+                // Redact secret note opening fields from unauthenticated HTTP responses.
+                n.pq_rseed_hex.clear();
+                n.pq_note_hex.clear();
+                n
+            })
             .collect();
         Ok(ZcashUserAddressInfo {
             network: self.network_label.clone(),
@@ -612,6 +632,11 @@ pub async fn zidecar_get_compact_blocks(
     if start_height > end_height {
         return Ok(Vec::new());
     }
+    if end_height < start_height || end_height.saturating_sub(start_height) > 255 {
+        return Err(format!(
+            "zidecar block range invalid or too large: {start_height}..={end_height}"
+        ));
+    }
     let endpoint = tonic::transport::Endpoint::from_shared(url.to_string())
         .map_err(|e| format!("invalid zidecar url '{url}': {e}"))?
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -641,11 +666,6 @@ pub async fn zidecar_get_compact_blocks(
         .map_err(|e| format!("zidecar GetCompactBlocks({start_height}..={end_height}): {e}"))?
         .into_inner();
 
-    if end_height < start_height || end_height.saturating_sub(start_height) > 255 {
-        return Err(format!(
-            "zidecar block range invalid or too large: {start_height}..={end_height}"
-        ));
-    }
     let count = end_height.saturating_sub(start_height).saturating_add(1) as usize;
     let mut out = Vec::with_capacity(count);
     while let Some(block) = stream

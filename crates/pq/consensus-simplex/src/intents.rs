@@ -27,6 +27,7 @@ const RECENT_FILLS_CAP: usize = 64;
 #[serde(rename_all = "snake_case")]
 pub enum DexIntentStatus {
     Open,
+    PendingRelease,
     Filled,
     Cancelled,
     Expired,
@@ -176,18 +177,39 @@ impl DexIntentStore {
     pub fn save(&self, path: &Path) -> Result<(), DexIntentError> {
         use std::io::Write as _;
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent_dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent_dir);
         }
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         let bytes =
             serde_json::to_vec_pretty(self).map_err(|e| DexIntentError::Io(e.to_string()))?;
-        let mut f = std::fs::File::create(&tmp).map_err(|e| DexIntentError::Io(e.to_string()))?;
-        f.write_all(&bytes).map_err(|e| DexIntentError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| DexIntentError::Io(e.to_string()))?;
-        drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| DexIntentError::Io(e.to_string()))?;
+        let res = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            if let Ok(dir) = std::fs::File::open(parent_dir) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(DexIntentError::Io(e.to_string()));
+        }
         Ok(())
     }
 
@@ -207,6 +229,70 @@ impl DexIntentStore {
         for (_, id) in closed.into_iter().take(to_drop) {
             self.intents.remove(&id);
         }
+    }
+
+    /// Validate intent registration invariants without mutating state (call before locking escrow on-chain).
+    pub fn precheck_register_intent(&self, input: &RegisterDexIntentInput) -> Result<String, DexIntentError> {
+        if input.input_amount == 0 || input.min_output_amount == 0 {
+            return Err(DexIntentError::Invalid("amounts must be greater than zero"));
+        }
+        let in_d = input.input_denom.trim();
+        let out_d = input.output_denom.trim();
+        if in_d.is_empty() || out_d.is_empty() || in_d.eq_ignore_ascii_case(out_d) {
+            return Err(DexIntentError::Invalid(
+                "input_denom and output_denom must be non-empty and distinct",
+            ));
+        }
+        let ttl = input.ttl_blocks.unwrap_or(DEFAULT_INTENT_TTL_BLOCKS);
+        if ttl == 0 || ttl > MAX_INTENT_TTL_BLOCKS {
+            return Err(DexIntentError::Invalid("ttl_blocks must be within 1..=600"));
+        }
+        let has_closed = self
+            .intents
+            .values()
+            .any(|it| it.status != DexIntentStatus::Open && it.status != DexIntentStatus::PendingRelease);
+        if self.intents.len() >= MAX_DEX_INTENTS && !has_closed {
+            return Err(DexIntentError::CapacityReached);
+        }
+        let expiry_height = input.current_height.saturating_add(ttl);
+        let intent_id = compute_dex_intent_id(
+            &input.maker_pq_addr,
+            in_d,
+            out_d,
+            input.input_amount,
+            input.min_output_amount,
+            expiry_height,
+            &input.nonce_hex,
+        );
+        if self.intents.contains_key(&intent_id) {
+            return Err(DexIntentError::Duplicate(intent_id));
+        }
+        Ok(intent_id)
+    }
+
+    /// Record that a solver's fill tx has committed on-chain while escrow release needs retry.
+    /// Prevents cancelling or double-filling an intent whose solver already paid the maker.
+    pub fn mark_pending_release(
+        &mut self,
+        intent_id: &str,
+        filled_by: String,
+        solver_label: String,
+        fill_output_amount: u64,
+        fill_tx_hash: String,
+        fill_height: u64,
+    ) -> Result<DexIntent, DexIntentError> {
+        self.in_flight.remove(intent_id);
+        let intent = self
+            .intents
+            .get_mut(intent_id)
+            .ok_or_else(|| DexIntentError::NotFound(intent_id.to_string()))?;
+        intent.status = DexIntentStatus::PendingRelease;
+        intent.filled_by = Some(filled_by);
+        intent.solver_label = Some(solver_label);
+        intent.fill_output_amount = Some(fill_output_amount);
+        intent.fill_tx_hash = Some(fill_tx_hash);
+        intent.fill_height = Some(fill_height);
+        Ok(intent.clone())
     }
 
     pub fn register_intent(

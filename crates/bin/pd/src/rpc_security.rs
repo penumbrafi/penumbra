@@ -208,6 +208,7 @@ mod tests {
         };
         let proof = penumbra_pq_pool::r1cs_proof::R1csProof {
             log_size: 16,
+            log_inv_rate: 3,
             queries: 121,
             rounds: vec![],
             a_r: 0,

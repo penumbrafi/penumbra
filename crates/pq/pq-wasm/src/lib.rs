@@ -2417,6 +2417,16 @@ pub fn pq_prove_multi_send_mlkem(
                 "recipient_memo_ek_hex (ML-KEM-768 P2K2) is required for third-party sends",
             ));
         }
+    } else {
+        let ek_raw = hex::decode(ek_trim)
+            .map_err(|e| err_js(format!("invalid recipient_memo_ek_hex: {e}")))?;
+        if ek_raw.len() != penumbra_pq_pool::MLKEM768_EK_BYTES {
+            return Err(err_js(format!(
+                "recipient_memo_ek_hex must be {} bytes, got {}",
+                penumbra_pq_pool::MLKEM768_EK_BYTES,
+                ek_raw.len()
+            )));
+        }
     }
     let raw = pq_prove_multi_send(
         seed_hex,
