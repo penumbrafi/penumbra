@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ligerito_wots::{Domain, WotsKeyPair, WotsPublicKey, WotsSignature, SIGNATURE_BYTES};
-use penumbra_pq_pool::blake3_hash;
+use penumbra_pq_pool::{blake3_hash, PqAddress};
 use serde::{Deserialize, Serialize};
 
 pub const COLLATOR_TREE_DEPTH: usize = 8;
@@ -26,6 +26,37 @@ pub const COLLATOR_EPOCH_SLOTS: usize = 1 << COLLATOR_TREE_DEPTH; // 256
 pub const MAX_VOC_ROLLUPS: usize = 256;
 pub const MAX_RECENT_FINALIZED_BLOCKS: usize = 64;
 pub const MAX_SETTLEMENT_DELTAS_PER_BLOCK: usize = 64;
+/// Wire prefix distinguishing Simplex-consensus rollup transactions inside `pq_txs`.
+pub const ROLLUP_CONSENSUS_TX_MAGIC: [u8; 4] = *b"P2RL";
+/// Default L1 block delay before an unconsumed inbox deposit can be force-exited.
+pub const DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 100;
+/// Maximum recent verified DA batch word vectors retained per rollup.
+pub const MAX_RECENT_DA_BATCHES: usize = 256;
+/// Default L1 idle window before anyone can advance a `zk_required` rollup permissionlessly.
+pub const DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 16;
+
+/// Derive the canonical keyless shielded vault `PqAddress` for a Syndicate Rollup.
+///
+/// No spending key (`Vision4(ivk || d)`) preimage exists for this address; funds deposited
+/// here can only be released by finalized ZK-verified L1 rollup settlement deltas or by a
+/// matured censorship-resistant `ForceExit`.
+pub fn voc_rollup_vault_address(chain_id: &str, rollup_id: &str) -> PqAddress {
+    let mut pre = Vec::with_capacity(chain_id.len() + rollup_id.len() + 1);
+    pre.extend_from_slice(chain_id.trim().as_bytes());
+    pre.push(0);
+    pre.extend_from_slice(rollup_id.trim().as_bytes());
+    let div_h = blake3_hash(b"penumbra2-voc-rollup-vault-div-v1", &pre);
+    let mut diversifier = [0u8; 16];
+    diversifier.copy_from_slice(&div_h[..16]);
+    let mut spend_tag = blake3_hash(b"penumbra2-voc-rollup-vault-pkd-v1", &pre);
+    if spend_tag == [0u8; 32] {
+        spend_tag[0] = 1;
+    }
+    PqAddress {
+        diversifier,
+        spend_tag,
+    }
+}
 
 pub fn collator_domain(entity_id: u32, epoch: u64, slot_idx: u32) -> Domain {
     let mut eid = [0u8; 16];
@@ -46,7 +77,7 @@ fn wots_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Depth-8 XMSS-lite collator signature (16 B pk + 272 B WOTS+C sig + 8×32 B Merkle path).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollatorBlockSig {
     pub slot_idx: u32,
     pub wots_pk_hex: String,
@@ -192,9 +223,35 @@ pub struct SettlementDelta {
     pub memo: String,
 }
 
+/// L1-enforced inbound deposit queued for a Syndicate Rollup (monotonic `seq`, 1-indexed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollupInboxEntry {
+    pub seq: u64,
+    pub sender_pq_addr: String,
+    pub denom: String,
+    pub amount_micro: u64,
+    #[serde(default)]
+    pub memo: String,
+    pub deposited_l1_height: u64,
+    pub deposit_tx_hash: String,
+    #[serde(default)]
+    pub force_exited: bool,
+}
+
+/// Receipt recorded when L1 disburses a shielded note from the rollup's keyless vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisbursedSettlement {
+    pub delta_index: usize,
+    pub recipient_pq_addr: String,
+    pub denom: String,
+    pub amount_micro: u64,
+    pub note_position: u64,
+    pub note_commitment_hex: String,
+}
+
 /// Deterministic 32-byte rollup header commitment signed by the active Aura collator.
 /// Binds optional self-sovereign governance outputs (`next_program_id_hex`, `next_collators`)
-/// so L1 never runs VOC governance — transitions apply strictly upon block finalization.
+/// and the monotonic L1→Rollup inbox cursor (`consumed_inbox_seq`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_rollup_header_hash(
     rollup_id: &str,
@@ -208,6 +265,7 @@ pub fn compute_rollup_header_hash(
     settlement_deltas: &[SettlementDelta],
     next_program_id_hex: Option<&str>,
     next_collators: Option<&[CollatorEntry]>,
+    consumed_inbox_seq: u64,
 ) -> [u8; 32] {
     let mut pre = Vec::with_capacity(320 + settlement_deltas.len() * 96);
     pre.extend_from_slice(rollup_id.trim().as_bytes());
@@ -258,6 +316,8 @@ pub fn compute_rollup_header_hash(
         }
         None => pre.push(0),
     }
+    pre.push(1);
+    pre.extend_from_slice(&consumed_inbox_seq.to_le_bytes());
     blake3_hash(b"penumbra2-voc-rollup-header-v1", &pre)
 }
 
@@ -302,6 +362,14 @@ pub struct RollupBlockHeader {
     pub next_program_id_hex: Option<String>,
     #[serde(default)]
     pub next_collators: Option<Vec<CollatorEntry>>,
+    #[serde(default)]
+    pub consumed_inbox_seq: u64,
+    #[serde(default)]
+    pub permissionless_fallback: bool,
+    #[serde(default)]
+    pub zoda_root_hex: Option<String>,
+    #[serde(default)]
+    pub disbursed_settlements: Vec<DisbursedSettlement>,
     pub finalize_at_l1_height: u64,
     pub challenged: bool,
     pub finalized: bool,
@@ -354,6 +422,24 @@ pub struct VocRollupRecord {
     pub treasury_pq_addr: String,
     #[serde(default)]
     pub zk_required: bool,
+    #[serde(default)]
+    pub require_funded_vault: bool,
+    #[serde(default)]
+    pub escape_hatch_delay_blocks: u64,
+    #[serde(default)]
+    pub permissionless_fallback_blocks: u64,
+    #[serde(default)]
+    pub next_inbox_seq: u64,
+    #[serde(default)]
+    pub consumed_inbox_seq: u64,
+    #[serde(default)]
+    pub inbox: Vec<RollupInboxEntry>,
+    #[serde(default)]
+    pub vault_balances_micro: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub da_batches: BTreeMap<u64, Vec<u32>>,
+    #[serde(default)]
+    pub latest_state_words: Option<Vec<u32>>,
     pub collators: Vec<CollatorEntry>,
     pub pending_blocks: Vec<RollupBlockHeader>,
     pub finalized_blocks: Vec<RollupBlockHeader>,
@@ -389,6 +475,20 @@ impl VocRollupRecord {
             None
         };
         (Some(primary), fallback)
+    }
+
+    pub fn effective_permissionless_fallback_blocks(&self) -> u64 {
+        if self.permissionless_fallback_blocks == 0 {
+            DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS
+        } else {
+            self.permissionless_fallback_blocks
+        }
+    }
+
+    pub fn is_permissionless_fallback_open(&self, l1_height: u64) -> bool {
+        self.zk_required
+            && self.pending_blocks.is_empty()
+            && l1_height >= self.last_l1_height.saturating_add(self.effective_permissionless_fallback_blocks())
     }
 
     fn header_key(rollup_height: u64, collator_id: &str) -> String {
@@ -449,8 +549,34 @@ pub enum VocRollupError {
     PendingBlocksUnfinalized(String),
     #[error("collator '{0}' has been slashed and cannot unbond")]
     AlreadySlashed(String),
+    #[error("invalid consumed_inbox_seq: prev={prev}, got={got}, max={max}")]
+    BadInboxSeq { prev: u64, got: u64, max: u64 },
+    #[error("vault balance insufficient for denom '{denom}': requested {requested}, available {available}")]
+    VaultBalanceInsufficient {
+        denom: String,
+        requested: u64,
+        available: u64,
+    },
+    #[error("inbox entry seq {0} not found")]
+    InboxEntryNotFound(u64),
+    #[error("inbox entry seq {seq} already consumed (consumed_inbox_seq={consumed_seq})")]
+    InboxAlreadyConsumed { seq: u64, consumed_seq: u64 },
+    #[error("inbox entry seq {0} already force-exited")]
+    InboxAlreadyForceExited(u64),
+    #[error("escape hatch not mature for inbox seq {seq}: matures at L1 height {mature_at} (current {current_l1_height})")]
+    EscapeHatchNotMature {
+        seq: u64,
+        mature_at: u64,
+        current_l1_height: u64,
+    },
+    #[error("permissionless ZK fallback not open yet: opens at L1 height {opens_at} (current {current_l1_height})")]
+    PermissionlessFallbackNotOpen {
+        opens_at: u64,
+        current_l1_height: u64,
+    },
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegisterRollupInput {
     pub rollup_id: String,
     pub slug: String,
@@ -462,10 +588,17 @@ pub struct RegisterRollupInput {
     pub treasury_escrow_cap_micro: u64,
     pub treasury_pq_addr: String,
     pub zk_required: bool,
+    #[serde(default)]
+    pub require_funded_vault: bool,
+    #[serde(default)]
+    pub escape_hatch_delay_blocks: u64,
+    #[serde(default)]
+    pub permissionless_fallback_blocks: u64,
     pub initial_collators: Vec<CollatorEntry>,
     pub l1_height: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitRollupBlockInput {
     pub rollup_id: String,
     pub rollup_height: u64,
@@ -482,6 +615,51 @@ pub struct SubmitRollupBlockInput {
     pub zk_proof_bytes: Option<usize>,
     pub next_program_id_hex: Option<String>,
     pub next_collators: Option<Vec<CollatorEntry>>,
+    #[serde(default)]
+    pub consumed_inbox_seq: u64,
+    #[serde(default)]
+    pub permissionless_fallback: bool,
+}
+
+/// Simplex-consensus wire envelope carried inside `pq_txs` with prefix [`ROLLUP_CONSENSUS_TX_MAGIC`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum RollupConsensusTx {
+    RegisterRollup(RegisterRollupInput),
+    SubmitBlock {
+        input: SubmitRollupBlockInput,
+        zk_proof_bytes: Option<Vec<u8>>,
+    },
+    DepositInbox {
+        rollup_id: String,
+        sender_pq_addr: String,
+        denom: String,
+        amount_micro: u64,
+        memo: String,
+        deposit_pq_tx_bytes: Vec<u8>,
+        deposit_note_bytes: Vec<u8>,
+        deposit_output_index: usize,
+    },
+    ForceExit {
+        rollup_id: String,
+        inbox_seq: u64,
+    },
+}
+
+pub fn encode_rollup_consensus_tx(tx: &RollupConsensusTx) -> Result<Vec<u8>, String> {
+    let body = postcard::to_allocvec(tx)
+        .map_err(|e| format!("encode RollupConsensusTx: {e:?}"))?;
+    let mut out = Vec::with_capacity(ROLLUP_CONSENSUS_TX_MAGIC.len() + body.len());
+    out.extend_from_slice(&ROLLUP_CONSENSUS_TX_MAGIC);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub fn decode_rollup_consensus_tx(bytes: &[u8]) -> Option<Result<RollupConsensusTx, String>> {
+    let body = bytes.strip_prefix(&ROLLUP_CONSENSUS_TX_MAGIC)?;
+    Some(
+        postcard::from_bytes::<RollupConsensusTx>(body)
+            .map_err(|e| format!("decode RollupConsensusTx: {e:?}")),
+    )
 }
 
 fn normalize_collator_set(
@@ -658,6 +836,23 @@ impl VocRollupStore {
             treasury_pending_micro: 0,
             treasury_pq_addr: input.treasury_pq_addr.trim().to_string(),
             zk_required: input.zk_required,
+            require_funded_vault: input.require_funded_vault,
+            escape_hatch_delay_blocks: if input.escape_hatch_delay_blocks == 0 {
+                DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS
+            } else {
+                input.escape_hatch_delay_blocks
+            },
+            permissionless_fallback_blocks: if input.permissionless_fallback_blocks == 0 {
+                DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS
+            } else {
+                input.permissionless_fallback_blocks
+            },
+            next_inbox_seq: 0,
+            consumed_inbox_seq: 0,
+            inbox: Vec::new(),
+            vault_balances_micro: BTreeMap::new(),
+            da_batches: BTreeMap::new(),
+            latest_state_words: None,
             collators: cols,
             pending_blocks: Vec::new(),
             finalized_blocks: Vec::new(),
@@ -717,15 +912,6 @@ impl VocRollupStore {
         {
             return Err(VocRollupError::Invalid("state roots, da_blob_hash, and program_id must be 32-byte hex"));
         }
-        let col_idx = rec
-            .collators
-            .iter()
-            .position(|c| c.collator_id == input.collator_id && c.active && !c.slashed)
-            .ok_or_else(|| VocRollupError::UnknownCollator(input.collator_id.clone()))?;
-        let col_entity = rec.collators[col_idx].entity_id;
-        let col_epoch = rec.collators[col_idx].wots_epoch;
-        let col_root = rec.collators[col_idx].wots_root_hex.clone();
-
         let header_hash = compute_rollup_header_hash(
             &rec.rollup_id,
             input.rollup_height,
@@ -738,54 +924,88 @@ impl VocRollupStore {
             &input.settlement_deltas,
             input.next_program_id_hex.as_deref(),
             input.next_collators.as_deref(),
+            input.consumed_inbox_seq,
         );
         let header_hash_hex = hex::encode(header_hash);
-
-        if !verify_collator_sig(col_entity, col_epoch, &col_root, &header_hash, &input.sig) {
-            return Err(VocRollupError::InvalidSignature);
-        }
-
-        // Objective equivocation check: double-signing the same (rollup_height, collator_id)
-        // with a different header hash slashes the collator immediately!
         let hk = VocRollupRecord::header_key(input.rollup_height, &input.collator_id);
-        if let Some(prev_hash) = rec.authored_headers_by_height.get(&hk).cloned() {
-            if prev_hash != header_hash_hex {
-                let slashed_bond = rec.collators[col_idx].bond_micro;
-                rec.collators[col_idx].slashed = true;
-                rec.collators[col_idx].active = false;
-                rec.collators[col_idx].bond_micro = 0;
-                rec.treasury_escrow_cap_micro =
-                    rec.treasury_escrow_cap_micro.saturating_add(slashed_bond);
-                rec.equivocation_slashes.push(EquivocationSlashRecord {
-                    rollup_height: input.rollup_height,
-                    collator_id: input.collator_id.clone(),
-                    first_header_hash_hex: prev_hash,
-                    second_header_hash_hex: header_hash_hex,
-                    slashed_bond_micro: slashed_bond,
-                    l1_height: input.l1_height,
-                    slash_tx_hash: None,
-                });
-                return Err(VocRollupError::EquivocationSlashed {
-                    collator_id: input.collator_id,
-                    rollup_height: input.rollup_height,
-                    slashed_bond_micro: slashed_bond,
+
+        let col_idx_opt: Option<usize> = if input.permissionless_fallback {
+            if !rec.zk_required || !input.zk_proof_verified {
+                return Err(VocRollupError::Invalid(
+                    "permissionless fallback requires zk_required and a verified ZK proof",
+                ));
+            }
+            if input.next_program_id_hex.is_some() || input.next_collators.is_some() {
+                return Err(VocRollupError::Invalid(
+                    "permissionless fallback blocks cannot mutate program_id or collators",
+                ));
+            }
+            let opens_at = rec
+                .last_l1_height
+                .saturating_add(rec.effective_permissionless_fallback_blocks());
+            if !rec.pending_blocks.is_empty() || input.l1_height < opens_at {
+                return Err(VocRollupError::PermissionlessFallbackNotOpen {
+                    opens_at,
+                    current_l1_height: input.l1_height,
                 });
             }
-        }
+            None
+        } else {
+            let col_idx = rec
+                .collators
+                .iter()
+                .position(|c| c.collator_id == input.collator_id && c.active && !c.slashed)
+                .ok_or_else(|| VocRollupError::UnknownCollator(input.collator_id.clone()))?;
+            let col_entity = rec.collators[col_idx].entity_id;
+            let col_epoch = rec.collators[col_idx].wots_epoch;
+            let col_root = rec.collators[col_idx].wots_root_hex.clone();
 
-        // Enforce Aura slot leader (primary or fallback after missed L1 slot).
-        let (primary_opt, fallback_opt) = rec.expected_collators(input.l1_height);
-        let primary = primary_opt.unwrap_or_default();
-        let authorized = input.collator_id == primary
-            || fallback_opt.as_deref() == Some(input.collator_id.as_str());
-        if !authorized {
-            return Err(VocRollupError::WrongSlotLeader {
-                l1_height: input.l1_height,
-                got: input.collator_id,
-                primary,
-                fallback: fallback_opt,
-            });
-        }
+            if !verify_collator_sig(col_entity, col_epoch, &col_root, &header_hash, &input.sig) {
+                return Err(VocRollupError::InvalidSignature);
+            }
+
+            // Objective equivocation check: double-signing the same (rollup_height, collator_id)
+            // with a different header hash slashes the collator immediately!
+            if let Some(prev_hash) = rec.authored_headers_by_height.get(&hk).cloned() {
+                if prev_hash != header_hash_hex {
+                    let slashed_bond = rec.collators[col_idx].bond_micro;
+                    rec.collators[col_idx].slashed = true;
+                    rec.collators[col_idx].active = false;
+                    rec.collators[col_idx].bond_micro = 0;
+                    rec.treasury_escrow_cap_micro =
+                        rec.treasury_escrow_cap_micro.saturating_add(slashed_bond);
+                    rec.equivocation_slashes.push(EquivocationSlashRecord {
+                        rollup_height: input.rollup_height,
+                        collator_id: input.collator_id.clone(),
+                        first_header_hash_hex: prev_hash,
+                        second_header_hash_hex: header_hash_hex,
+                        slashed_bond_micro: slashed_bond,
+                        l1_height: input.l1_height,
+                        slash_tx_hash: None,
+                    });
+                    return Err(VocRollupError::EquivocationSlashed {
+                        collator_id: input.collator_id,
+                        rollup_height: input.rollup_height,
+                        slashed_bond_micro: slashed_bond,
+                    });
+                }
+            }
+
+            // Enforce Aura slot leader (primary or fallback after missed L1 slot).
+            let (primary_opt, fallback_opt) = rec.expected_collators(input.l1_height);
+            let primary = primary_opt.unwrap_or_default();
+            let authorized = input.collator_id == primary
+                || fallback_opt.as_deref() == Some(input.collator_id.as_str());
+            if !authorized {
+                return Err(VocRollupError::WrongSlotLeader {
+                    l1_height: input.l1_height,
+                    got: input.collator_id,
+                    primary,
+                    fallback: fallback_opt,
+                });
+            }
+            Some(col_idx)
+        };
 
         let expected_h = rec.rollup_height + 1;
         if input.rollup_height != expected_h {
@@ -831,7 +1051,36 @@ impl VocRollupStore {
             ));
         }
 
+        if input.consumed_inbox_seq < rec.consumed_inbox_seq
+            || input.consumed_inbox_seq > rec.next_inbox_seq
+        {
+            return Err(VocRollupError::BadInboxSeq {
+                prev: rec.consumed_inbox_seq,
+                got: input.consumed_inbox_seq,
+                max: rec.next_inbox_seq,
+            });
+        }
+
         let delta_sum = sum_deltas(&input.settlement_deltas)?;
+        if rec.require_funded_vault {
+            let mut per_denom: BTreeMap<&str, u64> = BTreeMap::new();
+            for d in &input.settlement_deltas {
+                let entry = per_denom.entry(d.denom.trim()).or_insert(0);
+                *entry = entry
+                    .checked_add(d.amount_micro)
+                    .ok_or(VocRollupError::Invalid("settlement delta sum overflow"))?;
+            }
+            for (denom, req) in per_denom {
+                let avail = rec.vault_balances_micro.get(denom).copied().unwrap_or(0);
+                if req > avail {
+                    return Err(VocRollupError::VaultBalanceInsufficient {
+                        denom: denom.to_string(),
+                        requested: req,
+                        available: avail,
+                    });
+                }
+            }
+        }
         let available = rec.remaining_cap_micro();
         if delta_sum > available {
             return Err(VocRollupError::BlastRadiusExceeded {
@@ -860,6 +1109,10 @@ impl VocRollupStore {
             zk_proof_bytes: input.zk_proof_bytes,
             next_program_id_hex: next_prog_norm,
             next_collators: next_cols_norm,
+            consumed_inbox_seq: input.consumed_inbox_seq,
+            permissionless_fallback: input.permissionless_fallback,
+            zoda_root_hex: None,
+            disbursed_settlements: Vec::new(),
             finalize_at_l1_height: if instant_final {
                 input.l1_height
             } else {
@@ -869,14 +1122,17 @@ impl VocRollupStore {
             finalized: instant_final,
         };
 
-        rec.authored_headers_by_height.insert(hk, header_hash_hex);
-        rec.collators[col_idx].blocks_authored += 1;
+        if let Some(col_idx) = col_idx_opt {
+            rec.authored_headers_by_height.insert(hk, header_hash_hex);
+            rec.collators[col_idx].blocks_authored += 1;
+        }
         rec.rollup_height = input.rollup_height;
         rec.state_root_hex = new_norm.clone();
         rec.last_l1_height = rec.last_l1_height.max(input.l1_height);
 
         if instant_final {
             rec.treasury_disbursed_micro = rec.treasury_disbursed_micro.saturating_add(delta_sum);
+            rec.consumed_inbox_seq = rec.consumed_inbox_seq.max(input.consumed_inbox_seq);
             rec.finalized_height = input.rollup_height;
             rec.finalized_state_root_hex = new_norm;
             apply_sovereign_governance_outputs(rec, &header);
@@ -892,6 +1148,201 @@ impl VocRollupStore {
         Ok(header)
     }
 
+    /// Record a verified L1→Rollup deposit in the monotonic inbox and credit the keyless vault.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deposit_inbox(
+        &mut self,
+        rollup_id: &str,
+        sender_pq_addr: String,
+        denom: String,
+        amount_micro: u64,
+        memo: String,
+        deposit_tx_hash: String,
+        l1_height: u64,
+    ) -> Result<RollupInboxEntry, VocRollupError> {
+        if amount_micro == 0 {
+            return Err(VocRollupError::Invalid("deposit amount_micro must be > 0"));
+        }
+        let denom_clean = denom.trim().to_string();
+        if denom_clean.is_empty() {
+            return Err(VocRollupError::Invalid("deposit denom cannot be empty"));
+        }
+        let rec = self
+            .rollups
+            .get_mut(rollup_id.trim())
+            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+        let seq = rec.next_inbox_seq.saturating_add(1);
+        rec.next_inbox_seq = seq;
+        let bal = rec
+            .vault_balances_micro
+            .entry(denom_clean.clone())
+            .or_insert(0);
+        *bal = bal.saturating_add(amount_micro);
+        if rec.require_funded_vault {
+            rec.treasury_escrow_cap_micro =
+                rec.treasury_escrow_cap_micro.saturating_add(amount_micro);
+        }
+        let entry = RollupInboxEntry {
+            seq,
+            sender_pq_addr: sender_pq_addr.trim().to_string(),
+            denom: denom_clean,
+            amount_micro,
+            memo,
+            deposited_l1_height: l1_height,
+            deposit_tx_hash,
+            force_exited: false,
+        };
+        rec.inbox.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Read-only validation of a censorship-resistant escape hatch exit.
+    pub fn validate_force_exit(
+        &self,
+        rollup_id: &str,
+        inbox_seq: u64,
+        current_l1_height: u64,
+    ) -> Result<RollupInboxEntry, VocRollupError> {
+        let rec = self
+            .rollups
+            .get(rollup_id.trim())
+            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+        let entry = rec
+            .inbox
+            .iter()
+            .find(|e| e.seq == inbox_seq)
+            .ok_or(VocRollupError::InboxEntryNotFound(inbox_seq))?;
+        if inbox_seq <= rec.consumed_inbox_seq {
+            return Err(VocRollupError::InboxAlreadyConsumed {
+                seq: inbox_seq,
+                consumed_seq: rec.consumed_inbox_seq,
+            });
+        }
+        if entry.force_exited {
+            return Err(VocRollupError::InboxAlreadyForceExited(inbox_seq));
+        }
+        let delay = if rec.escape_hatch_delay_blocks == 0 {
+            DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS
+        } else {
+            rec.escape_hatch_delay_blocks
+        };
+        let mature_at = entry.deposited_l1_height.saturating_add(delay);
+        if current_l1_height < mature_at {
+            return Err(VocRollupError::EscapeHatchNotMature {
+                seq: inbox_seq,
+                mature_at,
+                current_l1_height,
+            });
+        }
+        let avail = rec
+            .vault_balances_micro
+            .get(&entry.denom)
+            .copied()
+            .unwrap_or(0);
+        if avail < entry.amount_micro {
+            return Err(VocRollupError::VaultBalanceInsufficient {
+                denom: entry.denom.clone(),
+                requested: entry.amount_micro,
+                available: avail,
+            });
+        }
+        Ok(entry.clone())
+    }
+
+    /// Commit a matured escape hatch exit, deducting vault balance and marking `force_exited`.
+    pub fn commit_force_exit(
+        &mut self,
+        rollup_id: &str,
+        inbox_seq: u64,
+        current_l1_height: u64,
+    ) -> Result<RollupInboxEntry, VocRollupError> {
+        let validated = self.validate_force_exit(rollup_id, inbox_seq, current_l1_height)?;
+        let rec = self
+            .rollups
+            .get_mut(rollup_id.trim())
+            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+        let bal = rec
+            .vault_balances_micro
+            .get_mut(&validated.denom)
+            .ok_or_else(|| VocRollupError::VaultBalanceInsufficient {
+                denom: validated.denom.clone(),
+                requested: validated.amount_micro,
+                available: 0,
+            })?;
+        *bal = bal.saturating_sub(validated.amount_micro);
+        if rec.require_funded_vault {
+            rec.treasury_escrow_cap_micro =
+                rec.treasury_escrow_cap_micro.saturating_sub(validated.amount_micro);
+        }
+        let entry = rec
+            .inbox
+            .iter_mut()
+            .find(|e| e.seq == inbox_seq)
+            .ok_or(VocRollupError::InboxEntryNotFound(inbox_seq))?;
+        entry.force_exited = true;
+        Ok(entry.clone())
+    }
+
+    /// Store proof-verified DA batch words (bounded to [`MAX_RECENT_DA_BATCHES`]) and optional ZODA root.
+    pub fn record_da_batch(
+        &mut self,
+        rollup_id: &str,
+        rollup_height: u64,
+        batch_words: Vec<u32>,
+        zoda_root_hex: Option<String>,
+    ) {
+        let Some(rec) = self.rollups.get_mut(rollup_id.trim()) else {
+            return;
+        };
+        rec.da_batches.insert(rollup_height, batch_words);
+        while rec.da_batches.len() > MAX_RECENT_DA_BATCHES {
+            if let Some(oldest) = rec.da_batches.keys().next().copied() {
+                rec.da_batches.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if let Some(zr) = zoda_root_hex {
+            if let Some(blk) = rec
+                .finalized_blocks
+                .iter_mut()
+                .rev()
+                .find(|b| b.rollup_height == rollup_height)
+            {
+                blk.zoda_root_hex = Some(zr);
+            }
+        }
+    }
+
+    /// Cache the latest proof-verified state words so any unbonded builder can resume from L1.
+    pub fn record_verified_state_words(&mut self, rollup_id: &str, state_words: Vec<u32>) {
+        if let Some(rec) = self.rollups.get_mut(rollup_id.trim()) {
+            rec.latest_state_words = Some(state_words);
+        }
+    }
+
+    /// Deterministic BLAKE3 state commitment across all registered rollups (for `app_state_root`).
+    pub fn commitment(&self) -> [u8; 32] {
+        let mut pre = Vec::with_capacity(8 + self.rollups.len() * 128);
+        pre.extend_from_slice(&(self.rollups.len() as u64).to_le_bytes());
+        for (id, rec) in &self.rollups {
+            pre.extend_from_slice(&(id.len() as u32).to_le_bytes());
+            pre.extend_from_slice(id.as_bytes());
+            pre.extend_from_slice(&rec.finalized_height.to_le_bytes());
+            pre.extend_from_slice(rec.finalized_state_root_hex.as_bytes());
+            pre.push(0);
+            pre.extend_from_slice(&rec.consumed_inbox_seq.to_le_bytes());
+            pre.extend_from_slice(&rec.next_inbox_seq.to_le_bytes());
+            pre.extend_from_slice(&(rec.vault_balances_micro.len() as u64).to_le_bytes());
+            for (d, amt) in &rec.vault_balances_micro {
+                pre.extend_from_slice(&(d.len() as u32).to_le_bytes());
+                pre.extend_from_slice(d.as_bytes());
+                pre.extend_from_slice(&amt.to_le_bytes());
+            }
+        }
+        blake3_hash(b"penumbra2-voc-rollups-root-v1", &pre)
+    }
+
     pub fn finalize_due_blocks(&mut self, current_l1_height: u64) -> usize {
         let mut finalized_cnt = 0usize;
         for rec in self.rollups.values_mut() {
@@ -903,6 +1354,7 @@ impl VocRollupStore {
                     rec.treasury_pending_micro = rec.treasury_pending_micro.saturating_sub(delta_sum);
                     rec.treasury_disbursed_micro = rec.treasury_disbursed_micro.saturating_add(delta_sum);
                     blk.finalized = true;
+                    rec.consumed_inbox_seq = rec.consumed_inbox_seq.max(blk.consumed_inbox_seq);
                     rec.finalized_height = rec.finalized_height.max(blk.rollup_height);
                     rec.finalized_state_root_hex = blk.new_state_root_hex.clone();
                     apply_sovereign_governance_outputs(rec, &blk);
@@ -1155,6 +1607,7 @@ mod tests {
             &deltas,
             next_program_id_hex.as_deref(),
             next_collators.as_deref(),
+            0,
         );
         let sig = kp.sign_header(slot, &hh).unwrap();
         SubmitRollupBlockInput {
@@ -1173,6 +1626,8 @@ mod tests {
             zk_proof_bytes: zk.then_some(12345),
             next_program_id_hex,
             next_collators,
+            consumed_inbox_seq: 0,
+            permissionless_fallback: false,
         }
     }
 
@@ -1200,6 +1655,9 @@ mod tests {
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: false,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1, c2],
                 l1_height: 99,
             })
@@ -1249,6 +1707,9 @@ mod tests {
                 treasury_escrow_cap_micro: 50_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: false,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1],
                 l1_height: 99,
             })
@@ -1306,6 +1767,9 @@ mod tests {
                 treasury_escrow_cap_micro: 50_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: false,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0],
                 l1_height: 99,
             })
@@ -1360,6 +1824,9 @@ mod tests {
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: false,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0.clone(), c1.clone()],
                 l1_height: 99,
             })
@@ -1454,6 +1921,9 @@ mod tests {
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: false,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1],
                 l1_height: 99,
             })
@@ -1507,6 +1977,9 @@ mod tests {
             treasury_escrow_cap_micro: 100_000_000,
             treasury_pq_addr: "penumbra2_treasury".into(),
             zk_required: false,
+            require_funded_vault: false,
+            escape_hatch_delay_blocks: 0,
+            permissionless_fallback_blocks: 0,
             initial_collators: vec![c0.clone()],
             l1_height: 99,
         });
@@ -1524,6 +1997,9 @@ mod tests {
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: false,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0, c1.clone()],
                 l1_height: 99,
             })
@@ -1585,6 +2061,9 @@ mod tests {
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: true,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: vec![c0],
                 l1_height: 99,
             })
@@ -1602,5 +2081,263 @@ mod tests {
         assert!(hdr.zk_proof_verified);
         assert!(store.rollups["zk-only"].pending_blocks.is_empty());
         assert_eq!(store.rollups["zk-only"].finalized_height, 1);
+    }
+
+    #[test]
+    fn inbox_deposit_funded_vault_escape_hatch_and_envelope_roundtrip() {
+        let (c0, kp0) = mk_collator("col-0", 0x80, 80, 10_000_000);
+        let prog = hex::encode([0xAAu8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let s1 = hex::encode([0x01u8; 32]);
+        let da = hex::encode([0xDDu8; 32]);
+
+        let vault1 = voc_rollup_vault_address("penumbra2-testnet", "vault-rollup");
+        let vault2 = voc_rollup_vault_address("penumbra2-testnet", "other-rollup");
+        assert_ne!(vault1, vault2);
+
+        let mut store = VocRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "vault-rollup".into(),
+                slug: "vault".into(),
+                voc_token_id: "VLT".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                challenge_window_blocks: 5,
+                min_collator_bond_micro: 5_000_000,
+                treasury_escrow_cap_micro: 0,
+                treasury_pq_addr: vault1.to_penumbra2_string(),
+                zk_required: true,
+                require_funded_vault: true,
+                escape_hatch_delay_blocks: 10,
+                permissionless_fallback_blocks: 0,
+                initial_collators: vec![c0],
+                l1_height: 99,
+            })
+            .unwrap();
+
+        let e1 = store
+            .deposit_inbox(
+                "vault-rollup",
+                "penumbra2_alice".into(),
+                "USDC".into(),
+                500,
+                "dep-1".into(),
+                "tx1".into(),
+                100,
+            )
+            .unwrap();
+        let e2 = store
+            .deposit_inbox(
+                "vault-rollup",
+                "penumbra2_bob".into(),
+                "USDC".into(),
+                300,
+                "dep-2".into(),
+                "tx2".into(),
+                101,
+            )
+            .unwrap();
+        assert_eq!(e1.seq, 1);
+        assert_eq!(e2.seq, 2);
+        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 800);
+        assert_eq!(store.rollups["vault-rollup"].treasury_escrow_cap_micro, 800);
+
+        // Cannot consume past next_inbox_seq (2).
+        let hh_bad = compute_rollup_header_hash("vault-rollup", 1, 102, &gen, &s1, &da, &prog, "col-0", &[], None, None, 3);
+        let bad_seq = SubmitRollupBlockInput {
+            rollup_id: "vault-rollup".into(),
+            rollup_height: 1,
+            l1_height: 102,
+            prev_state_root_hex: gen.clone(),
+            new_state_root_hex: s1.clone(),
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
+            collator_id: "col-0".into(),
+            settlement_deltas: vec![],
+            sig: kp0.sign_header(0, &hh_bad).unwrap(),
+            zk_proof_verified: true,
+            zk_proof_mode: Some("test".into()),
+            zk_proof_bytes: Some(10),
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 3,
+            permissionless_fallback: false,
+        };
+        assert!(matches!(store.submit_block(bad_seq), Err(VocRollupError::BadInboxSeq { .. })));
+
+        // Cannot disburse more than vault balance (900 > 800).
+        let over_deltas = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra2_alice".into(),
+            denom: "USDC".into(),
+            amount_micro: 900,
+            memo: "drain".into(),
+        }];
+        let hh_over = compute_rollup_header_hash("vault-rollup", 1, 102, &gen, &s1, &da, &prog, "col-0", &over_deltas, None, None, 1);
+        let over_blk = SubmitRollupBlockInput {
+            rollup_id: "vault-rollup".into(),
+            rollup_height: 1,
+            l1_height: 102,
+            prev_state_root_hex: gen.clone(),
+            new_state_root_hex: s1.clone(),
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
+            collator_id: "col-0".into(),
+            settlement_deltas: over_deltas,
+            sig: kp0.sign_header(0, &hh_over).unwrap(),
+            zk_proof_verified: true,
+            zk_proof_mode: Some("test".into()),
+            zk_proof_bytes: Some(10),
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 1,
+            permissionless_fallback: false,
+        };
+        assert!(matches!(store.submit_block(over_blk), Err(VocRollupError::VaultBalanceInsufficient { .. })));
+
+        // Valid block consumes seq 1 with 200 USDC payout.
+        let ok_deltas = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra2_alice".into(),
+            denom: "USDC".into(),
+            amount_micro: 200,
+            memo: "ok".into(),
+        }];
+        let hh_ok = compute_rollup_header_hash("vault-rollup", 1, 102, &gen, &s1, &da, &prog, "col-0", &ok_deltas, None, None, 1);
+        let ok_blk = SubmitRollupBlockInput {
+            rollup_id: "vault-rollup".into(),
+            rollup_height: 1,
+            l1_height: 102,
+            prev_state_root_hex: gen,
+            new_state_root_hex: s1,
+            da_blob_hash_hex: da,
+            program_id_hex: prog,
+            collator_id: "col-0".into(),
+            settlement_deltas: ok_deltas,
+            sig: kp0.sign_header(0, &hh_ok).unwrap(),
+            zk_proof_verified: true,
+            zk_proof_mode: Some("test".into()),
+            zk_proof_bytes: Some(10),
+            next_program_id_hex: None,
+            next_collators: None,
+            consumed_inbox_seq: 1,
+            permissionless_fallback: false,
+        };
+        let hdr = store.submit_block(ok_blk.clone()).unwrap();
+        assert!(hdr.finalized);
+        assert_eq!(store.rollups["vault-rollup"].consumed_inbox_seq, 1);
+
+        // Consumed seq 1 cannot be force-exited.
+        assert!(matches!(
+            store.validate_force_exit("vault-rollup", 1, 200),
+            Err(VocRollupError::InboxAlreadyConsumed { .. })
+        ));
+        // Unconsumed seq 2 cannot exit before maturity (101 + 10 = 111).
+        assert!(matches!(
+            store.validate_force_exit("vault-rollup", 2, 110),
+            Err(VocRollupError::EscapeHatchNotMature { .. })
+        ));
+        // At L1 height 111, seq 2 force-exits cleanly.
+        let exited = store.commit_force_exit("vault-rollup", 2, 111).unwrap();
+        assert!(exited.force_exited);
+        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 500);
+        // Double exit rejected.
+        assert!(matches!(
+            store.commit_force_exit("vault-rollup", 2, 112),
+            Err(VocRollupError::InboxAlreadyForceExited(2))
+        ));
+
+        // Record DA batch and verify commitment is non-zero.
+        store.record_da_batch("vault-rollup", 1, vec![7, 8, 9], Some("abcd".into()));
+        assert_eq!(store.rollups["vault-rollup"].da_batches[&1], vec![7, 8, 9]);
+        assert_eq!(store.rollups["vault-rollup"].finalized_blocks[0].zoda_root_hex.as_deref(), Some("abcd"));
+        assert_ne!(store.commitment(), [0u8; 32]);
+
+        // Envelope encode/decode roundtrip.
+        let tx = RollupConsensusTx::SubmitBlock {
+            input: ok_blk,
+            zk_proof_bytes: Some(vec![1, 2, 3, 4]),
+        };
+        let enc = encode_rollup_consensus_tx(&tx).unwrap();
+        assert!(enc.starts_with(&ROLLUP_CONSENSUS_TX_MAGIC));
+        assert!(decode_rollup_consensus_tx(b"NOTP2RL").is_none());
+        match decode_rollup_consensus_tx(&enc).unwrap().unwrap() {
+            RollupConsensusTx::SubmitBlock { zk_proof_bytes, .. } => {
+                assert_eq!(zk_proof_bytes, Some(vec![1, 2, 3, 4]));
+            }
+            _ => panic!("wrong decoded variant"),
+        }
+    }
+
+    #[test]
+    fn permissionless_zk_fallback_respects_delay_blocks_gov_and_advances_state() {
+        let (c0, _kp0) = mk_collator("col-0", 0x90, 90, 10_000_000);
+        let prog = hex::encode([0xAAu8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let s1 = hex::encode([0x01u8; 32]);
+        let da = hex::encode([0xDDu8; 32]);
+
+        let mut store = VocRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "jam-zk".into(),
+                slug: "jam".into(),
+                voc_token_id: "JAM".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                challenge_window_blocks: 6,
+                min_collator_bond_micro: 5_000_000,
+                treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
+                zk_required: true,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 10,
+                permissionless_fallback_blocks: 4,
+                initial_collators: vec![c0],
+                l1_height: 100,
+            })
+            .unwrap();
+
+        let mk_fb = |l1_h: u64, zk: bool, next_prog: Option<String>| SubmitRollupBlockInput {
+            rollup_id: "jam-zk".into(),
+            rollup_height: 1,
+            l1_height: l1_h,
+            prev_state_root_hex: gen.clone(),
+            new_state_root_hex: s1.clone(),
+            da_blob_hash_hex: da.clone(),
+            program_id_hex: prog.clone(),
+            collator_id: "permissionless:bystander".into(),
+            settlement_deltas: vec![],
+            sig: CollatorBlockSig::default(),
+            zk_proof_verified: zk,
+            zk_proof_mode: zk.then(|| "ligerito-rv32i-hvzk".into()),
+            zk_proof_bytes: zk.then_some(250_000),
+            next_program_id_hex: next_prog,
+            next_collators: None,
+            consumed_inbox_seq: 0,
+            permissionless_fallback: true,
+        };
+
+        // 1. Before delay (103 < 100 + 4) -> rejected.
+        assert!(matches!(
+            store.submit_block(mk_fb(103, true, None)),
+            Err(VocRollupError::PermissionlessFallbackNotOpen { opens_at: 104, current_l1_height: 103 })
+        ));
+        // 2. Without verified ZK proof -> rejected.
+        assert!(matches!(
+            store.submit_block(mk_fb(104, false, None)),
+            Err(VocRollupError::Invalid(_))
+        ));
+        // 3. Attempting governance upgrade in fallback -> rejected.
+        assert!(matches!(
+            store.submit_block(mk_fb(104, true, Some(hex::encode([0x77u8; 32])))),
+            Err(VocRollupError::Invalid(_))
+        ));
+        // 4. Valid ZK fallback at L1 height 104 advances state permissionlessly!
+        let hdr = store.submit_block(mk_fb(104, true, None)).unwrap();
+        assert!(hdr.finalized);
+        assert!(hdr.permissionless_fallback);
+        assert_eq!(store.rollups["jam-zk"].finalized_height, 1);
+        assert_eq!(store.rollups["jam-zk"].last_l1_height, 104);
+        assert_eq!(store.rollups["jam-zk"].collators[0].blocks_authored, 0);
     }
 }

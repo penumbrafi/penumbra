@@ -283,6 +283,7 @@ impl<S: VocStateMachine> MultiCollatorCluster<S> {
             &outcome.settlement_deltas,
             outcome.next_program_id_hex.as_deref(),
             outcome.next_collators.as_deref(),
+            0,
         );
         let slot = self.next_slot_by_collator[col_idx];
         self.next_slot_by_collator[col_idx] = (slot + 1) % 256;
@@ -465,6 +466,9 @@ mod tests {
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
                 zk_required: false,
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
                 initial_collators: kps.iter().map(|(e, _)| e.clone()).collect(),
                 l1_height: 99,
             })
@@ -496,6 +500,7 @@ mod tests {
             &outcome.settlement_deltas,
             outcome.next_program_id_hex.as_deref(),
             None,
+            0,
         );
         let sig = kps[1].1.sign_header(0, &hh).unwrap();
         let hdr = store
@@ -515,6 +520,8 @@ mod tests {
                 zk_proof_bytes: None,
                 next_program_id_hex: outcome.next_program_id_hex,
                 next_collators: None,
+                consumed_inbox_seq: 0,
+                permissionless_fallback: false,
             })
             .unwrap();
 

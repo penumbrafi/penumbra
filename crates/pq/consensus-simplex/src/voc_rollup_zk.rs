@@ -6,7 +6,7 @@
 //! `ligerito-vm` RV32I `Statement` verified on L1 under `AdmissionPolicy::Release128`.
 //!
 //! Memory map (`PENUMBRA_ROLLUP_VM_ABI_V1`):
-//! - `HEADER_BASE = 0x1000` (42 read-only `u32` words = `0x1000..0x10a8`)
+//! - `HEADER_BASE = 0x1000` (52 read-only `u32` words = `0x1000..0x10d0`)
 //! - `STATE_BASE  = 0x1100` (`prev_state_words` -> `new_state_words`, same length)
 //! - `BATCH_BASE  = 0x1200` (`batch_words`, read-only)
 //! - `ADVICE_BASE = 0x2000` (`advice_words`, private witness hidden under `ZkMode::Hvzk`)
@@ -14,7 +14,8 @@
 //! Register ABI:
 //! - Initial: `x1 = HEADER_BASE`, `x2 = STATE_BASE`, `x3 = BATCH_BASE`, `x4 = ADVICE_BASE`, all others `0`.
 //! - Final (enforced by L1): `x0 == 0`, `x10 == 1` (accept flag),
-//!   `x11 == total_delta_micro as u32`, `x12 == (total_delta_micro >> 32) as u32`.
+//!   `x11 == total_delta_micro as u32`, `x12 == (total_delta_micro >> 32) as u32`,
+//!   `x13 == u32::from(has_gov_update)`, `x14 == new_consumed_inbox_seq as u32`.
 
 pub use ligerito_vm::AdmissionPolicy;
 use ligerito_vm::{prove_vm, verify_vm, Instr, Program, Statement, VmProof, ZkMode};
@@ -22,25 +23,27 @@ use penumbra_pq_pool::blake3_hash;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::voc_rollup::{CollatorEntry, SettlementDelta, MAX_SETTLEMENT_DELTAS_PER_BLOCK};
+use crate::voc_rollup::{
+    CollatorEntry, RollupInboxEntry, SettlementDelta, MAX_SETTLEMENT_DELTAS_PER_BLOCK,
+};
 
 /// Maximum serialized ZK proof payload accepted by L1 (1 MiB DoS cap).
 pub const MAX_ROLLUP_ZK_PROOF_BYTES: usize = 1_048_576;
 /// Maximum number of instructions in a registered RV32I rollup STF program.
-pub const MAX_ROLLUP_PROGRAM_INSTRS: usize = 256;
+pub const MAX_ROLLUP_PROGRAM_INSTRS: usize = 2048;
 /// Maximum power-of-two execution cycles allowed per rollup block proof.
-pub const MAX_ROLLUP_VM_CYCLES: usize = 1024;
+pub const MAX_ROLLUP_VM_CYCLES: usize = 4096;
 /// Maximum number of 32-bit state words in a rollup block proof.
-pub const MAX_ROLLUP_STATE_WORDS: usize = 64;
+pub const MAX_ROLLUP_STATE_WORDS: usize = 128;
 /// Maximum number of 32-bit DA batch words in a rollup block proof.
-pub const MAX_ROLLUP_BATCH_WORDS: usize = 64;
+pub const MAX_ROLLUP_BATCH_WORDS: usize = 256;
 /// Maximum number of private 32-bit advice words in a rollup block proof.
-pub const MAX_ROLLUP_ADVICE_WORDS: usize = 256;
+pub const MAX_ROLLUP_ADVICE_WORDS: usize = 512;
 
-/// Base address of read-only L1-constructed block header (`42` `u32` words).
+/// Base address of read-only L1-constructed block header (`52` `u32` words).
 pub const HEADER_BASE: u32 = 0x1000;
 /// Number of `u32` words in the ABI header.
-pub const HEADER_WORDS: usize = 42;
+pub const HEADER_WORDS: usize = 52;
 /// Base address of mutable rollup state words (`prev_state_words` -> `new_state_words`).
 pub const STATE_BASE: u32 = 0x1100;
 /// Base address of read-only DA batch words (`batch_words`).
@@ -58,11 +61,15 @@ pub const HDR_OFF_CAP_HI: i32 = 0x14;
 pub const HDR_OFF_STATE_LEN: i32 = 0x18;
 pub const HDR_OFF_BATCH_LEN: i32 = 0x1c;
 pub const HDR_OFF_DELTAS_LEN: i32 = 0x20;
+pub const HDR_OFF_PREV_INBOX_SEQ: i32 = 0x24;
 pub const HDR_OFF_RESERVED: i32 = 0x24;
 pub const HDR_OFF_DELTAS_HASH: i32 = 0x28; // 8 words (0x28..0x48)
 pub const HDR_OFF_GOV_HASH: i32 = 0x48; // 8 words (0x48..0x68)
 pub const HDR_OFF_RECIP_HASH: i32 = 0x68; // 8 words (0x68..0x88)
 pub const HDR_OFF_DENOM_HASH: i32 = 0x88; // 8 words (0x88..0xa8)
+pub const HDR_OFF_NEW_INBOX_SEQ: i32 = 0xa8;
+pub const HDR_OFF_INBOX_COUNT: i32 = 0xac;
+pub const HDR_OFF_INBOX_HASH: i32 = 0xb0; // 8 words (0xb0..0xd0)
 
 fn bytes32_to_le_words(b: &[u8; 32]) -> [u32; 8] {
     let mut out = [0u32; 8];
@@ -174,6 +181,27 @@ pub fn zk_governance_hash_words(
     bytes32_to_le_words(&blake3_hash(b"penumbra2-voc-zk-gov-v1", &pre))
 }
 
+/// Canonical hash of consumed L1→Rollup inbox entries as 8 LE `u32` words.
+pub fn zk_inbox_slice_hash_words(entries: &[RollupInboxEntry]) -> [u32; 8] {
+    let mut pre = Vec::with_capacity(8 + entries.len() * 128);
+    pre.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    for e in entries {
+        pre.extend_from_slice(&e.seq.to_le_bytes());
+        let s = e.sender_pq_addr.trim().as_bytes();
+        pre.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        pre.extend_from_slice(s);
+        let dm = e.denom.trim().as_bytes();
+        pre.extend_from_slice(&(dm.len() as u32).to_le_bytes());
+        pre.extend_from_slice(dm);
+        pre.extend_from_slice(&e.amount_micro.to_le_bytes());
+        let mm = e.memo.as_bytes();
+        pre.extend_from_slice(&(mm.len() as u32).to_le_bytes());
+        pre.extend_from_slice(mm);
+        pre.push(u8::from(e.force_exited));
+    }
+    bytes32_to_le_words(&blake3_hash(b"penumbra2-voc-zk-inbox-v1", &pre))
+}
+
 fn sum_settlement_deltas_checked(deltas: &[SettlementDelta]) -> Result<u64, String> {
     if deltas.len() > MAX_SETTLEMENT_DELTAS_PER_BLOCK {
         return Err("too many settlement deltas in block".to_string());
@@ -188,6 +216,7 @@ fn sum_settlement_deltas_checked(deltas: &[SettlementDelta]) -> Result<u64, Stri
 }
 
 /// Deterministic ABI header words constructed independently by L1 and the rollup prover.
+#[allow(clippy::too_many_arguments)]
 pub fn build_header_words(
     rollup_height: u64,
     total_delta_micro: u64,
@@ -197,6 +226,9 @@ pub fn build_header_words(
     settlement_deltas: &[SettlementDelta],
     next_program_id_hex: Option<&str>,
     next_collators: Option<&[CollatorEntry]>,
+    prev_consumed_inbox_seq: u64,
+    new_consumed_inbox_seq: u64,
+    consumed_inbox_entries: &[RollupInboxEntry],
 ) -> [u32; HEADER_WORDS] {
     let mut h = [0u32; HEADER_WORDS];
     h[0] = rollup_height as u32;
@@ -208,7 +240,7 @@ pub fn build_header_words(
     h[6] = state_len as u32;
     h[7] = batch_len as u32;
     h[8] = settlement_deltas.len() as u32;
-    h[9] = 0;
+    h[9] = prev_consumed_inbox_seq as u32;
 
     let deltas_hash = zk_deltas_hash_words(settlement_deltas);
     let gov_hash = zk_governance_hash_words(next_program_id_hex, next_collators);
@@ -222,11 +254,15 @@ pub fn build_header_words(
     } else {
         [0u32; 8]
     };
+    let inbox_hash = zk_inbox_slice_hash_words(consumed_inbox_entries);
 
     h[10..18].copy_from_slice(&deltas_hash);
     h[18..26].copy_from_slice(&gov_hash);
     h[26..34].copy_from_slice(&recip_hash);
     h[34..42].copy_from_slice(&denom_hash);
+    h[42] = new_consumed_inbox_seq as u32;
+    h[43] = consumed_inbox_entries.len() as u32;
+    h[44..52].copy_from_slice(&inbox_hash);
     h
 }
 
@@ -261,6 +297,9 @@ pub struct RollupZkVerifyContext<'a> {
     pub settlement_deltas: &'a [SettlementDelta],
     pub next_program_id_hex: Option<&'a str>,
     pub next_collators: Option<&'a [CollatorEntry]>,
+    pub prev_consumed_inbox_seq: u64,
+    pub new_consumed_inbox_seq: u64,
+    pub consumed_inbox_entries: &'a [RollupInboxEntry],
 }
 
 /// Result returned when L1 cryptographically verifies a rollup block ZK proof.
@@ -268,6 +307,8 @@ pub struct RollupZkVerifyContext<'a> {
 pub struct VerifiedRollupZk {
     pub mode: String,
     pub proof_bytes: usize,
+    pub batch_words: Vec<u32>,
+    pub new_state_words: Vec<u32>,
 }
 
 /// Build and validate the canonical `ligerito-vm` `Statement` from L1 context + proof metadata.
@@ -355,6 +396,20 @@ pub fn build_rollup_vm_statement(
         ));
     }
 
+    if ctx.new_consumed_inbox_seq < ctx.prev_consumed_inbox_seq {
+        return Err(format!(
+            "new_consumed_inbox_seq {} < prev_consumed_inbox_seq {}",
+            ctx.new_consumed_inbox_seq, ctx.prev_consumed_inbox_seq
+        ));
+    }
+    let expected_inbox_count = ctx.new_consumed_inbox_seq - ctx.prev_consumed_inbox_seq;
+    if ctx.consumed_inbox_entries.len() as u64 != expected_inbox_count {
+        return Err(format!(
+            "consumed_inbox_entries len {} != expected {expected_inbox_count}",
+            ctx.consumed_inbox_entries.len()
+        ));
+    }
+
     let delta_lo = total_delta_micro as u32;
     let delta_hi = (total_delta_micro >> 32) as u32;
     let has_gov_update = ctx.next_program_id_hex.is_some() || ctx.next_collators.is_some();
@@ -363,9 +418,10 @@ pub fn build_rollup_vm_statement(
         || expected_final_regs[11] != delta_lo
         || expected_final_regs[12] != delta_hi
         || expected_final_regs[13] != u32::from(has_gov_update)
+        || expected_final_regs[14] != (ctx.new_consumed_inbox_seq as u32)
     {
         return Err(
-            "VM final register ABI check failed (require x0=0, x10=1, x11=delta_lo, x12=delta_hi, x13=gov_consent)"
+            "VM final register ABI check failed (require x0=0, x10=1, x11=delta_lo, x12=delta_hi, x13=gov_consent, x14=new_inbox_seq)"
                 .to_string(),
         );
     }
@@ -379,6 +435,9 @@ pub fn build_rollup_vm_statement(
         ctx.settlement_deltas,
         ctx.next_program_id_hex,
         ctx.next_collators,
+        ctx.prev_consumed_inbox_seq,
+        ctx.new_consumed_inbox_seq,
+        ctx.consumed_inbox_entries,
     );
 
     let mut initial_regs = [0u32; 32];
@@ -464,6 +523,8 @@ pub fn verify_rollup_zk_proof(
             Ok(VerifiedRollupZk {
                 mode: mode_str.to_string(),
                 proof_bytes: proof_bytes.len(),
+                batch_words: p.batch_words,
+                new_state_words: p.new_state_words,
             })
         }
     }
@@ -485,6 +546,40 @@ pub fn simulate_rollup_vm(
     batch_words: &[u32],
     private_advice: &[u32],
 ) -> Result<(Vec<u32>, [u32; 32]), String> {
+    simulate_rollup_vm_with_inbox(
+        program,
+        num_cycles,
+        rollup_height,
+        remaining_cap_micro,
+        settlement_deltas,
+        next_program_id_hex,
+        next_collators,
+        0,
+        0,
+        &[],
+        prev_state_words,
+        batch_words,
+        private_advice,
+    )
+}
+
+/// Simulate an RV32I program under `PENUMBRA_ROLLUP_VM_ABI_V1` with explicit L1 inbox inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_rollup_vm_with_inbox(
+    program: &Program,
+    num_cycles: usize,
+    rollup_height: u64,
+    remaining_cap_micro: u64,
+    settlement_deltas: &[SettlementDelta],
+    next_program_id_hex: Option<&str>,
+    next_collators: Option<&[CollatorEntry]>,
+    prev_consumed_inbox_seq: u64,
+    new_consumed_inbox_seq: u64,
+    consumed_inbox_entries: &[RollupInboxEntry],
+    prev_state_words: &[u32],
+    batch_words: &[u32],
+    private_advice: &[u32],
+) -> Result<(Vec<u32>, [u32; 32]), String> {
     let total_delta_micro = sum_settlement_deltas_checked(settlement_deltas)?;
     let header = build_header_words(
         rollup_height,
@@ -495,6 +590,9 @@ pub fn simulate_rollup_vm(
         settlement_deltas,
         next_program_id_hex,
         next_collators,
+        prev_consumed_inbox_seq,
+        new_consumed_inbox_seq,
+        consumed_inbox_entries,
     );
     let mut regs = [0u32; 32];
     regs[1] = HEADER_BASE;
@@ -751,6 +849,9 @@ mod tests {
             settlement_deltas: &deltas,
             next_program_id_hex: None,
             next_collators: None,
+            prev_consumed_inbox_seq: 0,
+            new_consumed_inbox_seq: 0,
+            consumed_inbox_entries: &[],
         };
 
         let (_, proof_bytes) = prove_rollup_zk_block(
@@ -810,5 +911,90 @@ mod tests {
         let mut hijack_ctx = ctx.clone();
         hijack_ctx.next_program_id_hex = Some(&evil_prog);
         assert!(verify_rollup_zk_proof(&hijack_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+
+        // 8. Inbox cursor hijack attempt (advancing consumed_inbox_seq without x14 consent) MUST be rejected.
+        let fake_inbox = vec![RollupInboxEntry {
+            seq: 1,
+            sender_pq_addr: "penumbra2_alice".into(),
+            denom: "USDC".into(),
+            amount_micro: 100,
+            memo: "dep".into(),
+            deposited_l1_height: 10,
+            deposit_tx_hash: "tx1".into(),
+            force_exited: false,
+        }];
+        let mut bad_inbox_ctx = ctx.clone();
+        bad_inbox_ctx.new_consumed_inbox_seq = 1;
+        bad_inbox_ctx.consumed_inbox_entries = &fake_inbox;
+        assert!(verify_rollup_zk_proof(&bad_inbox_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+    }
+
+    #[test]
+    fn inbox_hash_and_x14_consent_verified_end_to_end() {
+        let prog = Program::new(vec![
+            Instr::Lw { rd: 5, rs1: 1, offset: HDR_OFF_NEW_INBOX_SEQ },
+            Instr::Lw { rd: 6, rs1: 1, offset: HDR_OFF_INBOX_COUNT },
+            Instr::Addi { rd: 7, rs1: 0, imm: 1 },
+            Instr::Bne { rs1: 5, rs2: 7, offset: 24 }, // -> fail
+            Instr::Bne { rs1: 6, rs2: 7, offset: 20 }, // -> fail
+            Instr::Addi { rd: 10, rs1: 0, imm: 1 },
+            Instr::Add { rd: 11, rs1: 0, rs2: 0 },
+            Instr::Add { rd: 12, rs1: 0, rs2: 0 },
+            Instr::Add { rd: 13, rs1: 0, rs2: 0 },
+            Instr::Add { rd: 14, rs1: 5, rs2: 0 }, // x14 = new_consumed_inbox_seq
+            Instr::Halt,
+        ])
+        .unwrap();
+        let prog_hex = hex::encode(prog.program_digest());
+        let inbox = vec![RollupInboxEntry {
+            seq: 1,
+            sender_pq_addr: "penumbra2_alice".into(),
+            denom: "USDC".into(),
+            amount_micro: 250,
+            memo: "deposit".into(),
+            deposited_l1_height: 50,
+            deposit_tx_hash: "tx-abc".into(),
+            force_exited: false,
+        }];
+        let prev_state = vec![0u32];
+        let batch = vec![99u32, 100u32];
+        let (new_state, final_regs) = simulate_rollup_vm_with_inbox(
+            &prog, 32, 1, 500, &[], None, None, 0, 1, &inbox, &prev_state, &batch, &[],
+        )
+        .unwrap();
+        assert_eq!(final_regs[10], 1);
+        assert_eq!(final_regs[14], 1);
+
+        let prev_root = zk_state_root_hex(&prev_state);
+        let new_root = zk_state_root_hex(&new_state);
+        let da_hash = zk_da_blob_hash_hex(&batch);
+        let ctx = RollupZkVerifyContext {
+            expected_program_id_hex: &prog_hex,
+            expected_prev_state_root_hex: &prev_root,
+            new_state_root_hex: &new_root,
+            da_blob_hash_hex: &da_hash,
+            rollup_height: 1,
+            remaining_cap_micro: 500,
+            settlement_deltas: &[],
+            next_program_id_hex: None,
+            next_collators: None,
+            prev_consumed_inbox_seq: 0,
+            new_consumed_inbox_seq: 1,
+            consumed_inbox_entries: &inbox,
+        };
+        let (_, proof_bytes) = prove_rollup_zk_block(
+            &ctx, prog, 32, prev_state, new_state, batch.clone(), &[], final_regs,
+            ZkMode::Hvzk, AdmissionPolicy::Release128, 12,
+        )
+        .unwrap();
+        let ok = verify_rollup_zk_proof(&ctx, &proof_bytes, AdmissionPolicy::Release128).unwrap();
+        assert_eq!(ok.batch_words, batch);
+
+        // Tampering with inbox deposit amount breaks HDR_OFF_INBOX_HASH -> rejected!
+        let mut tampered = inbox.clone();
+        tampered[0].amount_micro = 9999;
+        let mut bad_ctx = ctx.clone();
+        bad_ctx.consumed_inbox_entries = &tampered;
+        assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
     }
 }

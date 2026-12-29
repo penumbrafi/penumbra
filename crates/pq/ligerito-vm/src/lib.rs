@@ -13,9 +13,11 @@
 
 pub mod arith;
 pub mod cs;
+pub mod elf;
 pub mod isa;
 pub mod prover;
 
+pub use elf::{build_minimal_rv32i_elf, decode_rv32i_word, encode_rv32i_word};
 pub use isa::{execute, CycleRecord, ExecutionTrace, Instr, Program, Statement, VmError};
 pub use ligerito::AdmissionPolicy;
 pub use prover::{prove_vm, verify_vm, VmProof, ZkMode};

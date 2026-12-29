@@ -17,12 +17,14 @@ use base64::Engine as _;
 use ligerito_vm::{AdmissionPolicy, Instr, Program, ZkMode};
 use penumbra_consensus_simplex::voc_rollup::{
     compute_rollup_header_hash, CollatorEntry, CollatorWotsKeypair, RollupBlockHeader,
-    SettlementDelta,
+    RollupInboxEntry, SettlementDelta,
 };
 use penumbra_consensus_simplex::voc_rollup_zk::{
-    prove_rollup_zk_block, simulate_rollup_vm, zk_da_blob_hash_hex, zk_governance_hash_words,
-    zk_state_root_hex, RollupZkVerifyContext, HDR_OFF_CAP_HI, HDR_OFF_CAP_LO, HDR_OFF_DELTAS_LEN,
-    HDR_OFF_DELTA_HI, HDR_OFF_DELTA_LO, HDR_OFF_DENOM_HASH, HDR_OFF_GOV_HASH, HDR_OFF_RECIP_HASH,
+    prove_rollup_zk_block, simulate_rollup_vm, simulate_rollup_vm_with_inbox, zk_da_blob_hash_hex,
+    zk_governance_hash_words, zk_state_root_hex, RollupZkVerifyContext, HDR_OFF_CAP_HI,
+    HDR_OFF_CAP_LO, HDR_OFF_DELTAS_LEN, HDR_OFF_DELTA_HI, HDR_OFF_DELTA_LO, HDR_OFF_DENOM_HASH,
+    HDR_OFF_GOV_HASH, HDR_OFF_INBOX_COUNT, HDR_OFF_NEW_INBOX_SEQ, HDR_OFF_PREV_INBOX_SEQ,
+    HDR_OFF_RECIP_HASH,
 };
 
 /// Default execution budget (power-of-two cycles) for the built-in Syndicate ZK programs.
@@ -225,11 +227,12 @@ pub fn embroidery_rsi_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.emit(Instr::Sw { rs1: 2, rs2: 6, offset: 12 });
     a.label("no_promo");
 
-    // Accept ABI: x10 = 1, x11 = royalty, x12 = 0, x13 = 0 (no gov transition).
+    // Accept ABI: x10 = 1, x11 = royalty, x12 = 0, x13 = 0 (no gov), x14 = 0 (no inbox).
     a.emit(Instr::Addi { rd: 10, rs1: 0, imm: 1 });
     a.emit(Instr::Add { rd: 11, rs1: 7, rs2: 0 });
     a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 14, rs1: 0, rs2: 0 });
     a.emit(Instr::Halt);
 
     a.label("fail");
@@ -330,6 +333,80 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.emit(Instr::Add { rd: 11, rs1: 9, rs2: 0 });
     a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
     a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 14, rs1: 0, rs2: 0 });
+    a.emit(Instr::Halt);
+
+    a.label("fail");
+    a.emit(Instr::Add { rd: 10, rs1: 0, rs2: 0 });
+    a.emit(Instr::Halt);
+
+    a.finish()
+}
+
+/// Sovereign RV32I program for a **funded-vault inbox rollup**.
+///
+/// State (`STATE_BASE`, 2 words): `[last_inbox_seq, total_credited_micro]`
+/// Batch (`BATCH_BASE`, 2 words): `[deposit_amount_micro, payout_amount_micro]`
+///
+/// Enforces:
+/// - `new_inbox_seq == prev_inbox_seq + 1` and `inbox_count == 1`
+/// - `payout_amount_micro <= deposit_amount_micro`
+/// - `delta_hi == 0`, `delta_lo == payout_amount_micro`, `cap >= payout_amount_micro`
+/// - Full 256-bit denom lock and governance lock (rejects unapproved upgrades)
+/// - Emits `x14 = new_inbox_seq` consent register required by L1.
+pub fn inbox_vault_zk_program(denom_hash: [u32; 8]) -> Result<Program, String> {
+    let mut a = Asm::new();
+
+    a.emit(Instr::Lw { rd: 5, rs1: 1, offset: HDR_OFF_PREV_INBOX_SEQ });
+    a.emit(Instr::Lw { rd: 6, rs1: 1, offset: HDR_OFF_NEW_INBOX_SEQ });
+    a.emit(Instr::Lw { rd: 7, rs1: 1, offset: HDR_OFF_INBOX_COUNT });
+    a.emit(Instr::Addi { rd: 13, rs1: 5, imm: 1 });
+    a.bne(6, 13, "fail");
+    a.emit(Instr::Addi { rd: 13, rs1: 0, imm: 1 });
+    a.bne(7, 13, "fail");
+
+    // Load batch deposit and payout amounts.
+    a.emit(Instr::Lw { rd: 8, rs1: 3, offset: 0 }); // deposit_amount_micro
+    a.emit(Instr::Lw { rd: 9, rs1: 3, offset: 4 }); // payout_amount_micro
+    a.bltu(8, 9, "fail"); // payout <= deposit
+
+    // Verify L1 settlement delta header matches payout_amount_micro.
+    a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DELTA_HI });
+    a.bne(13, 0, "fail");
+    a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DELTA_LO });
+    a.bne(13, 9, "fail");
+    a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_CAP_HI });
+    a.bne(13, 0, "cap_ok");
+    a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_CAP_LO });
+    a.bltu(13, 9, "fail");
+    a.label("cap_ok");
+
+    // Full 256-bit denom lock & governance lock.
+    for i in 0..8 {
+        a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DENOM_HASH + (i as i32) * 4 });
+        a.emit(Instr::Lui { rd: 14, imm: denom_hash[i] as i32 });
+        a.bne(13, 14, "fail");
+    }
+    let empty_gov = zk_governance_hash_words(None, None);
+    for i in 0..8 {
+        a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_GOV_HASH + (i as i32) * 4 });
+        a.emit(Instr::Lui { rd: 14, imm: empty_gov[i] as i32 });
+        a.bne(13, 14, "fail");
+    }
+
+    // Update state[0] = new_inbox_seq, state[1] += deposit_amount_micro.
+    a.emit(Instr::Sw { rs1: 2, rs2: 6, offset: 0 });
+    a.emit(Instr::Lw { rd: 13, rs1: 2, offset: 4 });
+    a.emit(Instr::Add { rd: 14, rs1: 13, rs2: 8 });
+    a.bltu(14, 13, "fail");
+    a.emit(Instr::Sw { rs1: 2, rs2: 14, offset: 4 });
+
+    // Accept ABI: x10=1, x11=payout, x12=0, x13=0, x14=new_inbox_seq.
+    a.emit(Instr::Addi { rd: 10, rs1: 0, imm: 1 });
+    a.emit(Instr::Add { rd: 11, rs1: 9, rs2: 0 });
+    a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 14, rs1: 6, rs2: 0 });
     a.emit(Instr::Halt);
 
     a.label("fail");
@@ -397,6 +474,9 @@ pub fn prepare_zk_rollup_block(
         settlement_deltas: &settlement_deltas,
         next_program_id_hex: next_program_id_hex.as_deref(),
         next_collators: next_collators.as_deref(),
+        prev_consumed_inbox_seq: 0,
+        new_consumed_inbox_seq: 0,
+        consumed_inbox_entries: &[],
     };
 
     let (_, proof_bytes) = prove_rollup_zk_block(
@@ -425,6 +505,7 @@ pub fn prepare_zk_rollup_block(
         &settlement_deltas,
         next_program_id_hex.as_deref(),
         next_collators.as_deref(),
+        0,
     );
     let sig = collator_kp
         .sign_header(wots_slot, &hh)
@@ -455,12 +536,121 @@ pub fn prepare_zk_rollup_block(
     })
 }
 
+/// Simulate and prove a **JAM-style permissionless fallback** block with no collator key or sig.
+///
+/// Any unbonded builder who reconstructed `prev_state_words` from L1 ZODA DA can call this once
+/// `permissionless_fallback_open == true` to keep a `zk_required` Syndicate Rollup live forever.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_permissionless_zk_block(
+    rollup_id: &str,
+    rollup_height: u64,
+    l1_height: u64,
+    remaining_cap_micro: u64,
+    program: Program,
+    num_cycles: usize,
+    prev_state_words: &[u32],
+    batch_words: &[u32],
+    private_advice: &[u32],
+    settlement_deltas: Vec<SettlementDelta>,
+    prev_consumed_inbox_seq: u64,
+    new_consumed_inbox_seq: u64,
+    consumed_inbox_entries: &[RollupInboxEntry],
+    builder_id: &str,
+) -> Result<PreparedZkBlock, String> {
+    let prog_hex = hex::encode(program.program_digest());
+    let prev_root = zk_state_root_hex(prev_state_words);
+    let da_hash = zk_da_blob_hash_hex(batch_words);
+
+    let (new_state_words, final_regs) = simulate_rollup_vm_with_inbox(
+        &program,
+        num_cycles,
+        rollup_height,
+        remaining_cap_micro,
+        &settlement_deltas,
+        None,
+        None,
+        prev_consumed_inbox_seq,
+        new_consumed_inbox_seq,
+        consumed_inbox_entries,
+        prev_state_words,
+        batch_words,
+        private_advice,
+    )?;
+    if final_regs[10] != 1 {
+        return Err("guest RV32I program rejected transition (x10 != 1)".to_string());
+    }
+    let new_root = zk_state_root_hex(&new_state_words);
+
+    let ctx = RollupZkVerifyContext {
+        expected_program_id_hex: &prog_hex,
+        expected_prev_state_root_hex: &prev_root,
+        new_state_root_hex: &new_root,
+        da_blob_hash_hex: &da_hash,
+        rollup_height,
+        remaining_cap_micro,
+        settlement_deltas: &settlement_deltas,
+        next_program_id_hex: None,
+        next_collators: None,
+        prev_consumed_inbox_seq,
+        new_consumed_inbox_seq,
+        consumed_inbox_entries,
+    };
+
+    let (_, proof_bytes) = prove_rollup_zk_block(
+        &ctx,
+        program,
+        num_cycles,
+        prev_state_words.to_vec(),
+        new_state_words.clone(),
+        batch_words.to_vec(),
+        private_advice,
+        final_regs,
+        ZkMode::Hvzk,
+        AdmissionPolicy::Release128,
+        DEFAULT_SYNDICATE_GRIND_BITS,
+    )?;
+    let proof_b64 = base64::engine::general_purpose::STANDARD.encode(&proof_bytes);
+    let proof_len = proof_bytes.len();
+
+    let body = serde_json::json!({
+        "rollup_id": rollup_id,
+        "rollup_height": rollup_height,
+        "l1_height": l1_height,
+        "prev_state_root_hex": prev_root,
+        "new_state_root_hex": new_root,
+        "da_blob_hash_hex": da_hash,
+        "program_id_hex": prog_hex,
+        "collator_id": builder_id,
+        "settlement_deltas": settlement_deltas,
+        "zk_proof_b64": proof_b64,
+        "consumed_inbox_seq": new_consumed_inbox_seq,
+        "permissionless_fallback": true,
+    });
+
+    Ok(PreparedZkBlock {
+        new_state_words,
+        body,
+        proof_bytes: proof_len,
+    })
+}
+
 /// Submit a pre-built ZK-proved block JSON payload to `/syndicates/rollups/submit-block`.
 pub async fn submit_zk_rollup_block(
     http: &reqwest::Client,
     rpc_url: &str,
     body: &serde_json::Value,
 ) -> Result<RollupBlockHeader, String> {
+    let val = submit_zk_rollup_block_raw(http, rpc_url, body).await?;
+    serde_json::from_value(val["header"].clone()).map_err(|e| format!("header decode: {e}"))
+}
+
+/// Submit a pre-built ZK-proved block and return the full L1 response JSON
+/// (including `l1_block_height`, `zoda_root`, and `header`).
+pub async fn submit_zk_rollup_block_raw(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
     let url = format!(
         "{}/syndicates/rollups/submit-block",
         rpc_url.trim_end_matches('/')
@@ -484,7 +674,169 @@ pub async fn submit_zk_rollup_block(
     if val["ok"].as_bool() != Some(true) {
         return Err(format!("submit-block rejected: {val}"));
     }
-    serde_json::from_value(val["header"].clone()).map_err(|e| format!("header decode: {e}"))
+    Ok(val)
+}
+
+/// Fetch proof-verified on-chain DA batch words stored by L1 for `(rollup_id, rollup_height)`.
+pub async fn fetch_rollup_da_batch(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    rollup_id: &str,
+    rollup_height: u64,
+) -> Result<serde_json::Value, String> {
+    let url = format!(
+        "{}/syndicates/rollups/{}/da/{}",
+        rpc_url.trim_end_matches('/'),
+        rollup_id.trim(),
+        rollup_height
+    );
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("fetch DA batch HTTP: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("fetch DA batch body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("fetch DA batch HTTP {status}: {text}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("fetch DA batch JSON: {e}"))
+}
+
+/// Deposit a shielded note into a rollup's keyless L1 vault and enqueue it in the monotonic inbox.
+#[allow(clippy::too_many_arguments)]
+pub async fn deposit_to_rollup_inbox(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    rollup_id: &str,
+    sender_pq_addr: &str,
+    denom: &str,
+    amount_micro: u64,
+    memo: &str,
+    deposit_tx_hex: &str,
+    deposit_note_hex: &str,
+    deposit_output_index: usize,
+) -> Result<serde_json::Value, String> {
+    let url = format!(
+        "{}/syndicates/rollups/deposit",
+        rpc_url.trim_end_matches('/')
+    );
+    let body = serde_json::json!({
+        "rollup_id": rollup_id,
+        "sender_pq_addr": sender_pq_addr,
+        "denom": denom,
+        "amount_micro": amount_micro,
+        "memo": memo,
+        "deposit_tx_hex": deposit_tx_hex,
+        "deposit_note_hex": deposit_note_hex,
+        "deposit_output_index": deposit_output_index,
+    });
+    let resp = http
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("deposit inbox HTTP: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("deposit inbox body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("deposit inbox HTTP {status}: {text}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("deposit inbox JSON: {e}"))
+}
+
+/// Trigger a censorship-resistant L1 escape-hatch exit for a matured unconsumed inbox entry.
+pub async fn force_exit_inbox(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    rollup_id: &str,
+    inbox_seq: u64,
+) -> Result<serde_json::Value, String> {
+    let url = format!(
+        "{}/syndicates/rollups/force-exit",
+        rpc_url.trim_end_matches('/')
+    );
+    let body = serde_json::json!({
+        "rollup_id": rollup_id,
+        "inbox_seq": inbox_seq,
+    });
+    let resp = http
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("force-exit HTTP: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("force-exit body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("force-exit HTTP {status}: {text}"));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("force-exit JSON: {e}"))
+}
+
+/// Register a `zk_required: true` Syndicate Rollup from a compiled RV32I ELF32 binary.
+#[allow(clippy::too_many_arguments)]
+pub async fn register_elf_rollup(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    rollup_id: &str,
+    slug: &str,
+    voc_token_id: &str,
+    elf_bytes: &[u8],
+    genesis_state_words: &[u32],
+    initial_collators: Vec<CollatorEntry>,
+    min_collator_bond_micro: u64,
+    treasury_escrow_cap_micro: u64,
+    require_funded_vault: bool,
+    escape_hatch_delay_blocks: u64,
+) -> Result<(Program, serde_json::Value), String> {
+    let program = Program::from_elf(elf_bytes).map_err(|e| format!("ELF load failed: {e}"))?;
+    let prog_hex = hex::encode(program.program_digest());
+    let genesis_root = zk_state_root_hex(genesis_state_words);
+    let url = format!(
+        "{}/syndicates/rollups/register",
+        rpc_url.trim_end_matches('/')
+    );
+    let body = serde_json::json!({
+        "rollup_id": rollup_id,
+        "slug": slug,
+        "voc_token_id": voc_token_id,
+        "program_id_hex": prog_hex,
+        "genesis_state_root_hex": genesis_root,
+        "challenge_window_blocks": 6,
+        "min_collator_bond_micro": min_collator_bond_micro,
+        "treasury_escrow_cap_micro": treasury_escrow_cap_micro,
+        "zk_required": true,
+        "require_funded_vault": require_funded_vault,
+        "escape_hatch_delay_blocks": escape_hatch_delay_blocks,
+        "initial_collators": initial_collators,
+    });
+    let resp = http
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("register elf rollup HTTP: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("register elf rollup body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("register elf rollup HTTP {status}: {text}"));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("register elf rollup JSON: {e}"))?;
+    Ok((program, val))
 }
 
 #[cfg(test)]
@@ -550,6 +902,9 @@ mod tests {
             settlement_deltas: &deltas,
             next_program_id_hex: None,
             next_collators: None,
+            prev_consumed_inbox_seq: 0,
+            new_consumed_inbox_seq: 0,
+            consumed_inbox_entries: &[],
         };
         let (_, proof_bytes) = prove_rollup_zk_block(
             &ctx,
@@ -680,6 +1035,9 @@ mod tests {
             settlement_deltas: &deltas_ok,
             next_program_id_hex: None,
             next_collators: None,
+            prev_consumed_inbox_seq: 0,
+            new_consumed_inbox_seq: 0,
+            consumed_inbox_entries: &[],
         };
         let (_, proof_bytes) = prove_rollup_zk_block(
             &ctx_ok,
@@ -731,5 +1089,132 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fr_forged[10], 0);
+    }
+
+    #[test]
+    fn inbox_vault_zk_program_verifies_and_blocks_forged_inbox() {
+        let usdc = zk_denom_hash_words("USDC");
+        let prog = inbox_vault_zk_program(usdc).unwrap();
+        let inbox = vec![RollupInboxEntry {
+            seq: 1,
+            sender_pq_addr: "penumbra21alice".into(),
+            denom: "USDC".into(),
+            amount_micro: 1_000_000,
+            memo: "vault-dep".into(),
+            deposited_l1_height: 50,
+            deposit_tx_hash: "0xdep1".into(),
+            force_exited: false,
+        }];
+        let prev_state = vec![0u32, 0u32];
+        let batch = vec![1_000_000u32, 600_000u32];
+        let deltas = vec![SettlementDelta {
+            recipient_pq_addr: "penumbra21bob".into(),
+            denom: "USDC".into(),
+            amount_micro: 600_000,
+            memo: "payout".into(),
+        }];
+        let (new_state, final_regs) = simulate_rollup_vm_with_inbox(
+            &prog,
+            DEFAULT_SYNDICATE_VM_CYCLES,
+            1,
+            1_000_000,
+            &deltas,
+            None,
+            None,
+            0,
+            1,
+            &inbox,
+            &prev_state,
+            &batch,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(final_regs[10], 1);
+        assert_eq!(final_regs[14], 1);
+        assert_eq!(new_state, vec![1, 1_000_000]);
+
+        let prog_hex = hex::encode(prog.program_digest());
+        let pr = zk_state_root_hex(&prev_state);
+        let nr = zk_state_root_hex(&new_state);
+        let dh = zk_da_blob_hash_hex(&batch);
+        let ctx = RollupZkVerifyContext {
+            expected_program_id_hex: &prog_hex,
+            expected_prev_state_root_hex: &pr,
+            new_state_root_hex: &nr,
+            da_blob_hash_hex: &dh,
+            rollup_height: 1,
+            remaining_cap_micro: 1_000_000,
+            settlement_deltas: &deltas,
+            next_program_id_hex: None,
+            next_collators: None,
+            prev_consumed_inbox_seq: 0,
+            new_consumed_inbox_seq: 1,
+            consumed_inbox_entries: &inbox,
+        };
+        let (_, proof_bytes) = prove_rollup_zk_block(
+            &ctx,
+            prog.clone(),
+            DEFAULT_SYNDICATE_VM_CYCLES,
+            prev_state.clone(),
+            new_state,
+            batch.clone(),
+            &[],
+            final_regs,
+            ZkMode::Hvzk,
+            AdmissionPolicy::Release128,
+            DEFAULT_SYNDICATE_GRIND_BITS,
+        )
+        .unwrap();
+        let ok = verify_rollup_zk_proof(&ctx, &proof_bytes, AdmissionPolicy::Release128).unwrap();
+        assert_eq!(ok.batch_words, batch);
+
+        // Tampered inbox entry rejected by L1.
+        let mut bad_inbox = inbox.clone();
+        bad_inbox[0].amount_micro = 42;
+        let mut bad_ctx = ctx.clone();
+        bad_ctx.consumed_inbox_entries = &bad_inbox;
+        assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+
+        // Over-payout batch rejected by guest program.
+        let (_, bad_regs) = simulate_rollup_vm_with_inbox(
+            &prog,
+            DEFAULT_SYNDICATE_VM_CYCLES,
+            1,
+            1_000_000,
+            &deltas,
+            None,
+            None,
+            0,
+            1,
+            &inbox,
+            &prev_state,
+            &[500_000u32, 600_000u32],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(bad_regs[10], 0);
+    }
+
+    #[test]
+    fn elf32_rollup_guest_executes_and_proves_under_abi_v1() {
+        use ligerito_vm::{build_minimal_rv32i_elf, encode_rv32i_word, Instr};
+        let guest = [
+            Instr::Lw { rd: 5, rs1: 2, offset: 0 }, // state[0]
+            Instr::Lw { rd: 6, rs1: 3, offset: 0 }, // batch[0]
+            Instr::Add { rd: 7, rs1: 5, rs2: 6 },
+            Instr::Sw { rs1: 2, rs2: 7, offset: 0 },
+            Instr::Addi { rd: 10, rs1: 0, imm: 1 },
+            Instr::Add { rd: 11, rs1: 0, rs2: 0 },
+            Instr::Add { rd: 12, rs1: 0, rs2: 0 },
+            Instr::Add { rd: 13, rs1: 0, rs2: 0 },
+            Instr::Add { rd: 14, rs1: 0, rs2: 0 },
+            Instr::Halt,
+        ];
+        let words: Vec<u32> = guest.iter().map(|&i| encode_rv32i_word(i).unwrap()).collect();
+        let elf = build_minimal_rv32i_elf(&words);
+        let prog = Program::from_elf(&elf).unwrap();
+        let (ns, regs) = simulate_rollup_vm(&prog, 32, 1, 0, &[], None, None, &[10], &[32], &[]).unwrap();
+        assert_eq!(ns, vec![42]);
+        assert_eq!(regs[10], 1);
     }
 }

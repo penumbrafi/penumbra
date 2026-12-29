@@ -10516,7 +10516,88 @@ struct VocRollupRegisterRequest {
     treasury_pq_addr: String,
     #[serde(default = "default_zk_required")]
     zk_required: bool,
+    #[serde(default)]
+    require_funded_vault: bool,
+    #[serde(default)]
+    escape_hatch_delay_blocks: u64,
+    #[serde(default)]
+    permissionless_fallback_blocks: u64,
     initial_collators: Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct VocRollupDepositRequest {
+    rollup_id: String,
+    sender_pq_addr: String,
+    denom: String,
+    amount_micro: u64,
+    #[serde(default)]
+    memo: String,
+    deposit_tx_hex: String,
+    deposit_note_hex: String,
+    #[serde(default)]
+    deposit_output_index: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct VocRollupForceExitRequest {
+    rollup_id: String,
+    inbox_seq: u64,
+}
+
+const MAX_ROLLUP_CONSENSUS_TX_BYTES: usize = 1024 * 1024;
+
+async fn submit_rollup_consensus_tx(
+    st: &PqHttpState,
+    tx: penumbra_consensus_simplex::voc_rollup::RollupConsensusTx,
+) -> std::result::Result<PqSubmitTxResponse, (StatusCode, String)> {
+    let encoded = penumbra_consensus_simplex::voc_rollup::encode_rollup_consensus_tx(&tx)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if encoded.len() > MAX_ROLLUP_CONSENSUS_TX_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "rollup consensus tx ({} B) exceeds max {MAX_ROLLUP_CONSENSUS_TX_BYTES} B",
+                encoded.len()
+            ),
+        ));
+    }
+    let (reply_tx, reply_rx) = oneshot::channel();
+    st.pq_submit
+        .send(PendingPqTx {
+            tx_bytes: encoded,
+            encrypted_memos: Vec::new(),
+            swap_recipient: None,
+            reply: reply_tx,
+        })
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "simplex block driver stopped".to_string(),
+            )
+        })?;
+    let resp = tokio::time::timeout(Duration::from_secs(20), reply_rx)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "timed out waiting for Simplex block finality".to_string(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "simplex reply channel dropped".to_string(),
+            )
+        })?;
+    if !resp.ok {
+        return Err((
+            StatusCode::CONFLICT,
+            resp.error
+                .unwrap_or_else(|| "rollup consensus tx rejected".to_string()),
+        ));
+    }
+    Ok(resp)
 }
 
 fn default_zk_required() -> bool {
@@ -10557,6 +10638,7 @@ struct VocRollupSubmitBlockRequest {
     collator_id: String,
     #[serde(default)]
     settlement_deltas: Vec<penumbra_consensus_simplex::voc_rollup::SettlementDelta>,
+    #[serde(default)]
     sig: penumbra_consensus_simplex::voc_rollup::CollatorBlockSig,
     #[serde(default)]
     zk_proof_verified: bool,
@@ -10566,6 +10648,10 @@ struct VocRollupSubmitBlockRequest {
     next_program_id_hex: Option<String>,
     #[serde(default)]
     next_collators: Option<Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>>,
+    #[serde(default)]
+    consumed_inbox_seq: u64,
+    #[serde(default)]
+    permissionless_fallback: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -10629,9 +10715,24 @@ async fn handle_voc_rollup_get(
         .address(0)
         .to_penumbra2_string();
     let (bond_denom, bond_asset_id) = resolve_voc_bond_asset(&g.launchpad, &rec.voc_token_id);
+    let vault_pq_addr = penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(
+        &g.chain_id,
+        &rec.rollup_id,
+    )
+    .to_penumbra2_string();
+    let da_heights: Vec<u64> = rec.da_batches.keys().copied().collect();
     Ok(Json(serde_json::json!({
         "l1_height": h,
         "bond_escrow_pq_addr": bond_escrow_pq_addr,
+        "vault_pq_addr": vault_pq_addr,
+        "vault_balances_micro": rec.vault_balances_micro,
+        "consumed_inbox_seq": rec.consumed_inbox_seq,
+        "next_inbox_seq": rec.next_inbox_seq,
+        "escape_hatch_delay_blocks": rec.escape_hatch_delay_blocks,
+        "permissionless_fallback_blocks": rec.effective_permissionless_fallback_blocks(),
+        "permissionless_fallback_open": rec.is_permissionless_fallback_open(h),
+        "latest_state_words": rec.latest_state_words,
+        "da_heights": da_heights,
         "bond_denom": bond_denom,
         "bond_asset_id_hex": hex::encode(bond_asset_id),
         "aura_primary_collator": primary,
@@ -10646,43 +10747,223 @@ async fn handle_voc_rollup_register(
     State(st): State<PqHttpState>,
     Json(req): Json<VocRollupRegisterRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut g = st
+    let rollup_id = req.rollup_id.trim().to_string();
+    let l1_height = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.height
+    };
+    let input = penumbra_consensus_simplex::voc_rollup::RegisterRollupInput {
+        rollup_id: req.rollup_id,
+        slug: req.slug,
+        voc_token_id: req.voc_token_id,
+        program_id_hex: req.program_id_hex,
+        genesis_state_root_hex: req.genesis_state_root_hex,
+        challenge_window_blocks: req.challenge_window_blocks,
+        min_collator_bond_micro: req.min_collator_bond_micro,
+        treasury_escrow_cap_micro: req.treasury_escrow_cap_micro,
+        treasury_pq_addr: req.treasury_pq_addr,
+        zk_required: req.zk_required,
+        require_funded_vault: req.require_funded_vault,
+        escape_hatch_delay_blocks: req.escape_hatch_delay_blocks,
+        permissionless_fallback_blocks: req.permissionless_fallback_blocks,
+        initial_collators: req.initial_collators,
+        l1_height,
+    };
+    let resp = submit_rollup_consensus_tx(
+        &st,
+        penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::RegisterRollup(input),
+    )
+    .await?;
+    let (rec, vault_pq_addr) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let r = g.voc_rollups.rollups.get(&rollup_id).cloned().ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("rollup '{rollup_id}' missing after consensus commit"),
+            )
+        })?;
+        let va = penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(
+            &g.chain_id,
+            &rollup_id,
+        )
+        .to_penumbra2_string();
+        (r, va)
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "l1_block_height": resp.height,
+        "zoda_root": resp.zoda_root,
+        "vault_pq_addr": vault_pq_addr,
+        "rollup": rec,
+    })))
+}
+
+async fn handle_voc_rollup_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let rollup_id = req.rollup_id.trim().to_string();
+    let (vault_addr, expected_asset_id) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        if !g.voc_rollups.rollups.contains_key(&rollup_id) {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("rollup '{rollup_id}' not found"),
+            ));
+        }
+        (
+            penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(&g.chain_id, &rollup_id),
+            asset_id_from_denom(req.denom.trim()),
+        )
+    };
+    if penumbra_pq_pool::PqAddress::from_penumbra2_string(req.sender_pq_addr.trim()).is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid sender_pq_addr".to_string(),
+        ));
+    }
+    if req.amount_micro == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "amount_micro must be > 0".to_string(),
+        ));
+    }
+    let tx_bytes = hex::decode(req.deposit_tx_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid deposit_tx_hex: {e}")))?;
+    let note_bytes = hex::decode(req.deposit_note_hex.trim())
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid deposit_note_hex: {e}")))?;
+    let dep_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode deposit_tx: {e:?}")))?;
+    let dep_note: PqNote = postcard::from_bytes(&note_bytes)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode deposit_note: {e:?}")))?;
+    if dep_note.address != vault_addr
+        || dep_note.asset_id != expected_asset_id
+        || dep_note.amount != req.amount_micro
+        || dep_tx.body.output_commitments.get(req.deposit_output_index)
+            != Some(&dep_note.commitment())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "deposit_note must lock exact (denom, amount_micro) to rollup vault_pq_addr".to_string(),
+        ));
+    }
+    let resp = submit_rollup_consensus_tx(
+        &st,
+        penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::DepositInbox {
+            rollup_id: rollup_id.clone(),
+            sender_pq_addr: req.sender_pq_addr.trim().to_string(),
+            denom: req.denom.trim().to_string(),
+            amount_micro: req.amount_micro,
+            memo: req.memo,
+            deposit_pq_tx_bytes: tx_bytes,
+            deposit_note_bytes: note_bytes,
+            deposit_output_index: req.deposit_output_index,
+        },
+    )
+    .await?;
+    let (entry, vault_balances) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let rec = g.voc_rollups.rollups.get(&rollup_id).ok_or_else(|| {
+            (StatusCode::NOT_FOUND, format!("rollup '{rollup_id}' not found"))
+        })?;
+        (rec.inbox.last().cloned(), rec.vault_balances_micro.clone())
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "l1_block_height": resp.height,
+        "zoda_root": resp.zoda_root,
+        "entry": entry,
+        "vault_balances_micro": vault_balances,
+    })))
+}
+
+async fn handle_voc_rollup_force_exit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupForceExitRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let rollup_id = req.rollup_id.trim().to_string();
+    {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.voc_rollups
+            .validate_force_exit(&rollup_id, req.inbox_seq, g.height)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    let resp = submit_rollup_consensus_tx(
+        &st,
+        penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::ForceExit {
+            rollup_id: rollup_id.clone(),
+            inbox_seq: req.inbox_seq,
+        },
+    )
+    .await?;
+    let refunded_entry = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.voc_rollups
+            .rollups
+            .get(&rollup_id)
+            .and_then(|r| r.inbox.iter().find(|e| e.seq == req.inbox_seq).cloned())
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "l1_block_height": resp.height,
+        "zoda_root": resp.zoda_root,
+        "refunded_entry": refunded_entry,
+        "note_position": resp.first_output_pos,
+    })))
+}
+
+async fn handle_voc_rollup_da_get(
+    State(st): State<PqHttpState>,
+    axum::extract::Path((id, rheight)): axum::extract::Path<(String, u64)>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let g = st
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let l1_height = g.height;
     let rec = g
         .voc_rollups
-        .register_rollup(penumbra_consensus_simplex::voc_rollup::RegisterRollupInput {
-            rollup_id: req.rollup_id,
-            slug: req.slug,
-            voc_token_id: req.voc_token_id,
-            program_id_hex: req.program_id_hex,
-            genesis_state_root_hex: req.genesis_state_root_hex,
-            challenge_window_blocks: req.challenge_window_blocks,
-            min_collator_bond_micro: req.min_collator_bond_micro,
-            treasury_escrow_cap_micro: req.treasury_escrow_cap_micro,
-            treasury_pq_addr: req.treasury_pq_addr,
-            zk_required: req.zk_required,
-            initial_collators: req.initial_collators,
-            l1_height,
-        })
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _ = g.voc_rollups.save(&g.voc_rollups_path);
-    push_tape(
-        &mut g,
-        "rollup",
-        &rec.rollup_id,
-        &rec.voc_token_id,
-        format!(
-            "Registered VOC rollup '{}' ({} bonded PQ collators, cap=${:.2})",
-            rec.rollup_id,
-            rec.collators.len(),
-            rec.treasury_escrow_cap_micro as f64 / 1e6
-        ),
-        None,
-    );
-    Ok(Json(serde_json::json!({ "ok": true, "rollup": rec })))
+        .rollups
+        .get(id.trim())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("rollup '{id}' not found")))?;
+    let batch_words = rec
+        .da_batches
+        .get(&rheight)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("DA batch for height {rheight} not found")))?;
+    let blk = rec
+        .finalized_blocks
+        .iter()
+        .find(|b| b.rollup_height == rheight);
+    let da_blob_hash_hex = blk
+        .map(|b| b.da_blob_hash_hex.clone())
+        .unwrap_or_else(|| penumbra_consensus_simplex::voc_rollup_zk::zk_da_blob_hash_hex(&batch_words));
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "rollup_id": rec.rollup_id,
+        "rollup_height": rheight,
+        "da_blob_hash_hex": da_blob_hash_hex,
+        "l1_height": blk.map(|b| b.l1_height),
+        "zoda_root_hex": blk.and_then(|b| b.zoda_root_hex.clone()),
+        "batch_words": batch_words,
+    })))
 }
 
 async fn handle_voc_rollup_add_collator(
@@ -10826,60 +11107,98 @@ async fn handle_voc_rollup_submit_block(
     Json(req): Json<VocRollupSubmitBlockRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     use base64::Engine as _;
-    use penumbra_consensus_simplex::voc_rollup_zk::{
-        verify_rollup_zk_proof, RollupZkVerifyContext, MAX_ROLLUP_ZK_PROOF_BYTES,
-    };
+    use penumbra_consensus_simplex::voc_rollup_zk::MAX_ROLLUP_ZK_PROOF_BYTES;
 
-    let (verified_zk, expected_snap): (Option<(String, usize)>, Option<(String, String, u64, u64)>) =
-        if let Some(ref b64) = req.zk_proof_b64 {
-            let trimmed = b64.trim();
-            if trimmed.len() > MAX_ROLLUP_ZK_PROOF_BYTES * 4 / 3 + 16 {
+    let rollup_id_trim = req.rollup_id.trim().to_string();
+    let target_rollup_height = req.rollup_height;
+    let raw_zk_proof: Option<Vec<u8>> = if let Some(ref b64) = req.zk_proof_b64 {
+        let trimmed = b64.trim();
+        if trimmed.len() > MAX_ROLLUP_ZK_PROOF_BYTES * 4 / 3 + 16 {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("zk_proof_b64 exceeds max allowed size ({MAX_ROLLUP_ZK_PROOF_BYTES} B raw)"),
+            ));
+        }
+        if req.permissionless_fallback {
+            if !st.submit_tx_limiter.allow() {
                 return Err((
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("zk_proof_b64 exceeds max allowed size ({MAX_ROLLUP_ZK_PROOF_BYTES} B raw)"),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate limit exceeded for permissionless rollup submission".to_string(),
                 ));
             }
-            // Pre-auth DoS gate (T2): authenticate Aura slot leader, height, roots, program_id,
-            // and 528 B PQ-WOTS+C signature (~50 us) BEFORE decoding 1 MiB or running spawn_blocking!
-            let snap = {
-                let mut g = st
-                    .bridge
-                    .lock()
-                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-                let l1_h = g.height;
-                let _ = g.voc_rollups.finalize_due_blocks(l1_h);
-                let rec = g
-                    .voc_rollups
-                    .rollups
-                    .get(req.rollup_id.trim())
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::NOT_FOUND,
-                            format!("rollup '{}' not found", req.rollup_id),
-                        )
-                    })?;
-                if req.rollup_height != rec.rollup_height + 1 {
+            if req.next_program_id_hex.is_some() || req.next_collators.is_some() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "permissionless fallback blocks cannot mutate program_id or collators".to_string(),
+                ));
+            }
+        }
+        // Pre-auth DoS gate: for bonded blocks check Aura slot leader & WOTS+C sig;
+        // for permissionless JAM fallback check fallback window & state invariants.
+        let snap_for_stmt = {
+            let mut g = st
+                .bridge
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+            let l1_h = g.height;
+            let _ = g.voc_rollups.finalize_due_blocks(l1_h);
+            let rec = g
+                .voc_rollups
+                .rollups
+                .get(&rollup_id_trim)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("rollup '{}' not found", req.rollup_id),
+                    )
+                })?;
+            if req.rollup_height != rec.rollup_height + 1 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "height mismatch: expected {}, got {}",
+                        rec.rollup_height + 1,
+                        req.rollup_height
+                    ),
+                ));
+            }
+            if req.prev_state_root_hex.trim().to_ascii_lowercase() != rec.state_root_hex {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "prev_state_root mismatch".to_string(),
+                ));
+            }
+            if req.program_id_hex.trim().to_ascii_lowercase() != rec.program_id_hex {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "program_id mismatch".to_string(),
+                ));
+            }
+            if req.consumed_inbox_seq < rec.consumed_inbox_seq
+                || req.consumed_inbox_seq > rec.next_inbox_seq
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "invalid consumed_inbox_seq: prev={}, got={}, max={}",
+                        rec.consumed_inbox_seq, req.consumed_inbox_seq, rec.next_inbox_seq
+                    ),
+                ));
+            }
+            if req.permissionless_fallback {
+                if !rec.is_permissionless_fallback_open(req.l1_height) {
+                    let opens_at = rec
+                        .last_l1_height
+                        .saturating_add(rec.effective_permissionless_fallback_blocks());
                     return Err((
                         StatusCode::BAD_REQUEST,
                         format!(
-                            "height mismatch: expected {}, got {}",
-                            rec.rollup_height + 1,
-                            req.rollup_height
+                            "permissionless fallback not open yet: opens at L1 height {opens_at} (got {})",
+                            req.l1_height
                         ),
                     ));
                 }
-                if req.prev_state_root_hex.trim().to_ascii_lowercase() != rec.state_root_hex {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "prev_state_root mismatch".to_string(),
-                    ));
-                }
-                if req.program_id_hex.trim().to_ascii_lowercase() != rec.program_id_hex {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "program_id mismatch".to_string(),
-                    ));
-                }
+            } else {
                 let col = rec
                     .collators
                     .iter()
@@ -10896,7 +11215,10 @@ async fn handle_voc_rollup_submit_block(
                 if !allowed {
                     return Err((
                         StatusCode::BAD_REQUEST,
-                        format!("collator '{}' is not authorized Aura leader at L1 height {}", req.collator_id, req.l1_height),
+                        format!(
+                            "collator '{}' is not authorized Aura leader at L1 height {}",
+                            req.collator_id, req.l1_height
+                        ),
                     ));
                 }
                 let hh = penumbra_consensus_simplex::voc_rollup::compute_rollup_header_hash(
@@ -10911,6 +11233,7 @@ async fn handle_voc_rollup_submit_block(
                     &req.settlement_deltas,
                     req.next_program_id_hex.as_deref(),
                     req.next_collators.as_deref(),
+                    req.consumed_inbox_seq,
                 );
                 if !penumbra_consensus_simplex::voc_rollup::verify_collator_sig(
                     col.entity_id,
@@ -10924,161 +11247,117 @@ async fn handle_voc_rollup_submit_block(
                         "invalid collator PQ WOTS+C signature".to_string(),
                     ));
                 }
-                (
-                    rec.program_id_hex.clone(),
-                    rec.state_root_hex.clone(),
-                    rec.rollup_height,
-                    rec.remaining_cap_micro(),
-                )
-            };
-
-            let raw_proof = base64::engine::general_purpose::STANDARD
-                .decode(trimmed)
-                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zk_proof_b64: {e}")))?;
-
-            let exp_prog = snap.0.clone();
-            let exp_prev = snap.1.clone();
-            let rem_cap = snap.3;
-            let new_root = req.new_state_root_hex.clone();
-            let da_hash = req.da_blob_hash_hex.clone();
-            let rollup_height = req.rollup_height;
-            let deltas = req.settlement_deltas.clone();
-            let next_prog = req.next_program_id_hex.clone();
-            let next_cols = req.next_collators.clone();
-
-            let verified = tokio::task::spawn_blocking(move || {
-                let ctx = RollupZkVerifyContext {
-                    expected_program_id_hex: &exp_prog,
-                    expected_prev_state_root_hex: &exp_prev,
-                    new_state_root_hex: &new_root,
-                    da_blob_hash_hex: &da_hash,
-                    rollup_height,
-                    remaining_cap_micro: rem_cap,
-                    settlement_deltas: &deltas,
-                    next_program_id_hex: next_prog.as_deref(),
-                    next_collators: next_cols.as_deref(),
-                };
-                verify_rollup_zk_proof(
-                    &ctx,
-                    &raw_proof,
-                    penumbra_consensus_simplex::voc_rollup_zk::AdmissionPolicy::Release128,
-                )
-            })
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("zk verify task panic: {e}")))?
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("ZK proof rejected: {e}")))?;
-
-            (Some((verified.mode, verified.proof_bytes)), Some(snap))
-        } else {
-            if req.zk_proof_verified {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "zk_proof_verified cannot be asserted by caller; attach a valid Ligerito-VM zk_proof_b64".to_string(),
-                ));
             }
-            (None, None)
+            let inbox_slice: Vec<_> = rec
+                .inbox
+                .iter()
+                .filter(|e| e.seq > rec.consumed_inbox_seq && e.seq <= req.consumed_inbox_seq)
+                .cloned()
+                .collect();
+            (
+                rec.program_id_hex.clone(),
+                rec.state_root_hex.clone(),
+                rec.remaining_cap_micro(),
+                rec.consumed_inbox_seq,
+                inbox_slice,
+            )
         };
-
-    let (zk_ok, zk_mode, zk_bytes) = match verified_zk {
-        Some((mode, bytes)) => (true, Some(mode), Some(bytes)),
-        None => (false, None, None),
-    };
-
-    let outcome = {
-        let mut g = st
-            .bridge
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        let l1_h = g.height;
-        let _ = g.voc_rollups.finalize_due_blocks(l1_h);
-        if let Some((exp_prog, exp_prev, exp_h, exp_cap)) = expected_snap {
-            let rec = g
-                .voc_rollups
-                .rollups
-                .get(req.rollup_id.trim())
-                .ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("rollup '{}' not found", req.rollup_id),
-                    )
-                })?;
-            if rec.program_id_hex != exp_prog
-                || rec.state_root_hex != exp_prev
-                || rec.rollup_height != exp_h
-                || rec.remaining_cap_micro() != exp_cap
-            {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "rollup state changed concurrently during ZK proof verification; retry".to_string(),
-                ));
-            }
-        }
-        let res = g
-            .voc_rollups
-            .submit_block(penumbra_consensus_simplex::voc_rollup::SubmitRollupBlockInput {
-                rollup_id: req.rollup_id.clone(),
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zk_proof_b64: {e}")))?;
+        if req.permissionless_fallback {
+            use penumbra_consensus_simplex::voc_rollup_zk::{
+                build_rollup_vm_statement, RollupZkProof, RollupZkVerifyContext,
+            };
+            let parsed: RollupZkProof = postcard::from_bytes(&decoded)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid RollupZkProof: {e:?}")))?;
+            let RollupZkProof::LigeritoRv32i(ref p) = parsed;
+            let ctx = RollupZkVerifyContext {
+                expected_program_id_hex: &snap_for_stmt.0,
+                expected_prev_state_root_hex: &snap_for_stmt.1,
+                new_state_root_hex: &req.new_state_root_hex,
+                da_blob_hash_hex: &req.da_blob_hash_hex,
                 rollup_height: req.rollup_height,
-                l1_height: req.l1_height,
-                prev_state_root_hex: req.prev_state_root_hex,
-                new_state_root_hex: req.new_state_root_hex,
-                da_blob_hash_hex: req.da_blob_hash_hex,
-                program_id_hex: req.program_id_hex,
-                collator_id: req.collator_id,
-                settlement_deltas: req.settlement_deltas,
-                sig: req.sig,
-                zk_proof_verified: zk_ok,
-                zk_proof_mode: zk_mode,
-                zk_proof_bytes: zk_bytes,
-                next_program_id_hex: req.next_program_id_hex,
-                next_collators: req.next_collators,
-            });
-        match res {
-            Ok(header) => {
-                let _ = g.voc_rollups.save(&g.voc_rollups_path);
-                push_tape(
-                    &mut g,
-                    "rollup",
-                    &header.rollup_id,
-                    &header.collator_id,
-                    format!(
-                        "Rollup '{}' #{} by {} (deltas={}, final={})",
-                        header.rollup_id,
-                        header.rollup_height,
-                        header.collator_id,
-                        header.settlement_deltas.len(),
-                        header.finalized
-                    ),
-                    None,
-                );
-                Ok(header)
-            }
-            Err(e) => {
-                // Persist equivocation slashes and sweep any locked VOC-coin bond to treasury.
-                let sweep = if let penumbra_consensus_simplex::voc_rollup::VocRollupError::EquivocationSlashed {
-                    ref collator_id,
-                    ..
-                } = e
-                {
-                    let taken = g
-                        .voc_rollups
-                        .take_slashed_bond_escrow(&req.rollup_id, collator_id)
-                        .map(|(nh, pos, addr)| (g.chain_id.clone(), collator_id.clone(), nh, pos, addr));
-                    let _ = g.voc_rollups.save(&g.voc_rollups_path);
-                    taken
-                } else {
-                    None
-                };
-                Err((e.to_string(), sweep))
-            }
+                remaining_cap_micro: snap_for_stmt.2,
+                settlement_deltas: &req.settlement_deltas,
+                next_program_id_hex: req.next_program_id_hex.as_deref(),
+                next_collators: req.next_collators.as_deref(),
+                prev_consumed_inbox_seq: snap_for_stmt.3,
+                new_consumed_inbox_seq: req.consumed_inbox_seq,
+                consumed_inbox_entries: &snap_for_stmt.4,
+            };
+            build_rollup_vm_statement(
+                &ctx,
+                &p.program,
+                p.num_cycles,
+                p.advice_words,
+                &p.prev_state_words,
+                &p.new_state_words,
+                &p.batch_words,
+                p.expected_final_regs,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid VM statement: {e}")))?;
         }
+        Some(decoded)
+    } else {
+        if req.permissionless_fallback {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "permissionless fallback requires a valid Ligerito-VM zk_proof_b64".to_string(),
+            ));
+        }
+        if req.zk_proof_verified {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "zk_proof_verified cannot be asserted by caller; attach a valid Ligerito-VM zk_proof_b64".to_string(),
+            ));
+        }
+        None
     };
-    match outcome {
-        Ok(header) => Ok(Json(serde_json::json!({ "ok": true, "header": header }))),
-        Err((err_msg, sweep)) => {
-            if let Some((chain_id, col_id, nh, pos, treasury_addr)) = sweep {
+
+    let collator_id_for_sweep = req.collator_id.clone();
+    let consensus_tx = penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::SubmitBlock {
+        input: penumbra_consensus_simplex::voc_rollup::SubmitRollupBlockInput {
+            rollup_id: req.rollup_id.clone(),
+            rollup_height: req.rollup_height,
+            l1_height: req.l1_height,
+            prev_state_root_hex: req.prev_state_root_hex,
+            new_state_root_hex: req.new_state_root_hex,
+            da_blob_hash_hex: req.da_blob_hash_hex,
+            program_id_hex: req.program_id_hex,
+            collator_id: req.collator_id,
+            settlement_deltas: req.settlement_deltas,
+            sig: req.sig,
+            // Never trust caller flag; consensus verifies the proof itself.
+            zk_proof_verified: false,
+            zk_proof_mode: None,
+            zk_proof_bytes: None,
+            next_program_id_hex: req.next_program_id_hex,
+            next_collators: req.next_collators,
+            consumed_inbox_seq: req.consumed_inbox_seq,
+            permissionless_fallback: req.permissionless_fallback,
+        },
+        zk_proof_bytes: raw_zk_proof,
+    };
+
+    let resp = match submit_rollup_consensus_tx(&st, consensus_tx).await {
+        Ok(r) => r,
+        Err((status, err_msg)) => {
+            // If consensus slashed the collator for equivocation, sweep any escrowed bond note.
+            let sweep = st.bridge.lock().ok().and_then(|mut gg| {
+                let taken = gg
+                    .voc_rollups
+                    .take_slashed_bond_escrow(&rollup_id_trim, &collator_id_for_sweep)
+                    .map(|(nh, pos, addr)| (gg.chain_id.clone(), nh, pos, addr));
+                if taken.is_some() {
+                    let _ = gg.voc_rollups.save(&gg.voc_rollups_path);
+                }
+                taken
+            });
+            if let Some((chain_id, nh, pos, treasury_addr)) = sweep {
                 if penumbra_pq_pool::PqAddress::from_penumbra2_string(treasury_addr.trim()).is_some() {
-                    let tag = format!("eqv-slash:{}:{}", req.rollup_id, col_id);
+                    let tag = format!("eqv-slash:{rollup_id_trim}:{collator_id_for_sweep}");
                     if let Ok((_, _, tx_h, _)) = release_keyed_escrow_note_to(
                         &st,
                         voc_bond_escrow_key(&chain_id),
@@ -11090,15 +11369,52 @@ async fn handle_voc_rollup_submit_block(
                     .await
                     {
                         if let Ok(mut gg) = st.bridge.lock() {
-                            gg.voc_rollups.set_last_equivocation_slash_tx(&req.rollup_id, tx_h);
+                            gg.voc_rollups
+                                .set_last_equivocation_slash_tx(&rollup_id_trim, tx_h);
                             let _ = gg.voc_rollups.save(&gg.voc_rollups_path);
                         }
                     }
                 }
             }
-            Err((StatusCode::CONFLICT, err_msg))
+            return Err((status, err_msg));
         }
-    }
+    };
+
+    let header = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let rec = g.voc_rollups.rollups.get(&rollup_id_trim).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("rollup '{rollup_id_trim}' missing after block commit"),
+            )
+        })?;
+        rec.finalized_blocks
+            .iter()
+            .rev()
+            .find(|b| b.rollup_height == target_rollup_height)
+            .or_else(|| {
+                rec.pending_blocks
+                    .iter()
+                    .rev()
+                    .find(|b| b.rollup_height == target_rollup_height)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("rollup block #{target_rollup_height} missing after commit"),
+                )
+            })?
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "l1_block_height": resp.height,
+        "zoda_root": resp.zoda_root,
+        "header": header,
+    })))
 }
 
 async fn handle_voc_rollup_challenge(
@@ -17256,11 +17572,19 @@ pub async fn run_simplex_node(
                     .map(|p| p.pq_public_bridge_mints_frozen)
                     .unwrap_or(false)
             };
-            // 2. Execute penumbra-2 PQ transactions (CheckTx preverify cache + parallel verify for misses)
+            // 2. Execute penumbra-2 PQ transactions & P2RL Syndicate Rollup consensus txs
+            // (CheckTx preverify cache + parallel verify for misses)
+            enum PreverifiedBatchItem {
+                PqTx(PqTransaction, penumbra_pq_pool::TxVerifyMetrics),
+                Rollup(
+                    penumbra_consensus_simplex::voc_rollup::RollupConsensusTx,
+                    Option<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics)>,
+                ),
+            }
             let n_pq_batch = pq_batch.len();
             let t_verify_par = Instant::now();
             let mut verify_cache_hits = 0usize;
-            let preverified: Vec<Result<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics), String>> =
+            let preverified: Vec<Result<PreverifiedBatchItem, String>> =
                 if n_pq_batch == 0 {
                     Vec::new()
                 } else {
@@ -17268,19 +17592,25 @@ pub async fn run_simplex_node(
                         Ok(g) => (g.pool.valid_anchors.clone(), g.pool.min_security_profile),
                         Err(_) => (std::collections::BTreeSet::new(), penumbra_pq_pool::SecurityProfile::Classical100),
                     };
-                    let mut slots: Vec<Option<Result<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics), String>>> =
+                    let mut slots: Vec<Option<Result<PreverifiedBatchItem, String>>> =
                         (0..n_pq_batch).map(|_| None).collect();
                     let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
                     {
                         let mut cache_guard = driver_preverify_cache.lock().ok();
                         for (idx, (bytes, _, _, _)) in pq_batch.iter().enumerate() {
+                            if bytes.starts_with(
+                                &penumbra_consensus_simplex::voc_rollup::ROLLUP_CONSENSUS_TX_MAGIC,
+                            ) {
+                                misses.push((idx, bytes.clone()));
+                                continue;
+                            }
                             let key = blake3_hash(b"penumbra2-pq-preverify", bytes);
                             let hit = cache_guard
                                 .as_mut()
                                 .and_then(|c| c.take_if_valid(&key, &snap_anchors, snap_min_profile));
-                            if let Some(val) = hit {
+                            if let Some((tx, metrics)) = hit {
                                 verify_cache_hits += 1;
-                                slots[idx] = Some(Ok(val));
+                                slots[idx] = Some(Ok(PreverifiedBatchItem::PqTx(tx, metrics)));
                             } else {
                                 misses.push((idx, bytes.clone()));
                             }
@@ -17292,7 +17622,7 @@ pub async fn run_simplex_node(
                             .unwrap_or(4)
                             .min(misses.len())
                             .max(1);
-                        let miss_results: Vec<(usize, Result<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics), String>)> =
+                        let miss_results: Vec<(usize, Result<PreverifiedBatchItem, String>)> =
                             tokio::task::spawn_blocking(move || {
                                 let chunk_size = (misses.len() + n_workers - 1) / n_workers;
                                 let mut out = Vec::with_capacity(misses.len());
@@ -17304,7 +17634,31 @@ pub async fn run_simplex_node(
                                             chunk
                                                 .iter()
                                                 .map(|(idx, bytes)| {
-                                                    let res = if bytes.len() > 512 * 1024 {
+                                                    let res = if let Some(decoded_rtx) = penumbra_consensus_simplex::voc_rollup::decode_rollup_consensus_tx(bytes) {
+                                                        if bytes.len() > MAX_ROLLUP_CONSENSUS_TX_BYTES {
+                                                            Err("rollup consensus tx exceeds 1 MiB byte cap".to_string())
+                                                        } else {
+                                                            match decoded_rtx {
+                                                                Ok(rtx) => match &rtx {
+                                                                    penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::DepositInbox { deposit_pq_tx_bytes, .. } => {
+                                                                        match postcard::from_bytes::<PqTransaction>(deposit_pq_tx_bytes) {
+                                                                            Ok(dtx) => penumbra_pq_pool::verify_tx_independent_with_min_profile(
+                                                                                &dtx,
+                                                                                anchors,
+                                                                                snap_min_profile,
+                                                                                |_| false,
+                                                                            )
+                                                                            .map(|dm| PreverifiedBatchItem::Rollup(rtx, Some((dtx, dm))))
+                                                                            .map_err(|e| format!("deposit_tx rejected: {e}")),
+                                                                            Err(e) => Err(format!("decode deposit PqTransaction: {e:?}")),
+                                                                        }
+                                                                    }
+                                                                    _ => Ok(PreverifiedBatchItem::Rollup(rtx, None)),
+                                                                },
+                                                                Err(e) => Err(e),
+                                                            }
+                                                        }
+                                                    } else if bytes.len() > 512 * 1024 {
                                                         Err("PQ transaction exceeds 512 KB byte cap".to_string())
                                                     } else {
                                                         match postcard::from_bytes::<PqTransaction>(bytes) {
@@ -17314,7 +17668,7 @@ pub async fn run_simplex_node(
                                                                 snap_min_profile,
                                                                 |_| false,
                                                             )
-                                                            .map(|metrics| (tx, metrics))
+                                                            .map(|metrics| PreverifiedBatchItem::PqTx(tx, metrics))
                                                             .map_err(|e| e.to_string()),
                                                             Err(e) => Err(format!("decode PqTransaction: {e:?}")),
                                                         }
@@ -17365,6 +17719,7 @@ pub async fn run_simplex_node(
                 .unwrap_or(0);
             let mut batch_any_committed = false;
             let mut encrypted_notes_dirty = false;
+            let mut rollup_blocks_finalized_this_l1: Vec<(String, u64)> = Vec::new();
             let mut pq_results: Vec<(
                 Option<oneshot::Sender<PqSubmitTxResponse>>,
                 Result<(u64, usize), String>,
@@ -17387,7 +17742,464 @@ pub async fn run_simplex_node(
                 let t_commit = Instant::now();
                 let apply_res = match pre_res {
                     Err(e) => Err(e),
-                    Ok((pq_tx, verify_metrics)) => {
+                    Ok(PreverifiedBatchItem::Rollup(rtx, preverified_dep_tx)) => {
+                        use penumbra_consensus_simplex::voc_rollup::RollupConsensusTx;
+                        use penumbra_consensus_simplex::voc_rollup_zk::{
+                            verify_rollup_zk_proof, AdmissionPolicy, RollupZkVerifyContext,
+                        };
+                        match rtx {
+                            RollupConsensusTx::RegisterRollup(mut input) => {
+                                match driver_bridge.lock() {
+                                    Ok(mut g) => {
+                                        input.l1_height = next_height;
+                                        match g.voc_rollups.register_rollup(input) {
+                                            Ok(rec) => {
+                                                let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                                push_tape(
+                                                    &mut g,
+                                                    "rollup",
+                                                    &rec.rollup_id,
+                                                    &rec.voc_token_id,
+                                                    format!(
+                                                        "Registered Syndicate rollup '{}' ({} bonded PQ collators, cap=${:.2})",
+                                                        rec.rollup_id,
+                                                        rec.collators.len(),
+                                                        rec.treasury_escrow_cap_micro as f64 / 1e6
+                                                    ),
+                                                    None,
+                                                );
+                                                included_pq_txs.push(pq_tx_bytes.clone());
+                                                included_tx_blobs.push(pq_tx_bytes);
+                                                Ok((0, 0))
+                                            }
+                                            Err(e) => Err(e.to_string()),
+                                        }
+                                    }
+                                    Err(_) => Err("pq bridge lock poisoned".to_string()),
+                                }
+                            }
+                            RollupConsensusTx::DepositInbox {
+                                rollup_id,
+                                sender_pq_addr,
+                                denom,
+                                amount_micro,
+                                memo,
+                                deposit_note_bytes,
+                                deposit_output_index,
+                                ..
+                            } => {
+                                let Some((dep_tx, dep_metrics)) = preverified_dep_tx else {
+                                    pq_results.push((pq_reply, Err("missing preverified deposit tx".to_string())));
+                                    continue;
+                                };
+                                match driver_bridge.lock() {
+                                    Ok(mut g) => {
+                                        let rid = rollup_id.trim().to_string();
+                                        let res = (|| -> Result<(u64, usize), String> {
+                                            if !g.voc_rollups.rollups.contains_key(&rid) {
+                                                return Err(format!("rollup '{rid}' not found"));
+                                            }
+                                            if penumbra_pq_pool::PqAddress::from_penumbra2_string(
+                                                sender_pq_addr.trim(),
+                                            )
+                                            .is_none()
+                                            {
+                                                return Err("invalid sender_pq_addr".to_string());
+                                            }
+                                            if amount_micro == 0 {
+                                                return Err("amount_micro must be > 0".to_string());
+                                            }
+                                            crate::rpc_security::check_public_submit_tx_flows(&dep_tx)?;
+                                            let dep_note: PqNote =
+                                                postcard::from_bytes(&deposit_note_bytes)
+                                                    .map_err(|e| format!("decode deposit_note: {e:?}"))?;
+                                            let vault_addr =
+                                                penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(
+                                                    &g.chain_id,
+                                                    &rid,
+                                                );
+                                            let exp_asset = asset_id_from_denom(denom.trim());
+                                            if dep_note.address != vault_addr
+                                                || dep_note.asset_id != exp_asset
+                                                || dep_note.amount != amount_micro
+                                                || dep_tx
+                                                    .body
+                                                    .output_commitments
+                                                    .get(deposit_output_index)
+                                                    != Some(&dep_note.commitment())
+                                            {
+                                                return Err("deposit_note does not lock exact (denom, amount_micro) to rollup vault_pq_addr".to_string());
+                                            }
+                                            let mut apply_policy = if mainnet_mode {
+                                                penumbra_pq_pool::TxApplyPolicy::mainnet()
+                                            } else {
+                                                penumbra_pq_pool::TxApplyPolicy::devnet()
+                                            };
+                                            apply_policy.allow_privileged_mints = false;
+                                            let first_pos = g.pool.state_tree.len();
+                                            let out_count = dep_tx.body.output_commitments.len();
+                                            g.pool
+                                                .apply_tx_preverified(&dep_tx, apply_policy, dep_metrics)
+                                                .map_err(|e| e.to_string())?;
+                                            let tx_hash = hex::encode(dep_tx.body.effect_hash());
+                                            let entry = g
+                                                .voc_rollups
+                                                .deposit_inbox(
+                                                    &rid,
+                                                    sender_pq_addr,
+                                                    denom.trim().to_string(),
+                                                    amount_micro,
+                                                    memo,
+                                                    tx_hash,
+                                                    next_height,
+                                                )
+                                                .map_err(|e| e.to_string())?;
+                                            let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                            batch_any_committed = true;
+                                            push_tape(
+                                                &mut g,
+                                                "rollup",
+                                                &rid,
+                                                "INBOX",
+                                                format!(
+                                                    "Rollup '{rid}' inbox #{} deposit {} {}",
+                                                    entry.seq, entry.amount_micro, entry.denom
+                                                ),
+                                                None,
+                                            );
+                                            included_pq_txs.push(pq_tx_bytes.clone());
+                                            included_tx_blobs.push(pq_tx_bytes);
+                                            Ok((first_pos, out_count))
+                                        })();
+                                        res
+                                    }
+                                    Err(_) => Err("pq bridge lock poisoned".to_string()),
+                                }
+                            }
+                            RollupConsensusTx::SubmitBlock {
+                                mut input,
+                                zk_proof_bytes,
+                            } => {
+                                // NEVER trust wire zk_proof_verified flag.
+                                input.zk_proof_verified = false;
+                                input.zk_proof_mode = None;
+                                input.zk_proof_bytes = None;
+
+                                let rid = input.rollup_id.trim().to_string();
+                                let snap_res = match driver_bridge.lock() {
+                                    Ok(mut g) => {
+                                        let _ = g.voc_rollups.finalize_due_blocks(next_height);
+                                        if let Some(rec) = g.voc_rollups.rollups.get(&rid) {
+                                            if input.l1_height < next_height.saturating_sub(64)
+                                                || input.l1_height > next_height.saturating_add(4)
+                                            {
+                                                Err(format!(
+                                                    "rollup l1_height {} outside allowed window around {}",
+                                                    input.l1_height, next_height
+                                                ))
+                                            } else if rec.zk_required && zk_proof_bytes.is_none() {
+                                                Err("rollup requires a verified Ligerito-VM ZK proof for every block".to_string())
+                                            } else if input.consumed_inbox_seq < rec.consumed_inbox_seq
+                                                || input.consumed_inbox_seq > rec.next_inbox_seq
+                                            {
+                                                Err(format!(
+                                                    "invalid consumed_inbox_seq: prev={}, got={}, max={}",
+                                                    rec.consumed_inbox_seq, input.consumed_inbox_seq, rec.next_inbox_seq
+                                                ))
+                                            } else {
+                                                let inbox_slice: Vec<_> = rec
+                                                    .inbox
+                                                    .iter()
+                                                    .filter(|e| {
+                                                        e.seq > rec.consumed_inbox_seq
+                                                            && e.seq <= input.consumed_inbox_seq
+                                                    })
+                                                    .cloned()
+                                                    .collect();
+                                                Ok((
+                                                    rec.program_id_hex.clone(),
+                                                    rec.state_root_hex.clone(),
+                                                    rec.rollup_height,
+                                                    rec.remaining_cap_micro(),
+                                                    rec.consumed_inbox_seq,
+                                                    inbox_slice,
+                                                ))
+                                            }
+                                        } else {
+                                            Err(format!("rollup '{rid}' not found"))
+                                        }
+                                    }
+                                    Err(_) => Err("pq bridge lock poisoned".to_string()),
+                                };
+
+                                match snap_res {
+                                    Err(e) => Err(e),
+                                    Ok(snap) => {
+                                        let verified_opt = if let Some(raw_proof) = zk_proof_bytes {
+                                            let exp_prog = snap.0.clone();
+                                            let exp_prev = snap.1.clone();
+                                            let rem_cap = snap.3;
+                                            let prev_inbox_seq = snap.4;
+                                            let inbox_slice = snap.5.clone();
+                                            let new_inbox_seq = input.consumed_inbox_seq;
+                                            let new_root = input.new_state_root_hex.clone();
+                                            let da_hash = input.da_blob_hash_hex.clone();
+                                            let r_height = input.rollup_height;
+                                            let deltas = input.settlement_deltas.clone();
+                                            let next_prog = input.next_program_id_hex.clone();
+                                            let next_cols = input.next_collators.clone();
+                                            match tokio::task::spawn_blocking(move || {
+                                                let ctx = RollupZkVerifyContext {
+                                                    expected_program_id_hex: &exp_prog,
+                                                    expected_prev_state_root_hex: &exp_prev,
+                                                    new_state_root_hex: &new_root,
+                                                    da_blob_hash_hex: &da_hash,
+                                                    rollup_height: r_height,
+                                                    remaining_cap_micro: rem_cap,
+                                                    settlement_deltas: &deltas,
+                                                    next_program_id_hex: next_prog.as_deref(),
+                                                    next_collators: next_cols.as_deref(),
+                                                    prev_consumed_inbox_seq: prev_inbox_seq,
+                                                    new_consumed_inbox_seq: new_inbox_seq,
+                                                    consumed_inbox_entries: &inbox_slice,
+                                                };
+                                                verify_rollup_zk_proof(
+                                                    &ctx,
+                                                    &raw_proof,
+                                                    AdmissionPolicy::Release128,
+                                                )
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(v)) => Ok(Some(v)),
+                                                Ok(Err(e)) => Err(format!("ZK proof rejected: {e}")),
+                                                Err(e) => Err(format!("zk verify task panic: {e}")),
+                                            }
+                                        } else {
+                                            Ok(None)
+                                        };
+
+                                        match verified_opt {
+                                            Err(e) => Err(e),
+                                            Ok(v_opt) => {
+                                                let verified_batch_words =
+                                                    v_opt.as_ref().map(|v| v.batch_words.clone());
+                                                let verified_new_state_words =
+                                                    v_opt.as_ref().map(|v| v.new_state_words.clone());
+                                                if let Some(v) = v_opt {
+                                                    input.zk_proof_verified = true;
+                                                    input.zk_proof_mode = Some(v.mode);
+                                                    input.zk_proof_bytes = Some(v.proof_bytes);
+                                                }
+                                                match driver_bridge.lock() {
+                                                    Ok(mut g) => {
+                                                        let state_ok = g
+                                                            .voc_rollups
+                                                            .rollups
+                                                            .get(&rid)
+                                                            .map(|rec| {
+                                                                rec.program_id_hex == snap.0
+                                                                    && rec.state_root_hex == snap.1
+                                                                    && rec.rollup_height == snap.2
+                                                                    && rec.remaining_cap_micro() == snap.3
+                                                                    && rec.consumed_inbox_seq == snap.4
+                                                            })
+                                                            .unwrap_or(false);
+                                                        if !state_ok {
+                                                            Err("rollup state changed concurrently during ZK proof verification; retry".to_string())
+                                                        } else {
+                                                            match g.voc_rollups.submit_block(input) {
+                                                                Ok(header) => {
+                                                                    let mut disbursed = Vec::new();
+                                                                    if header.finalized {
+                                                                        // Store proof-verified DA batch words on-chain.
+                                                                        if let Some(bw) = verified_batch_words {
+                                                                            g.voc_rollups.record_da_batch(
+                                                                                &header.rollup_id,
+                                                                                header.rollup_height,
+                                                                                bw,
+                                                                                None,
+                                                                            );
+                                                                        }
+                                                                        if let Some(sw) = verified_new_state_words {
+                                                                            g.voc_rollups.record_verified_state_words(
+                                                                                &header.rollup_id,
+                                                                                sw,
+                                                                            );
+                                                                        }
+                                                                        // Real shielded vault disbursement: ONLY when backed by vault_balances_micro.
+                                                                        for (d_idx, delta) in header.settlement_deltas.iter().enumerate() {
+                                                                            if delta.amount_micro == 0 {
+                                                                                continue;
+                                                                            }
+                                                                            let Some(recip_addr) = penumbra_pq_pool::PqAddress::from_penumbra2_string(
+                                                                                delta.recipient_pq_addr.trim(),
+                                                                            ) else {
+                                                                                continue;
+                                                                            };
+                                                                            let denom_clean = delta.denom.trim();
+                                                                            let avail = g
+                                                                                .voc_rollups
+                                                                                .rollups
+                                                                                .get(&header.rollup_id)
+                                                                                .and_then(|r| r.vault_balances_micro.get(denom_clean).copied())
+                                                                                .unwrap_or(0);
+                                                                            if avail < delta.amount_micro {
+                                                                                continue;
+                                                                            }
+                                                                            let rseed = blake3_hash(
+                                                                                b"penumbra2-voc-settlement-rseed-v1",
+                                                                                format!(
+                                                                                    "{}:{}:{}:{}",
+                                                                                    header.rollup_id,
+                                                                                    header.rollup_height,
+                                                                                    d_idx,
+                                                                                    header.header_hash_hex
+                                                                                )
+                                                                                .as_bytes(),
+                                                                            );
+                                                                            let note = PqNote::new(
+                                                                                asset_id_from_denom(denom_clean),
+                                                                                delta.amount_micro,
+                                                                                recip_addr,
+                                                                                rseed,
+                                                                            );
+                                                                            if let Ok(pos) = g.pool.insert_bridge_note_commitment(note.commitment()) {
+                                                                                if let Some(rec) = g.voc_rollups.rollups.get_mut(&header.rollup_id) {
+                                                                                    if let Some(bal) = rec.vault_balances_micro.get_mut(denom_clean) {
+                                                                                        *bal = bal.saturating_sub(delta.amount_micro);
+                                                                                    }
+                                                                                }
+                                                                                push_encrypted_note_memo(&mut g, denom_clean, &note, pos);
+                                                                                encrypted_notes_dirty = true;
+                                                                                batch_any_committed = true;
+                                                                                disbursed.push(penumbra_consensus_simplex::voc_rollup::DisbursedSettlement {
+                                                                                    delta_index: d_idx,
+                                                                                    recipient_pq_addr: delta.recipient_pq_addr.clone(),
+                                                                                    denom: denom_clean.to_string(),
+                                                                                    amount_micro: delta.amount_micro,
+                                                                                    note_position: pos,
+                                                                                    note_commitment_hex: hex::encode(note.commitment()),
+                                                                                });
+                                                                            }
+                                                                        }
+                                                                        if !disbursed.is_empty() {
+                                                                            if let Some(rec) = g.voc_rollups.rollups.get_mut(&header.rollup_id) {
+                                                                                if let Some(stored_blk) = rec
+                                                                                    .finalized_blocks
+                                                                                    .iter_mut()
+                                                                                    .rev()
+                                                                                    .find(|b| b.rollup_height == header.rollup_height)
+                                                                                {
+                                                                                    stored_blk.disbursed_settlements = disbursed.clone();
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        rollup_blocks_finalized_this_l1.push((
+                                                                            header.rollup_id.clone(),
+                                                                            header.rollup_height,
+                                                                        ));
+                                                                    }
+                                                                    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                                                    push_tape(
+                                                                        &mut g,
+                                                                        "rollup",
+                                                                        &header.rollup_id,
+                                                                        &header.collator_id,
+                                                                        format!(
+                                                                            "Rollup '{}' #{} by {} (deltas={}, disbursed={}, final={})",
+                                                                            header.rollup_id,
+                                                                            header.rollup_height,
+                                                                            header.collator_id,
+                                                                            header.settlement_deltas.len(),
+                                                                            disbursed.len(),
+                                                                            header.finalized
+                                                                        ),
+                                                                        None,
+                                                                    );
+                                                                    included_pq_txs.push(pq_tx_bytes.clone());
+                                                                    included_tx_blobs.push(pq_tx_bytes);
+                                                                    Ok((header.rollup_height, disbursed.len()))
+                                                                }
+                                                                Err(e) => {
+                                                                    if matches!(
+                                                                        e,
+                                                                        penumbra_consensus_simplex::voc_rollup::VocRollupError::EquivocationSlashed { .. }
+                                                                    ) {
+                                                                        let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                                                    }
+                                                                    Err(e.to_string())
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(_) => Err("pq bridge lock poisoned".to_string()),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            RollupConsensusTx::ForceExit { rollup_id, inbox_seq } => {
+                                match driver_bridge.lock() {
+                                    Ok(mut g) => {
+                                        let res = (|| -> Result<(u64, usize), String> {
+                                            let validated = g
+                                                .voc_rollups
+                                                .validate_force_exit(&rollup_id, inbox_seq, next_height)
+                                                .map_err(|e| e.to_string())?;
+                                            let recip_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(
+                                                validated.sender_pq_addr.trim(),
+                                            )
+                                            .ok_or_else(|| "invalid sender_pq_addr on inbox entry".to_string())?;
+                                            let committed = g
+                                                .voc_rollups
+                                                .commit_force_exit(&rollup_id, inbox_seq, next_height)
+                                                .map_err(|e| e.to_string())?;
+                                            let rseed = blake3_hash(
+                                                b"penumbra2-voc-force-exit-rseed-v1",
+                                                format!("{}:{inbox_seq}", rollup_id.trim()).as_bytes(),
+                                            );
+                                            let note = PqNote::new(
+                                                asset_id_from_denom(&committed.denom),
+                                                committed.amount_micro,
+                                                recip_addr,
+                                                rseed,
+                                            );
+                                            let pos = g
+                                                .pool
+                                                .insert_bridge_note_commitment(note.commitment())
+                                                .map_err(|e| format!("force-exit note insert failed: {e}"))?;
+                                            push_encrypted_note_memo(&mut g, &committed.denom, &note, pos);
+                                            let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                            encrypted_notes_dirty = true;
+                                            batch_any_committed = true;
+                                            push_tape(
+                                                &mut g,
+                                                "rollup",
+                                                rollup_id.trim(),
+                                                "EXIT",
+                                                format!(
+                                                    "ForceExit '{}' inbox #{} refunded {} {}",
+                                                    rollup_id.trim(),
+                                                    inbox_seq,
+                                                    committed.amount_micro,
+                                                    committed.denom
+                                                ),
+                                                None,
+                                            );
+                                            included_pq_txs.push(pq_tx_bytes.clone());
+                                            included_tx_blobs.push(pq_tx_bytes);
+                                            Ok((pos, 1))
+                                        })();
+                                        res
+                                    }
+                                    Err(_) => Err("pq bridge lock poisoned".to_string()),
+                                }
+                            }
+                        }
+                    }
+                    Ok(PreverifiedBatchItem::PqTx(pq_tx, verify_metrics)) => {
                         match driver_bridge.lock() {
                             Ok(mut g) => {
                                 let first_pos = g.pool.state_tree.len();
@@ -18366,6 +19178,12 @@ pub async fn run_simplex_node(
                     let _ = bg
                         .evm_qmdb
                         .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
+                    if !bg.voc_rollups.rollups.is_empty() {
+                        let vr_root = bg.voc_rollups.commitment().to_vec();
+                        let _ = bg
+                            .evm_qmdb
+                            .put(b"consensus/voc_rollups_root".to_vec(), vr_root);
+                    }
                     let rot_kv = p2p_next_epoch_identities.as_ref().and_then(|(next_ep, next_ids)| {
                         let next_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> = next_ids
                             .iter()
@@ -18474,6 +19292,12 @@ pub async fn run_simplex_node(
                         let _ = bg
                             .evm_qmdb
                             .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
+                        if !bg.voc_rollups.rollups.is_empty() {
+                            let vr_root = bg.voc_rollups.commitment().to_vec();
+                            let _ = bg
+                                .evm_qmdb
+                                .put(b"consensus/voc_rollups_root".to_vec(), vr_root);
+                        }
                         if let Some((_, ref k, ref v)) = pending_epoch_rot {
                             let _ = bg.evm_qmdb.put(k.clone(), v.clone());
                         }
@@ -18708,6 +19532,22 @@ pub async fn run_simplex_node(
                     if bg.da_blocks.len() > 16 {
                         bg.da_blocks.remove(0);
                     }
+                }
+                if !rollup_blocks_finalized_this_l1.is_empty() {
+                    let zr_hex = hex::encode(final_zoda_root);
+                    for (rid, rheight) in rollup_blocks_finalized_this_l1.drain(..) {
+                        if let Some(rec) = bg.voc_rollups.rollups.get_mut(&rid) {
+                            if let Some(blk) = rec
+                                .finalized_blocks
+                                .iter_mut()
+                                .rev()
+                                .find(|b| b.rollup_height == rheight)
+                            {
+                                blk.zoda_root_hex = Some(zr_hex.clone());
+                            }
+                        }
+                    }
+                    let _ = bg.voc_rollups.save(&bg.voc_rollups_path);
                 }
                 prepared_tm
             } else {
@@ -19182,18 +20022,24 @@ pub async fn run_simplex_node(
         .route("/dex/intents/cancel", post(handle_dex_intent_cancel))
         .route("/voc/rollups", get(handle_voc_rollups_list))
         .route("/voc/rollups/:id", get(handle_voc_rollup_get))
+        .route("/voc/rollups/:id/da/:height", get(handle_voc_rollup_da_get))
         .route("/voc/rollups/register", post(handle_voc_rollup_register))
         .route("/voc/rollups/collator", post(handle_voc_rollup_add_collator))
         .route("/voc/rollups/unbond", post(handle_voc_rollup_unbond))
         .route("/voc/rollups/submit-block", post(handle_voc_rollup_submit_block))
+        .route("/voc/rollups/deposit", post(handle_voc_rollup_deposit))
+        .route("/voc/rollups/force-exit", post(handle_voc_rollup_force_exit))
         .route("/voc/rollups/challenge", post(handle_voc_rollup_challenge))
         .route("/voc/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
         .route("/syndicates/rollups", get(handle_voc_rollups_list))
         .route("/syndicates/rollups/:id", get(handle_voc_rollup_get))
+        .route("/syndicates/rollups/:id/da/:height", get(handle_voc_rollup_da_get))
         .route("/syndicates/rollups/register", post(handle_voc_rollup_register))
         .route("/syndicates/rollups/collator", post(handle_voc_rollup_add_collator))
         .route("/syndicates/rollups/unbond", post(handle_voc_rollup_unbond))
         .route("/syndicates/rollups/submit-block", post(handle_voc_rollup_submit_block))
+        .route("/syndicates/rollups/deposit", post(handle_voc_rollup_deposit))
+        .route("/syndicates/rollups/force-exit", post(handle_voc_rollup_force_exit))
         .route("/syndicates/rollups/challenge", post(handle_voc_rollup_challenge))
         .route("/syndicates/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
         .route("/gov/tallies", get(handle_gov_tallies))
