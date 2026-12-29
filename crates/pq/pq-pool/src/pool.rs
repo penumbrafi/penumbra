@@ -2822,6 +2822,29 @@ impl PqShieldedPool {
         self.closed_margin_positions.insert(*position_id);
         Some(rec)
     }
+
+    /// Partial or full Dutch-auction debt repayment against an active on-chain margin position.
+    /// Releases `repaid_borrow` back to the lender's `available()` balance; when remaining debt
+    /// hits zero, removes the position and marks it closed so stale NFTs cannot double-close.
+    /// Returns remaining borrowed principal.
+    pub fn settle_margin_auction_fill(
+        &mut self,
+        position_id: &Hash32,
+        repaid_borrow: u64,
+    ) -> Option<u64> {
+        let rec = self.active_margin_positions.get_mut(position_id)?;
+        let applied = repaid_borrow.min(rec.borrow_amount);
+        rec.borrow_amount = rec.borrow_amount.saturating_sub(applied);
+        if let Some(offer) = self.active_loan_offers.get_mut(&rec.offer_id) {
+            offer.principal_borrowed = offer.principal_borrowed.saturating_sub(applied);
+        }
+        let rem = rec.borrow_amount;
+        if rem == 0 {
+            self.active_margin_positions.remove(position_id);
+            self.closed_margin_positions.insert(*position_id);
+        }
+        Some(rem)
+    }
 }
 
 #[cfg(kani)]

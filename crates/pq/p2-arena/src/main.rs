@@ -22,6 +22,10 @@ use clap::{Parser, Subcommand};
 use mm_core::{CmmInference, PortableCmmWeights, TakerAction, OBS_DIM};
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, loan_offer_nft_asset_id, margin_position_nft_asset_id,
+    vault_circuit::{
+        prove_vault_solvency, vault_commitment, vault_terms_hash, VaultSolvencyPublic,
+        VaultSolvencyWitness,
+    },
     AssetId, ExternalValueFlow, Hash32, MerklePath, PqNote, PqSpendKey, PqSwapBody, PqTransaction,
     PqTransactionPlan, PqTxProver, SpendPlan,
 };
@@ -626,6 +630,10 @@ impl PqClient {
     async fn post_margin_sweep(&self, market_id: Option<&str>) -> Result<serde_json::Value, String> {
         let body = serde_json::json!({ "market_id": market_id });
         self.post_json("/margin/sweep", &body).await
+    }
+
+    async fn post_margin_auction_bid(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/margin/auction/bid", body).await
     }
 
     async fn get_perps_markets(&self) -> Result<serde_json::Value, String> {
@@ -4331,11 +4339,24 @@ async fn run_lender_task(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0) as f64
                         / 1e6;
+                    let matched_offer_id = p
+                        .get("matched_loans")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find(|l| {
+                                l.get("lender_label").and_then(|s| s.as_str()) == Some(ag.name.as_str())
+                            })
+                        })
+                        .and_then(|l| l.get("offer_id").and_then(|v| v.as_u64()));
+                    if matched_offer_id.is_none() {
+                        continue;
+                    }
                     let ref_p = last_challenged_at.get(&pid).copied().unwrap_or(entry);
                     if ref_p > 0.0 && ((fair - ref_p) / ref_p).abs() >= 0.015 {
                         let body = serde_json::json!({
                             "position_id": pid,
                             "challenger_label": ag.name,
+                            "lender_offer_id": matched_offer_id,
                             "window_blocks": 24,
                         });
                         if client.post_margin_challenge(&body).await.is_ok() {
@@ -4376,6 +4397,10 @@ struct TrackedMarginPos {
     is_long: bool,
     entry_price: f64,
     leverage_x: f64,
+    r1cs_wit: Option<VaultSolvencyWitness>,
+    r1cs_cm: [u8; 32],
+    r1cs_th: [u8; 32],
+    opened_height: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4424,6 +4449,18 @@ async fn run_margin_trader_task(
                 let mut found_status = String::new();
                 let mut has_challenge = false;
                 let mut engine_id_opt = tracked.engine_pos_id;
+                let mut mark_micro_cur = (state.fair * 1e6).round().max(1.0) as u64;
+                if let Some(mkts) = snap.get("markets").and_then(|v| v.as_array()) {
+                    for m in mkts {
+                        if m.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str()) {
+                            mark_micro_cur = m
+                                .get("mark_price_micro")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(mark_micro_cur);
+                            break;
+                        }
+                    }
+                }
                 if let Some(positions) = snap.get("positions").and_then(|v| v.as_array()) {
                     for p in positions {
                         let owner_ok = p.get("owner_label").and_then(|v| v.as_str()) == Some(ag.name.as_str());
@@ -4433,6 +4470,9 @@ async fn run_margin_trader_task(
                             let st = p.get("status").and_then(|v| v.as_str()).unwrap_or("");
                             found_status = st.to_string();
                             engine_id_opt = pid_val;
+                            if let Some(oh) = p.get("opened_height").and_then(|v| v.as_u64()) {
+                                tracked.opened_height = oh;
+                            }
                             if st == "open" {
                                 found_open = true;
                                 has_challenge = !p.get("active_challenge").map(|v| v.is_null()).unwrap_or(true);
@@ -4466,7 +4506,30 @@ async fn run_margin_trader_task(
                         if let Some(eid) = tracked.engine_pos_id {
                             let skip_it = is_fomo_style && rng.next_f64() < 0.18;
                             if !skip_it {
-                                let body = serde_json::json!({ "position_id": eid });
+                                // Prove 1-bit half-space solvency CLIENT-SIDE via Ligerito R1CS!
+                                let cur_h = client.status().await.map(|s| s.height).unwrap_or(tracked.opened_height + 5);
+                                let mut body = serde_json::json!({ "position_id": eid });
+                                let mut proved_client = false;
+                                if let Some(ref wit) = tracked.r1cs_wit {
+                                    let pub_in = VaultSolvencyPublic {
+                                        vault_cm: tracked.r1cs_cm,
+                                        terms_hash: tracked.r1cs_th,
+                                        mark_price_micro: mark_micro_cur,
+                                        blocks_elapsed: cur_h.saturating_sub(tracked.opened_height).max(1),
+                                        is_long: tracked.is_long,
+                                    };
+                                    let wit_c = wit.clone();
+                                    if let Ok(Ok(proof)) = tokio::task::spawn_blocking(move || {
+                                        prove_vault_solvency(&pub_in, &wit_c)
+                                    })
+                                    .await
+                                    {
+                                        if let Ok(raw) = postcard::to_allocvec(&proof) {
+                                            body["r1cs_proof_hex"] = serde_json::json!(hex::encode(raw));
+                                            proved_client = true;
+                                        }
+                                    }
+                                }
                                 match client.post_margin_respond(&body).await {
                                     Ok(_) => {
                                         zoo.scoreboard.bump(species, "solvency_proofs", 1);
@@ -4477,6 +4540,7 @@ async fn run_margin_trader_task(
                                             "agent": ag.name,
                                             "species": species,
                                             "position_id": eid,
+                                            "client_r1cs": proved_client,
                                             "mid": state.fair,
                                         }));
                                     }
@@ -4675,6 +4739,51 @@ async fn run_margin_trader_task(
                                                 if let Some(c) = chg_note {
                                                     ag.quote_notes.push((c, resp.first_output_pos + 1));
                                                 }
+                                                // Fetch live TWAP mark + best lender APR to compute exact private-blinding Vision-4 R1CS commitment!
+                                                let pre_ms = client.get_margin_markets().await.ok();
+                                                let pre_mark = pre_ms
+                                                    .as_ref()
+                                                    .and_then(|ms| {
+                                                        ms.get("markets")?.as_array()?.iter().find(|m| {
+                                                            m.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str())
+                                                        }).and_then(|m| m.get("mark_price_micro").and_then(|v| v.as_u64()))
+                                                    })
+                                                    .unwrap_or((state.fair * 1e6).round().max(1.0) as u64);
+                                                let pre_apr = pre_ms
+                                                    .as_ref()
+                                                    .and_then(|ms| {
+                                                        ms.get("liquidity")?.as_array()?.iter().find(|l| {
+                                                            l.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str())
+                                                        }).and_then(|l| {
+                                                            let key = if is_long { "long_best_apr_bps" } else { "short_best_apr_bps" };
+                                                            l.get(key).and_then(|v| v.as_u64())
+                                                        })
+                                                    })
+                                                    .unwrap_or(800) as u32;
+                                                let lev_bps = (lev * 10_000.0).floor() as u128;
+                                                let notional_m = ((margin_micro as u128) * lev_bps / 10_000) as u64;
+                                                let (exp_col, exp_debt) = if is_long {
+                                                    (
+                                                        ((notional_m as u128) * 1_000_000 / pre_mark.max(1) as u128) as u64,
+                                                        notional_m.saturating_sub(margin_micro),
+                                                    )
+                                                } else {
+                                                    (
+                                                        margin_micro.saturating_add(notional_m),
+                                                        ((notional_m as u128) * 1_000_000 / pre_mark.max(1) as u128) as u64,
+                                                    )
+                                                };
+                                                let r_vault = agent_rseed(&mut ag, "r1cs-vault-r");
+                                                let pre_wit = VaultSolvencyWitness {
+                                                    collateral_micro: exp_col,
+                                                    debt_principal_micro: exp_debt,
+                                                    apr_bps: pre_apr,
+                                                    maint_bps: 10_800,
+                                                    window_blocks: 24,
+                                                    r_vault,
+                                                };
+                                                let pre_cm = vault_commitment(&pre_wit, is_long);
+                                                let pre_th = vault_terms_hash(pre_wit.apr_bps, pre_wit.maint_bps, pre_wit.window_blocks);
                                                 let link_body = serde_json::json!({
                                                     "market_id": market_id,
                                                     "is_long": is_long,
@@ -4683,9 +4792,11 @@ async fn run_margin_trader_task(
                                                     "max_apr_bps": 2_500,
                                                     "owner_label": ag.name,
                                                     "position_id_hex": hex::encode(onchain_pos_id),
+                                                    "r1cs_vault_cm": hex::encode(pre_cm),
+                                                    "terms_hash": hex::encode(pre_th),
                                                 });
                                                 if let Ok(msnap) = client.post_margin_open(&link_body).await {
-                                                    let eid = msnap
+                                                    let matched_p = msnap
                                                         .get("positions")
                                                         .and_then(|v| v.as_array())
                                                         .and_then(|arr| {
@@ -4694,8 +4805,22 @@ async fn run_margin_trader_task(
                                                                     && p.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str())
                                                                     && p.get("status").and_then(|v| v.as_str()) == Some("open")
                                                             })
-                                                        })
-                                                        .and_then(|p| p.get("id").and_then(|v| v.as_u64()));
+                                                        });
+                                                    let eid = matched_p.and_then(|p| p.get("id").and_then(|v| v.as_u64()));
+                                                    let (r1cs_wit, r1cs_cm, r1cs_th, opened_h) = if let Some(mp) = matched_p {
+                                                        let col = mp.get("collateral_amount_micro").and_then(|v| v.as_u64()).unwrap_or(exp_col);
+                                                        let debt = mp.get("debt_principal_micro").and_then(|v| v.as_u64()).unwrap_or(exp_debt);
+                                                        let apr = mp.get("blended_apr_bps").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
+                                                        let oh = mp.get("opened_height").and_then(|v| v.as_u64()).unwrap_or(resp.height);
+                                                        let exact_match = col == exp_col && debt == exp_debt && apr == pre_wit.apr_bps;
+                                                        if exact_match {
+                                                            (Some(pre_wit), pre_cm, pre_th, oh)
+                                                        } else {
+                                                            (None, pre_cm, pre_th, oh)
+                                                        }
+                                                    } else {
+                                                        (None, pre_cm, pre_th, resp.height)
+                                                    };
                                                     active_vault = Some(TrackedMarginPos {
                                                         onchain_pos_id,
                                                         pos_nft_note: pos_nft,
@@ -4705,6 +4830,10 @@ async fn run_margin_trader_task(
                                                         is_long,
                                                         entry_price: state.fair,
                                                         leverage_x: lev,
+                                                        r1cs_wit,
+                                                        r1cs_cm,
+                                                        r1cs_th,
+                                                        opened_height: opened_h,
                                                     });
                                                     zoo.scoreboard.bump(species, "margin_opens", 1);
                                                     zoo.telemetry.log(serde_json::json!({
@@ -4835,9 +4964,30 @@ async fn run_liquidator_and_scoreboard_task(
                 }
             }
             let mut should_sweep = false;
+            let mut auction_bids: Vec<(u64, u64, String)> = Vec::new();
+            let cur_height = client.status().await.map(|s| s.height).unwrap_or(0);
             if let Some(positions) = snap.get("positions").and_then(|v| v.as_array()) {
                 for p in positions {
-                    if p.get("status").and_then(|v| v.as_str()) != Some("open") {
+                    let st = p.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    if st == "auction" {
+                        should_sweep = true;
+                        if let (Some(pid), Some(auc)) = (p.get("id").and_then(|v| v.as_u64()), p.get("auction")) {
+                            let start_h = auc.get("start_height").and_then(|v| v.as_u64()).unwrap_or(cur_height);
+                            let dur = auc.get("duration_blocks").and_then(|v| v.as_u64()).unwrap_or(40).max(1);
+                            let max_d = auc.get("max_discount_bps").and_then(|v| v.as_u64()).unwrap_or(1_200);
+                            let rem_d = auc.get("debt_remaining_micro").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let elapsed = cur_height.saturating_sub(start_h).min(dur);
+                            let disc_bps = max_d * elapsed / dur;
+                            // Competing Dutch-auction keepers: keeper-fast @ >=250bps (partial 55%), keeper-arb @ >=400bps (full).
+                            if disc_bps >= 400 && rem_d > 0 {
+                                auction_bids.push((pid, rem_d, "keeper-arb".to_string()));
+                            } else if disc_bps >= 250 && rem_d > 0 {
+                                auction_bids.push((pid, (rem_d * 55) / 100, "keeper-fast".to_string()));
+                            }
+                        }
+                        continue;
+                    }
+                    if st != "open" {
                         continue;
                     }
                     let Some(mid) = p.get("market_id").and_then(|v| v.as_str()) else {
@@ -4875,6 +5025,33 @@ async fn run_liquidator_and_scoreboard_task(
                 }
             }
             let _ = liq_tx.send(intel_map);
+            for (pid, repay, keeper) in auction_bids {
+                let body = serde_json::json!({
+                    "position_id": pid,
+                    "keeper_label": keeper,
+                    "repay_debt_micro": repay,
+                });
+                if let Ok(res) = client.post_margin_auction_bid(&body).await {
+                    let fill = &res["fill"];
+                    zoo.scoreboard.bump("keeper", "liquidations", 1);
+                    zoo.telemetry.log(serde_json::json!({
+                        "event": "auction_bid",
+                        "ts_ms": now_ms(),
+                        "agent": keeper,
+                        "species": "keeper",
+                        "position_id": pid,
+                        "discount_bps": fill["discount_bps"],
+                        "repaid_usd": fill["repaid_debt_micro"].as_u64().unwrap_or(0) as f64 / 1e6,
+                        "restored_open": fill["restored_open"],
+                    }));
+                    println!(
+                        "[live-bots][keeper] {keeper} filled auction vault #{pid} repay=${:.2} disc={}bps restored={}",
+                        fill["repaid_debt_micro"].as_u64().unwrap_or(0) as f64 / 1e6,
+                        fill["discount_bps"].as_u64().unwrap_or(0),
+                        fill["restored_open"].as_bool().unwrap_or(false),
+                    );
+                }
+            }
             if should_sweep {
                 if let Ok(sw) = client.post_margin_sweep(None).await {
                     if let Some(arr) = sw.get("liquidated").and_then(|v| v.as_array()) {
@@ -5429,21 +5606,9 @@ async fn run_live_market(
     let loop_sym_w = load_weights_str("loop-cmm-sym", LOOP_CMM_SYM_WEIGHTS_JSON)?;
     let nonce_store = NonceStore::load(state_file);
 
-    let stale = nonce_store.drain_all_entries();
-    if !stale.is_empty() {
-        let client = PqClient::new(rpc)?;
-        println!("[live-bots] cleaning up {} stale maker ladders from {}", stale.len(), state_file.display());
-        for (addr, nonces) in stale {
-            match client.dex_mm_close_and_refund(&addr, &nonces).await {
-                Ok((closed, _)) => println!("[live-bots] closed {closed} stale LPs for {addr}"),
-                Err(e) => eprintln!("[live-bots] stale cleanup warn for {addr}: {e}"),
-            }
-        }
-        nonce_store.clear_all();
-    }
-
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
+    // Wait for pd RPC BEFORE draining stale LP nonces so failed cleanup never drops nonces!
     {
         let client = PqClient::new(rpc)?;
         let mut ok = false;
@@ -5460,6 +5625,23 @@ async fn run_live_market(
         }
         if !ok {
             return Err(format!("pd RPC at {rpc} did not become ready after 60s"));
+        }
+    }
+
+    let stale = nonce_store.drain_all_entries();
+    if !stale.is_empty() {
+        let client = PqClient::new(rpc)?;
+        println!("[live-bots] cleaning up {} stale maker ladders from {}", stale.len(), state_file.display());
+        for (addr, nonces) in stale {
+            match client.dex_mm_close_and_refund(&addr, &nonces).await {
+                Ok((closed, _)) => {
+                    println!("[live-bots] closed {closed} stale LPs for {addr}");
+                }
+                Err(e) => {
+                    eprintln!("[live-bots] stale cleanup warn for {addr} (retaining nonces): {e}");
+                    nonce_store.set(&addr, &nonces);
+                }
+            }
         }
     }
 

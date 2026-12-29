@@ -9,6 +9,7 @@ pub mod memo;
 pub mod pool;
 pub mod tree;
 pub mod tx_circuit;
+pub mod vault_circuit;
 pub mod gadgets;
 pub mod r1cs;
 pub mod r1cs_proof;

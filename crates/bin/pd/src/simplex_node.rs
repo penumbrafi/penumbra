@@ -4416,9 +4416,7 @@ async fn handle_devnet_pq_faucet(
     let note_hex = postcard::to_allocvec(&note)
         .map(hex::encode)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode note failed: {e:?}")))?;
-    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
-        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
-    }
+    drop(g);
     Ok(Json(DevnetPqFaucetResponse {
         ok: true,
         denom,
@@ -10468,6 +10466,10 @@ struct MarginOpenRequest {
     owner_label: String,
     #[serde(default)]
     position_id_hex: Option<String>,
+    #[serde(default)]
+    r1cs_vault_cm: Option<String>,
+    #[serde(default)]
+    terms_hash: Option<String>,
 }
 
 fn default_max_apr_bps() -> u32 {
@@ -10493,18 +10495,30 @@ struct MarginChallengeRequest {
     #[serde(default)]
     challenger_label: Option<String>,
     #[serde(default)]
+    lender_offer_id: Option<u64>,
+    #[serde(default)]
     window_blocks: Option<u64>,
 }
 
 #[derive(serde::Deserialize)]
 struct MarginRespondRequest {
     position_id: u64,
+    #[serde(default)]
+    r1cs_proof_hex: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
 struct MarginSweepRequest {
     #[serde(default)]
     market_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct MarginAuctionBidRequest {
+    position_id: u64,
+    #[serde(default)]
+    keeper_label: Option<String>,
+    repay_debt_micro: u64,
 }
 
 /// Sync direct spot DEX clearing prices into both `LendingMarginEngine` and
@@ -10534,21 +10548,21 @@ fn sync_spot_execs_to_margin_and_perps(
         }
     }
 
-    let mut updated_markets: BTreeMap<String, u64> = BTreeMap::new();
+    let mut updated_markets: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     if let Some(ref usdc) = usdc_hex {
         for exec in execs {
             if !exec.direct || !exec.price_float.is_finite() || exec.price_float <= 0.0 {
                 continue;
             }
-            let (base_sym, base_dec, raw_quote_per_base) = if exec.asset_end_hex == *usdc {
+            let (base_sym, base_dec, raw_quote_per_base, quote_vol_micro) = if exec.asset_end_hex == *usdc {
                 if let Some(&(sym, dec)) = base_hex_map.get(&exec.asset_start_hex) {
-                    (sym, dec, exec.price_float)
+                    (sym, dec, exec.price_float, exec.output.parse::<u64>().unwrap_or(1))
                 } else {
                     continue;
                 }
             } else if exec.asset_start_hex == *usdc {
                 if let Some(&(sym, dec)) = base_hex_map.get(&exec.asset_end_hex) {
-                    (sym, dec, 1.0 / exec.price_float)
+                    (sym, dec, 1.0 / exec.price_float, exec.input.parse::<u64>().unwrap_or(1))
                 } else {
                     continue;
                 }
@@ -10560,23 +10574,34 @@ fn sync_spot_execs_to_margin_and_perps(
                 continue;
             }
             let mark_micro = (display_price * 1_000_000.0).round().max(1.0) as u64;
-            updated_markets.insert(format!("{base_sym}-USDC"), mark_micro);
+            let entry = updated_markets
+                .entry(format!("{base_sym}-USDC"))
+                .or_insert((mark_micro, 0));
+            entry.0 = mark_micro;
+            entry.1 = entry.1.saturating_add(quote_vol_micro.max(1));
         }
     }
 
     let mut liquidated_onchain = 0usize;
     let mut markets_to_sweep: std::collections::BTreeSet<String> =
         updated_markets.keys().cloned().collect();
-    // Always sweep any market with an active margin-call challenge so expired deadlines settle promptly.
+    // Always sweep markets with an active margin-call challenge OR active Dutch auction!
     for pos in &bg.margin.positions {
-        if pos.status == "open" && pos.active_challenge.is_some() {
+        if (pos.status == "open" && pos.active_challenge.is_some()) || pos.status == "auction" {
             markets_to_sweep.insert(pos.market_id.clone());
         }
     }
 
-    for (market_id, mark_micro) in &updated_markets {
-        bg.margin.update_mark_price(market_id, *mark_micro);
-        if let Ok(perp_liqs) = bg.perps.update_mark_and_sweep(market_id, *mark_micro) {
+    for (market_id, &(mark_micro, quote_vol_micro)) in &updated_markets {
+        bg.margin
+            .update_spot_execution(market_id, mark_micro, quote_vol_micro);
+        let twap_micro = bg
+            .margin
+            .markets
+            .get(market_id)
+            .map(|m| m.mark_price_micro)
+            .unwrap_or(mark_micro);
+        if let Ok(perp_liqs) = bg.perps.update_mark_and_sweep(market_id, twap_micro) {
             if !perp_liqs.is_empty() {
                 push_tape(
                     bg,
@@ -10584,9 +10609,9 @@ fn sync_spot_execs_to_margin_and_perps(
                     market_id,
                     "USDC",
                     format!(
-                        "Auto-liquidated {} anonymous perp bucket(s) @ ${:.4}",
+                        "Auto-liquidated {} anonymous perp bucket(s) @ twap=${:.4}",
                         perp_liqs.len(),
-                        *mark_micro as f64 / 1_000_000.0
+                        twap_micro as f64 / 1_000_000.0
                     ),
                     None,
                 );
@@ -10914,6 +10939,11 @@ async fn handle_margin_open(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     g.margin_pos_links.insert(pos.id, onchain_pos_id);
     g.linked_margin_positions.insert(onchain_pos_id);
+    if let (Some(cm), Some(th)) = (req.r1cs_vault_cm.as_deref(), req.terms_hash.as_deref()) {
+        let _ = g
+            .margin
+            .set_vault_r1cs_commitment(pos.id, cm.to_string(), th.to_string());
+    }
     if let Some((ref tid, fee_share)) = syn_fee {
         if fee_share > 0 {
             let _ = g.launchpad.credit_storefront_revenue(tid, fee_share);
@@ -11025,7 +11055,13 @@ async fn handle_margin_challenge(
     let window = req.window_blocks.unwrap_or(20);
     let pos = g
         .margin
-        .challenge_position(req.position_id, challenger.clone(), height, window)
+        .challenge_position_as_lender(
+            req.position_id,
+            challenger.clone(),
+            req.lender_offer_id,
+            height,
+            window,
+        )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Some(ref ch) = pos.active_challenge {
         push_tape(
@@ -11056,22 +11092,84 @@ async fn handle_margin_respond(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let height = g.height;
-    let pos = g
-        .margin
-        .respond_challenge(req.position_id, height)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pos = if let Some(ref proof_hex) = req.r1cs_proof_hex {
+        let raw = hex::decode(proof_hex.trim())
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid r1cs_proof_hex: {e}")))?;
+        let proof: penumbra_pq_pool::r1cs_proof::R1csProof = postcard::from_bytes(&raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode R1csProof: {e:?}")))?;
+        g.margin
+            .respond_challenge_r1cs(req.position_id, &proof, height)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    } else {
+        g.margin
+            .respond_challenge(req.position_id, height)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
     push_tape(
         &mut g,
         "margin",
         &pos.market_id,
         &pos.debt_asset,
         format!(
-            "Vault #{} proved Ligerito HVZK solvency ({:.1}ms, 1-bit disclosure) at h={height}",
-            pos.id, pos.prove_ms,
+            "Vault #{} verified {} solvency (verify={:.1}ms, 1-bit disclosure) at h={height}",
+            pos.id,
+            if req.r1cs_proof_hex.is_some() {
+                "CLIENT-SIDE Ligerito R1CS"
+            } else {
+                "Ligerito HVZK"
+            },
+            pos.verify_ms,
         ),
         None,
     );
     Ok(Json(g.margin.snapshot()))
+}
+
+async fn handle_margin_auction_bid(
+    State(st): State<PqHttpState>,
+    Json(req): Json<MarginAuctionBidRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let height = g.height;
+    let keeper = req
+        .keeper_label
+        .unwrap_or_else(|| "keeper".to_string());
+    let (fill, pos) = g
+        .margin
+        .bid_liquidation_auction(req.position_id, keeper, req.repay_debt_micro, height)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(onchain_id) = g.margin_pos_links.get(&pos.id).copied() {
+        let _ = g
+            .pool
+            .settle_margin_auction_fill(&onchain_id, fill.repaid_debt_micro);
+    }
+    push_tape(
+        &mut g,
+        "auction",
+        &pos.market_id,
+        &pos.debt_asset,
+        format!(
+            "Dutch auction #{} vault #{} filled {:.2} by @{} (disc={:.1}%, {})",
+            fill.auction_id,
+            fill.position_id,
+            fill.repaid_debt_micro as f64 / 1_000_000.0,
+            fill.keeper_label,
+            fill.discount_bps as f64 / 100.0,
+            if fill.restored_open {
+                "PARTIAL->RESTORED"
+            } else {
+                &fill.vault_status
+            },
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({
+        "fill": fill,
+        "snapshot": g.margin.snapshot(),
+    })))
 }
 
 async fn handle_margin_sweep(
@@ -15763,12 +15861,11 @@ pub async fn run_simplex_node(
                 )
                 .await;
                 let liq_snapshot = if let Ok(mut bg) = driver_bridge.lock() {
-                    let has_active_challenge = bg
-                        .margin
-                        .positions
-                        .iter()
-                        .any(|p| p.status == "open" && p.active_challenge.is_some());
-                    if !new_execs.is_empty() || has_active_challenge {
+                    let has_active_margin_work = bg.margin.positions.iter().any(|p| {
+                        (p.status == "open" && p.active_challenge.is_some())
+                            || p.status == "auction"
+                    });
+                    if !new_execs.is_empty() || has_active_margin_work {
                         let onchain_liqs =
                             sync_spot_execs_to_margin_and_perps(&mut bg, &new_execs, next_height);
                         if onchain_liqs > 0 {
@@ -16858,6 +16955,7 @@ pub async fn run_simplex_node(
             .route("/margin/challenge", post(handle_margin_challenge))
             .route("/margin/respond", post(handle_margin_respond))
             .route("/margin/sweep", post(handle_margin_sweep))
+            .route("/margin/auction/bid", post(handle_margin_auction_bid))
             .route("/tournament/vote", post(handle_tournament_vote))
             .route("/tournament/record-lp", post(handle_tournament_record_lp))
             .route("/chat/send", post(handle_chat_send))

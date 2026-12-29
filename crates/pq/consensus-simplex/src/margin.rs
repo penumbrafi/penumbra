@@ -12,7 +12,7 @@
 //!    Penumbra's max double-sign slash of 10% (and instant unbonding on tombstone),
 //!    LTV <= 85% (~6.5x max) is mathematically immune to slashing bad debt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use ligerito::eval_proof::EvalClaim;
@@ -22,6 +22,10 @@ use ligerito::{
 };
 use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
 use penumbra_pq_pool::blake3_hash;
+use penumbra_pq_pool::r1cs_proof::R1csProof;
+use penumbra_pq_pool::vault_circuit::{
+    verify_vault_solvency, vault_terms_hash, VaultSolvencyPublic,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -70,8 +74,57 @@ pub enum MarginError {
         mark_price_micro: u64,
         liq_price_micro: u64,
     },
+    #[error("unauthorized challenger '{challenger}' for position #{position_id}")]
+    UnauthorizedChallenger {
+        position_id: u64,
+        challenger: String,
+    },
+    #[error("position #{0} has no active Dutch liquidation auction")]
+    NoActiveAuction(u64),
+    #[error("client-side Ligerito R1CS solvency proof rejected: {0}")]
+    InvalidProof(String),
     #[error("Ligerito vault solvency proof failed: {0}")]
     ProofError(String),
+}
+
+/// Active descending-price Partial Dutch Auction for a challenged/breached margin vault.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DutchAuctionState {
+    pub auction_id: u64,
+    pub start_height: u64,
+    pub duration_blocks: u64,
+    pub start_discount_bps: u32,
+    pub max_discount_bps: u32,
+    pub debt_remaining_micro: u64,
+    pub collateral_remaining_micro: u64,
+    pub bids_filled: u64,
+}
+
+impl DutchAuctionState {
+    pub fn current_discount_bps(&self, current_height: u64) -> u32 {
+        let elapsed = current_height.saturating_sub(self.start_height);
+        let dur = self.duration_blocks.max(1);
+        let span = self.max_discount_bps.saturating_sub(self.start_discount_bps) as u128;
+        let step = span.saturating_mul(elapsed.min(dur) as u128) / (dur as u128);
+        self.start_discount_bps.saturating_add(step as u32)
+    }
+
+    pub fn is_expired(&self, current_height: u64) -> bool {
+        current_height > self.start_height.saturating_add(self.duration_blocks)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuctionFillResult {
+    pub auction_id: u64,
+    pub position_id: u64,
+    pub keeper_label: String,
+    pub discount_bps: u32,
+    pub repaid_debt_micro: u64,
+    pub collateral_seized_micro: u64,
+    pub remaining_debt_micro: u64,
+    pub restored_open: bool,
+    pub vault_status: String,
 }
 
 /// Active lender margin-call challenge requiring a fresh 1-bit Ligerito HVZK solvency proof.
@@ -118,8 +171,14 @@ pub struct MarginMarket {
     pub market_id: String,
     pub base_symbol: String,
     pub quote_symbol: String,
-    /// Spot mark price in micro-quote per 1 base.
+    /// Spot mark price (volume-weighted winsorized TWAP) in micro-quote per 1 base.
     pub mark_price_micro: u64,
+    #[serde(default)]
+    pub spot_price_micro: u64,
+    #[serde(default)]
+    pub band_low_micro: u64,
+    #[serde(default)]
+    pub band_high_micro: u64,
     /// Hard depth-capped leverage ceiling (e.g. 3-5x for spot margin, 6.5x for validator loop-stake).
     pub max_leverage_x: f64,
     /// Maintenance collateral ratio in bps (e.g. 10800 = 108%, or 10500 for loop-stake).
@@ -134,6 +193,14 @@ pub struct MarginMarket {
     pub challenges_count: u64,
     #[serde(default)]
     pub solvency_proofs_count: u64,
+    #[serde(default)]
+    pub auctions_started: u64,
+    #[serde(default)]
+    pub auction_bids_filled: u64,
+    #[serde(default)]
+    pub in_kind_liquidations_count: u64,
+    #[serde(skip)]
+    pub price_window: VecDeque<(u64, u64)>,
     pub syndicate_token_id: Option<String>,
     /// True for `delUM_v / UM` per-validator loop-staking markets.
     pub is_loop_stake: bool,
@@ -189,6 +256,14 @@ pub struct MarginVaultPosition {
     pub solvency_responses: u64,
     #[serde(default)]
     pub last_solvency_height: u64,
+    #[serde(default)]
+    pub terms_hash: String,
+    #[serde(default)]
+    pub r1cs_vault_cm: String,
+    #[serde(default)]
+    pub auction: Option<DutchAuctionState>,
+    #[serde(default)]
+    pub settlement_mode: String,
     pub matched_loans: Vec<MatchedLoanSlice>,
     pub opened_height: u64,
     pub status: String, // "open" | "closed" | "liquidated"
@@ -230,6 +305,7 @@ pub struct LendingMarginEngine {
     next_offer_id: u64,
     next_position_id: u64,
     next_challenge_id: u64,
+    next_auction_id: u64,
     pub total_proofs_verified: u64,
     total_prove_ms: f64,
     total_verify_ms: f64,
@@ -250,6 +326,7 @@ impl LendingMarginEngine {
             next_offer_id: 1,
             next_position_id: 1,
             next_challenge_id: 1,
+            next_auction_id: 1,
             total_proofs_verified: 0,
             total_prove_ms: 0.0,
             total_verify_ms: 0.0,
@@ -281,6 +358,9 @@ impl LendingMarginEngine {
                 base_symbol: base_symbol.to_string(),
                 quote_symbol: quote_symbol.to_string(),
                 mark_price_micro: mark_price_micro.max(1),
+                spot_price_micro: mark_price_micro.max(1),
+                band_low_micro: mark_price_micro.max(1),
+                band_high_micro: mark_price_micro.max(1),
                 max_leverage_x: max_leverage_x.clamp(1.0, 3.0),
                 maintenance_ratio_bps: 10_800, // 108% collateral/debt
                 reserve_buffer_micro: 0,
@@ -289,6 +369,10 @@ impl LendingMarginEngine {
                 liquidations_count: 0,
                 challenges_count: 0,
                 solvency_proofs_count: 0,
+                auctions_started: 0,
+                auction_bids_filled: 0,
+                in_kind_liquidations_count: 0,
+                price_window: VecDeque::new(),
                 syndicate_token_id,
                 is_loop_stake: false,
                 validator_name: None,
@@ -328,6 +412,9 @@ impl LendingMarginEngine {
                 base_symbol: base_sym,
                 quote_symbol: "UM".to_string(),
                 mark_price_micro: exchange_rate_micro.max(1_000_000),
+                spot_price_micro: exchange_rate_micro.max(1_000_000),
+                band_low_micro: exchange_rate_micro.max(1_000_000),
+                band_high_micro: exchange_rate_micro.max(1_000_000),
                 max_leverage_x: 3.0, // capped at 3x max leverage across all markets
                 maintenance_ratio_bps: 10_500,
                 reserve_buffer_micro: 0,
@@ -336,6 +423,10 @@ impl LendingMarginEngine {
                 liquidations_count: 0,
                 challenges_count: 0,
                 solvency_proofs_count: 0,
+                auctions_started: 0,
+                auction_bids_filled: 0,
+                in_kind_liquidations_count: 0,
+                price_window: VecDeque::new(),
                 syndicate_token_id: None,
                 is_loop_stake: true,
                 validator_name: Some(validator_name.to_string()),
@@ -352,7 +443,68 @@ impl LendingMarginEngine {
         if let Some(m) = self.markets.get_mut(market_id) {
             if mark_price_micro > 0 {
                 m.mark_price_micro = mark_price_micro;
+                m.spot_price_micro = mark_price_micro;
+                m.band_low_micro = mark_price_micro;
+                m.band_high_micro = mark_price_micro;
+                m.price_window.clear();
             }
+        }
+    }
+
+    /// Record a direct spot DEX fill and recompute the manipulation-cost-bounded
+    /// volume-weighted winsorized TWAP over the last 20 fills.
+    /// Any single print deviating >15% from prior mark with tiny volume (<5% of window)
+    /// is winsorized to ±15% so a single-block thin-book wick cannot spike mark price.
+    pub fn update_spot_execution(
+        &mut self,
+        market_id: &str,
+        price_micro: u64,
+        quote_vol_micro: u64,
+    ) {
+        let Some(m) = self.markets.get_mut(market_id) else {
+            return;
+        };
+        if price_micro == 0 {
+            return;
+        }
+        let vol = quote_vol_micro.max(1);
+        m.spot_price_micro = price_micro;
+        m.price_window.push_back((price_micro, vol));
+        while m.price_window.len() > 20 {
+            m.price_window.pop_front();
+        }
+        let ref_mark = m.mark_price_micro.max(1) as u128;
+        let total_vol: u128 = m.price_window.iter().map(|&(_, v)| v as u128).sum();
+        let low_cap = ref_mark.saturating_mul(85) / 100;
+        let high_cap = ref_mark.saturating_mul(115) / 100;
+
+        let mut weighted_sum: u128 = 0;
+        let mut band_lo = u64::MAX;
+        let mut band_hi = 0u64;
+        let mut used_vol: u128 = 0;
+        for &(px, v) in &m.price_window {
+            let v128 = v as u128;
+            let small_fill = v128.saturating_mul(20) < total_vol; // < 5% of rolling window volume
+            let w_px = if small_fill && (px as u128) < low_cap {
+                low_cap.max(1) as u64
+            } else if small_fill && (px as u128) > high_cap {
+                high_cap.min(u64::MAX as u128) as u64
+            } else {
+                px
+            };
+            weighted_sum = weighted_sum.saturating_add((w_px as u128).saturating_mul(v128));
+            used_vol = used_vol.saturating_add(v128);
+            if w_px < band_lo {
+                band_lo = w_px;
+            }
+            if w_px > band_hi {
+                band_hi = w_px;
+            }
+        }
+        if used_vol > 0 {
+            m.mark_price_micro = (weighted_sum / used_vol).max(1) as u64;
+            m.band_low_micro = band_lo.min(m.mark_price_micro);
+            m.band_high_micro = band_hi.max(m.mark_price_micro);
         }
     }
 
@@ -710,7 +862,7 @@ impl LendingMarginEngine {
             } else {
                 owner_label.trim().to_string()
             },
-            vault_commitment,
+            vault_commitment: vault_commitment.clone(),
             collateral_asset,
             collateral_amount_micro,
             debt_asset,
@@ -726,6 +878,10 @@ impl LendingMarginEngine {
             active_challenge: None,
             solvency_responses: 0,
             last_solvency_height: height,
+            terms_hash: hex::encode(vault_terms_hash(blended_apr_bps, mkt.maintenance_ratio_bps, 24)),
+            r1cs_vault_cm: vault_commitment.clone(),
+            auction: None,
+            settlement_mode: String::new(),
             matched_loans,
             opened_height: height,
             status: "open".to_string(),
@@ -795,13 +951,36 @@ impl LendingMarginEngine {
         Ok(pos.clone())
     }
 
-    /// Lender margin-call challenge pinned to live mark price `P_H`.
-    /// Borrower must respond within `window_blocks` with a fresh Ligerito HVZK 1-bit
-    /// solvency proof or face unilateral liquidation via `sweep_liquidations`.
-    pub fn challenge_position(
+    /// Register a client-computed Vision-4 R1CS commitment `(vault_cm, terms_hash)` on an open
+    /// vault so the client can answer margin-call challenges with its private blinding `r_vault`.
+    pub fn set_vault_r1cs_commitment(
+        &mut self,
+        position_id: u64,
+        vault_cm_hex: String,
+        terms_hash_hex: String,
+    ) -> Result<(), MarginError> {
+        let pos = self
+            .positions
+            .iter_mut()
+            .find(|p| p.id == position_id)
+            .ok_or(MarginError::UnknownPosition(position_id))?;
+        if hex::decode(vault_cm_hex.trim()).map(|b| b.len() == 32).unwrap_or(false)
+            && hex::decode(terms_hash_hex.trim()).map(|b| b.len() == 32).unwrap_or(false)
+        {
+            pos.r1cs_vault_cm = vault_cm_hex.trim().to_string();
+            pos.terms_hash = terms_hash_hex.trim().to_string();
+        }
+        Ok(())
+    }
+
+    /// Lender margin-call challenge pinned to live TWAP mark price `P_H`.
+    /// When `lender_offer_id` is supplied, validates that the offer actually funded this vault
+    /// (prevents unauthorized third-party challenge griefing).
+    pub fn challenge_position_as_lender(
         &mut self,
         position_id: u64,
         challenger_label: String,
+        lender_offer_id: Option<u64>,
         current_height: u64,
         window_blocks: u64,
     ) -> Result<MarginVaultPosition, MarginError> {
@@ -815,6 +994,30 @@ impl LendingMarginEngine {
         }
         if self.positions[pos_idx].debt_principal_micro == 0 {
             return Err(MarginError::NoActiveChallenge(position_id));
+        }
+        if let Some(oid) = lender_offer_id {
+            if !self.positions[pos_idx].matched_loans.iter().any(|l| l.offer_id == oid) {
+                return Err(MarginError::UnauthorizedChallenger {
+                    position_id,
+                    challenger: format!("offer#{oid}"),
+                });
+            }
+        } else if !challenger_label.trim().is_empty()
+            && !self.positions[pos_idx].matched_loans.is_empty()
+        {
+            let lbl = challenger_label.trim();
+            if lbl != "keeper"
+                && lbl != "protocol"
+                && !self.positions[pos_idx]
+                    .matched_loans
+                    .iter()
+                    .any(|l| l.lender_label == lbl)
+            {
+                return Err(MarginError::UnauthorizedChallenger {
+                    position_id,
+                    challenger: lbl.to_string(),
+                });
+            }
         }
         // Idempotent while an unexpired challenge is already active (prevents spam griefing).
         if let Some(ref existing) = self.positions[pos_idx].active_challenge {
@@ -849,6 +1052,99 @@ impl LendingMarginEngine {
             m.challenges_count = m.challenges_count.saturating_add(1);
         }
         Ok(out)
+    }
+
+    /// Backwards-compatible lender challenge entrypoint.
+    pub fn challenge_position(
+        &mut self,
+        position_id: u64,
+        challenger_label: String,
+        current_height: u64,
+        window_blocks: u64,
+    ) -> Result<MarginVaultPosition, MarginError> {
+        self.challenge_position_as_lender(
+            position_id,
+            challenger_label,
+            None,
+            current_height,
+            window_blocks,
+        )
+    }
+
+    /// Client-side Ligerito R1CS half-space solvency verification (ZERO plaintext witness!).
+    /// Validators verify `<p, x> >= maint * (debt + accrued_interest)` against `(vault_cm, terms_hash)`
+    /// without ever learning collateral, debt, APR, maintenance ratio, or exact liquidation price.
+    pub fn respond_challenge_r1cs(
+        &mut self,
+        position_id: u64,
+        proof: &R1csProof,
+        current_height: u64,
+    ) -> Result<MarginVaultPosition, MarginError> {
+        let pos_idx = self
+            .positions
+            .iter()
+            .position(|p| p.id == position_id)
+            .ok_or(MarginError::UnknownPosition(position_id))?;
+        if self.positions[pos_idx].status != "open" {
+            return Err(MarginError::AlreadyClosed(position_id));
+        }
+        let ch = self.positions[pos_idx]
+            .active_challenge
+            .clone()
+            .ok_or(MarginError::NoActiveChallenge(position_id))?;
+        if current_height > ch.deadline_height {
+            return Err(MarginError::ChallengeExpired {
+                position_id,
+                deadline_height: ch.deadline_height,
+                current_height,
+            });
+        }
+        let market_id = self.positions[pos_idx].market_id.clone();
+        let mark = self
+            .markets
+            .get(&market_id)
+            .ok_or_else(|| MarginError::UnknownMarket(market_id.clone()))?
+            .mark_price_micro
+            .max(1);
+        let pos_snap = self.positions[pos_idx].clone();
+        let vault_cm_bytes: [u8; 32] = hex::decode(pos_snap.r1cs_vault_cm.trim())
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| MarginError::InvalidProof("missing valid 32-byte r1cs_vault_cm".into()))?;
+        let terms_hash_bytes: [u8; 32] = hex::decode(pos_snap.terms_hash.trim())
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| MarginError::InvalidProof("missing valid 32-byte terms_hash".into()))?;
+        let blocks_elapsed = current_height.saturating_sub(pos_snap.opened_height).max(1);
+        let pub_in = VaultSolvencyPublic {
+            vault_cm: vault_cm_bytes,
+            terms_hash: terms_hash_bytes,
+            mark_price_micro: mark,
+            blocks_elapsed,
+            is_long: pos_snap.is_long,
+        };
+        let t0 = Instant::now();
+        let ok = verify_vault_solvency(&pub_in, proof);
+        let verify_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if !ok {
+            return Err(MarginError::InvalidProof(format!(
+                "Ligerito R1CS proof failed verification for vault #{position_id} at mark {mark}"
+            )));
+        }
+        let proof_bytes = postcard::to_allocvec(proof).map(|b| b.len()).unwrap_or(0);
+        self.total_proofs_verified += 1;
+        self.total_verify_ms += verify_ms;
+        if let Some(m) = self.markets.get_mut(&market_id) {
+            m.solvency_proofs_count = m.solvency_proofs_count.saturating_add(1);
+        }
+        let pos = &mut self.positions[pos_idx];
+        pos.active_challenge = None;
+        pos.solvency_responses = pos.solvency_responses.saturating_add(1);
+        pos.last_solvency_height = current_height;
+        pos.proof_verified = true;
+        pos.proof_bytes = proof_bytes;
+        pos.verify_ms = verify_ms;
+        Ok(pos.clone())
     }
 
     /// Borrower response to an active margin-call challenge: proves 1-bit vault solvency at
@@ -956,8 +1252,10 @@ impl LendingMarginEngine {
         Ok(pos.clone())
     }
 
-    /// Liquidate any open positions on `market_id` that either (1) missed a margin-call
-    /// challenge deadline or (2) breached their liquidation threshold at live mark price.
+    /// Transition expired/breached open positions into a **Partial Dutch Auction** (0 -> 1200 bps
+    /// over 40 blocks), and settle any expired unfilled auction **in-kind to matched lenders**
+    /// (ZERO ADL, ZERO protocol bad debt).
+    /// Returns positions finalized (in-kind liquidated) during this sweep.
     pub fn sweep_liquidations(
         &mut self,
         market_id: &str,
@@ -969,11 +1267,13 @@ impl LendingMarginEngine {
         if mark == 0 {
             return Vec::new();
         }
-        let ids: Vec<u64> = self
+        // 1. Move newly breached / challenge-expired open vaults into Partial Dutch Auction.
+        let to_auction: Vec<usize> = self
             .positions
             .iter()
-            .filter(|p| p.status == "open" && p.market_id == market_id && p.debt_principal_micro > 0)
-            .filter(|p| {
+            .enumerate()
+            .filter(|(_, p)| p.status == "open" && p.market_id == market_id && p.debt_principal_micro > 0 && p.auction.is_none())
+            .filter(|(_, p)| {
                 let expired = p
                     .active_challenge
                     .as_ref()
@@ -983,15 +1283,223 @@ impl LendingMarginEngine {
                         || (!p.is_long && mark >= p.liq_price_micro));
                 expired || breached
             })
-            .map(|p| p.id)
+            .map(|(i, _)| i)
             .collect();
-        let mut liquidated = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Ok(pos) = self.close_margin_inner(id, current_height, true) {
-                liquidated.push(pos);
+        for idx in to_auction {
+            let aid = self.next_auction_id;
+            self.next_auction_id += 1;
+            let pos = &mut self.positions[idx];
+            let blocks_elapsed = current_height.saturating_sub(pos.opened_height).max(1) as u128;
+            let mut total_int = 0u128;
+            for slice in &pos.matched_loans {
+                total_int = total_int.saturating_add(
+                    (slice.principal_micro as u128)
+                        .saturating_mul(slice.apr_bps as u128)
+                        .saturating_mul(blocks_elapsed)
+                        / (BPS.saturating_mul(BLOCKS_PER_YEAR)),
+                );
+            }
+            let total_debt = (pos.debt_principal_micro as u128)
+                .saturating_add(total_int)
+                .min(u64::MAX as u128) as u64;
+            pos.accrued_interest_micro = total_int.min(u64::MAX as u128) as u64;
+            pos.active_challenge = None;
+            pos.status = "auction".to_string();
+            pos.auction = Some(DutchAuctionState {
+                auction_id: aid,
+                start_height: current_height,
+                duration_blocks: 40,
+                start_discount_bps: 0,
+                max_discount_bps: 1_200,
+                debt_remaining_micro: total_debt,
+                collateral_remaining_micro: pos.collateral_amount_micro,
+                bids_filled: 0,
+            });
+            if let Some(m) = self.markets.get_mut(market_id) {
+                m.auctions_started = m.auctions_started.saturating_add(1);
             }
         }
-        liquidated
+
+        // 2. Settle expired unfilled auctions in-kind to matched lenders (zero ADL!).
+        let expired_auction_ids: Vec<u64> = self
+            .positions
+            .iter()
+            .filter(|p| {
+                p.status == "auction"
+                    && p.market_id == market_id
+                    && p.auction
+                        .as_ref()
+                        .is_some_and(|a| a.is_expired(current_height))
+            })
+            .map(|p| p.id)
+            .collect();
+        let mut finalized = Vec::with_capacity(expired_auction_ids.len());
+        for id in expired_auction_ids {
+            if let Ok(mut pos) = self.close_margin_inner(id, current_height, true) {
+                pos.settlement_mode = "in_kind_lender_seize".to_string();
+                if let Some(slot) = self.positions.iter_mut().find(|p| p.id == id) {
+                    slot.auction = None;
+                    slot.settlement_mode = "in_kind_lender_seize".to_string();
+                }
+                if let Some(m) = self.markets.get_mut(market_id) {
+                    m.in_kind_liquidations_count = m.in_kind_liquidations_count.saturating_add(1);
+                }
+                finalized.push(pos);
+            }
+        }
+        finalized
+    }
+
+    /// Partial or full keeper bid on an active descending-price Dutch liquidation auction.
+    /// Restores the vault to `"open"` automatically if remaining collateral >= 115% of debt
+    /// (partial liquidation saves the borrower's remaining equity!).
+    pub fn bid_liquidation_auction(
+        &mut self,
+        position_id: u64,
+        keeper_label: String,
+        repay_debt_micro: u64,
+        current_height: u64,
+    ) -> Result<(AuctionFillResult, MarginVaultPosition), MarginError> {
+        if repay_debt_micro == 0 {
+            return Err(MarginError::ZeroAmount);
+        }
+        let pos_idx = self
+            .positions
+            .iter()
+            .position(|p| p.id == position_id)
+            .ok_or(MarginError::UnknownPosition(position_id))?;
+        if self.positions[pos_idx].status != "auction" {
+            return Err(MarginError::NoActiveAuction(position_id));
+        }
+        let auction = self.positions[pos_idx]
+            .auction
+            .clone()
+            .ok_or(MarginError::NoActiveAuction(position_id))?;
+        let market_id = self.positions[pos_idx].market_id.clone();
+        let mkt = self
+            .markets
+            .get(&market_id)
+            .ok_or_else(|| MarginError::UnknownMarket(market_id.clone()))?
+            .clone();
+        let mark = mkt.mark_price_micro.max(1) as u128;
+        let disc_bps = auction.current_discount_bps(current_height);
+        let eff_factor = (BPS.saturating_sub(disc_bps as u128)).max(1);
+        let repay = repay_debt_micro.min(auction.debt_remaining_micro);
+        let is_long = self.positions[pos_idx].is_long;
+
+        let collateral_seized_u128 = if is_long {
+            // Repay `repay` quote, seize `repay / (mark * (1 - disc))` base.
+            let num = (repay as u128).saturating_mul(MICRO).saturating_mul(BPS);
+            let den = mark.saturating_mul(eff_factor).max(1);
+            num / den
+        } else {
+            // Repay `repay` base, seize `repay * mark / (1 - disc)` quote.
+            let num = (repay as u128).saturating_mul(mark).saturating_mul(BPS);
+            let den = MICRO.saturating_mul(eff_factor).max(1);
+            num / den
+        };
+        let col_seized = collateral_seized_u128
+            .min(auction.collateral_remaining_micro as u128) as u64;
+
+        // Repay matched lenders pro-rata from keeper's real repayment.
+        let total_orig_debt = auction.debt_remaining_micro.max(1) as u128;
+        let mut repaid_acc = 0u128;
+        let loans = self.positions[pos_idx].matched_loans.clone();
+        for (i, slice) in loans.iter().enumerate() {
+            let share = if i + 1 == loans.len() {
+                (repay as u128).saturating_sub(repaid_acc)
+            } else {
+                (repay as u128).saturating_mul(slice.principal_micro as u128) / total_orig_debt
+            };
+            repaid_acc = repaid_acc.saturating_add(share);
+            let share_u64 = share.min(u64::MAX as u128) as u64;
+            if let Some(offer) = self.offers.iter_mut().find(|o| o.offer_id == slice.offer_id) {
+                let prin_cut = share_u64.min(offer.lent_micro);
+                offer.lent_micro = offer.lent_micro.saturating_sub(prin_cut);
+                offer.available_micro = offer.available_micro.saturating_add(share_u64);
+                let interest_part = share_u64.saturating_sub(prin_cut);
+                offer.interest_earned_micro =
+                    offer.interest_earned_micro.saturating_add(interest_part);
+            }
+        }
+
+        let rem_debt = auction.debt_remaining_micro.saturating_sub(repay);
+        let rem_col = auction.collateral_remaining_micro.saturating_sub(col_seized);
+
+        // Check partial-liquidation health restoration threshold (115% collateral/debt).
+        let healthy_after_partial = if rem_debt == 0 {
+            false
+        } else if is_long {
+            let col_val = (rem_col as u128).saturating_mul(mark) / MICRO;
+            col_val.saturating_mul(BPS) >= (rem_debt as u128).saturating_mul(11_500)
+        } else {
+            let debt_val = (rem_debt as u128).saturating_mul(mark) / MICRO;
+            (rem_col as u128).saturating_mul(BPS) >= debt_val.saturating_mul(11_500)
+        };
+
+        let pos = &mut self.positions[pos_idx];
+        pos.collateral_amount_micro = rem_col;
+        pos.debt_principal_micro = rem_debt;
+        let mut restored_open = false;
+
+        if rem_debt == 0 {
+            pos.status = "liquidated".to_string();
+            pos.settlement_mode = "auction".to_string();
+            pos.auction = None;
+            let surplus_quote = if is_long {
+                ((rem_col as u128).saturating_mul(mark) / MICRO).min(u64::MAX as u128) as u64
+            } else {
+                rem_col
+            };
+            pos.payout_micro = surplus_quote;
+            let pnl = (surplus_quote as i128) - (pos.margin_micro as i128);
+            pos.realized_pnl_micro = pnl.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            if let Some(m) = self.markets.get_mut(&market_id) {
+                m.open_positions = m.open_positions.saturating_sub(1);
+                m.liquidations_count = m.liquidations_count.saturating_add(1);
+                m.auction_bids_filled = m.auction_bids_filled.saturating_add(1);
+            }
+        } else if healthy_after_partial {
+            // Partial liquidation succeeded — restore remaining vault to open!
+            restored_open = true;
+            pos.status = "open".to_string();
+            pos.settlement_mode = "auction".to_string();
+            pos.auction = None;
+            let maint = (mkt.maintenance_ratio_bps as f64) / 10_000.0;
+            pos.liq_price_micro = if is_long {
+                (maint * (rem_debt as f64) * (MICRO as f64) / (rem_col.max(1) as f64)).max(1.0) as u64
+            } else {
+                ((rem_col as f64) * (MICRO as f64) / (maint * (rem_debt.max(1) as f64))).max(1.0) as u64
+            };
+            pos.coarse_liq_bucket_micro =
+                compute_coarse_liq_bucket(is_long, pos.entry_price_micro, pos.liq_price_micro);
+            if let Some(m) = self.markets.get_mut(&market_id) {
+                m.auction_bids_filled = m.auction_bids_filled.saturating_add(1);
+            }
+        } else {
+            pos.auction = Some(DutchAuctionState {
+                bids_filled: auction.bids_filled + 1,
+                debt_remaining_micro: rem_debt,
+                collateral_remaining_micro: rem_col,
+                ..auction
+            });
+            if let Some(m) = self.markets.get_mut(&market_id) {
+                m.auction_bids_filled = m.auction_bids_filled.saturating_add(1);
+            }
+        }
+
+        let fill = AuctionFillResult {
+            auction_id: auction.auction_id,
+            position_id,
+            keeper_label,
+            discount_bps: disc_bps,
+            repaid_debt_micro: repay,
+            collateral_seized_micro: col_seized,
+            remaining_debt_micro: rem_debt,
+            restored_open,
+            vault_status: pos.status.clone(),
+        };
+        Ok((fill, pos.clone()))
     }
 
     /// 1-Click Atomic Close: swaps real vault collateral back at mark price, repays every
@@ -1016,7 +1524,11 @@ impl LendingMarginEngine {
             .iter()
             .position(|p| p.id == position_id)
             .ok_or(MarginError::UnknownPosition(position_id))?;
-        if self.positions[pos_idx].status != "open" {
+        if (!force_liquidate && self.positions[pos_idx].status != "open")
+            || (force_liquidate
+                && self.positions[pos_idx].status != "open"
+                && self.positions[pos_idx].status != "auction")
+        {
             return Err(MarginError::AlreadyClosed(position_id));
         }
 
@@ -1467,27 +1979,38 @@ mod tests {
         assert_eq!(resp.solvency_responses, 1);
         assert_eq!(eng.markets["UM-USDC"].solvency_proofs_count, 1);
 
-        // 3. Offline healthy Short ignores challenge past deadline -> forcibly liquidated!
+        // 3. Offline healthy Short ignores challenge past deadline -> enters Dutch auction, then in-kind fallback on expiry!
         eng.challenge_position(short_pos.id, "um_lender".into(), 20, 10).unwrap();
         assert!(eng.sweep_liquidations("UM-USDC", 30).is_empty());
-        let liq_timeout = eng.sweep_liquidations("UM-USDC", 31);
+        assert!(eng.sweep_liquidations("UM-USDC", 31).is_empty());
+        assert_eq!(eng.positions.iter().find(|p| p.id == short_pos.id).unwrap().status, "auction");
+        assert_eq!(eng.markets["UM-USDC"].auctions_started, 1);
+
+        // Auction expires unfilled at h=31+40=71 -> settles in-kind to matched lender (zero ADL!).
+        let liq_timeout = eng.sweep_liquidations("UM-USDC", 72);
         assert_eq!(liq_timeout.len(), 1);
         assert_eq!(liq_timeout[0].id, short_pos.id);
         assert_eq!(liq_timeout[0].status, "liquidated");
+        assert_eq!(liq_timeout[0].settlement_mode, "in_kind_lender_seize");
+        assert_eq!(eng.markets["UM-USDC"].in_kind_liquidations_count, 1);
         assert_eq!(eng.markets["UM-USDC"].liquidations_count, 1);
         assert!(eng.markets["UM-USDC"].reserve_buffer_micro > 0);
 
-        // 4. Mark crashes through Long's liq_price -> respond fails with PositionInsolvent, sweep liquidates
+        // 4. Mark crashes through Long's liq_price -> respond fails with PositionInsolvent, sweep opens auction, keeper fills!
         eng.challenge_position(long_pos.id, "usdc_lender".into(), 32, 20).unwrap();
         eng.update_mark_price("UM-USDC", 650_000);
         assert!(matches!(
             eng.respond_challenge(long_pos.id, 35),
             Err(MarginError::PositionInsolvent { .. })
         ));
-        let liq_crash = eng.sweep_liquidations("UM-USDC", 35);
-        assert_eq!(liq_crash.len(), 1);
-        assert_eq!(liq_crash[0].id, long_pos.id);
-        assert_eq!(liq_crash[0].status, "liquidated");
+        assert!(eng.sweep_liquidations("UM-USDC", 35).is_empty());
+        assert_eq!(eng.positions.iter().find(|p| p.id == long_pos.id).unwrap().status, "auction");
+        let (fill, after) = eng
+            .bid_liquidation_auction(long_pos.id, "keeper-arb".into(), 300_000_000, 45)
+            .unwrap();
+        assert_eq!(fill.vault_status, "liquidated");
+        assert_eq!(after.settlement_mode, "auction");
+        assert_eq!(eng.markets["UM-USDC"].auction_bids_filled, 1);
         assert_eq!(eng.markets["UM-USDC"].liquidations_count, 2);
 
         // 5. Permissionless P2P pair creation without governance
@@ -1495,5 +2018,75 @@ mod tests {
             .post_offer("DOGE.test-USDC", "p2p".into(), "USDC".into(), 50_000_000, 1_200, 2.5, 0, 40)
             .unwrap();
         assert_eq!(custom.market_id, "DOGE.test-USDC");
+    }
+
+    #[test]
+    fn test_angeris_twap_resists_single_block_wick_and_lender_auth() {
+        let mut eng = LendingMarginEngine::new();
+        eng.update_mark_price("UM-USDC", 1_000_000);
+        // 19 normal $10k fills @ $1.00
+        for _ in 0..19 {
+            eng.update_spot_execution("UM-USDC", 1_000_000, 10_000_000_000);
+        }
+        // 1 tiny $500 wick crashing spot to $0.50 -> MUST be winsorized to $0.85!
+        eng.update_spot_execution("UM-USDC", 500_000, 500_000_000);
+        let m = &eng.markets["UM-USDC"];
+        assert!(m.mark_price_micro > 985_000, "TWAP must shrug off thin wick: {}", m.mark_price_micro);
+        assert_eq!(m.band_low_micro, 850_000);
+
+        // Unauthorized random third party CANNOT challenge a funded vault!
+        eng.post_offer("UM-USDC", "real_lender".into(), "USDC".into(), 500_000_000, 800, 3.0, 0, 1).unwrap();
+        let (pos, _) = eng.open_margin("UM-USDC", true, 100_000_000, 2.5, 1_000, "bob".into(), 2).unwrap();
+        assert!(matches!(
+            eng.challenge_position_as_lender(pos.id, "griefer".into(), None, 5, 20),
+            Err(MarginError::UnauthorizedChallenger { .. })
+        ));
+        assert!(eng.challenge_position_as_lender(pos.id, "real_lender".into(), Some(1), 5, 20).is_ok());
+    }
+
+    #[test]
+    fn test_angeris_client_side_r1cs_respond_and_partial_auction_restore() {
+        use penumbra_pq_pool::vault_circuit::{
+            prove_vault_solvency, vault_commitment, vault_terms_hash, VaultSolvencyPublic,
+            VaultSolvencyWitness,
+        };
+        let mut eng = LendingMarginEngine::new();
+        eng.update_mark_price("UM-USDC", 1_000_000);
+        eng.post_offer("UM-USDC", "lender".into(), "USDC".into(), 1_000_000_000, 800, 3.0, 0, 1).unwrap();
+        let (pos, _) = eng.open_margin("UM-USDC", true, 100_000_000, 3.0, 1_000, "bob".into(), 10).unwrap();
+
+        // Client holds private blinding `r_vault` and registers only `(vault_cm, terms_hash)`!
+        let wit = VaultSolvencyWitness {
+            collateral_micro: pos.collateral_amount_micro,
+            debt_principal_micro: pos.debt_principal_micro,
+            apr_bps: 800,
+            maint_bps: 10_800,
+            window_blocks: 20,
+            r_vault: [0x5Au8; 32],
+        };
+        let cm = vault_commitment(&wit, true);
+        let th = vault_terms_hash(wit.apr_bps, wit.maint_bps, wit.window_blocks);
+        eng.set_vault_r1cs_commitment(pos.id, hex::encode(cm), hex::encode(th)).unwrap();
+
+        eng.challenge_position_as_lender(pos.id, "lender".into(), Some(1), 15, 20).unwrap();
+        let pub_in = VaultSolvencyPublic {
+            vault_cm: cm,
+            terms_hash: th,
+            mark_price_micro: 1_000_000,
+            blocks_elapsed: 8,
+            is_long: true,
+        };
+        let proof = prove_vault_solvency(&pub_in, &wit).expect("client R1CS prove");
+        let after = eng.respond_challenge_r1cs(pos.id, &proof, 18).expect("validator R1CS verify");
+        assert!(after.active_challenge.is_none());
+        assert_eq!(after.solvency_responses, 1);
+
+        // Partial Dutch auction: repay $100 of $200 debt while healthy enough -> restores vault to "open"!
+        eng.challenge_position_as_lender(pos.id, "lender".into(), Some(1), 20, 5).unwrap();
+        eng.sweep_liquidations("UM-USDC", 26);
+        let (fill, restored) = eng.bid_liquidation_auction(pos.id, "keeper-fast".into(), 100_000_000, 30).unwrap();
+        assert!(fill.restored_open);
+        assert_eq!(restored.status, "open");
+        assert!(restored.debt_principal_micro < 105_000_000);
     }
 }
