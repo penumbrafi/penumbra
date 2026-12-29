@@ -17,7 +17,7 @@ IBC v1 continuity:
 - `pd` cryptographically verifies every returned signature before committing a
   `SignedHeader`.
 
-## 2. 67-of-100 Threshold L1 Custody (`Zcash → opZEC`, `Bitcoin → pBTC`)
+## 2. 67-of-100 Threshold L1 Custody (`Zcash (ZEC / TAZ)`, `Bitcoin (BTC)`)
 
 For UTXO / shielded L1 bridges without native light clients:
 

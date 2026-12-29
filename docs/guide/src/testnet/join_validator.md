@@ -90,7 +90,7 @@ free tokens or privileged access:
 | **Raised caps (`256 tx / 32 MiB`)** | `100+ TPS` (`105.69 TPS` measured) | `16–32 modern cores` | `16–32 GiB` | NVMe (500+ GB) | `200+ Mbps` symmetric |
 
 Firewall ports:
-- `26660/tcp` — **PQ3 P2P consensus** (`ML-KEM-768 + X25519 + ChaCha20-Poly1305`, mutually Bonsai-authenticated). Open to peers when running as a validator.
+- `26660/tcp` — **PQ4 P2P consensus** (`ML-KEM-768 + X25519 + ChaCha20-Poly1305`, mutually Bonsai-authenticated). Open to peers when running as a validator.
 - `26657/tcp` — **PQ HTTP RPC / Status** (bind to `127.0.0.1` or put behind a reverse proxy with TLS).
 - `18080/tcp` — **gRPC / gRPC-Web** (optional public endpoint behind TLS).
 - `26661/tcp` — **Tendermint-compatible JSON-RPC bridge** for Hermes / `07-tendermint` IBC relayers (keep private or rate-limited).

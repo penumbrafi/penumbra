@@ -2,7 +2,7 @@
 authors = ["Penumbra v2 Contributors", "Rotko Networks"]
 language = "en"
 src = "src"
-title = "The Penumbra v2 Operator & Validator Guide"
+title = "The Penumbra v2 Guide"
 
 [output.html]
 default-theme = "coal"

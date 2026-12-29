@@ -91,7 +91,7 @@ differs:
 ## Step 5: Start `pd simplex-start` & Confirm Post-Upgrade Invariants
 
 1. Ensure `penumbra2-kms` is running and reachable over your private link.
-2. Start `pd simplex-start` in replicated PQ3 P2P mode (matching the coordinated
+2. Start `pd simplex-start` in replicated PQ4 P2P mode (matching the coordinated
    `--genesis-unix-ms`, `--peers`, `--validators-public-file`, and `--zoda-k`).
    *(Note: `replicated.rs` automatically grants a post-restart sync grace
    window `sync_grace_until_ms` so staggered validator startups rejoin cleanly
