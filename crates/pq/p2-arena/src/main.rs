@@ -2015,6 +2015,8 @@ async fn run_binance_mm(
     seed_quote: f64,
     weights_path: Option<PathBuf>,
 ) -> Result<(), String> {
+    assert_no_unbacked_taz(base_denom)?;
+    assert_no_unbacked_taz(quote_denom)?;
     let client = PqClient::new(rpc)?;
     let binance_http = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
