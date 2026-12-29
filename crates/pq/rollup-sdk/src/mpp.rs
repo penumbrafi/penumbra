@@ -970,6 +970,15 @@ impl MppServer {
         if !ch["settled_units"].is_null() {
             return Err(MppError::InvalidPaywordChain("channel already settled on L1"));
         }
+        let l1_height = resp["height"]
+            .as_u64()
+            .ok_or_else(|| MppError::Rpc("missing height in /compute/market response".into()))?;
+        let expiry_height = ch["expiry_height"]
+            .as_u64()
+            .ok_or_else(|| MppError::Rpc("missing expiry_height on L1 channel".into()))?;
+        if expiry_height <= l1_height {
+            return Err(MppError::InvalidPaywordChain("channel expired on L1"));
+        }
         let root_hex = ch["hash_root"]
             .as_str()
             .ok_or_else(|| MppError::Rpc("missing hash_root on L1 channel".into()))?;
@@ -995,6 +1004,21 @@ impl MppServer {
             .ok_or_else(|| MppError::Rpc("missing provider_id on L1 channel".into()))?;
         if !ch_provider.eq_ignore_ascii_case(expected_recipient.trim()) {
             return Err(MppError::BadRecipient);
+        }
+        let prov_obj = resp["providers"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|p| {
+                    p["provider_id"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(ch_provider))
+                })
+            })
+            .ok_or_else(|| MppError::Rpc("channel provider not found in /compute/market".into()))?;
+        if prov_obj["exited"].as_bool() != Some(false)
+            || prov_obj["slashed"].as_bool() != Some(false)
+        {
+            return Err(MppError::InvalidPaywordChain("provider is exited or slashed on L1"));
         }
         self.register_verified_channel_bound(
             &cid,

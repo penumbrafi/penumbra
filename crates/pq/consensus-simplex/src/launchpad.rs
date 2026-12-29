@@ -1806,6 +1806,7 @@ impl TokenLaunchpad {
             ));
         }
         let qty_micro = qty_u128 as u64;
+        Self::check_and_record_voc_epoch_spend(token, quote_amount)?;
         token.treasury_quote_balance -= quote_amount;
         let added_val = ((qty_micro as u128).saturating_mul(mark_price as u128) / 1_000_000)
             .min(u64::MAX as u128) as u64;

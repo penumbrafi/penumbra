@@ -70,15 +70,45 @@ impl ZcashRelayerCache {
     }
 
     fn save_atomic(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create dir {}", parent.display()))?;
-        }
+        use std::io::Write as _;
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create dir {}", parent.display()))?;
         let bytes = postcard::to_allocvec(self).map_err(|e| anyhow!("encode cache: {e:?}"))?;
-        let tmp = path.with_extension("postcard.tmp");
-        std::fs::write(&tmp, &bytes).with_context(|| format!("write {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            "{}.{}.{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
+            std::process::id(),
+            seq
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        let wres = f.write_all(&bytes).and_then(|_| f.sync_all());
+        drop(f);
+        if let Err(e) = wres {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("write/fsync {}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+        }
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }

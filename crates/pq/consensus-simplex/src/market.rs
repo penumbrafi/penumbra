@@ -1958,11 +1958,17 @@ impl EncryptedMarketplace {
                 .values()
                 .filter(|j| {
                     j.active
-                        && j.staked_um_micro >= JUROR_SEAT_LOCK_UM
+                        && j.staked_um_micro.saturating_sub(j.locked_um_micro) >= JUROR_SEAT_LOCK_UM
                         && !j.handle.eq_ignore_ascii_case(buyer_label)
                         && !j.handle.eq_ignore_ascii_case(seller_label)
                 })
-                .map(|j| (j.juror_id.clone(), j.handle.clone(), j.staked_um_micro))
+                .map(|j| {
+                    (
+                        j.juror_id.clone(),
+                        j.handle.clone(),
+                        j.staked_um_micro.saturating_sub(j.locked_um_micro),
+                    )
+                })
                 .collect();
         }
         if eligible.is_empty() {
@@ -1976,8 +1982,11 @@ impl EncryptedMarketplace {
         }
 
         let mut seat_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
-        for draw_idx in 0..target_seats {
+        let mut draw_idx = 0usize;
+        let mut assigned = 0usize;
+        while assigned < target_seats && draw_idx < target_seats.saturating_mul(16) {
             let seed_msg = format!("{order_id}|{target_sc}|{round}|{draw_idx}|{now_ms}");
+            draw_idx += 1;
             let digest = blake3_hash(b"penumbra2-juror-draw-v1", seed_msg.as_bytes());
             let mut pick_bytes = [0u8; 16];
             pick_bytes.copy_from_slice(&digest[..16]);
@@ -1991,10 +2000,22 @@ impl EncryptedMarketplace {
                 }
                 target -= w;
             }
+            let max_seats = (self
+                .jurors
+                .get(&chosen.0)
+                .map(|j| j.staked_um_micro.saturating_sub(j.locked_um_micro))
+                .unwrap_or(0)
+                / JUROR_SEAT_LOCK_UM) as usize;
             let entry = seat_counts
                 .entry(chosen.0.clone())
                 .or_insert_with(|| (chosen.1.clone(), 0));
-            entry.1 += 1;
+            if entry.1 < max_seats {
+                entry.1 += 1;
+                assigned += 1;
+            }
+        }
+        if assigned == 0 {
+            return Err(MarketError::NoEligibleJurors(target_sc.to_string()));
         }
 
         let mut seats = Vec::with_capacity(seat_counts.len());

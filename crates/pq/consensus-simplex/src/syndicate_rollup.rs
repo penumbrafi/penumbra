@@ -32,6 +32,7 @@ pub const MAX_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 1_000;
 pub const MAX_MEMO_BYTES: usize = 256;
 pub const MAX_STR_FIELD_BYTES: usize = 64;
 pub const MAX_ROLLUP_INBOX: usize = 4_096;
+pub const MIN_ROLLUP_DEPOSIT_MICRO: u64 = 1_000;
 pub const MAX_RETAINED_CONSUMED_INBOX: usize = 256;
 pub const MAX_RETAINED_AUTHORED_HEIGHTS: usize = 1_024;
 pub const MAX_AUTH_L1_HEIGHT_LAG: u64 = 2;
@@ -1642,6 +1643,14 @@ impl SyndicateRollupStore {
         if rec.slashed_collators.contains_key(&collator.collator_id) {
             return Err(SyndicateRollupError::AlreadySlashed(collator.collator_id));
         }
+        let cand_wots = collator.wots_root_hex.trim().to_ascii_lowercase();
+        if rec
+            .slashed_collators
+            .values()
+            .any(|sr| sr.trim().to_ascii_lowercase() == cand_wots)
+        {
+            return Err(SyndicateRollupError::AlreadySlashed(collator.collator_id));
+        }
         if rec
             .collators
             .iter()
@@ -1649,13 +1658,13 @@ impl SyndicateRollupStore {
         {
             return Err(SyndicateRollupError::DuplicateCollator(collator.collator_id));
         }
-        if rec
-            .pending_unbonds
-            .iter()
-            .any(|u| u.collator_id == collator.collator_id)
-        {
+        if rec.pending_unbonds.iter().any(|u| {
+            u.collator_id == collator.collator_id
+                || (!u.wots_root_hex.trim().is_empty()
+                    && u.wots_root_hex.trim().to_ascii_lowercase() == cand_wots)
+        }) {
             return Err(SyndicateRollupError::Invalid(
-                "cannot add collator while an unbond for the same collator_id is pending",
+                "cannot add collator while an unbond for the same collator_id or wots_root_hex is pending",
             ));
         }
         if collator.bond_micro < rec.min_collator_bond_micro {
@@ -2100,8 +2109,10 @@ impl SyndicateRollupStore {
         l1_height: u64,
         sender_ek_hex: Option<String>,
     ) -> Result<RollupInboxEntry, SyndicateRollupError> {
-        if amount_micro == 0 {
-            return Err(SyndicateRollupError::Invalid("deposit amount_micro must be > 0"));
+        if amount_micro < MIN_ROLLUP_DEPOSIT_MICRO {
+            return Err(SyndicateRollupError::Invalid(
+                "deposit amount_micro must be at least MIN_ROLLUP_DEPOSIT_MICRO (1000)",
+            ));
         }
         let denom_clean = validate_clean_field(&denom, MAX_STR_FIELD_BYTES, "deposit denom invalid")?;
         if has_nul(&sender_pq_addr) || has_nul(&memo) || memo.len() > MAX_MEMO_BYTES {
@@ -2112,7 +2123,8 @@ impl SyndicateRollupStore {
             .rollups
             .get_mut(rollup_id.trim())
             .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
-        if rec.inbox.len() >= MAX_ROLLUP_INBOX {
+        let active_inbox = rec.inbox.iter().filter(|e| !e.force_exited).count();
+        if active_inbox >= MAX_ROLLUP_INBOX || rec.inbox.len() >= MAX_ROLLUP_INBOX * 2 {
             return Err(SyndicateRollupError::Invalid("rollup inbox capacity reached"));
         }
         let seq = rec
@@ -3194,7 +3206,7 @@ mod tests {
                 "vault-rollup",
                 "penumbra2_alice".into(),
                 "USDC".into(),
-                500,
+                5_000,
                 "dep-1".into(),
                 "tx1".into(),
                 100,
@@ -3205,7 +3217,7 @@ mod tests {
                 "vault-rollup",
                 "penumbra2_bob".into(),
                 "USDC".into(),
-                300,
+                3_000,
                 "dep-2".into(),
                 "tx2".into(),
                 101,
@@ -3213,8 +3225,8 @@ mod tests {
             .unwrap();
         assert_eq!(e1.seq, 1);
         assert_eq!(e2.seq, 2);
-        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 800);
-        assert_eq!(store.rollups["vault-rollup"].treasury_escrow_cap_micro, 800);
+        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 8_000);
+        assert_eq!(store.rollups["vault-rollup"].treasury_escrow_cap_micro, 8_000);
 
         // Cannot consume past next_inbox_seq (2).
         let hh_bad = compute_rollup_header_hash("vault-rollup", 1, 102, &gen, &s1, &da, &prog, "col-0", &[], None, None, 3);
@@ -3239,11 +3251,11 @@ mod tests {
         };
         assert!(matches!(store.submit_block(bad_seq), Err(SyndicateRollupError::BadInboxSeq { .. })));
 
-        // Cannot disburse more than vault balance (900 > 800).
+        // Cannot disburse more than vault balance (9000 > 8000).
         let over_deltas = vec![SettlementDelta {
             recipient_pq_addr: "penumbra2_alice".into(),
             denom: "USDC".into(),
-            amount_micro: 900,
+            amount_micro: 9_000,
             memo: "drain".into(),
             recipient_ek_hex: None,
         }];
@@ -3269,11 +3281,11 @@ mod tests {
         };
         assert!(matches!(store.submit_block(over_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
 
-        // Cannot spend unconsumed deposit (seq 2 = 300) before consuming it!
+        // Cannot spend unconsumed deposit (seq 2 = 3000) before consuming it!
         let steal_unconsumed = vec![SettlementDelta {
             recipient_pq_addr: "penumbra2_alice".into(),
             denom: "USDC".into(),
-            amount_micro: 600,
+            amount_micro: 6_000,
             memo: "steal-pending".into(),
             recipient_ek_hex: None,
         }];
@@ -3299,11 +3311,11 @@ mod tests {
         };
         assert!(matches!(store.submit_block(steal_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
 
-        // Valid block consumes seq 1 with 200 USDC payout.
+        // Valid block consumes seq 1 with 2000 USDC payout.
         let ok_deltas = vec![SettlementDelta {
             recipient_pq_addr: "penumbra2_alice".into(),
             denom: "USDC".into(),
-            amount_micro: 200,
+            amount_micro: 2_000,
             memo: "ok".into(),
             recipient_ek_hex: None,
         }];
@@ -3330,8 +3342,8 @@ mod tests {
         let hdr = store.submit_block(ok_blk.clone()).unwrap();
         assert!(hdr.finalized);
         assert_eq!(store.rollups["vault-rollup"].consumed_inbox_seq, 1);
-        assert_eq!(store.rollups["vault-rollup"].settled_vault_balances_micro["USDC"], 300);
-        assert_eq!(store.rollups["vault-rollup"].pending_inbox_escrow_micro["USDC"], 300);
+        assert_eq!(store.rollups["vault-rollup"].settled_vault_balances_micro["USDC"], 3_000);
+        assert_eq!(store.rollups["vault-rollup"].pending_inbox_escrow_micro["USDC"], 3_000);
 
         // Consumed seq 1 cannot be force-exited.
         assert!(matches!(
@@ -3343,10 +3355,10 @@ mod tests {
             store.validate_force_exit("vault-rollup", 2, 110),
             Err(SyndicateRollupError::EscapeHatchNotMature { .. })
         ));
-        // At L1 height 111, seq 2 force-exits cleanly leaving 300 settled intact.
+        // At L1 height 111, seq 2 force-exits cleanly leaving 3000 settled intact.
         let exited = store.commit_force_exit("vault-rollup", 2, 111).unwrap();
         assert!(exited.force_exited);
-        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 300);
+        assert_eq!(store.rollups["vault-rollup"].vault_balances_micro["USDC"], 3_000);
         assert!(store.rollups["vault-rollup"].pending_inbox_escrow_micro.is_empty());
         // Double exit rejected.
         assert!(matches!(
@@ -3818,14 +3830,14 @@ mod tests {
             })
             .unwrap();
         store
-            .deposit_inbox("unfunded", "penumbra2_a".into(), "USDC".into(), 500, "m".into(), "tx1".into(), 11)
+            .deposit_inbox("unfunded", "penumbra2_a".into(), "USDC".into(), 5_000, "m".into(), "tx1".into(), 11)
             .unwrap();
         let before_pending = store.rollups["unfunded"].pending_inbox_escrow_micro.clone();
         let before_settled = store.rollups["unfunded"].settled_vault_balances_micro.clone();
         let deltas = vec![SettlementDelta {
             recipient_pq_addr: "penumbra2_b".into(),
             denom: "USDC".into(),
-            amount_micro: 900,
+            amount_micro: 9_000,
             memo: "too-much".into(),
             recipient_ek_hex: None,
         }];
@@ -3987,6 +3999,8 @@ mod tests {
         let mut renamed = c0.clone();
         renamed.collator_id = "col-renamed".to_string();
         assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[renamed.clone()]).is_err());
+        // add_collator MUST also block reusing a pending-unbond or slashed wots_root_hex under a new collator_id.
+        assert!(store.add_collator("rot", renamed.clone()).is_err());
         store.rollups.get_mut("rot").unwrap().pending_unbonds.clear();
         store
             .rollups
@@ -3994,7 +4008,8 @@ mod tests {
             .unwrap()
             .slashed_collators
             .insert("col-0".to_string(), c0.wots_root_hex.clone());
-        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[renamed]).is_err());
+        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[renamed.clone()]).is_err());
+        assert!(store.add_collator("rot", renamed).is_err());
     }
 
     #[test]
@@ -4069,12 +4084,16 @@ mod tests {
         assert!(store
             .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), 10, "m".into(), "h".into(), 1, Some("bad".into()))
             .is_err());
+        // Dust deposit below MIN_ROLLUP_DEPOSIT_MICRO rejected.
+        assert!(store
+            .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), 1, "m".into(), "h".into(), 1, None)
+            .is_err());
         store.rollups.get_mut("ek-test").unwrap().inbox.reserve(MAX_ROLLUP_INBOX);
         let dummy = RollupInboxEntry {
             seq: 1,
             sender_pq_addr: "a".into(),
             denom: "UM".into(),
-            amount_micro: 1,
+            amount_micro: MIN_ROLLUP_DEPOSIT_MICRO,
             memo: "".into(),
             deposited_l1_height: 1,
             deposit_tx_hash: "h".into(),
@@ -4083,7 +4102,12 @@ mod tests {
         };
         store.rollups.get_mut("ek-test").unwrap().inbox.resize(MAX_ROLLUP_INBOX, dummy);
         assert!(store
-            .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), 10, "m".into(), "h".into(), 1, None)
+            .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), MIN_ROLLUP_DEPOSIT_MICRO, "m".into(), "h".into(), 1, None)
             .is_err());
+        // Marking an entry force_exited frees active inbox capacity cleanly.
+        store.rollups.get_mut("ek-test").unwrap().inbox[0].force_exited = true;
+        assert!(store
+            .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), MIN_ROLLUP_DEPOSIT_MICRO, "m".into(), "h2".into(), 2, None)
+            .is_ok());
     }
 }

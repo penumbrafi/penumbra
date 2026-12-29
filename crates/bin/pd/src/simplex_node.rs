@@ -810,6 +810,8 @@ struct PqBridgeState {
     encrypted_notes_dirty: bool,
     encrypted_notes_write_lock: Arc<Mutex<()>>,
     rollup_exec_proofs_path: PathBuf,
+    rollup_exec_proofs_dirty: bool,
+    rollup_exec_proofs_write_lock: Arc<Mutex<()>>,
     rollup_exec_proofs: BTreeMap<u64, (Vec<[u8; 32]>, penumbra_consensus_simplex::QmdbInclusionProof)>,
     app_version: u64,
     chain_halted: bool,
@@ -1094,6 +1096,7 @@ async fn handle_compute_market(
             "bond_um": p.bond_um,
             "skus": p.skus.iter().map(hex::encode).collect::<Vec<_>>(),
             "exited": p.exited,
+            "slashed": p.slashed,
             "endpoint": p.endpoint,
             "registered_height": p.registered_height,
             "settled_units": p.settled_units,
@@ -1300,16 +1303,79 @@ fn load_simplex_epoch_state(path: &std::path::Path) -> Option<(u64, BTreeMap<u64
     Some((parsed.last_view, proofs))
 }
 
-/// Deterministically emit outbound `ibcv2/packets/<chain_id>/<seq>` entries into `evm_qmdb`
-/// for any newly committed `IbcV2EvmBurn` packets in `pool.pending_ibcv2_packets` so outbound
-/// EVM/PolkaVM bridging works consensus-driven with zero HTTP trigger in `mainnet_mode = true`.
-fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usize {
-    let mut emitted = 0usize;
-    let pending = g.pool.pending_ibcv2_packets.clone();
-    for pkt in pending {
+/// Crash-recovery write-ahead log persisted before `app.commit()` so a crash between
+/// Cnidarium JMT commit and `evm_qmdb.commit_batch()` deterministically replays the
+/// exact height-H QMDB ops on restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingQmdbBatch {
+    height: u64,
+    ops: Vec<penumbra_consensus_simplex::QmdbOp>,
+}
+
+fn reconcile_pending_qmdb_batch(
+    data_dir: &std::path::Path,
+    current_height: u64,
+    last_app_hash: &[u8; 32],
+) -> Result<()> {
+    let wal_path = data_dir.join("pending_qmdb_batch.postcard");
+    if !wal_path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read(&wal_path)
+        .with_context(|| format!("read {}", wal_path.display()))?;
+    let mut wal: PendingQmdbBatch = postcard::from_bytes(&raw)
+        .map_err(|e| anyhow!("corrupt {}: {e:?}", wal_path.display()))?;
+    if current_height > 0 && wal.height == current_height {
+        let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
+            .map_err(|e| anyhow!("open evm_qmdb for WAL reconciliation: {e}"))?;
+        if qmdb.get(b"consensus/jmt_app_hash") != Some(last_app_hash.as_slice()) {
+            wal.ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                key: b"consensus/jmt_app_hash".to_vec(),
+                value: last_app_hash.to_vec(),
+            });
+            qmdb.commit_batch(&wal.ops)
+                .map_err(|e| anyhow!("reconcile evm_qmdb WAL at height {current_height}: {e}"))?;
+            tracing::warn!(
+                height = current_height,
+                ops = wal.ops.len(),
+                "reconciled pending_qmdb_batch WAL into evm_qmdb after interrupted commit"
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&wal_path);
+    Ok(())
+}
+
+/// Collect outbound `ibcv2/packets/<chain_id>/<seq>` QMDB operations and pending receipts
+/// WITHOUT mutating `evm_qmdb` or `g`, so the block driver commits them in ONE atomic batch
+/// alongside `jmt_app_hash`, `syndicate_rollups_root`, `rollup_exec`, and epoch rotations.
+struct PendingIbcV2PacketCommit {
+    seq: u64,
+    chain_id: u64,
+    chain_name: String,
+    asset: String,
+    export_denom: String,
+    amount_micro: u64,
+    clean_addr: String,
+    wrapped_um_contract: Option<String>,
+    burn_hash_hex: String,
+    qmdb_key_str: String,
+    pkt_payload: String,
+    block_height: u64,
+}
+
+fn collect_consensus_ibcv2_packet_ops(
+    g: &PqBridgeState,
+    block_height: u64,
+) -> (Vec<penumbra_consensus_simplex::QmdbOp>, u64, Vec<PendingIbcV2PacketCommit>) {
+    let mut ops = Vec::new();
+    let mut receipts = Vec::new();
+    let mut next_seq = g.evm_next_seq.max(1);
+    let mut seen_burns = std::collections::HashSet::new();
+    for pkt in &g.pool.pending_ibcv2_packets {
         let burn_hash_hex = hex::encode(pkt.tx_effect_hash);
         let consumed_key = format!("ibcv2/consumed_burns/{burn_hash_hex}/{}", pkt.sequence);
-        if g.evm_qmdb.get(consumed_key.as_bytes()).is_some() {
+        if !seen_burns.insert(consumed_key.clone()) || g.evm_qmdb.get(consumed_key.as_bytes()).is_some() {
             continue;
         }
         let Ok(spec) = penumbra_consensus_simplex::evm_testnet_by_id(pkt.evm_chain_id) else {
@@ -1326,43 +1392,60 @@ fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usi
                 continue;
             }
         };
-        let seq = g.evm_next_seq.max(1);
-        let next_seq = seq.saturating_add(1);
+        let seq = next_seq;
+        next_seq = seq.saturating_add(1);
         let clean_addr = format!("0x{}", hex::encode(pkt.recipient_evm_addr));
         let qmdb_key_str = format!("ibcv2/packets/{}/{}", spec.chain_id, seq);
         let pkt_payload = format!("{}:{}:{}:{}", spec.chain_id, asset, pkt.amount, clean_addr);
-        let prev_next_seq_bytes = g.evm_qmdb.get(b"ibcv2/meta/next_seq").map(|v| v.to_vec());
-        let _ = prev_next_seq_bytes;
-        let qmdb_root = match g.evm_qmdb.commit_batch(&[
-            penumbra_consensus_simplex::QmdbOp::Put {
-                key: qmdb_key_str.as_bytes().to_vec(),
-                value: pkt_payload.as_bytes().to_vec(),
-            },
-            penumbra_consensus_simplex::QmdbOp::Put {
-                key: consumed_key.as_bytes().to_vec(),
-                value: format!("{}:{}", spec.chain_id, seq).into_bytes(),
-            },
-            penumbra_consensus_simplex::QmdbOp::Put {
-                key: b"ibcv2/meta/next_seq".to_vec(),
-                value: next_seq.to_be_bytes().to_vec(),
-            },
-        ]) {
-            Ok(root) => {
-                g.evm_next_seq = next_seq;
-                root
-            }
-            Err(e) => {
-                tracing::error!(burn = %burn_hash_hex, error = %e, "evm_qmdb commit_batch failed during outbound packet emission");
-                continue;
-            }
-        };
-        let proof_opt = g.evm_qmdb.prove_inclusion(qmdb_key_str.as_bytes());
-        let (mmr_proof_hex, mmr_verified) = match proof_opt {
+        ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+            key: qmdb_key_str.as_bytes().to_vec(),
+            value: pkt_payload.as_bytes().to_vec(),
+        });
+        ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+            key: consumed_key.as_bytes().to_vec(),
+            value: format!("{}:{}", spec.chain_id, seq).into_bytes(),
+        });
+        receipts.push(PendingIbcV2PacketCommit {
+            seq,
+            chain_id: spec.chain_id,
+            chain_name: spec.name.clone(),
+            wrapped_um_contract: if asset == "UM" { spec.wrapped_um_contract.clone() } else { None },
+            asset,
+            export_denom: export_denom.to_string(),
+            amount_micro: pkt.amount,
+            clean_addr,
+            burn_hash_hex,
+            qmdb_key_str,
+            pkt_payload,
+            block_height,
+        });
+    }
+    if !receipts.is_empty() {
+        ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+            key: b"ibcv2/meta/next_seq".to_vec(),
+            value: next_seq.to_be_bytes().to_vec(),
+        });
+    }
+    (ops, next_seq, receipts)
+}
+
+fn apply_committed_consensus_ibcv2_packets(
+    g: &mut PqBridgeState,
+    qmdb_root: [u8; 32],
+    new_next_seq: u64,
+    pending: Vec<PendingIbcV2PacketCommit>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    g.evm_next_seq = new_next_seq;
+    for item in pending {
+        let (mmr_proof_hex, mmr_verified) = match g.evm_qmdb.prove_inclusion(item.qmdb_key_str.as_bytes()) {
             Some(ref p) => {
                 let ok = penumbra_consensus_simplex::verify_qmdb_inclusion(
                     &qmdb_root,
-                    qmdb_key_str.as_bytes(),
-                    pkt_payload.as_bytes(),
+                    item.qmdb_key_str.as_bytes(),
+                    item.pkt_payload.as_bytes(),
                     p,
                 );
                 let hex_p = postcard::to_allocvec(p).map(hex::encode).unwrap_or_default();
@@ -1370,45 +1453,38 @@ fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usi
             }
             None => (String::new(), false),
         };
-        let wrapped_um_contract = if asset == "UM" {
-            spec.wrapped_um_contract.clone()
-        } else {
-            None
-        };
         g.interop_turnstile
-            .record_outbound_export(spec.chain_id, &export_denom, pkt.amount);
-        if let Err(e) = g.interop_turnstile.save(&g.interop_turnstile_path) {
-        tracing::error!(error = %e, "failed to persist interop_turnstile");
-    }
+            .record_outbound_export(item.chain_id, &item.export_denom, item.amount_micro);
         g.evm_withdrawals.push(EvmWithdrawReceiptDto {
-            sequence: seq,
-            chain_id: spec.chain_id,
-            chain_name: spec.name.clone(),
-            asset,
-            amount_micro: pkt.amount,
-            recipient_evm_addr: clean_addr,
-            wrapped_um_contract,
-            pq_burn_tx_hash: Some(burn_hash_hex),
+            sequence: item.seq,
+            chain_id: item.chain_id,
+            chain_name: item.chain_name,
+            asset: item.asset,
+            amount_micro: item.amount_micro,
+            recipient_evm_addr: item.clean_addr,
+            wrapped_um_contract: item.wrapped_um_contract,
+            pq_burn_tx_hash: Some(item.burn_hash_hex),
             burn_verified: true,
-            penumbra_height: block_height,
-            qmdb_key: qmdb_key_str,
+            penumbra_height: item.block_height,
+            qmdb_key: item.qmdb_key_str,
             qmdb_root: hex::encode(qmdb_root),
             mmr_proof_hex,
             mmr_verified,
             timestamp_ms: now_unix_ms(),
         });
-        emitted = emitted.saturating_add(1);
     }
-    if emitted > 0 {
-        if g.evm_withdrawals.len() > 4096 {
-            let drain = g.evm_withdrawals.len() - 4096;
-            g.evm_withdrawals.drain(0..drain);
-        }
-        if let Ok(json_bytes) = serde_json::to_vec_pretty(&g.evm_withdrawals) {
-            let _ = atomic_write_fsync(&g.evm_withdrawals_path, &json_bytes);
+    if let Err(e) = g.interop_turnstile.save(&g.interop_turnstile_path) {
+        tracing::error!(error = %e, "failed to persist interop_turnstile");
+    }
+    if g.evm_withdrawals.len() > 4096 {
+        let drain = g.evm_withdrawals.len() - 4096;
+        g.evm_withdrawals.drain(0..drain);
+    }
+    if let Ok(json_bytes) = serde_json::to_vec_pretty(&g.evm_withdrawals) {
+        if let Err(e) = atomic_write_fsync(&g.evm_withdrawals_path, &json_bytes) {
+            tracing::error!(error = %e, "failed to persist evm_withdrawals");
         }
     }
-    emitted
 }
 
 fn persist_simplex_epoch_state(
@@ -4306,14 +4382,18 @@ async fn handle_evm_deposit(
 
     // Commit inbound deposit receipt into QMDB & mark replay key spent!
     let qmdb_val = format!("{}:{}:{}", asset, req.amount_micro, clean_recipient).into_bytes();
-    let _ = g.evm_qmdb.put(qmdb_key, qmdb_val);
     let qmdb_root = g
         .evm_qmdb
-        .commit()
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "evm_qmdb commit failed after committed deposit mint");
-            g.evm_qmdb.root()
-        });
+        .commit_batch(&[penumbra_consensus_simplex::QmdbOp::Put {
+            key: qmdb_key,
+            value: qmdb_val,
+        }])
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("evm_qmdb commit_batch failed: {e}"),
+            )
+        })?;
     g.seen_evm_deposits.insert(replay_key);
 
     // Mint a real spendable PQ shielded note strictly through InteropTurnstile manhole.
@@ -4548,8 +4628,11 @@ async fn handle_evm_withdraw(
         mmr_verified,
         timestamp_ms: now_unix_ms(),
     };
-    g.evm_withdrawals.insert(0, receipt.clone());
-    g.evm_withdrawals.truncate(100);
+    g.evm_withdrawals.push(receipt.clone());
+    if g.evm_withdrawals.len() > 4096 {
+        let drain = g.evm_withdrawals.len() - 4096;
+        g.evm_withdrawals.drain(0..drain);
+    }
     let export_denom = canon_export_denom.as_str();
     g.interop_turnstile
         .record_outbound_export(spec.chain_id, export_denom, req.amount_micro);
@@ -6314,20 +6397,39 @@ fn cap_encrypted_notes(notes: &mut Vec<PqEncryptedNoteEntry>) {
 
 fn load_rollup_exec_proofs(
     path: &std::path::Path,
-) -> BTreeMap<u64, (Vec<[u8; 32]>, penumbra_consensus_simplex::QmdbInclusionProof)> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+) -> Result<BTreeMap<u64, (Vec<[u8; 32]>, penumbra_consensus_simplex::QmdbInclusionProof)>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s)
+            .with_context(|| format!("parse corrupt rollup_exec_proofs at {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e).with_context(|| format!("read rollup_exec_proofs at {}", path.display())),
+    }
 }
 
-fn persist_rollup_exec_proofs(
-    path: &std::path::Path,
-    proofs: &BTreeMap<u64, (Vec<[u8; 32]>, penumbra_consensus_simplex::QmdbInclusionProof)>,
-) {
-    if let Ok(bytes) = serde_json::to_vec(proofs) {
-        if let Err(e) = atomic_write_fsync(path, &bytes) {
-            tracing::error!(path = %path.display(), error = %e, "failed to persist rollup_exec_proofs");
+fn flush_rollup_exec_proofs_off_lock(bridge: &Arc<Mutex<PqBridgeState>>) {
+    let write_lock = match bridge.lock() {
+        Ok(g) => g.rollup_exec_proofs_write_lock.clone(),
+        Err(_) => return,
+    };
+    let _write_guard = match write_lock.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let pending = bridge.lock().ok().and_then(|mut g| {
+        if !g.rollup_exec_proofs_dirty {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&g.rollup_exec_proofs).ok()?;
+        let path = g.rollup_exec_proofs_path.clone();
+        g.rollup_exec_proofs_dirty = false;
+        Some((path, bytes))
+    });
+    if let Some((path, bytes)) = pending {
+        if let Err(e) = atomic_write_fsync(&path, &bytes) {
+            if let Ok(mut g) = bridge.lock() {
+                g.rollup_exec_proofs_dirty = true;
+            }
+            tracing::error!(path = %path.display(), error = %e, "failed to persist rollup_exec_proofs; dirty flag restored");
         }
     }
 }
@@ -8529,11 +8631,18 @@ async fn handle_base_prove_deposit(
     );
     g.base_lc.claimed_deposit_nonces.insert(log.nonce);
     g.base_lc.total_verified_deposits = g.base_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().unwrap_or_else(|e| {
-        tracing::error!(error = %e, "evm_qmdb commit failed after committed deposit mint");
-        g.evm_qmdb.root()
-    });
+    let qmdb_root = g
+        .evm_qmdb
+        .commit_batch(&[penumbra_consensus_simplex::QmdbOp::Put {
+            key: qmdb_key,
+            value: format!("{denom}:{amount_micro}:{recipient}").into_bytes(),
+        }])
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("evm_qmdb commit_batch failed: {e}"),
+            )
+        })?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -8967,11 +9076,18 @@ async fn handle_arb_prove_deposit(
     );
     g.arb_lc.claimed_deposit_nonces.insert(log.nonce);
     g.arb_lc.total_verified_deposits = g.arb_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().unwrap_or_else(|e| {
-        tracing::error!(error = %e, "evm_qmdb commit failed after committed deposit mint");
-        g.evm_qmdb.root()
-    });
+    let qmdb_root = g
+        .evm_qmdb
+        .commit_batch(&[penumbra_consensus_simplex::QmdbOp::Put {
+            key: qmdb_key,
+            value: format!("{denom}:{amount_micro}:{recipient}").into_bytes(),
+        }])
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("evm_qmdb commit_batch failed: {e}"),
+            )
+        })?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -9310,11 +9426,18 @@ async fn handle_inj_prove_deposit(
     );
     g.inj_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
     g.inj_lc.total_verified_deposits = g.inj_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().unwrap_or_else(|e| {
-        tracing::error!(error = %e, "evm_qmdb commit failed after committed deposit mint");
-        g.evm_qmdb.root()
-    });
+    let qmdb_root = g
+        .evm_qmdb
+        .commit_batch(&[penumbra_consensus_simplex::QmdbOp::Put {
+            key: qmdb_key,
+            value: format!("{denom}:{amount_micro}:{recipient}").into_bytes(),
+        }])
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("evm_qmdb commit_batch failed: {e}"),
+            )
+        })?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -9481,14 +9604,15 @@ async fn handle_dot_bootstrap(
     if g.dot_lc.bootstrapped {
         return Err((StatusCode::CONFLICT, "Polkadot light client already bootstrapped".to_string()));
     }
-    g.dot_lc.set_authorities(req.set_id, &auths);
-    let verified = g
-        .dot_lc
+    let mut trial = g.dot_lc.clone();
+    trial.set_authorities(req.set_id, &auths);
+    let verified = trial
         .apply_verified_header(&relay_hdr, &justification, &proof_nodes, true)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("GRANDPA bootstrap rejected: {e}")))?;
-    g.dot_lc
+    trial
         .save(&g.dot_lc_path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    g.dot_lc = trial;
     Ok(Json(serde_json::json!({
         "ok": true,
         "relay_block_number": verified.relay_block_number,
@@ -9692,11 +9816,18 @@ async fn handle_dot_prove_deposit(
     );
     g.dot_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
     g.dot_lc.total_verified_deposits = g.dot_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().unwrap_or_else(|e| {
-        tracing::error!(error = %e, "evm_qmdb commit failed after committed deposit mint");
-        g.evm_qmdb.root()
-    });
+    let qmdb_root = g
+        .evm_qmdb
+        .commit_batch(&[penumbra_consensus_simplex::QmdbOp::Put {
+            key: qmdb_key,
+            value: format!("{denom}:{amount_micro}:{recipient}").into_bytes(),
+        }])
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("evm_qmdb commit_batch failed: {e}"),
+            )
+        })?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -10609,7 +10740,8 @@ fn load_or_create_dex_intent_escrow_seed(path: &std::path::Path) -> Result<[u8; 
         }
     }
     match std::fs::read(path) {
-        Ok(bytes) => {
+        Ok(raw_bytes) => {
+            let bytes = zeroize::Zeroizing::new(raw_bytes);
             if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
                 return Ok(arr);
             }
@@ -11683,7 +11815,41 @@ async fn handle_syndicate_rollups_list(
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
     let g = st.bridge.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let h = g.height;
-    let list: Vec<_> = g.syndicate_rollups.rollups.values().cloned().collect();
+    let list: Vec<serde_json::Value> = g
+        .syndicate_rollups
+        .rollups
+        .values()
+        .map(|rec| {
+            serde_json::json!({
+                "rollup_id": rec.rollup_id,
+                "slug": rec.slug,
+                "share_token_id": rec.share_token_id,
+                "program_id_hex": rec.program_id_hex,
+                "finalized_height": rec.finalized_height,
+                "finalized_state_root_hex": rec.finalized_state_root_hex,
+                "last_l1_height": rec.last_l1_height,
+                "min_collator_bond_micro": rec.min_collator_bond_micro,
+                "treasury_escrow_cap_micro": rec.treasury_escrow_cap_micro,
+                "treasury_disbursed_micro": rec.treasury_disbursed_micro,
+                "treasury_pq_addr": rec.treasury_pq_addr,
+                "require_funded_vault": rec.require_funded_vault,
+                "consumed_inbox_seq": rec.consumed_inbox_seq,
+                "next_inbox_seq": rec.next_inbox_seq,
+                "inbox_count": rec.inbox.len(),
+                "active_inbox_count": rec.inbox.iter().filter(|e| !e.force_exited).count(),
+                "collator_count": rec.collators.len(),
+                "active_collator_count": rec.collators.iter().filter(|c| c.active && !c.slashed).count(),
+                "finalized_blocks_count": rec.finalized_blocks.len(),
+                "pending_unbonds_count": rec.pending_unbonds.len(),
+                "slashed_collators_count": rec.slashed_collators.len(),
+                "permissionless_fallback_open": rec.is_permissionless_fallback_open(h),
+                "overdue_inbox_seq": rec.overdue_inbox_seq(h),
+                "vault_balances_micro": rec.vault_balances_micro,
+                "pending_inbox_escrow_micro": rec.pending_inbox_escrow_micro,
+                "settled_vault_balances_micro": rec.settled_vault_balances_micro,
+            })
+        })
+        .collect();
     Ok(Json(serde_json::json!({
         "l1_height": h,
         "bond_escrow_mode": "keyless-per-rollup",
@@ -11705,7 +11871,6 @@ async fn handle_syndicate_rollup_get(
         .syndicate_rollups
         .rollups
         .get(id.trim())
-        .cloned()
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("rollup '{id}' not found")))?;
     let (primary, fallback) = rec.expected_collators(h);
     let bond_vault_pq_addr = penumbra_consensus_simplex::syndicate_rollup::rollup_bond_vault_address(
@@ -11713,13 +11878,95 @@ async fn handle_syndicate_rollup_get(
         &rec.rollup_id,
     )
     .to_penumbra2_string();
-    let (bond_denom, bond_asset_id) = resolve_rollup_bond_asset(&g.launchpad, &rec);
+    let (bond_denom, bond_asset_id) = resolve_rollup_bond_asset(&g.launchpad, rec);
     let vault_pq_addr = penumbra_consensus_simplex::syndicate_rollup::rollup_vault_address(
         &g.chain_id,
         &rec.rollup_id,
     )
     .to_penumbra2_string();
     let da_heights: Vec<u64> = rec.da_batches.keys().copied().collect();
+    // Bounded compact view: strip ML-KEM-768 EK blobs and cap inbox/finalized_blocks slices.
+    let total_inbox_count = rec.inbox.len();
+    let inbox_tail: Vec<serde_json::Value> = rec
+        .inbox
+        .iter()
+        .rev()
+        .take(64)
+        .rev()
+        .map(|e| {
+            serde_json::json!({
+                "seq": e.seq,
+                "sender_pq_addr": e.sender_pq_addr,
+                "denom": e.denom,
+                "amount_micro": e.amount_micro,
+                "memo": e.memo,
+                "deposited_l1_height": e.deposited_l1_height,
+                "deposit_tx_hash": e.deposit_tx_hash,
+                "force_exited": e.force_exited,
+                "has_sender_ek": e.sender_ek_hex.is_some(),
+            })
+        })
+        .collect();
+    let total_finalized_blocks = rec.finalized_blocks.len();
+    let blocks_tail: Vec<serde_json::Value> = rec
+        .finalized_blocks
+        .iter()
+        .rev()
+        .take(16)
+        .rev()
+        .map(|b| {
+            let deltas: Vec<serde_json::Value> = b
+                .settlement_deltas
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "recipient_pq_addr": d.recipient_pq_addr,
+                        "denom": d.denom,
+                        "amount_micro": d.amount_micro,
+                        "memo": d.memo,
+                        "has_recipient_ek": d.recipient_ek_hex.is_some(),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "rollup_height": b.rollup_height,
+                "l1_height": b.l1_height,
+                "prev_state_root_hex": b.prev_state_root_hex,
+                "new_state_root_hex": b.new_state_root_hex,
+                "da_blob_hash_hex": b.da_blob_hash_hex,
+                "program_id_hex": b.program_id_hex,
+                "collator_id": b.collator_id,
+                "header_hash_hex": b.header_hash_hex,
+                "consumed_inbox_seq": b.consumed_inbox_seq,
+                "zoda_root_hex": b.zoda_root_hex,
+                "settlement_deltas": deltas,
+            })
+        })
+        .collect();
+    let compact_rollup = serde_json::json!({
+        "rollup_id": rec.rollup_id,
+        "slug": rec.slug,
+        "share_token_id": rec.share_token_id,
+        "program_id_hex": rec.program_id_hex,
+        "finalized_height": rec.finalized_height,
+        "finalized_state_root_hex": rec.finalized_state_root_hex,
+        "last_l1_height": rec.last_l1_height,
+        "min_collator_bond_micro": rec.min_collator_bond_micro,
+        "treasury_escrow_cap_micro": rec.treasury_escrow_cap_micro,
+        "treasury_disbursed_micro": rec.treasury_disbursed_micro,
+        "treasury_pq_addr": rec.treasury_pq_addr,
+        "require_funded_vault": rec.require_funded_vault,
+        "consumed_inbox_seq": rec.consumed_inbox_seq,
+        "next_inbox_seq": rec.next_inbox_seq,
+        "collators": rec.collators,
+        "pending_unbonds": rec.pending_unbonds,
+        "slashed_collators": rec.slashed_collators,
+        "equivocation_slashes": rec.equivocation_slashes,
+        "total_inbox_count": total_inbox_count,
+        "inbox": inbox_tail,
+        "total_finalized_blocks": total_finalized_blocks,
+        "finalized_blocks": blocks_tail,
+    });
     Ok(Json(serde_json::json!({
         "l1_height": h,
         "bond_escrow_mode": "keyless-per-rollup",
@@ -11742,7 +11989,7 @@ async fn handle_syndicate_rollup_get(
         "aura_primary_collator": primary,
         "aura_fallback_collator": fallback,
         "zk_policy": "ligerito-rv32i-release128",
-        "rollup": rec,
+        "rollup": compact_rollup,
     })))
 }
 
@@ -16310,6 +16557,9 @@ pub async fn run_simplex_node(
         );
     }
 
+    // Reconcile any interrupted block commit between Cnidarium `app.commit()` and `evm_qmdb`.
+    reconcile_pending_qmdb_batch(&data_dir, current_height, &last_app_hash)?;
+
     // Spawn the real multi-process replicated Simplex BFT + ZODA P2P driver if configured.
     let mut replicated_driver = if let Some((
         opts,
@@ -17690,7 +17940,8 @@ pub async fn run_simplex_node(
     let encrypted_notes_path = data_dir.join("pq_encrypted_notes.json");
     let encrypted_notes_write_lock = Arc::new(Mutex::new(()));
     let rollup_exec_proofs_path = data_dir.join("rollup_exec_proofs.json");
-    let restored_rollup_exec_proofs = load_rollup_exec_proofs(&rollup_exec_proofs_path);
+    let rollup_exec_proofs_write_lock = Arc::new(Mutex::new(()));
+    let restored_rollup_exec_proofs = load_rollup_exec_proofs(&rollup_exec_proofs_path)?;
     let restored_encrypted_notes: Vec<PqEncryptedNoteEntry> = std::fs::read_to_string(&encrypted_notes_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -17768,6 +18019,8 @@ pub async fn run_simplex_node(
         encrypted_notes_dirty: false,
         encrypted_notes_write_lock: encrypted_notes_write_lock.clone(),
         rollup_exec_proofs_path: rollup_exec_proofs_path.clone(),
+        rollup_exec_proofs_dirty: false,
+        rollup_exec_proofs_write_lock: rollup_exec_proofs_write_lock.clone(),
         rollup_exec_proofs: restored_rollup_exec_proofs,
         app_version: initial_app_version,
         chain_halted: false,
@@ -19561,6 +19814,7 @@ pub async fn run_simplex_node(
                 .unwrap_or(0);
             let mut batch_any_committed = false;
             let mut encrypted_notes_dirty = false;
+            let mut block_had_rollup_tx = false;
             let mut executed_rollup_tx_hashes: Vec<[u8; 32]> = Vec::new();
             let mut rollup_blocks_finalized_this_l1: Vec<(String, u64)> = Vec::new();
             let mut rollup_zk_proofs_verified_this_l1: usize = 0;
@@ -19590,6 +19844,7 @@ pub async fn run_simplex_node(
                 let apply_res = match pre_res {
                     Err(e) => Err(e),
                     Ok(PreverifiedBatchItem::Rollup(rtx, preverified_dep_tx)) => {
+                        block_had_rollup_tx = true;
                         use penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx;
                         use penumbra_consensus_simplex::syndicate_rollup_zk::{
                             verify_rollup_zk_proof, AdmissionPolicy, RollupZkVerifyContext,
@@ -21124,8 +21379,16 @@ pub async fn run_simplex_node(
                 if let Ok(_write_guard) = encrypted_notes_write_lock.lock() {
                     let notes_to_write = driver_bridge.lock().ok().and_then(|mut g| {
                         if encrypted_notes_dirty || g.encrypted_notes_dirty {
-                            g.encrypted_notes_dirty = false;
-                            serde_json::to_vec(&g.encrypted_notes).ok()
+                            match serde_json::to_vec(&g.encrypted_notes) {
+                                Ok(bytes) => {
+                                    g.encrypted_notes_dirty = false;
+                                    Some(bytes)
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "failed to serialize encrypted_notes; keeping dirty flag");
+                                    None
+                                }
+                            }
                         } else {
                             None
                         }
@@ -21433,6 +21696,76 @@ pub async fn run_simplex_node(
                     }
                 }
             }
+            // Persist pre-JMT QMDB WAL BEFORE `app.commit()` so a crash between Cnidarium commit
+            // and `evm_qmdb.commit_batch()` is deterministically reconciled on startup.
+            let pending_qmdb_wal_path = driver_bridge
+                .lock()
+                .ok()
+                .and_then(|bg| bg.evm_withdrawals_path.parent().map(|p| p.join("pending_qmdb_batch.postcard")));
+            if let Some(ref wal_path) = pending_qmdb_wal_path {
+                let mut pre_hashes = executed_rollup_tx_hashes.clone();
+                pre_hashes.sort();
+                pre_hashes.dedup();
+                let exec_key_pre = format!("consensus/rollup_exec/{next_height:012}").into_bytes();
+                let exec_val_pre = postcard::to_allocvec(&pre_hashes).unwrap_or_default();
+                let wal_ops = driver_bridge.lock().ok().map(|bg| {
+                    let (mut ops, _, _) = collect_consensus_ibcv2_packet_ops(&bg, next_height);
+                    ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                        key: b"consensus/syndicate_rollups_root".to_vec(),
+                        value: bg.syndicate_rollups.commitment().to_vec(),
+                    });
+                    ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                        key: exec_key_pre,
+                        value: exec_val_pre,
+                    });
+                    if let Some((_, _, _, _, _, _, _, _, _, _, ref next_ep_ids, _)) = p2p_finalized {
+                        if let Some((next_ep, ref next_ids)) = next_ep_ids {
+                            let next_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> = next_ids
+                                .iter()
+                                .map(|id| penumbra_pq_bridge_verifier::ValidatorEntry {
+                                    validator_id: id.validator_id,
+                                    base_view: id.registration.base_view,
+                                    upper_depth: id.registration.upper_depth,
+                                    epoch_root: id.epoch_root,
+                                    voting_power: id.voting_power,
+                                })
+                                .collect();
+                            if let Ok(v) = postcard::to_allocvec(&next_vals) {
+                                ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                                    key: format!("consensus/epochs/{next_ep}").into_bytes(),
+                                    value: v,
+                                });
+                            }
+                        }
+                    } else if (view + 1) % 512 == 0 {
+                        let next_ep = (view + 1) / 512;
+                        let next_vals = crate::bridge_proofs::next_devnet_epoch_validators(
+                            next_ep,
+                            simplex_nodes.len(),
+                            view + 1,
+                            4,
+                        );
+                        if let Ok(v) = postcard::to_allocvec(&next_vals) {
+                            ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                                key: format!("consensus/epochs/{next_ep}").into_bytes(),
+                                value: v,
+                            });
+                        }
+                    }
+                    ops
+                });
+                if let Some(ops) = wal_ops {
+                    if let Ok(wal_bytes) = postcard::to_allocvec(&PendingQmdbBatch {
+                        height: next_height,
+                        ops,
+                    }) {
+                        if let Err(e) = atomic_write_fsync(wal_path, &wal_bytes) {
+                            tracing::error!(height = next_height, error = %e, "FATAL: failed to persist pending_qmdb_batch WAL before app.commit");
+                            panic!("fatal: failed to persist pending_qmdb_batch WAL at height {next_height}: {e}");
+                        }
+                    }
+                }
+            }
             let snapshot_ms = t_snapshot.elapsed().as_secs_f64() * 1000.0;
             let t_jmt_commit = Instant::now();
             let jmt_root = app.commit(driver_storage.clone()).await;
@@ -21621,22 +21954,21 @@ pub async fn run_simplex_node(
                 let exec_key = format!("consensus/rollup_exec/{current_height:012}").into_bytes();
                 let exec_val = postcard::to_allocvec(&executed_rollup_tx_hashes).unwrap_or_default();
                 let commit_res = if let Ok(mut bg) = driver_bridge.lock() {
-                    let _ = emit_consensus_ibcv2_packets(&mut bg, current_height);
+                    let (mut batch_ops, new_next_seq, pending_ibcv2) =
+                        collect_consensus_ibcv2_packet_ops(&bg, current_height);
                     let vr_root = bg.syndicate_rollups.commitment().to_vec();
-                    let mut batch_ops = vec![
-                        penumbra_consensus_simplex::QmdbOp::Put {
-                            key: b"consensus/jmt_app_hash".to_vec(),
-                            value: last_app_hash.to_vec(),
-                        },
-                        penumbra_consensus_simplex::QmdbOp::Put {
-                            key: b"consensus/syndicate_rollups_root".to_vec(),
-                            value: vr_root,
-                        },
-                        penumbra_consensus_simplex::QmdbOp::Put {
-                            key: exec_key.clone(),
-                            value: exec_val.clone(),
-                        },
-                    ];
+                    batch_ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                        key: b"consensus/jmt_app_hash".to_vec(),
+                        value: last_app_hash.to_vec(),
+                    });
+                    batch_ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                        key: b"consensus/syndicate_rollups_root".to_vec(),
+                        value: vr_root,
+                    });
+                    batch_ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                        key: exec_key.clone(),
+                        value: exec_val.clone(),
+                    });
                     let rot_kv = p2p_next_epoch_identities.as_ref().and_then(|(next_ep, next_ids)| {
                         let next_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> = next_ids
                             .iter()
@@ -21661,18 +21993,24 @@ pub async fn run_simplex_node(
                     }
                     match bg.evm_qmdb.commit_batch(&batch_ops) {
                         Ok(root) => {
+                            if let Some(ref wp) = pending_qmdb_wal_path {
+                                let _ = std::fs::remove_file(wp);
+                            }
+                            apply_committed_consensus_ibcv2_packets(&mut bg, root, new_next_seq, pending_ibcv2);
                             if let Some(ep) = bg.evm_qmdb.prove_inclusion(&exec_key) {
                                 archived_dto.executed_rollup_tx_hashes = Some(executed_rollup_tx_hashes.clone());
                                 archived_dto.executed_rollup_tx_proof = Some(ep.clone());
-                                bg.rollup_exec_proofs.insert(current_height, (executed_rollup_tx_hashes.clone(), ep));
-                                while bg.rollup_exec_proofs.len() > 4096 {
-                                    if let Some(&oldest) = bg.rollup_exec_proofs.keys().next() {
-                                        bg.rollup_exec_proofs.remove(&oldest);
-                                    } else {
-                                        break;
+                                if block_had_rollup_tx {
+                                    bg.rollup_exec_proofs.insert(current_height, (executed_rollup_tx_hashes.clone(), ep));
+                                    while bg.rollup_exec_proofs.len() > 65_536 {
+                                        if let Some(&oldest) = bg.rollup_exec_proofs.keys().next() {
+                                            bg.rollup_exec_proofs.remove(&oldest);
+                                        } else {
+                                            break;
+                                        }
                                     }
+                                    bg.rollup_exec_proofs_dirty = true;
                                 }
-                                persist_rollup_exec_proofs(&bg.rollup_exec_proofs_path, &bg.rollup_exec_proofs);
                             }
                             Ok((root, rot_kv))
                         }
@@ -21683,6 +22021,9 @@ pub async fn run_simplex_node(
                         std::io::Error::new(std::io::ErrorKind::Other, "driver_bridge lock poisoned"),
                     ))
                 };
+                if block_had_rollup_tx {
+                    flush_rollup_exec_proofs_off_lock(&driver_bridge);
+                }
                 let (qmdb_app_root, pending_rot_kv) = match commit_res {
                     Ok(v) => v,
                     Err(e) => {
@@ -21785,22 +22126,21 @@ pub async fn run_simplex_node(
                     let exec_val = postcard::to_allocvec(&executed_rollup_tx_hashes).unwrap_or_default();
                     let (qmdb_app_root, exec_proof_opt) = match driver_bridge.lock() {
                         Ok(mut bg) => {
-                            let _ = emit_consensus_ibcv2_packets(&mut bg, current_height);
+                            let (mut batch_ops, new_next_seq, pending_ibcv2) =
+                                collect_consensus_ibcv2_packet_ops(&bg, current_height);
                             let vr_root = bg.syndicate_rollups.commitment().to_vec();
-                            let mut batch_ops = vec![
-                                penumbra_consensus_simplex::QmdbOp::Put {
-                                    key: b"consensus/jmt_app_hash".to_vec(),
-                                    value: last_app_hash.to_vec(),
-                                },
-                                penumbra_consensus_simplex::QmdbOp::Put {
-                                    key: b"consensus/syndicate_rollups_root".to_vec(),
-                                    value: vr_root,
-                                },
-                                penumbra_consensus_simplex::QmdbOp::Put {
-                                    key: exec_key.clone(),
-                                    value: exec_val.clone(),
-                                },
-                            ];
+                            batch_ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                                key: b"consensus/jmt_app_hash".to_vec(),
+                                value: last_app_hash.to_vec(),
+                            });
+                            batch_ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                                key: b"consensus/syndicate_rollups_root".to_vec(),
+                                value: vr_root,
+                            });
+                            batch_ops.push(penumbra_consensus_simplex::QmdbOp::Put {
+                                key: exec_key.clone(),
+                                value: exec_val.clone(),
+                            });
                             if let Some((_, ref k, ref v)) = pending_epoch_rot {
                                 batch_ops.push(penumbra_consensus_simplex::QmdbOp::Put {
                                     key: k.clone(),
@@ -21809,17 +22149,23 @@ pub async fn run_simplex_node(
                             }
                             match bg.evm_qmdb.commit_batch(&batch_ops) {
                                 Ok(root) => {
+                                    if let Some(ref wp) = pending_qmdb_wal_path {
+                                        let _ = std::fs::remove_file(wp);
+                                    }
+                                    apply_committed_consensus_ibcv2_packets(&mut bg, root, new_next_seq, pending_ibcv2);
                                     let ep = bg.evm_qmdb.prove_inclusion(&exec_key);
-                                    if let Some(ref p) = ep {
-                                        bg.rollup_exec_proofs.insert(current_height, (executed_rollup_tx_hashes.clone(), p.clone()));
-                                        while bg.rollup_exec_proofs.len() > 4096 {
-                                            if let Some(&oldest) = bg.rollup_exec_proofs.keys().next() {
-                                                bg.rollup_exec_proofs.remove(&oldest);
-                                            } else {
-                                                break;
+                                    if block_had_rollup_tx {
+                                        if let Some(ref p) = ep {
+                                            bg.rollup_exec_proofs.insert(current_height, (executed_rollup_tx_hashes.clone(), p.clone()));
+                                            while bg.rollup_exec_proofs.len() > 65_536 {
+                                                if let Some(&oldest) = bg.rollup_exec_proofs.keys().next() {
+                                                    bg.rollup_exec_proofs.remove(&oldest);
+                                                } else {
+                                                    break;
+                                                }
                                             }
+                                            bg.rollup_exec_proofs_dirty = true;
                                         }
-                                        persist_rollup_exec_proofs(&bg.rollup_exec_proofs_path, &bg.rollup_exec_proofs);
                                     }
                                     (root, ep)
                                 }
@@ -21834,6 +22180,9 @@ pub async fn run_simplex_node(
                             panic!("fatal: driver_bridge lock poisoned at height {current_height}");
                         }
                     };
+                    if block_had_rollup_tx {
+                        flush_rollup_exec_proofs_off_lock(&driver_bridge);
+                    }
                     let header = SimplexBlockHeader {
                         height: current_height,
                         view,
@@ -22664,6 +23013,8 @@ pub async fn run_simplex_node(
         public_router = public_router.route("/perps/markets", get(handle_perps_markets));
     }
     #[cfg(feature = "devnet-experimental")]
+    let mut exp_mutations_router: Option<Router<PqHttpState>> = None;
+    #[cfg(feature = "devnet-experimental")]
     if !mainnet_mode && !is_replicated_p2p {
         let exp_mutations = Router::new()
             .route("/escrow/room/open", post(handle_escrow_room_open))
@@ -22719,7 +23070,7 @@ pub async fn run_simplex_node(
                 pq_http_state.clone(),
                 require_privileged_middleware,
             ));
-        public_router = public_router.merge(exp_mutations);
+        exp_mutations_router = Some(exp_mutations);
     }
 
     // Dedicated loopback-only admin/operator router (physically unmounted on public :26657!).
@@ -22774,7 +23125,11 @@ pub async fn run_simplex_node(
         pq_http_state.clone(),
         require_privileged_middleware,
     ));
-    let admin_router = public_router.clone().merge(privileged_router);
+    let mut admin_router = public_router.clone().merge(privileged_router);
+    #[cfg(feature = "devnet-experimental")]
+    if let Some(ref exp_r) = exp_mutations_router {
+        admin_router = admin_router.merge(exp_r.clone());
+    }
 
     let cors_layer = if !mainnet_mode
         || std::env::var("PENUMBRA_CORS_PERMISSIVE")
@@ -22810,11 +23165,17 @@ pub async fn run_simplex_node(
         .route("/bridge/zcash/flyclient", post(handle_zcash_flyclient_submit))
         .route("/syndicates/rollups/submit-block", post(handle_syndicate_rollup_submit_block))
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024));
-    let pq_router = public_router
+    let mut pq_router = public_router
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .merge(flyclient_router)
-        .layer(cors_layer.clone())
-        .with_state(pq_http_state.clone());
+        .layer(cors_layer.clone());
+    #[cfg(feature = "devnet-experimental")]
+    if let Some(exp_r) = exp_mutations_router {
+        // Keep privileged experimental mutation routes OUTSIDE `CorsLayer::permissive()`
+        // so untrusted web origins cannot issue cross-origin requests to loopback devnet nodes.
+        pq_router = pq_router.merge(exp_r.layer(axum::extract::DefaultBodyLimit::max(1024 * 1024)));
+    }
+    let pq_router = pq_router.with_state(pq_http_state.clone());
     let admin_router = admin_router
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(pq_http_state);

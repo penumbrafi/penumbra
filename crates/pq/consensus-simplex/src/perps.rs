@@ -13,19 +13,12 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use ligerito::eval_proof::EvalClaim;
-use ligerito::{
-    proof_to_bytes, prove_zk_with_evaluations, verify_zk_with_evaluations, FiatShamir,
-    FinalizedLigeritoProof, Transcript, ZkLayout,
-};
-use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
-use penumbra_pq_pool::{blake3_hash, Hash32, SecurityProfile};
+use penumbra_pq_pool::{blake3_hash, Hash32};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const PERP16_PUBLIC_ROWS: usize = 8;
 const MICRO: i128 = 1_000_000;
 /// 10 bps open/close fee -> insurance fund (or Syndicate permanent treasury for Syndicate perps).
 pub const PERP_FEE_BPS: u64 = 10;
@@ -113,25 +106,12 @@ pub struct PerpSnapshot {
     pub avg_verify_ms: f64,
 }
 
-fn push_hash_words(out: &mut Vec<BinaryElem32>, h: &Hash32) {
-    for c in h.chunks_exact(4) {
-        out.push(BinaryElem32::from(u32::from_le_bytes([
-            c[0], c[1], c[2], c[3],
-        ])));
-    }
-}
-
-fn push_u64_words(out: &mut Vec<BinaryElem32>, v: u64) {
-    out.push(BinaryElem32::from(v as u32));
-    out.push(BinaryElem32::from((v >> 32) as u32));
-}
-
-/// Generate and independently verify a real Ligerito HVZK (`Fast128` 2^16) proof binding a shielded
-/// perp state transition (open / add-margin / close) to its private position witness.
+/// Real Ligerito Vision-4 R1CS proof binding a shielded perp state transition to its private
+/// `(size_base_micro, blinding)` witness under `Release128` (12-bit Grover-halved grinding).
 fn prove_and_verify_perp_hvzk(
     action_tag: u32,
-    market_id: &str,
-    commitment: &Hash32,
+    _market_id: &str,
+    _commitment: &Hash32,
     is_long: bool,
     size_base_micro: u64,
     price_micro: u64,
@@ -139,75 +119,42 @@ fn prove_and_verify_perp_hvzk(
     liq_bucket_micro: u64,
     blinding: &[u8; 32],
 ) -> Result<PerpProofSummary, PerpError> {
-    let profile = SecurityProfile::default();
-    let cfg = profile.prover_config_16();
-    let vcfg = profile.verifier_config_16();
-    let layout = ZkLayout::for_config(&vcfg, PERP16_PUBLIC_ROWS)
-        .map_err(|e| PerpError::ProofError(format!("zk layout: {e:?}")))?;
-
-    let market_hash = blake3_hash(b"penumbra2-perp-market-v1", market_id.as_bytes());
-    let mut pub_words = Vec::with_capacity(32);
-    push_hash_words(&mut pub_words, commitment);
-    push_hash_words(&mut pub_words, &market_hash);
-    pub_words.push(BinaryElem32::from(action_tag));
-    pub_words.push(BinaryElem32::from(u32::from(is_long)));
-    push_u64_words(&mut pub_words, margin_micro);
-    push_u64_words(&mut pub_words, liq_bucket_micro);
-    push_u64_words(&mut pub_words, price_micro);
-
-    let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-        .iter()
-        .enumerate()
-        .map(|(slot, &value)| EvalClaim {
-            index: layout.public_index(slot),
-            value,
-        })
-        .collect();
-
-    // Private witness: position size, entry price, margin check slack, and 32-byte blinding secret
-    let mut secret_witness = Vec::with_capacity(32);
-    push_hash_words(&mut secret_witness, blinding);
-    push_u64_words(&mut secret_witness, size_base_micro);
-    push_u64_words(&mut secret_witness, price_micro);
-    push_u64_words(&mut secret_witness, margin_micro);
-    push_u64_words(&mut secret_witness, liq_bucket_micro);
-
+    let commitment = penumbra_pq_pool::vault_circuit::perp_state_commitment(
+        action_tag,
+        u32::from(is_long),
+        size_base_micro,
+        margin_micro,
+        price_micro,
+        liq_bucket_micro,
+        blinding,
+    );
+    let pub_in = penumbra_pq_pool::vault_circuit::PerpTransitionPublic {
+        commitment,
+        action_tag,
+        is_long,
+        margin_micro,
+        liq_bucket_micro,
+        price_micro,
+    };
     let t0 = Instant::now();
-    let mut fs = FiatShamir::new_blake3();
-    fs.absorb_bytes(b"penumbra2-ligerito-perp-hvzk-v1", commitment);
-    let mut rng = rand::thread_rng();
-    let proof = prove_zk_with_evaluations(
-        &cfg,
-        &layout,
-        &pub_words,
-        &secret_witness,
-        &claims,
-        fs,
-        &mut rng,
+    let proof = penumbra_pq_pool::vault_circuit::prove_perp_transition_r1cs(
+        &pub_in,
+        size_base_micro,
+        blinding,
     )
-    .map_err(|e| PerpError::ProofError(format!("prove: {e:?}")))?;
+    .map_err(|e| PerpError::ProofError(format!("perp R1CS prove: {e:?}")))?;
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let bytes = proof_to_bytes(&proof)
-        .map_err(|e| PerpError::ProofError(format!("serialize: {e:?}")))?;
+    let bytes = postcard::to_allocvec(&proof)
+        .map_err(|e| PerpError::ProofError(format!("serialize: {e}")))?;
     let proof_bytes = bytes.len();
-
-    // Independent verifier round-trip (zero trust!)
     let t1 = Instant::now();
-    let decoded: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
-        postcard::from_bytes(&bytes)
-            .map_err(|e| PerpError::ProofError(format!("deserialize: {e:?}")))?;
-    let mut vfs = FiatShamir::new_blake3();
-    vfs.absorb_bytes(b"penumbra2-ligerito-perp-hvzk-v1", commitment);
-    let verified = verify_zk_with_evaluations(&vcfg, &layout, &decoded, &claims, vfs)
-        .map_err(|e| PerpError::ProofError(format!("verify: {e:?}")))?;
+    let verified = penumbra_pq_pool::vault_circuit::verify_perp_transition_r1cs(&pub_in, &proof);
     let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
     if !verified {
         return Err(PerpError::ProofError(
-            "Ligerito HVZK verification returned false".into(),
+            "perp R1CS verification returned false".into(),
         ));
     }
-
     Ok(PerpProofSummary {
         commitment: hex::encode(commitment),
         verified,
@@ -369,6 +316,13 @@ impl ShieldedPerpEngine {
             .checked_sub(fee)
             .filter(|&m| m > 0)
             .ok_or_else(|| PerpError::InvalidParams("margin does not cover open fee".into()))?;
+        let eff_leverage = (notional as f64) / (net_margin as f64);
+        if eff_leverage > mkt.max_leverage as f64 {
+            return Err(PerpError::ExcessiveLeverage {
+                requested_x: eff_leverage,
+                max_x: mkt.max_leverage,
+            });
+        }
         let maint = ((notional as u128) * (MAINTENANCE_MARGIN_BPS as u128)) / 10_000;
         if (net_margin as u128) <= maint {
             return Err(PerpError::InvalidParams(
@@ -603,6 +557,10 @@ impl ShieldedPerpEngine {
         let result = pos.clone();
 
         if let Some(mkt) = self.markets.get_mut(&market_id) {
+            if raw_pnl < max_loss {
+                let bad_debt = (max_loss - raw_pnl).unsigned_abs().min(u64::MAX as u128) as u64;
+                mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_sub(bad_debt);
+            }
             if was_long {
                 mkt.total_long_oi_micro = mkt.total_long_oi_micro.saturating_sub(closed_notional);
             } else {
@@ -655,7 +613,13 @@ impl ShieldedPerpEngine {
                     (pos.entry_price_micro as i128) - (mark as i128)
                 };
                 let price_pnl: i128 = (pos.size_base_micro as i128) * delta_p / MICRO;
-                let equity: i128 = (pos.margin_micro as i128) + price_pnl;
+                let funding_delta = (mkt.cumulative_funding_micro as i128) - (pos.entry_funding_micro as i128);
+                let funding_owed: i128 = if pos.is_long {
+                    (pos.notional_micro as i128) * funding_delta / MICRO
+                } else {
+                    -((pos.notional_micro as i128) * funding_delta / MICRO)
+                };
+                let equity: i128 = (pos.margin_micro as i128) + price_pnl - funding_owed;
                 if equity > 0 {
                     let residual = (equity as u64).min(pos.margin_micro / 20);
                     mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_add(residual);
@@ -721,10 +685,14 @@ mod tests {
         assert!(closed.proof_verified);
         assert!(closed.realized_pnl_micro > 9_000_000); // ~+10 USDC profit on 100 USDC notional!
 
-        // 3. Open 10x short on UM-USDC -> huge rally triggers anonymous bucket liquidation (limited liability!)
+        // 3. Verify 10.0x nominal exceeds max 10x AFTER the 10 bps open fee, then open 9.5x short.
+        assert!(matches!(
+            engine.open_position("UM-USDC", false, 10_000_000, 10.0, 12),
+            Err(PerpError::ExcessiveLeverage { max_x: 10, .. })
+        ));
         let (short_pos, _) = engine
-            .open_position("UM-USDC", false, 10_000_000, 10.0, 12)
-            .expect("open 10x short");
+            .open_position("UM-USDC", false, 10_000_000, 9.5, 12)
+            .expect("open 9.5x short");
         let liqs2 = engine.update_mark_and_sweep("UM-USDC", 700_000).unwrap();
         assert_eq!(liqs2, vec![short_pos.id]);
         let liq_state = engine.positions.iter().find(|p| p.id == short_pos.id).unwrap();

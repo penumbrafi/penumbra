@@ -234,6 +234,21 @@ pub fn zk_deltas_hash_words(deltas: &[SettlementDelta]) -> [u32; 8] {
         let mm = d.memo.as_bytes();
         pre.extend_from_slice(&(mm.len() as u32).to_le_bytes());
         pre.extend_from_slice(mm);
+        match d
+            .recipient_ek_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ek) => {
+                pre.push(1);
+                let ek_low = ek.to_ascii_lowercase();
+                let eb = ek_low.as_bytes();
+                pre.extend_from_slice(&(eb.len() as u32).to_le_bytes());
+                pre.extend_from_slice(eb);
+            }
+            None => pre.push(0),
+        }
     }
     bytes32_to_le_words(&blake3_hash(b"penumbra2-voc-zk-deltas-v1", &pre))
 }
@@ -296,6 +311,21 @@ pub fn zk_inbox_slice_hash_words(entries: &[RollupInboxEntry]) -> [u32; 8] {
         pre.extend_from_slice(&(mm.len() as u32).to_le_bytes());
         pre.extend_from_slice(mm);
         pre.push(u8::from(e.force_exited));
+        match e
+            .sender_ek_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ek) => {
+                pre.push(1);
+                let ek_low = ek.to_ascii_lowercase();
+                let eb = ek_low.as_bytes();
+                pre.extend_from_slice(&(eb.len() as u32).to_le_bytes());
+                pre.extend_from_slice(eb);
+            }
+            None => pre.push(0),
+        }
     }
     bytes32_to_le_words(&blake3_hash(b"penumbra2-voc-zk-inbox-v1", &pre))
 }
@@ -1256,5 +1286,25 @@ mod tests {
         let mut bad_ctx = ctx.clone();
         bad_ctx.consumed_inbox_entries = &tampered;
         assert!(verify_rollup_zk_proof(&bad_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+
+        // Injecting or mutating sender_ek_hex / recipient_ek_hex changes ZK header commitments.
+        let ek_hex = hex::encode([0x11u8; penumbra_pq_pool::memo::MLKEM768_EK_BYTES]);
+        let mut ek_tampered = inbox.clone();
+        ek_tampered[0].sender_ek_hex = Some(ek_hex.clone());
+        let mut bad_ek_ctx = ctx.clone();
+        bad_ek_ctx.consumed_inbox_entries = &ek_tampered;
+        assert!(verify_rollup_zk_proof(&bad_ek_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
+        let d0 = vec![SettlementDelta {
+            recipient_pq_addr: "addr".into(),
+            denom: "UM".into(),
+            amount_micro: 100,
+            memo: "m".into(),
+            recipient_ek_hex: None,
+        }];
+        let d1 = vec![SettlementDelta {
+            recipient_ek_hex: Some(ek_hex),
+            ..d0[0].clone()
+        }];
+        assert_ne!(zk_deltas_hash_words(&d0), zk_deltas_hash_words(&d1));
     }
 }

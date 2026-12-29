@@ -17,13 +17,7 @@ use std::time::Instant;
 
 use chacha20poly1305::aead::{Aead, NewAead};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use ligerito::eval_proof::EvalClaim;
-use ligerito::{
-    proof_to_bytes, prove_zk_with_evaluations, verify_zk_with_evaluations, FiatShamir,
-    FinalizedLigeritoProof, Transcript, ZkLayout,
-};
-use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
-use penumbra_pq_pool::{blake3_hash, Hash32, SecurityProfile};
+use penumbra_pq_pool::{blake3_hash, Hash32};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -31,7 +25,6 @@ use thiserror::Error;
 
 /// Canonical concentric ownership tiers in basis points (`1 bp = 0.01%`, `100 bps = 1.00%`).
 pub const CHAT_TIERS_BPS: &[u16] = &[0, 1, 10, 100, 500];
-const CHAT16_PUBLIC_ROWS: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum ChatError {
@@ -366,79 +359,40 @@ impl TieredSyndicateChat {
         held_shares: u64,
         total_supply: u64,
     ) -> Result<OwnershipTierProof, ChatError> {
-        let supply = total_supply.max(1) as u128;
-        let raw_bps = ((held_shares as u128).saturating_mul(10_000) / supply).min(10_000) as u16;
+        let supply = total_supply.max(1);
+        let raw_bps = ((held_shares as u128).saturating_mul(10_000) / (supply as u128)).min(10_000) as u16;
         let verified_bps = normalize_tier_bps(raw_bps);
 
         let mut blinding = [0u8; 32];
         OsRng.fill_bytes(&mut blinding);
-        let mut commit_in = Vec::with_capacity(64 + token_id.len());
-        commit_in.extend_from_slice(token_id.as_bytes());
-        commit_in.extend_from_slice(&held_shares.to_le_bytes());
-        commit_in.extend_from_slice(&verified_bps.to_le_bytes());
-        commit_in.extend_from_slice(&blinding);
-        let commitment = blake3_hash(b"penumbra2-chat-tier-proof-v1", &commit_in);
-
-        let profile = SecurityProfile::default();
-        let cfg = profile.prover_config_16();
-        let vcfg = profile.verifier_config_16();
-        let layout = ZkLayout::for_config(&vcfg, CHAT16_PUBLIC_ROWS)
-            .map_err(|e| ChatError::ProofError(format!("layout: {e:?}")))?;
-
-        let mut pub_words = Vec::with_capacity(16);
-        for c in commitment.chunks_exact(4) {
-            pub_words.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-        }
-        pub_words.push(BinaryElem32::from(verified_bps as u32));
-        pub_words.push(BinaryElem32::from(self.epoch as u32));
-
-        let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-            .iter()
-            .enumerate()
-            .map(|(slot, &value)| EvalClaim {
-                index: layout.public_index(slot),
-                value,
-            })
-            .collect();
-
-        let mut secret_witness = Vec::with_capacity(16);
-        for c in blinding.chunks_exact(4) {
-            secret_witness.push(BinaryElem32::from(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-        }
-        secret_witness.push(BinaryElem32::from(held_shares as u32));
-        secret_witness.push(BinaryElem32::from((held_shares >> 32) as u32));
-
+        let commitment = penumbra_pq_pool::vault_circuit::ownership_tier_commitment(
+            held_shares,
+            verified_bps,
+            &blinding,
+        );
+        let pub_in = penumbra_pq_pool::vault_circuit::OwnershipTierPublic {
+            commitment,
+            verified_bps,
+            total_supply: supply,
+            epoch: self.epoch,
+        };
         let t0 = Instant::now();
-        let mut fs = FiatShamir::new_blake3();
-        fs.absorb_bytes(b"penumbra2-chat-ownership-hvzk-v1", &commitment);
-        let mut rng = rand::thread_rng();
-        let proof = prove_zk_with_evaluations(
-            &cfg,
-            &layout,
-            &pub_words,
-            &secret_witness,
-            &claims,
-            fs,
-            &mut rng,
+        let proof = penumbra_pq_pool::vault_circuit::prove_ownership_tier_r1cs(
+            &pub_in,
+            held_shares,
+            &blinding,
         )
-        .map_err(|e| ChatError::ProofError(format!("prove: {e:?}")))?;
+        .map_err(|e| ChatError::ProofError(format!("tier R1CS prove: {e:?}")))?;
         let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let bytes =
-            proof_to_bytes(&proof).map_err(|e| ChatError::ProofError(format!("ser: {e:?}")))?;
+        let bytes = postcard::to_allocvec(&proof)
+            .map_err(|e| ChatError::ProofError(format!("ser: {e}")))?;
         let proof_bytes = bytes.len();
 
         let t1 = Instant::now();
-        let decoded: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> =
-            postcard::from_bytes(&bytes)
-                .map_err(|e| ChatError::ProofError(format!("deser: {e:?}")))?;
-        let mut vfs = FiatShamir::new_blake3();
-        vfs.absorb_bytes(b"penumbra2-chat-ownership-hvzk-v1", &commitment);
-        let verified = verify_zk_with_evaluations(&vcfg, &layout, &decoded, &claims, vfs)
-            .map_err(|e| ChatError::ProofError(format!("verify: {e:?}")))?;
+        let verified = penumbra_pq_pool::vault_circuit::verify_ownership_tier_r1cs(&pub_in, &proof);
         let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
         if !verified {
-            return Err(ChatError::ProofError("verification returned false".into()));
+            return Err(ChatError::ProofError("tier R1CS verification returned false".into()));
         }
 
         let ring_key_fingerprint = if verified_bps > 0 {

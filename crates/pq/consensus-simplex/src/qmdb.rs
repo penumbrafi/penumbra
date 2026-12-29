@@ -21,6 +21,8 @@ pub enum QmdbError {
     Codec(String),
     #[error("corrupted QMDB log record at offset {0}")]
     CorruptedRecord(usize),
+    #[error("QMDB log entered corrupted state after failed rollback")]
+    CorruptedLog,
 }
 
 /// Append-only operation logged to `ops.qmdb` and committed into the BLAKE3 MMR.
@@ -396,6 +398,8 @@ pub struct QmdbStore {
     bitmap: ActiveBitmap,
     next_loc: u64,
     total_log_bytes: u64,
+    /// Set to `true` if a failed write/sync could not be cleanly rolled back via `set_len`/`seek`/`sync_data`.
+    corrupted: bool,
 }
 
 impl QmdbStore {
@@ -472,6 +476,7 @@ impl QmdbStore {
             bitmap,
             next_loc,
             total_log_bytes,
+            corrupted: false,
         })
     }
 
@@ -503,6 +508,9 @@ impl QmdbStore {
     }
 
     fn append_op(&mut self, op: QmdbOp) -> Result<(), QmdbError> {
+        if self.corrupted {
+            return Err(QmdbError::CorruptedLog);
+        }
         let payload =
             postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
         let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
@@ -515,9 +523,14 @@ impl QmdbStore {
         let prev_len = self.total_log_bytes;
         if let Err(e) = self.log_file.write_all(&frame) {
             use std::io::Seek as _;
-            let _ = self.log_file.set_len(prev_len);
-            let _ = self.log_file.seek(std::io::SeekFrom::End(0));
-            let _ = self.log_file.sync_data();
+            let rb = self
+                .log_file
+                .set_len(prev_len)
+                .and_then(|_| self.log_file.seek(std::io::SeekFrom::End(0)))
+                .and_then(|_| self.log_file.sync_data());
+            if rb.is_err() {
+                self.corrupted = true;
+            }
             return Err(e.into());
         }
         self.total_log_bytes += frame.len() as u64;
@@ -572,6 +585,9 @@ impl QmdbStore {
     /// On any write or sync failure, the log file is truncated back to its prior length
     /// BEFORE mutating any in-memory index, MMR, or bitmap state.
     pub fn commit_batch(&mut self, ops: &[QmdbOp]) -> Result<Hash32, QmdbError> {
+        if self.corrupted {
+            return Err(QmdbError::CorruptedLog);
+        }
         if ops.is_empty() {
             return self.commit();
         }
@@ -595,9 +611,14 @@ impl QmdbStore {
             .and_then(|_| self.log_file.sync_data());
         if let Err(e) = io_res {
             use std::io::Seek as _;
-            let _ = self.log_file.set_len(prev_len);
-            let _ = self.log_file.seek(std::io::SeekFrom::End(0));
-            let _ = self.log_file.sync_data();
+            let rb = self
+                .log_file
+                .set_len(prev_len)
+                .and_then(|_| self.log_file.seek(std::io::SeekFrom::End(0)))
+                .and_then(|_| self.log_file.sync_data());
+            if rb.is_err() {
+                self.corrupted = true;
+            }
             return Err(e.into());
         }
         self.total_log_bytes = self.total_log_bytes.saturating_add(batch_buf.len() as u64);
@@ -615,6 +636,9 @@ impl QmdbStore {
 
     /// Flush appended operations to disk and return the authenticated QMDB root (`mmr || bitmap`).
     pub fn commit(&mut self) -> Result<Hash32, QmdbError> {
+        if self.corrupted {
+            return Err(QmdbError::CorruptedLog);
+        }
         self.log_file.flush()?;
         self.log_file.sync_data()?;
         Ok(self.root())
@@ -644,6 +668,9 @@ impl QmdbStore {
     /// Compact/prune all superseded & deleted log entries into a fresh sequential log file,
     /// keeping validator disk usage strictly bounded!
     pub fn prune_inactive(&mut self) -> Result<u64, QmdbError> {
+        if self.corrupted {
+            return Err(QmdbError::CorruptedLog);
+        }
         let mut live: Vec<(Vec<u8>, Vec<u8>)> = self
             .index
             .iter()
@@ -702,17 +729,23 @@ impl QmdbStore {
             return Err(e);
         }
 
+        // Open the compacted file in append mode BEFORE rename so a transient open failure
+        // (e.g., EMFILE) never leaves `self.log_file` pointing at an unlinked inode.
+        let reopened = match OpenOptions::new().append(true).open(&tmp_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+        };
         if let Err(e) = fs::rename(&tmp_path, &self.log_path) {
+            drop(reopened);
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
         if let Ok(dir_f) = File::open(&self.dir) {
             let _ = dir_f.sync_all();
         }
-        let reopened = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)?;
         self.log_file = reopened;
         let reclaimed = self.total_log_bytes.saturating_sub(new_bytes);
         self.index = new_index;

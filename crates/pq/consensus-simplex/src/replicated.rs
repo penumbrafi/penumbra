@@ -1340,7 +1340,10 @@ pub async fn spawn_replicated_simplex_driver(
             epoch_index = view / views_per_epoch;
             restarted_from_disk = true;
         } else if hwm.last_committed_height > 0 {
-            restarted_from_disk = true;
+            panic!(
+                "fatal: Cnidarium height {} diverges from HWM height {} with no archived block at height {}; refusing to reset view/epoch to 0",
+                cfg.initial_height, hwm.last_committed_height, cfg.initial_height
+            );
         }
     }
 
@@ -2671,14 +2674,14 @@ impl ReplicatedSimplexActor {
                 self.sync_queue.clear();
                 return;
             };
-            // Advance skipped views between self.view and blk.header.view into nullified_slots.
-            if blk.header.view > self.view {
-                self.nullified_slots = self
-                    .nullified_slots
-                    .saturating_add(blk.header.view - self.view);
-                self.nullified_counter
-                    .store(self.nullified_slots, Ordering::Relaxed);
-            }
+            // Compute skipped views without mutating state until `block_tx.try_send` succeeds
+            // (avoids double-counting `nullified_slots` under backpressure).
+            let next_nullified_slots = if blk.header.view > self.view {
+                self.nullified_slots
+                    .saturating_add(blk.header.view - self.view)
+            } else {
+                self.nullified_slots
+            };
             let notarize_bytes: usize = blk.notarize_votes.iter().map(|(_, b)| b.len()).sum();
             let finalize_bytes: usize = blk.finalize_votes.iter().map(|(_, b)| b.len()).sum();
             let (ack_tx, ack_rx) = oneshot::channel();
@@ -2699,7 +2702,10 @@ impl ReplicatedSimplexActor {
                         );
                         if let Some(sched) = self.pending_epoch_schedules.get(&next_ep) {
                             for spec in &sched.validators {
-                                if spec.index < next_ids.len() {
+                                if spec.index < next_ids.len()
+                                    && self.bonsai_pks.get(spec.index).copied()
+                                        == Some(spec.bonsai_pk)
+                                {
                                     next_ids[spec.index].voting_power = spec.voting_power.max(1);
                                 }
                             }
@@ -2721,7 +2727,7 @@ impl ReplicatedSimplexActor {
                 zoda_root: blk.header.zoda_root,
                 notarize_bytes,
                 finalize_bytes,
-                nullified_slots: self.nullified_slots,
+                nullified_slots: next_nullified_slots,
                 epoch_index: self.epoch_for_view(blk.header.view),
                 v1_txs: blk.v1_txs.clone(),
                 pq_txs: blk.pq_txs.clone(),
@@ -2734,7 +2740,13 @@ impl ReplicatedSimplexActor {
                 next_epoch_identities,
                 commit_ack: ack_tx,
             };
+            // Persist QC-finalized archived block BEFORE handing off to the block driver so
+            // crash recovery after `app.commit` always finds the exact finalized header/view/digest.
+            self.persist_archived_block(blk.clone());
             if self.block_tx.try_send(finalized).is_ok() {
+                self.nullified_slots = next_nullified_slots;
+                self.nullified_counter
+                    .store(self.nullified_slots, Ordering::Relaxed);
                 for (idx, _) in &blk.notarize_votes {
                     self.record_peer_verified_view(*idx, blk.header.view);
                 }
@@ -3012,14 +3024,7 @@ impl ReplicatedSimplexActor {
                     return;
                 };
                 if da.zoda_root != header.zoda_root {
-                    if da.legacy_v1_root == header.zoda_root {
-                        tracing::warn!(
-                            height = header.height,
-                            "accepting legacy v1 ZODA root on QC-finalized catchup block"
-                        );
-                    } else {
-                        return;
-                    }
+                    return;
                 }
                 let my_shard = da.shards[self.my_index].clone();
                 self.handle_propose(None, header, slot_time_ms, v1_txs, pq_txs, my_shard);
@@ -3935,7 +3940,10 @@ impl ReplicatedSimplexActor {
                         );
                         if let Some(sched) = self.pending_epoch_schedules.get(&next_ep) {
                             for spec in &sched.validators {
-                                if spec.index < next_ids.len() {
+                                if spec.index < next_ids.len()
+                                    && self.bonsai_pks.get(spec.index).copied()
+                                        == Some(spec.bonsai_pk)
+                                {
                                     next_ids[spec.index].voting_power = spec.voting_power.max(1);
                                 }
                             }
@@ -3971,6 +3979,9 @@ impl ReplicatedSimplexActor {
                 next_epoch_identities,
                 commit_ack: ack_tx,
             };
+            // Persist QC-finalized archived block BEFORE handing off to the block driver so
+            // crash recovery after `app.commit` always finds the exact finalized header/view/digest.
+            self.persist_archived_block(archived.clone());
             if self.block_tx.try_send(block).is_ok() {
                 // Remove committed txs from local mempools only after handoff succeeds.
                 let committed_v1: HashSet<Hash32> = committed

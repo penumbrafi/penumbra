@@ -222,29 +222,42 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 
 fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     use std::io::Write as _;
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create parent dir {}", parent.display()))?;
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        "{}.{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("secret"),
+        std::process::id(),
+        seq
+    ));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
     let mut f = opts
-        .open(path)
-        .with_context(|| format!("create secret file {}", path.display()))?;
-    f.write_all(content.as_bytes())
-        .with_context(|| format!("write secret file {}", path.display()))?;
-    f.sync_all()
-        .with_context(|| format!("fsync secret file {}", path.display()))?;
-    if let Some(parent) = path.parent() {
-        let dir_path = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        if let Ok(dir) = std::fs::File::open(dir_path) {
-            let _ = dir.sync_all();
-        }
+        .open(&tmp)
+        .with_context(|| format!("create secret file {}", tmp.display()))?;
+    let wres = f.write_all(content.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = wres {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write/fsync secret file {}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename secret file {}", path.display()));
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -355,27 +368,32 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
                 );
             }
         }
-        let raw = std::fs::read_to_string(&kms_token_path)
-            .with_context(|| format!("read {}", kms_token_path.display()))?;
-        let trimmed = raw.trim().to_string();
+        let raw = zeroize::Zeroizing::new(
+            std::fs::read_to_string(&kms_token_path)
+                .with_context(|| format!("read {}", kms_token_path.display()))?,
+        );
+        let trimmed = zeroize::Zeroizing::new(raw.trim().to_string());
         if trimmed.is_empty() {
-            let mut t = [0u8; 32];
-            OsRng.fill_bytes(&mut t);
-            let h = hex::encode(t);
-            write_secret_file(&kms_token_path, &format!("{h}\n"))?;
+            let mut t = zeroize::Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(&mut *t);
+            let h = zeroize::Zeroizing::new(hex::encode(*t));
+            let content = zeroize::Zeroizing::new(format!("{}\n", *h));
+            write_secret_file(&kms_token_path, &content)?;
             h
         } else {
             set_mode(&kms_token_path, 0o600)?;
             trimmed
         }
     } else {
-        let mut t = [0u8; 32];
-        OsRng.fill_bytes(&mut t);
-        let h = hex::encode(t);
-        write_secret_file(&kms_token_path, &format!("{h}\n"))?;
+        let mut t = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *t);
+        let h = zeroize::Zeroizing::new(hex::encode(*t));
+        let content = zeroize::Zeroizing::new(format!("{}\n", *h));
+        write_secret_file(&kms_token_path, &content)?;
         h
     };
-    write_secret_file(&kms_env_path, &format!("PENUMBRA_KMS_RPC_TOKEN={token_hex}\n"))?;
+    let env_content = zeroize::Zeroizing::new(format!("PENUMBRA_KMS_RPC_TOKEN={}\n", *token_hex));
+    write_secret_file(&kms_env_path, &env_content)?;
 
     // 4. Shared public validator set from bootstrap (verify pinned hash BEFORE writing state!).
     let validators_json = serde_json::to_string_pretty(&info.validators)

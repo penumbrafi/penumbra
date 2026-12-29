@@ -295,22 +295,26 @@ impl ZcashVaultRuntime {
                         ));
                     }
                 }
-                let raw = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                let raw = zeroize::Zeroizing::new(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("read {}: {e}", path.display()))?,
+                );
                 let persisted: PersistedZcashVault = serde_json::from_str(&raw)
                     .map_err(|e| format!("parse {}: {e}", path.display()))?;
                 let sk_hex = persisted
                     .sk_hex
                     .as_deref()
                     .ok_or_else(|| "persisted vault is watch-only (missing sk_hex)".to_string())?;
-                let sk_vec = hex::decode(sk_hex.trim())
-                    .map_err(|e| format!("decode vault sk_hex: {e}"))?;
-                let sk: [u8; 32] = sk_vec
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "vault sk_hex must be 32 bytes".to_string())?;
+                let sk_vec = zeroize::Zeroizing::new(
+                    hex::decode(sk_hex.trim())
+                        .map_err(|e| format!("decode vault sk_hex: {e}"))?,
+                );
+                let sk = zeroize::Zeroizing::new(
+                    <[u8; 32]>::try_from(sk_vec.as_slice())
+                        .map_err(|_| "vault sk_hex must be 32 bytes".to_string())?,
+                );
                 (
-                    sk,
+                    *sk,
                     persisted.last_scanned_height,
                     persisted.routes,
                     persisted.seen_nullifiers,

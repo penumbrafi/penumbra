@@ -98,13 +98,41 @@ async fn put_manifest(State(h): State<Hub>, UrlPath(id): UrlPath<String>, body: 
         return Err(bad(StatusCode::FORBIDDEN, "model is not published on penumbra-2"));
     }
     let p = h.manifest_path(&id);
-    let tmp = p.with_file_name(format!("{id}.tmp.{}", std::process::id()));
-    tokio::fs::write(&tmp, &body)
+    let tmp = p.with_file_name(format!(
+        "{id}.tmp.{}.{}",
+        std::process::id(),
+        rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+    ));
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
         .await
         .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    tokio::fs::rename(&tmp, &p)
-        .await
-        .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let write_res = async {
+        f.write_all(&body).await?;
+        f.sync_all().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, &p).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     h.index(&m).await;
     Ok(StatusCode::CREATED)
 }

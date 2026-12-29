@@ -196,20 +196,23 @@ fn load_or_create_seed(path: &Path) -> Result<[u8; 32]> {
                 ));
             }
         }
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read seed file {}", path.display()))?;
-        let bytes = hex_to_bytes(raw.trim())?;
-        let arr: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("seed file must contain 32-byte hex"))?;
-        return Ok(arr);
+        let raw = zeroize::Zeroizing::new(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read seed file {}", path.display()))?,
+        );
+        let bytes = zeroize::Zeroizing::new(hex_to_bytes(raw.trim())?);
+        let arr = zeroize::Zeroizing::new(
+            <[u8; 32]>::try_from(bytes.as_slice())
+                .map_err(|_| anyhow::anyhow!("seed file must contain 32-byte hex"))?,
+        );
+        return Ok(*arr);
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut seed = [0u8; 32];
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     use rand::RngCore as _;
-    rand::rngs::OsRng.fill_bytes(&mut seed);
+    rand::rngs::OsRng.fill_bytes(&mut *seed);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -221,11 +224,12 @@ fn load_or_create_seed(path: &Path) -> Result<[u8; 32]> {
     let mut f = opts
         .open(path)
         .with_context(|| format!("create seed file {}", path.display()))?;
-    f.write_all(format!("{}\n", hex::encode(seed)).as_bytes())
+    let seed_line = zeroize::Zeroizing::new(format!("{}\n", hex::encode(&*seed)));
+    f.write_all(seed_line.as_bytes())
         .with_context(|| format!("write seed file {}", path.display()))?;
     f.sync_all()
         .with_context(|| format!("sync seed file {}", path.display()))?;
-    Ok(seed)
+    Ok(*seed)
 }
 
 fn random_32() -> [u8; 32] {

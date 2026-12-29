@@ -11,7 +11,7 @@
 //! `debt_principal`, `apr_bps`, `maint_bps`, `window_blocks`, or the exact liquidation price.
 
 use ligerito::AdmissionPolicy;
-use ligerito_binary_fields::BinaryElem128 as F;
+use ligerito_binary_fields::{BinaryElem128 as F, BinaryFieldElement};
 use serde::{Deserialize, Serialize};
 
 use crate::gadgets::{add_bits, alloc_bits, const_bits, enforce_bits_eq, extend, hash_elems, select};
@@ -22,7 +22,11 @@ use crate::vision::{self, fe, Digest};
 
 pub const D_VAULT_TERMS: u128 = 0x7032_7674_726d_0000_0000_0000_0000_0001;
 pub const D_VAULT_CM: u128 = 0x7032_7663_6d00_0000_0000_0000_0000_0002;
+pub const D_OWNERSHIP_TIER_CM: u128 = 0x7032_7469_6572_0000_0000_0000_0000_0003;
+pub const D_PERP_STATE_CM: u128 = 0x7032_7065_7270_0000_0000_0000_0000_0004;
 pub const VAULT_SOLVENCY_DOMAIN: &[u8] = b"penumbra2-vault-solvency-r1cs-v1";
+pub const OWNERSHIP_TIER_DOMAIN: &[u8] = b"penumbra2-ownership-tier-r1cs-v1";
+pub const PERP_TRANSITION_DOMAIN: &[u8] = b"penumbra2-perp-transition-r1cs-v1";
 pub const VAULT_SOLVENCY_QUERIES: usize = 121;
 
 const MICRO: u128 = 1_000_000;
@@ -384,6 +388,207 @@ pub fn verify_vault_solvency_with_policy(
     r1cs_proof::verify_with_policy(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, proof, policy)
 }
 
+// ---------------------------------------------------------------------------
+// Ownership-Tier R1CS Circuit (replaces zero-constraint PCS openings in chat)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipTierPublic {
+    pub commitment: [u8; 32],
+    pub verified_bps: u16,
+    pub total_supply: u64,
+    pub epoch: u64,
+}
+
+impl OwnershipTierPublic {
+    pub fn context_bytes(&self) -> Vec<u8> {
+        let mut ctx = Vec::with_capacity(50);
+        ctx.extend_from_slice(&self.commitment);
+        ctx.extend_from_slice(&self.verified_bps.to_le_bytes());
+        ctx.extend_from_slice(&self.total_supply.to_le_bytes());
+        ctx.extend_from_slice(&self.epoch.to_le_bytes());
+        ctx
+    }
+}
+
+pub fn ownership_tier_commitment(
+    held_shares: u64,
+    verified_bps: u16,
+    blinding: &[u8; 32],
+) -> [u8; 32] {
+    let r = vision::digest_from_bytes(blinding);
+    vision::digest_to_bytes(vision::hash_elems(
+        D_OWNERSHIP_TIER_CM,
+        &[fe(held_shares as u128), fe(verified_bps as u128), r[0], r[1]],
+    ))
+}
+
+fn synthesize_ownership_tier(
+    cs: &mut Cs,
+    pub_in: &OwnershipTierPublic,
+    witness: Option<(u64, &[u8; 32])>,
+) {
+    let (held_v, r_v) = match witness {
+        Some((h, b)) => (h as u128, vision::digest_from_bytes(b)),
+        None => (0u128, [F::zero(), F::zero()]),
+    };
+    let lhs_v = held_v.saturating_mul(BPS);
+    let rhs_v = (pub_in.verified_bps as u128).saturating_mul(pub_in.total_supply.max(1) as u128);
+    let slack_v = if witness.is_some() {
+        lhs_v.saturating_sub(rhs_v)
+    } else {
+        0
+    };
+    let (held_bits, held_packed) = alloc_bits(cs, held_v, 64);
+    let (slack_bits, _) = alloc_bits(cs, slack_v, 128);
+    let r0 = Lc::var(cs.witness(|| r_v[0]));
+    let r1 = Lc::var(cs.witness(|| r_v[1]));
+
+    // Enforce held_shares * 10_000 == verified_bps * total_supply + slack (no carry).
+    let lhs_bits = mul_bits_const(cs, &held_bits, BPS, 128);
+    let rhs_bits = const_bits(rhs_v, 128);
+    let rhs_plus_slack = add_bits_no_overflow(cs, &rhs_bits, &slack_bits);
+    enforce_bits_eq(cs, &rhs_plus_slack, &lhs_bits);
+
+    let cm = hash_elems(
+        cs,
+        D_OWNERSHIP_TIER_CM,
+        &[
+            held_packed,
+            Lc::constant(fe(pub_in.verified_bps as u128)),
+            r0,
+            r1,
+        ],
+    );
+    let exp_cm = vision::digest_from_bytes(&pub_in.commitment);
+    cs.enforce_eq(cm[0].clone(), Lc::constant(exp_cm[0]));
+    cs.enforce_eq(cm[1].clone(), Lc::constant(exp_cm[1]));
+}
+
+pub fn prove_ownership_tier_r1cs(
+    pub_in: &OwnershipTierPublic,
+    held_shares: u64,
+    blinding: &[u8; 32],
+) -> Result<R1csProof, R1csError> {
+    let mut cs = Cs::new_prover();
+    synthesize_ownership_tier(&mut cs, pub_in, Some((held_shares, blinding)));
+    let ctx = pub_in.context_bytes();
+    let q = r1cs_proof::queries_for_policy_and_rate(AdmissionPolicy::Release128, 12, 3)
+        .ok_or_else(|| R1csError::Ligerito("no admissible rate-1/8 query count".into()))?;
+    r1cs_proof::prove_grinded_with_rate(&cs, OWNERSHIP_TIER_DOMAIN, &ctx, q, 12, 3)
+}
+
+pub fn verify_ownership_tier_r1cs(pub_in: &OwnershipTierPublic, proof: &R1csProof) -> bool {
+    let mut cs = Cs::new_verifier();
+    synthesize_ownership_tier(&mut cs, pub_in, None);
+    let ctx = pub_in.context_bytes();
+    r1cs_proof::verify_with_policy(&cs, OWNERSHIP_TIER_DOMAIN, &ctx, proof, AdmissionPolicy::Release128)
+}
+
+// ---------------------------------------------------------------------------
+// Perp State-Transition R1CS Circuit (replaces zero-constraint PCS openings)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerpTransitionPublic {
+    pub commitment: [u8; 32],
+    pub action_tag: u32,
+    pub is_long: bool,
+    pub margin_micro: u64,
+    pub liq_bucket_micro: u64,
+    pub price_micro: u64,
+}
+
+impl PerpTransitionPublic {
+    pub fn context_bytes(&self) -> Vec<u8> {
+        let mut ctx = Vec::with_capacity(61);
+        ctx.extend_from_slice(&self.commitment);
+        ctx.extend_from_slice(&self.action_tag.to_le_bytes());
+        ctx.push(u8::from(self.is_long));
+        ctx.extend_from_slice(&self.margin_micro.to_le_bytes());
+        ctx.extend_from_slice(&self.liq_bucket_micro.to_le_bytes());
+        ctx.extend_from_slice(&self.price_micro.to_le_bytes());
+        ctx
+    }
+}
+
+pub fn perp_state_commitment(
+    action_tag: u32,
+    is_long_u32: u32,
+    size_base_micro: u64,
+    margin_micro: u64,
+    price_micro: u64,
+    liq_bucket_micro: u64,
+    blinding: &[u8; 32],
+) -> [u8; 32] {
+    let r = vision::digest_from_bytes(blinding);
+    vision::digest_to_bytes(vision::hash_elems(
+        D_PERP_STATE_CM,
+        &[
+            fe(action_tag as u128),
+            fe(is_long_u32 as u128),
+            fe(size_base_micro as u128),
+            fe(margin_micro as u128),
+            fe(price_micro as u128),
+            fe(liq_bucket_micro as u128),
+            r[0],
+            r[1],
+        ],
+    ))
+}
+
+fn synthesize_perp_transition(
+    cs: &mut Cs,
+    pub_in: &PerpTransitionPublic,
+    witness: Option<(u64, &[u8; 32])>,
+) {
+    let (size_v, r_v) = match witness {
+        Some((sz, b)) => (sz as u128, vision::digest_from_bytes(b)),
+        None => (0u128, [F::zero(), F::zero()]),
+    };
+    let (_size_bits, size_packed) = alloc_bits(cs, size_v, 64);
+    let r0 = Lc::var(cs.witness(|| r_v[0]));
+    let r1 = Lc::var(cs.witness(|| r_v[1]));
+
+    let cm = hash_elems(
+        cs,
+        D_PERP_STATE_CM,
+        &[
+            Lc::constant(fe(pub_in.action_tag as u128)),
+            Lc::constant(fe(u128::from(pub_in.is_long))),
+            size_packed,
+            Lc::constant(fe(pub_in.margin_micro as u128)),
+            Lc::constant(fe(pub_in.price_micro as u128)),
+            Lc::constant(fe(pub_in.liq_bucket_micro as u128)),
+            r0,
+            r1,
+        ],
+    );
+    let exp_cm = vision::digest_from_bytes(&pub_in.commitment);
+    cs.enforce_eq(cm[0].clone(), Lc::constant(exp_cm[0]));
+    cs.enforce_eq(cm[1].clone(), Lc::constant(exp_cm[1]));
+}
+
+pub fn prove_perp_transition_r1cs(
+    pub_in: &PerpTransitionPublic,
+    size_base_micro: u64,
+    blinding: &[u8; 32],
+) -> Result<R1csProof, R1csError> {
+    let mut cs = Cs::new_prover();
+    synthesize_perp_transition(&mut cs, pub_in, Some((size_base_micro, blinding)));
+    let ctx = pub_in.context_bytes();
+    let q = r1cs_proof::queries_for_policy_and_rate(AdmissionPolicy::Release128, 12, 3)
+        .ok_or_else(|| R1csError::Ligerito("no admissible rate-1/8 query count".into()))?;
+    r1cs_proof::prove_grinded_with_rate(&cs, PERP_TRANSITION_DOMAIN, &ctx, q, 12, 3)
+}
+
+pub fn verify_perp_transition_r1cs(pub_in: &PerpTransitionPublic, proof: &R1csProof) -> bool {
+    let mut cs = Cs::new_verifier();
+    synthesize_perp_transition(&mut cs, pub_in, None);
+    let ctx = pub_in.context_bytes();
+    r1cs_proof::verify_with_policy(&cs, PERP_TRANSITION_DOMAIN, &ctx, proof, AdmissionPolicy::Release128)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +663,40 @@ mod tests {
             is_long: true,
         };
         assert!(prove_vault_solvency(&p_insolvent, &w_long).is_err());
+    }
+
+    #[test]
+    fn ownership_tier_and_perp_r1cs_enforce_constraints() {
+        let tier_pub = OwnershipTierPublic {
+            commitment: ownership_tier_commitment(15_000, 100, &[0x44u8; 32]),
+            verified_bps: 100,
+            total_supply: 1_000_000,
+            epoch: 1,
+        };
+        let pf = prove_ownership_tier_r1cs(&tier_pub, 15_000, &[0x44u8; 32]).expect("tier prove");
+        assert!(verify_ownership_tier_r1cs(&tier_pub, &pf));
+        // Forged tier claim (held_shares=0 cannot satisfy verified_bps=100).
+        let bad_pub = OwnershipTierPublic {
+            commitment: ownership_tier_commitment(0, 100, &[0x44u8; 32]),
+            ..tier_pub.clone()
+        };
+        assert!(prove_ownership_tier_r1cs(&bad_pub, 0, &[0x44u8; 32]).is_err());
+
+        let perp_pub = PerpTransitionPublic {
+            commitment: perp_state_commitment(1, 1, 1_000_000, 500_000, 1_000_000, 900_000, &[0x55u8; 32]),
+            action_tag: 1,
+            is_long: true,
+            margin_micro: 500_000,
+            liq_bucket_micro: 900_000,
+            price_micro: 1_000_000,
+        };
+        let ppf = prove_perp_transition_r1cs(&perp_pub, 1_000_000, &[0x55u8; 32]).expect("perp prove");
+        assert!(verify_perp_transition_r1cs(&perp_pub, &ppf));
+        let bad_perp_pub = PerpTransitionPublic {
+            commitment: perp_state_commitment(1, 1, 999, 500_000, 1_000_000, 900_000, &[0x55u8; 32]),
+            ..perp_pub.clone()
+        };
+        assert!(prove_perp_transition_r1cs(&bad_perp_pub, 1_000_000, &[0x55u8; 32]).is_err());
     }
 
     #[test]

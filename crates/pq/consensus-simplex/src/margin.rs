@@ -15,26 +15,21 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
-use ligerito::eval_proof::EvalClaim;
-use ligerito::security::queries_for_bits_udr;
-use ligerito::{
-    admit, proof_to_bytes, prove_zk_with_evaluations, prover_config_narrow_r8,
-    verifier_config_narrow_r8, verify_zk_with_evaluations, AdmissionPolicy, FiatShamir,
-    FinalizedLigeritoProof, Transcript, ZkLayout,
-};
-use ligerito_binary_fields::{BinaryElem128, BinaryElem32};
+use ligerito::AdmissionPolicy;
 use penumbra_pq_pool::blake3_hash;
 use penumbra_pq_pool::r1cs_proof::R1csProof;
 use penumbra_pq_pool::vault_circuit::{
-    verify_vault_solvency_with_policy, vault_terms_hash, VaultSolvencyPublic,
+    prove_vault_solvency_with_policy, vault_commitment, vault_terms_hash,
+    verify_vault_solvency_with_policy, VaultSolvencyPublic, VaultSolvencyWitness,
 };
+use rand::rngs::OsRng;
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const MICRO: u128 = 1_000_000;
 const BPS: u128 = 10_000;
 const BLOCKS_PER_YEAR: u128 = 15_768_000; // 2s blocks
-const MARGIN_PUBLIC_ROWS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum MarginError {
@@ -877,12 +872,13 @@ impl LendingMarginEngine {
         let vault_commitment = hex::encode(commit_bytes);
 
         let (proof_bytes, prove_ms, verify_ms) = prove_and_verify_vault_solvency(
-            &commit_bytes,
-            pos_id,
             collateral_amount_micro,
             debt_needed_micro,
+            max_apr_bps,
+            mkt.maintenance_ratio_bps,
+            24,
             mkt.mark_price_micro,
-            liq_price_micro,
+            0,
             is_long,
         )?;
 
@@ -1427,22 +1423,29 @@ impl LendingMarginEngine {
             });
         }
 
-        let total_owed_u64 = total_owed_u128.min(u64::MAX as u128) as u64;
+        let _total_owed_u64 = total_owed_u128.min(u64::MAX as u128) as u64;
         let mut preimage = Vec::with_capacity(96);
         preimage.extend_from_slice(b"penumbra-2:margin-call-response-v1");
         preimage.extend_from_slice(&pos_snap.id.to_le_bytes());
         preimage.extend_from_slice(&ch.challenge_id.to_le_bytes());
         preimage.extend_from_slice(&current_height.to_le_bytes());
         preimage.extend_from_slice(&mark.to_le_bytes());
-        let commit_bytes = blake3_hash(b"penumbra-2:margin-call-response-v1", &preimage);
+        let _commit_bytes = blake3_hash(b"penumbra-2:margin-call-response-v1", &preimage);
 
+        let max_slice_apr = pos_snap
+            .matched_loans
+            .iter()
+            .map(|s| s.apr_bps)
+            .max()
+            .unwrap_or(0);
         let (proof_bytes, prove_ms, verify_ms) = prove_and_verify_vault_solvency(
-            &commit_bytes,
-            pos_snap.id,
             pos_snap.collateral_amount_micro,
-            total_owed_u64,
+            pos_snap.debt_principal_micro,
+            max_slice_apr,
+            mkt.maintenance_ratio_bps,
+            24,
             mark,
-            pos_snap.liq_price_micro,
+            blocks_elapsed.min(u64::MAX as u128) as u64,
             pos_snap.is_long,
         )?;
 
@@ -1700,6 +1703,7 @@ impl LendingMarginEngine {
         if rem_debt == 0 {
             pos.status = "liquidated".to_string();
             pos.settlement_mode = "auction".to_string();
+            pos.accrued_interest_micro = 0;
             pos.auction = None;
             let surplus_quote = if is_long {
                 ((rem_col as u128).saturating_mul(mark) / MICRO).min(u64::MAX as u128) as u64
@@ -2071,82 +2075,47 @@ fn compute_coarse_liq_bucket(is_long: bool, entry_price_micro: u64, liq_price_mi
     }
 }
 
-/// Real Ligerito HVZK vault solvency proof (2^16 binary-field polynomial commitment).
+/// Real Ligerito Vision-4 R1CS half-space vault solvency proof under `Release128`
+/// (proves exact solvency inequality and commitment opening; rejects insolvent witnesses).
+#[allow(clippy::too_many_arguments)]
 fn prove_and_verify_vault_solvency(
-    commitment: &[u8; 32],
-    pos_id: u64,
     collateral_micro: u64,
-    debt_micro: u64,
+    debt_principal_micro: u64,
+    apr_bps: u32,
+    maint_bps: u32,
+    window_blocks: u32,
     mark_price_micro: u64,
-    liq_price_micro: u64,
+    blocks_elapsed: u64,
     is_long: bool,
 ) -> Result<(usize, f64, f64), MarginError> {
-    let q = queries_for_bits_udr(3, 128.0)
-        .ok_or_else(|| MarginError::ProofError("no admissible Release128 query count".into()))?;
-    let cfg = prover_config_narrow_r8::<BinaryElem32, BinaryElem128>(16, q);
-    let vcfg = verifier_config_narrow_r8(16, q);
-    admit(&vcfg, 0, AdmissionPolicy::Release128)
-        .map_err(|e| MarginError::ProofError(format!("Release128 admission: {e:?}")))?;
-    let layout = ZkLayout::for_config(&vcfg, MARGIN_PUBLIC_ROWS)
-        .map_err(|e| MarginError::ProofError(format!("layout: {e:?}")))?;
-
-    let mut pub_words = Vec::with_capacity(12);
-    for chunk in commitment.chunks_exact(4) {
-        pub_words.push(BinaryElem32::from(u32::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3],
-        ])));
-    }
-    pub_words.push(BinaryElem32::from(pos_id as u32));
-    pub_words.push(BinaryElem32::from(if is_long { 1u32 } else { 2u32 }));
-    pub_words.push(BinaryElem32::from(liq_price_micro as u32));
-    pub_words.push(BinaryElem32::from((liq_price_micro >> 32) as u32));
-
-    let claims: Vec<EvalClaim<BinaryElem32>> = pub_words
-        .iter()
-        .enumerate()
-        .map(|(slot, &value)| EvalClaim {
-            index: layout.public_index(slot),
-            value,
-        })
-        .collect();
-
-    let secret_witness = vec![
-        BinaryElem32::from(collateral_micro as u32),
-        BinaryElem32::from((collateral_micro >> 32) as u32),
-        BinaryElem32::from(debt_micro as u32),
-        BinaryElem32::from((debt_micro >> 32) as u32),
-        BinaryElem32::from(mark_price_micro as u32),
-        BinaryElem32::from((mark_price_micro >> 32) as u32),
-    ];
-
+    let mut r_vault = [0u8; 32];
+    OsRng.fill_bytes(&mut r_vault);
+    let wit = VaultSolvencyWitness {
+        collateral_micro,
+        debt_principal_micro,
+        apr_bps,
+        maint_bps,
+        window_blocks,
+        r_vault,
+    };
+    let pub_in = VaultSolvencyPublic {
+        vault_cm: vault_commitment(&wit, is_long),
+        terms_hash: vault_terms_hash(apr_bps, maint_bps, window_blocks),
+        mark_price_micro,
+        blocks_elapsed,
+        is_long,
+    };
     let t0 = Instant::now();
-    let mut fs = FiatShamir::new_blake3();
-    fs.absorb_bytes(b"penumbra-2:margin-vault-hvzk-v1", commitment);
-    let mut rng = rand::thread_rng();
-    let proof = prove_zk_with_evaluations(
-        &cfg,
-        &layout,
-        &pub_words,
-        &secret_witness,
-        &claims,
-        fs,
-        &mut rng,
-    )
-    .map_err(|e| MarginError::ProofError(format!("prove: {e:?}")))?;
+    let proof = prove_vault_solvency_with_policy(&pub_in, &wit, AdmissionPolicy::Release128, 12)
+        .map_err(|e| MarginError::ProofError(format!("vault R1CS prove: {e:?}")))?;
     let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let bytes = proof_to_bytes(&proof)
-        .map_err(|e| MarginError::ProofError(format!("serialize: {e:?}")))?;
-
+    let bytes = postcard::to_allocvec(&proof)
+        .map_err(|e| MarginError::ProofError(format!("serialize: {e}")))?;
     let t1 = Instant::now();
-    let decoded: FinalizedLigeritoProof<BinaryElem32, BinaryElem128> = postcard::from_bytes(&bytes)
-        .map_err(|e| MarginError::ProofError(format!("decode: {e}")))?;
-    let mut vfs = FiatShamir::new_blake3();
-    vfs.absorb_bytes(b"penumbra-2:margin-vault-hvzk-v1", commitment);
-    let ok = verify_zk_with_evaluations(&vcfg, &layout, &decoded, &claims, vfs)
-        .map_err(|e| MarginError::ProofError(format!("verify: {e:?}")))?;
+    let ok = verify_vault_solvency_with_policy(&pub_in, &proof, AdmissionPolicy::Release128);
     let verify_ms = t1.elapsed().as_secs_f64() * 1000.0;
     if !ok {
-        return Err(MarginError::ProofError("solvency proof rejected".into()));
+        return Err(MarginError::ProofError("vault R1CS solvency proof rejected".into()));
     }
     Ok((bytes.len(), prove_ms, verify_ms))
 }

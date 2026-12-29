@@ -1523,7 +1523,9 @@ impl SimplexP2pActor {
             let _ = db.commit();
             // Auto-compact superseded QMDB records on epoch boundaries so disk stays bounded!
             if self.height > 0 && self.height % self.app.blocks_per_epoch == 0 {
-                let _ = db.prune_inactive();
+                if let Err(e) = db.prune_inactive() {
+                    tracing::error!(height = self.height, error = %e, "QMDB prune_inactive failed");
+                }
             }
         }
         if let Some((h, shard)) = new_shard {

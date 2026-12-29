@@ -160,6 +160,12 @@ impl<'a> ScaleCursor<'a> {
     }
 }
 
+/// Upper bounds protecting Polkadot SCALE decoders against unauthenticated OOM allocation bombs.
+pub const MAX_GRANDPA_AUTHORITIES: usize = 4_096;
+pub const MAX_GRANDPA_PRECOMMITS: usize = 4_096;
+pub const MAX_GRANDPA_ANCESTRY_HEADERS: usize = 1_024;
+pub const MAX_GRANDPA_UNKNOWN_HEADERS: usize = 1_024;
+
 /// Decoded Substrate block header (both Relay and Parachain use identical SCALE layout).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubstrateHeader {
@@ -170,6 +176,10 @@ pub struct SubstrateHeader {
     pub header_hash: [u8; 32],
     /// GRANDPA `FRNK` `ScheduledChange`/`ForcedChange`: `(next_authorities, delay_blocks)`.
     pub scheduled_authority_change: Option<(Vec<([u8; 32], u64)>, u32)>,
+    /// For GRANDPA `ForcedChange` (tag `2`), holds `median_last_finalized` so `effective_block`
+    /// is computed as `median_last_finalized + delay` rather than `header.number + delay`.
+    #[serde(default)]
+    pub forced_change_median: Option<u32>,
 }
 
 fn decode_header_from_cursor(c: &mut ScaleCursor<'_>) -> Result<SubstrateHeader, PolkadotLcError> {
@@ -181,6 +191,7 @@ fn decode_header_from_cursor(c: &mut ScaleCursor<'_>) -> Result<SubstrateHeader,
     let extrinsics_root = c.h256()?;
     let digest_len = c.compact_usize()?;
     let mut scheduled_change: Option<(Vec<([u8; 32], u64)>, u32)> = None;
+    let mut forced_change_median: Option<u32> = None;
     for _ in 0..digest_len {
         let tag = c.u8()?;
         match tag {
@@ -194,11 +205,14 @@ fn decode_header_from_cursor(c: &mut ScaleCursor<'_>) -> Result<SubstrateHeader,
                         // ScheduledChange { next_authorities, delay }
                         if let Ok(parsed) = decode_grandpa_scheduled_change(&data[1..]) {
                             scheduled_change = Some(parsed);
+                            forced_change_median = None;
                         }
                     } else if data.first() == Some(&2u8) && data.len() > 5 {
                         // ForcedChange(median_last_finalized: u32, ScheduledChange)
+                        let median = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
                         if let Ok(parsed) = decode_grandpa_scheduled_change(&data[5..]) {
                             scheduled_change = Some(parsed);
+                            forced_change_median = Some(median);
                         }
                     }
                 }
@@ -224,6 +238,7 @@ fn decode_header_from_cursor(c: &mut ScaleCursor<'_>) -> Result<SubstrateHeader,
         extrinsics_root,
         header_hash,
         scheduled_authority_change: scheduled_change,
+        forced_change_median,
     })
 }
 
@@ -239,11 +254,34 @@ pub fn decode_substrate_header(bytes: &[u8]) -> Result<SubstrateHeader, Polkadot
     Ok(hdr)
 }
 
+fn checked_scale_count(
+    c: &ScaleCursor<'_>,
+    count: usize,
+    max_allowed: usize,
+    min_item_bytes: usize,
+    label: &str,
+) -> Result<(), PolkadotLcError> {
+    if count > max_allowed {
+        return Err(PolkadotLcError::Scale(format!(
+            "{label} count {count} exceeds max {max_allowed}"
+        )));
+    }
+    let rem = c.buf.len().saturating_sub(c.pos);
+    let max_by_len = rem / min_item_bytes.max(1);
+    if count > max_by_len {
+        return Err(PolkadotLcError::Scale(format!(
+            "{label} count {count} exceeds remaining buffer capacity {max_by_len}"
+        )));
+    }
+    Ok(())
+}
+
 fn decode_grandpa_scheduled_change(
     bytes: &[u8],
 ) -> Result<(Vec<([u8; 32], u64)>, u32), PolkadotLcError> {
     let mut c = ScaleCursor::new(bytes);
     let count = c.compact_usize()?;
+    checked_scale_count(&c, count, MAX_GRANDPA_AUTHORITIES, 40, "ScheduledChange")?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let pk = c.h256()?;
@@ -261,6 +299,7 @@ pub fn decode_authority_list(bytes: &[u8]) -> Result<Vec<([u8; 32], u64)>, Polka
     if count == 0 {
         return Err(PolkadotLcError::EmptyAuthoritySet);
     }
+    checked_scale_count(&c, count, MAX_GRANDPA_AUTHORITIES, 40, "authority_list")?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let pk = c.h256()?;
@@ -295,6 +334,7 @@ pub fn decode_grandpa_justification(bytes: &[u8]) -> Result<GrandpaJustification
     let target_hash = c.h256()?;
     let target_number = c.u32_le()?;
     let precommit_count = c.compact_usize()?;
+    checked_scale_count(&c, precommit_count, MAX_GRANDPA_PRECOMMITS, 132, "precommits")?;
     let mut precommits = Vec::with_capacity(precommit_count);
     for _ in 0..precommit_count {
         let pc_hash = c.h256()?;
@@ -311,6 +351,7 @@ pub fn decode_grandpa_justification(bytes: &[u8]) -> Result<GrandpaJustification
         });
     }
     let anc_count = c.compact_usize()?;
+    checked_scale_count(&c, anc_count, MAX_GRANDPA_ANCESTRY_HEADERS, 98, "votes_ancestries")?;
     let mut votes_ancestries = Vec::with_capacity(anc_count);
     for _ in 0..anc_count {
         votes_ancestries.push(decode_header_from_cursor(&mut c)?);
@@ -338,6 +379,7 @@ pub fn decode_grandpa_finality_proof(
     let just_bytes = c.vec_u8()?;
     let justification = decode_grandpa_justification(&just_bytes)?;
     let hdr_count = c.compact_usize()?;
+    checked_scale_count(&c, hdr_count, MAX_GRANDPA_UNKNOWN_HEADERS, 98, "unknown_headers")?;
     let mut unknown_headers = Vec::with_capacity(hdr_count);
     for _ in 0..hdr_count {
         unknown_headers.push(decode_header_from_cursor(&mut c)?);
@@ -840,12 +882,17 @@ impl PolkadotLightClientStore {
             self.pending_change = None;
         }
         if let Some((ref next_auths, delay)) = relay_hdr.scheduled_authority_change {
-            if delay == 0 {
+            let base_block = relay_hdr
+                .forced_change_median
+                .map(|m| m as u64)
+                .unwrap_or(relay_num);
+            let effective_block = base_block.saturating_add(delay as u64);
+            if effective_block <= relay_num {
                 self.set_authorities(self.set_id.saturating_add(1), next_auths);
                 self.pending_change = None;
             } else {
                 self.pending_change = Some(PendingAuthorityChange {
-                    effective_block: relay_num.saturating_add(delay as u64),
+                    effective_block,
                     authorities: next_auths
                         .iter()
                         .map(|(pk, w)| (format!("0x{}", hex::encode(pk)), *w))
@@ -1086,6 +1133,7 @@ mod tests {
             extrinsics_root: [0u8; 32],
             header_hash: [0xAA; 32],
             scheduled_authority_change: Some((vec![(pk_new, 1)], 10)),
+            forced_change_median: None,
         };
         let j100 = sign_j(&kp_old, pk_old, 100, 10, [0xAA; 32]);
         // Direct justification verification passes for old set, and simulating state rotation directly:
@@ -1207,5 +1255,122 @@ mod tests {
         assert_eq!(store.set_id, 5);
         assert_eq!(store.authorities[0].0, format!("0x{}", hex::encode(pk_old)));
         assert!(store.pending_change.is_some());
+    }
+
+    #[test]
+    fn polkadot_scale_rejects_oom_capacity_bombs() {
+        // 49-byte GrandpaJustification claiming 2^30 precommits must return Err, never SIGABRT.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&1u64.to_le_bytes()); // round
+        bomb.extend_from_slice(&[0u8; 32]); // target_hash
+        bomb.extend_from_slice(&100u32.to_le_bytes()); // target_number
+        // 5-byte SCALE BigInt compact encoding for 2^30 (0x4000_0000).
+        let huge_compact = [0x03u8, 0x00, 0x00, 0x00, 0x40];
+        bomb.extend_from_slice(&huge_compact);
+        assert!(matches!(decode_grandpa_justification(&bomb), Err(PolkadotLcError::Scale(_))));
+
+        // Authority list claiming 2^30 entries.
+        assert!(matches!(decode_authority_list(&huge_compact), Err(PolkadotLcError::Scale(_))));
+
+        // FinalityProof claiming 2^30 unknown_headers.
+        let mut fp = Vec::new();
+        fp.extend_from_slice(&[0u8; 32]); // block_hash
+        fp.push(0u8); // empty just_bytes vec (fails justification first, so build minimal valid just)
+        assert!(matches!(decode_grandpa_finality_proof(&fp), Err(PolkadotLcError::Scale(_))));
+        let mut fp2 = Vec::new();
+        fp2.extend_from_slice(&[0u8; 32]);
+        let mut valid_empty_just = Vec::new();
+        valid_empty_just.extend_from_slice(&1u64.to_le_bytes());
+        valid_empty_just.extend_from_slice(&[0u8; 32]);
+        valid_empty_just.extend_from_slice(&1u32.to_le_bytes());
+        valid_empty_just.push(0u8); // 0 precommits
+        valid_empty_just.push(0u8); // 0 ancestries
+        fp2.push((valid_empty_just.len() as u8) << 2);
+        fp2.extend_from_slice(&valid_empty_just);
+        fp2.extend_from_slice(&huge_compact);
+        assert!(matches!(decode_grandpa_finality_proof(&fp2), Err(PolkadotLcError::Scale(_))));
+    }
+
+    #[test]
+    fn polkadot_forced_change_uses_median_last_finalized() {
+        let kp_old = Ed25519KeyPair::from_seed_unchecked(&[0x11; 32]).unwrap();
+        let pk_old: [u8; 32] = kp_old.public_key().as_ref().try_into().unwrap();
+        let kp_new = Ed25519KeyPair::from_seed_unchecked(&[0x22; 32]).unwrap();
+        let pk_new: [u8; 32] = kp_new.public_key().as_ref().try_into().unwrap();
+
+        let encode_compact = |v: u64| -> Vec<u8> {
+            if v < 64 {
+                vec![(v as u8) << 2]
+            } else if v < (1 << 14) {
+                (((v as u16) << 2) | 1).to_le_bytes().to_vec()
+            } else {
+                (((v as u32) << 2) | 2).to_le_bytes().to_vec()
+            }
+        };
+
+        let mut ah_hdr = Vec::new();
+        ah_hdr.extend_from_slice(&[0u8; 32]);
+        ah_hdr.extend_from_slice(&encode_compact(50));
+        ah_hdr.extend_from_slice(&[0x44; 32]);
+        ah_hdr.extend_from_slice(&[0u8; 32]);
+        ah_hdr.extend_from_slice(&encode_compact(0));
+        let mut head_data = encode_compact(ah_hdr.len() as u64);
+        head_data.extend_from_slice(&ah_hdr);
+        let key_nibbles = bytes_to_nibbles(&PASEO_PARAS_HEADS_1000_KEY);
+        let mut leaf_node = Vec::new();
+        let partial_len = key_nibbles.len();
+        leaf_node.push(0x40 | 63);
+        leaf_node.push((partial_len - 63) as u8);
+        for pair in key_nibbles.chunks(2) {
+            leaf_node.push((pair[0] << 4) | pair.get(1).copied().unwrap_or(0));
+        }
+        leaf_node.extend_from_slice(&encode_compact(head_data.len() as u64));
+        leaf_node.extend_from_slice(&head_data);
+        let state_root = blake2b_256(&leaf_node);
+
+        // ForcedChange(median_last_finalized=90, auths=[pk_new], delay=20) on block 100
+        // => effective_block = 90 + 20 = 110 (NOT 100 + 20 = 120).
+        let mut frnk = vec![2u8]; // ForcedChange tag
+        frnk.extend_from_slice(&90u32.to_le_bytes());
+        frnk.extend_from_slice(&encode_compact(1));
+        frnk.extend_from_slice(&pk_new);
+        frnk.extend_from_slice(&1u64.to_le_bytes());
+        frnk.extend_from_slice(&20u32.to_le_bytes());
+        let mut digest = encode_compact(1);
+        digest.push(4u8);
+        digest.extend_from_slice(b"FRNK");
+        digest.extend_from_slice(&encode_compact(frnk.len() as u64));
+        digest.extend_from_slice(&frnk);
+        let mut hdr_raw = Vec::new();
+        hdr_raw.extend_from_slice(&[0u8; 32]);
+        hdr_raw.extend_from_slice(&encode_compact(100));
+        hdr_raw.extend_from_slice(&state_root);
+        hdr_raw.extend_from_slice(&[0u8; 32]);
+        hdr_raw.extend_from_slice(&digest);
+        let parsed = decode_substrate_header(&hdr_raw).expect("decode forced change header");
+        assert_eq!(parsed.forced_change_median, Some(90));
+
+        let mut store = PolkadotLightClientStore::default();
+        store.set_authorities(7, &[(pk_old, 1)]);
+        let mut msg = vec![1u8];
+        msg.extend_from_slice(&parsed.header_hash);
+        msg.extend_from_slice(&parsed.number.to_le_bytes());
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.extend_from_slice(&7u64.to_le_bytes());
+        let sig: [u8; 64] = kp_old.sign(&msg).as_ref().try_into().unwrap();
+        let just = GrandpaJustification {
+            round: 1,
+            target_hash: parsed.header_hash,
+            target_number: parsed.number,
+            precommits: vec![GrandpaSignedPrecommit {
+                target_hash: parsed.header_hash,
+                target_number: parsed.number,
+                signature: sig,
+                id: pk_old,
+            }],
+            votes_ancestries: vec![],
+        };
+        store.apply_verified_header(&parsed, &just, &[leaf_node], true).expect("apply forced change");
+        assert_eq!(store.pending_change.as_ref().unwrap().effective_block, 110);
     }
 }

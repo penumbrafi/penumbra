@@ -455,6 +455,7 @@ fn fv_bug5_polkadot_grandpa_rejected_header_is_strictly_atomic() {
         extrinsics_root: [0u8; 32],
         header_hash: [0xCC; 32],
         scheduled_authority_change: None,
+        forced_change_median: None,
     };
     let mut msg = Vec::new();
     msg.push(1u8);
@@ -531,6 +532,7 @@ fn fv_bug8_bsc_and_eth_header_updates_are_strictly_atomic() {
                 3 => encode_rlp_bytes(&[0x33; 32]),
                 5 => encode_rlp_bytes(&[0x44; 32]),
                 8 => encode_rlp_u64(num),
+                11 => encode_rlp_u64(1_700_000_000),
                 12 => encode_rlp_bytes(extra),
                 _ => encode_rlp_bytes(&[0u8; 32]),
             });
