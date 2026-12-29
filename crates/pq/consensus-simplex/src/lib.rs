@@ -11,6 +11,7 @@ pub mod eth_mpt;
 pub mod evm_bridge;
 pub mod fast_bridge;
 pub mod intents;
+pub mod interop_turnstile;
 pub mod l2_light_client;
 pub mod launchpad;
 pub mod margin;

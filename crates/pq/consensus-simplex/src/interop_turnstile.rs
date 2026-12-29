@@ -1,0 +1,513 @@
+//! Single Compiler-Enforced **Interop Manhole** (`InteropTurnstile`).
+//!
+//! Every external bridge and light client (`eth`, `bsc`, `tempo`, `base`, `arb`, `inj`, `dot`)
+//! MUST pass inbound mints through [`InteropTurnstile`] — zero bridge handler is allowed to
+//! call raw pool insertion directly. Enforces 5 hard invariants:
+//!
+//! 1. **Single global deposit nullifier:**
+//!    `nf = BLAKE3("penumbra2-interop-deposit-nf-v1", chain_id || proof_kind || canonical_id)`
+//!    checked against one persisted global set (eliminates cross-handler/cross-mode replay).
+//! 2. **Origin isolation:**
+//!    Each `chain_id` may ONLY mint assets belonging to its exact origin allowlist.
+//!    `TAZ`, `ZEC`, `opZEC`, `pZEC`, `BTC`, `BTC.test`, and foreign `erc20/{other_chain}/...`
+//!    are hard-rejected. Returning `upenumbra` (`wUM`) is strictly capped to
+//!    `exported_um_by_chain[chain_id]`.
+//! 3. **Per-bridge supply ceiling (`max_supply_micro`):**
+//!    `net_minted_micro + amount <= max_supply_micro` per `(chain_id, denom)`.
+//! 4. **Rolling epoch velocity circuit breaker (`max_epoch_mint_micro`):**
+//!    If a bridge light client ever suffers a 0-day, exceeding the epoch ceiling trips ONLY
+//!    that `(chain_id, denom)` bucket — isolating blast radius while Penumbra keeps running.
+//! 5. **Validate-all-before-mutate:**
+//!    [`InteropTurnstile::validate_inbound`] is strictly read-only (`&self`), so a rejected
+//!    deposit can never burn its nullifier or corrupt state.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use penumbra_pq_pool::{blake3_hash, Hash32};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::evm_bridge::{
+    CHAIN_ID_ARB_SEPOLIA, CHAIN_ID_BASE_SEPOLIA, CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA,
+    CHAIN_ID_INJECTIVE_TESTNET, CHAIN_ID_POLKADOT_PASEO, CHAIN_ID_TEMPO_MAINNET,
+    CHAIN_ID_TEMPO_MODERATO,
+};
+
+pub const INTEROP_NF_DOMAIN: &[u8] = b"penumbra2-interop-deposit-nf-v1";
+/// Default per-`(chain_id, denom)` hard supply cap (`1_000_000.000000` units).
+pub const DEFAULT_BUCKET_MAX_SUPPLY_MICRO: u128 = 1_000_000_000_000;
+/// Default per-`(chain_id, denom)` rolling epoch velocity cap (`100_000.000000` units / epoch).
+pub const DEFAULT_BUCKET_MAX_EPOCH_MINT_MICRO: u128 = 100_000_000_000;
+
+/// Canonical proof identifier hashed into the single global interop deposit nullifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InteropProofId {
+    VaultNonce {
+        vault: [u8; 20],
+        nonce: u64,
+    },
+    Tip20ReceiptLog {
+        block_number: u64,
+        tx_index: u64,
+        log_index: usize,
+    },
+}
+
+/// Compute the canonical 32-byte global interop deposit nullifier.
+pub fn compute_interop_nullifier(chain_id: u64, proof_id: &InteropProofId) -> Hash32 {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    match proof_id {
+        InteropProofId::VaultNonce { vault, nonce } => {
+            buf.push(0x01);
+            buf.extend_from_slice(vault);
+            buf.extend_from_slice(&nonce.to_le_bytes());
+        }
+        InteropProofId::Tip20ReceiptLog {
+            block_number,
+            tx_index,
+            log_index,
+        } => {
+            buf.push(0x02);
+            buf.extend_from_slice(&block_number.to_le_bytes());
+            buf.extend_from_slice(&tx_index.to_le_bytes());
+            buf.extend_from_slice(&(*log_index as u64).to_le_bytes());
+        }
+    }
+    blake3_hash(INTEROP_NF_DOMAIN, &buf)
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum InteropTurnstileError {
+    #[error("zero inbound bridge mint amount")]
+    ZeroAmount,
+    #[error("bridge chain_id {0} is paused in InteropTurnstile")]
+    ChainPaused(u64),
+    #[error("circuit breaker tripped for bridge bucket {bucket}: {reason}")]
+    BreakerTripped { bucket: String, reason: String },
+    #[error("origin violation: chain_id {chain_id} is not authorized to mint denom '{denom}'")]
+    OriginViolation { chain_id: u64, denom: String },
+    #[error("duplicate global interop deposit nullifier: {0}")]
+    DuplicateNullifier(String),
+    #[error("unbacked UM return on chain_id {chain_id}: requested {requested}, exported balance {available}")]
+    UnbackedUmReturn {
+        chain_id: u64,
+        requested: u128,
+        available: u128,
+    },
+    #[error("supply cap exceeded for {bucket}: net={net} + {amount} > cap={cap}")]
+    SupplyCapExceeded {
+        bucket: String,
+        net: u128,
+        amount: u128,
+        cap: u128,
+    },
+    #[error("epoch velocity cap exceeded for {bucket}: window={used} + {amount} > cap={cap}")]
+    VelocityCapExceeded {
+        bucket: String,
+        used: u128,
+        amount: u128,
+        cap: u128,
+    },
+}
+
+/// Strict per-chain asset origin allowlist. Prevents cross-chain contagion and unbacked minting.
+pub fn validate_origin_allowlist(chain_id: u64, denom: &str) -> Result<(), InteropTurnstileError> {
+    let d = denom.trim();
+    // Hard-block non-EVM shielded / BTC assets on all EVM/Commonware bridges.
+    if matches!(
+        d,
+        "TAZ" | "ZEC" | "opZEC" | "pZEC" | "BTC" | "BTC.test" | "pBTC"
+    ) {
+        return Err(InteropTurnstileError::OriginViolation {
+            chain_id,
+            denom: d.to_string(),
+        });
+    }
+    if d == "upenumbra" {
+        // Allowed only if backed by `exported_um_by_chain[chain_id]` (checked separately).
+        return Ok(());
+    }
+    let allowed = match d {
+        "ETH.sep" => chain_id == CHAIN_ID_ETH_SEPOLIA,
+        "ETH.base-sep" => chain_id == CHAIN_ID_BASE_SEPOLIA,
+        "ETH.arb-sep" => chain_id == CHAIN_ID_ARB_SEPOLIA,
+        "BNB.test" => chain_id == CHAIN_ID_BSC_TESTNET,
+        "INJ.test" => chain_id == CHAIN_ID_INJECTIVE_TESTNET,
+        "PAS" => chain_id == CHAIN_ID_POLKADOT_PASEO,
+        "pathUSD" => chain_id == CHAIN_ID_TEMPO_MODERATO || chain_id == CHAIN_ID_TEMPO_MAINNET,
+        _ => {
+            if let Some(rest) = d.strip_prefix("erc20/") {
+                if let Some((cid_str, addr)) = rest.split_once('/') {
+                    cid_str.parse::<u64>().ok() == Some(chain_id)
+                        && addr.starts_with("0x")
+                        && addr.len() == 42
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    };
+    if !allowed {
+        return Err(InteropTurnstileError::OriginViolation {
+            chain_id,
+            denom: d.to_string(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeBucket {
+    pub chain_id: u64,
+    pub denom: String,
+    pub net_minted_micro: u128,
+    pub total_minted_micro: u128,
+    pub max_supply_micro: u128,
+    pub epoch_window_id: u64,
+    pub epoch_minted_micro: u128,
+    pub max_epoch_mint_micro: u128,
+    pub breaker_tripped: bool,
+    pub breaker_reason: Option<String>,
+}
+
+impl BridgeBucket {
+    pub fn new(chain_id: u64, denom: &str, epoch_window_id: u64) -> Self {
+        Self {
+            chain_id,
+            denom: denom.to_string(),
+            net_minted_micro: 0,
+            total_minted_micro: 0,
+            max_supply_micro: DEFAULT_BUCKET_MAX_SUPPLY_MICRO,
+            epoch_window_id,
+            epoch_minted_micro: 0,
+            max_epoch_mint_micro: DEFAULT_BUCKET_MAX_EPOCH_MINT_MICRO,
+            breaker_tripped: false,
+            breaker_reason: None,
+        }
+    }
+}
+
+pub fn bucket_key(chain_id: u64, denom: &str) -> String {
+    format!("{chain_id}:{}", denom.trim())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InteropTurnstile {
+    pub claimed_nullifiers: BTreeSet<String>,
+    pub buckets: BTreeMap<String, BridgeBucket>,
+    /// Tracks real `upenumbra` exported to each chain so returning `wUM` can never over-mint.
+    pub exported_um_by_chain: BTreeMap<u64, u128>,
+    pub paused_chains: BTreeSet<u64>,
+}
+
+impl InteropTurnstile {
+    pub fn load_or_init(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// **Strictly read-only** pre-flight manhole check.
+    /// Returns the 32-byte hex global deposit nullifier if every invariant passes.
+    pub fn validate_inbound(
+        &self,
+        chain_id: u64,
+        denom: &str,
+        amount_micro: u64,
+        proof_id: &InteropProofId,
+        current_epoch: u64,
+    ) -> Result<String, InteropTurnstileError> {
+        if amount_micro == 0 {
+            return Err(InteropTurnstileError::ZeroAmount);
+        }
+        if self.paused_chains.contains(&chain_id) {
+            return Err(InteropTurnstileError::ChainPaused(chain_id));
+        }
+        validate_origin_allowlist(chain_id, denom)?;
+
+        let nf_hex = hex::encode(compute_interop_nullifier(chain_id, proof_id));
+        if self.claimed_nullifiers.contains(&nf_hex) {
+            return Err(InteropTurnstileError::DuplicateNullifier(nf_hex));
+        }
+
+        let amount = amount_micro as u128;
+        if denom.trim() == "upenumbra" {
+            let available = self.exported_um_by_chain.get(&chain_id).copied().unwrap_or(0);
+            if amount > available {
+                return Err(InteropTurnstileError::UnbackedUmReturn {
+                    chain_id,
+                    requested: amount,
+                    available,
+                });
+            }
+        }
+
+        let key = bucket_key(chain_id, denom);
+        if let Some(b) = self.buckets.get(&key) {
+            if b.breaker_tripped {
+                return Err(InteropTurnstileError::BreakerTripped {
+                    bucket: key,
+                    reason: b
+                        .breaker_reason
+                        .clone()
+                        .unwrap_or_else(|| "manual pause".to_string()),
+                });
+            }
+            let new_net = b.net_minted_micro.saturating_add(amount);
+            if new_net > b.max_supply_micro {
+                return Err(InteropTurnstileError::SupplyCapExceeded {
+                    bucket: key,
+                    net: b.net_minted_micro,
+                    amount,
+                    cap: b.max_supply_micro,
+                });
+            }
+            let used = if current_epoch > b.epoch_window_id {
+                0
+            } else {
+                b.epoch_minted_micro
+            };
+            if used.saturating_add(amount) > b.max_epoch_mint_micro {
+                return Err(InteropTurnstileError::VelocityCapExceeded {
+                    bucket: key,
+                    used,
+                    amount,
+                    cap: b.max_epoch_mint_micro,
+                });
+            }
+        } else {
+            if amount > DEFAULT_BUCKET_MAX_SUPPLY_MICRO {
+                return Err(InteropTurnstileError::SupplyCapExceeded {
+                    bucket: key,
+                    net: 0,
+                    amount,
+                    cap: DEFAULT_BUCKET_MAX_SUPPLY_MICRO,
+                });
+            }
+            if amount > DEFAULT_BUCKET_MAX_EPOCH_MINT_MICRO {
+                return Err(InteropTurnstileError::VelocityCapExceeded {
+                    bucket: key,
+                    used: 0,
+                    amount,
+                    cap: DEFAULT_BUCKET_MAX_EPOCH_MINT_MICRO,
+                });
+            }
+        }
+        Ok(nf_hex)
+    }
+
+    /// Trip the circuit breaker on **only** the offending `(chain_id, denom)` bucket.
+    pub fn trip_bucket_breaker(&mut self, chain_id: u64, denom: &str, reason: impl Into<String>) {
+        let key = bucket_key(chain_id, denom);
+        let b = self
+            .buckets
+            .entry(key)
+            .or_insert_with(|| BridgeBucket::new(chain_id, denom, 0));
+        b.breaker_tripped = true;
+        b.breaker_reason = Some(reason.into());
+    }
+
+    /// Commit an already-validated inbound bridge mint into the manhole ledger.
+    pub fn commit_inbound(
+        &mut self,
+        chain_id: u64,
+        denom: &str,
+        amount_micro: u64,
+        nullifier_hex: &str,
+        current_epoch: u64,
+    ) -> Result<(), InteropTurnstileError> {
+        let nf = nullifier_hex.trim().to_ascii_lowercase();
+        if self.claimed_nullifiers.contains(&nf) {
+            return Err(InteropTurnstileError::DuplicateNullifier(nf));
+        }
+        let amount = amount_micro as u128;
+        if denom.trim() == "upenumbra" {
+            let entry = self.exported_um_by_chain.entry(chain_id).or_insert(0);
+            if amount > *entry {
+                return Err(InteropTurnstileError::UnbackedUmReturn {
+                    chain_id,
+                    requested: amount,
+                    available: *entry,
+                });
+            }
+            *entry -= amount;
+        }
+        let key = bucket_key(chain_id, denom);
+        let b = self
+            .buckets
+            .entry(key)
+            .or_insert_with(|| BridgeBucket::new(chain_id, denom, current_epoch));
+        if current_epoch > b.epoch_window_id {
+            b.epoch_window_id = current_epoch;
+            b.epoch_minted_micro = 0;
+        }
+        b.net_minted_micro = b.net_minted_micro.saturating_add(amount);
+        b.total_minted_micro = b.total_minted_micro.saturating_add(amount);
+        b.epoch_minted_micro = b.epoch_minted_micro.saturating_add(amount);
+        self.claimed_nullifiers.insert(nf);
+        Ok(())
+    }
+
+    /// Record an outbound burn/export from Penumbra to `chain_id`.
+    pub fn record_outbound_export(&mut self, chain_id: u64, denom: &str, amount_micro: u64) {
+        let amount = amount_micro as u128;
+        if denom.trim() == "upenumbra" {
+            let entry = self.exported_um_by_chain.entry(chain_id).or_insert(0);
+            *entry = entry.saturating_add(amount);
+        }
+        let key = bucket_key(chain_id, denom);
+        if let Some(b) = self.buckets.get_mut(&key) {
+            b.net_minted_micro = b.net_minted_micro.saturating_sub(amount);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_duplicate_global_nullifier_across_replays() {
+        let mut ts = InteropTurnstile::default();
+        let pid = InteropProofId::VaultNonce {
+            vault: [0x11u8; 20],
+            nonce: 7,
+        };
+        let nf = ts
+            .validate_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 1_000_000, &pid, 1)
+            .unwrap();
+        ts.commit_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 1_000_000, &nf, 1)
+            .unwrap();
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 1_000_000, &pid, 1),
+            Err(InteropTurnstileError::DuplicateNullifier(_))
+        ));
+    }
+
+    #[test]
+    fn blocks_cross_origin_contagion_and_unbacked_taz_or_um_mint() {
+        let mut ts = InteropTurnstile::default();
+        let pid = InteropProofId::Tip20ReceiptLog {
+            block_number: 100,
+            tx_index: 0,
+            log_index: 0,
+        };
+        // Tempo CANNOT mint ETH.sep, TAZ, foreign ERC-20, or unbacked UM.
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_TEMPO_MODERATO, "ETH.sep", 100, &pid, 1),
+            Err(InteropTurnstileError::OriginViolation { .. })
+        ));
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_TEMPO_MODERATO, "TAZ", 100, &pid, 1),
+            Err(InteropTurnstileError::OriginViolation { .. })
+        ));
+        assert!(matches!(
+            ts.validate_inbound(
+                CHAIN_ID_TEMPO_MODERATO,
+                "erc20/11155111/0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
+                100,
+                &pid,
+                1,
+            ),
+            Err(InteropTurnstileError::OriginViolation { .. })
+        ));
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 100, &pid, 1),
+            Err(InteropTurnstileError::UnbackedUmReturn { .. })
+        ));
+        // After exporting 500 UM to Tempo, returning 500 UM succeeds and returning 1 more fails.
+        ts.record_outbound_export(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 500);
+        let nf = ts
+            .validate_inbound(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 500, &pid, 1)
+            .unwrap();
+        ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 500, &nf, 1)
+            .unwrap();
+        let pid2 = InteropProofId::Tip20ReceiptLog {
+            block_number: 101,
+            tx_index: 0,
+            log_index: 0,
+        };
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 1, &pid2, 1),
+            Err(InteropTurnstileError::UnbackedUmReturn { .. })
+        ));
+    }
+
+    #[test]
+    fn velocity_circuit_breaker_trips_only_affected_bridge_bucket() {
+        let mut ts = InteropTurnstile::default();
+        let key = bucket_key(CHAIN_ID_TEMPO_MODERATO, "pathUSD");
+        let mut b = BridgeBucket::new(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 1);
+        b.max_epoch_mint_micro = 500;
+        b.max_supply_micro = 5_000;
+        ts.buckets.insert(key.clone(), b);
+
+        let p1 = InteropProofId::Tip20ReceiptLog { block_number: 1, tx_index: 0, log_index: 0 };
+        let nf1 = ts.validate_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 400, &p1, 1).unwrap();
+        ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 400, &nf1, 1).unwrap();
+
+        let p2 = InteropProofId::Tip20ReceiptLog { block_number: 2, tx_index: 0, log_index: 0 };
+        let err = ts.validate_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 200, &p2, 1).unwrap_err();
+        assert!(matches!(err, InteropTurnstileError::VelocityCapExceeded { .. }));
+        ts.trip_bucket_breaker(CHAIN_ID_TEMPO_MODERATO, "pathUSD", err.to_string());
+
+        // Offending bucket is frozen...
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 1, &p2, 2),
+            Err(InteropTurnstileError::BreakerTripped { .. })
+        ));
+        // ...while Ethereum Sepolia remains completely unaffected!
+        let p_eth = InteropProofId::VaultNonce { vault: [0x22u8; 20], nonce: 1 };
+        assert!(ts.validate_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 1_000, &p_eth, 1).is_ok());
+    }
+
+    #[test]
+    fn epoch_rollover_resets_velocity_window_while_preserving_hard_supply_cap() {
+        let mut ts = InteropTurnstile::default();
+        let mut b = BridgeBucket::new(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 1);
+        b.max_epoch_mint_micro = 500;
+        b.max_supply_micro = 700;
+        ts.buckets.insert(bucket_key(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep"), b);
+
+        let p1 = InteropProofId::VaultNonce { vault: [1u8; 20], nonce: 1 };
+        let nf1 = ts.validate_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 500, &p1, 1).unwrap();
+        ts.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 500, &nf1, 1).unwrap();
+
+        // Epoch 2 resets velocity window so +200 succeeds...
+        let p2 = InteropProofId::VaultNonce { vault: [1u8; 20], nonce: 2 };
+        let nf2 = ts.validate_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 200, &p2, 2).unwrap();
+        ts.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 200, &nf2, 2).unwrap();
+
+        // ...but epoch 3 still enforces the hard supply cap (700)!
+        let p3 = InteropProofId::VaultNonce { vault: [1u8; 20], nonce: 3 };
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 1, &p3, 3),
+            Err(InteropTurnstileError::SupplyCapExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_does_not_mutate_state_on_failure() {
+        let ts = InteropTurnstile::default();
+        let pid = InteropProofId::VaultNonce { vault: [9u8; 20], nonce: 9 };
+        let _ = ts.validate_inbound(CHAIN_ID_BSC_TESTNET, "TAZ", 100, &pid, 1);
+        assert!(ts.claimed_nullifiers.is_empty());
+        assert!(ts.buckets.is_empty());
+    }
+}

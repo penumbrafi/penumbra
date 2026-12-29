@@ -836,6 +836,8 @@ struct PqBridgeState {
     bsc_lc: penumbra_consensus_simplex::bsc_light_client::BscLightClientStore,
     tempo_lc_path: PathBuf,
     tempo_lc: penumbra_consensus_simplex::tempo_light_client::TempoLightClientStore,
+    interop_turnstile_path: PathBuf,
+    interop_turnstile: penumbra_consensus_simplex::interop_turnstile::InteropTurnstile,
     base_lc_path: PathBuf,
     base_lc: penumbra_consensus_simplex::l2_light_client::BaseLightClientStore,
     arb_lc_path: PathBuf,
@@ -1255,6 +1257,14 @@ fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usi
         } else {
             None
         };
+        let export_denom = if pkt.asset_id == um_id {
+            "upenumbra"
+        } else {
+            asset.as_str()
+        };
+        g.interop_turnstile
+            .record_outbound_export(spec.chain_id, export_denom, pkt.amount);
+        let _ = g.interop_turnstile.save(&g.interop_turnstile_path);
         g.evm_withdrawals.push(EvmWithdrawReceiptDto {
             sequence: seq,
             chain_id: spec.chain_id,
@@ -5668,26 +5678,99 @@ fn push_encrypted_note_memo(
     }
 }
 
-fn mint_shielded_note_if_valid_addr(
-    g: &mut PqBridgeState,
-    recipient: &str,
-    denom: &str,
+struct InteropMintRequest<'a> {
+    chain_id: u64,
+    proof_id: penumbra_consensus_simplex::interop_turnstile::InteropProofId,
+    recipient: &'a str,
+    denom: &'a str,
     amount_base: u64,
-    rseed_domain: &[u8],
-    rseed_input: &[u8],
-) -> std::result::Result<(Option<u64>, Option<String>), (StatusCode, String)> {
-    let Some(pq_addr) = penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient.trim()) else {
-        return Ok((None, None));
+    rseed_domain: &'a [u8],
+    rseed_input: &'a [u8],
+}
+
+/// **Single compiler-enforced Interop Manhole.**
+/// Every external bridge/light-client handler MUST mint through this function.
+/// Validates `PqAddress`, origin allowlist, global nullifier uniqueness, `wUM` export backing,
+/// supply cap, and rolling epoch velocity breaker **before** mutating a single byte of pool state.
+fn mint_via_interop_turnstile(
+    g: &mut PqBridgeState,
+    req: InteropMintRequest<'_>,
+) -> std::result::Result<(Option<u64>, Option<String>, String), (StatusCode, String)> {
+    use penumbra_consensus_simplex::interop_turnstile::InteropTurnstileError;
+    let pq_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(req.recipient.trim())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid recipient/filler penumbra2_ address".to_string(),
+            )
+        })?;
+    let current_epoch = g.pool.nullifiers.current_epoch;
+    let nf_hex = match g.interop_turnstile.validate_inbound(
+        req.chain_id,
+        req.denom,
+        req.amount_base,
+        &req.proof_id,
+        current_epoch,
+    ) {
+        Ok(nf) => nf,
+        Err(e @ (InteropTurnstileError::VelocityCapExceeded { .. } | InteropTurnstileError::SupplyCapExceeded { .. })) => {
+            g.interop_turnstile
+                .trip_bucket_breaker(req.chain_id, req.denom, e.to_string());
+            let _ = g.interop_turnstile.save(&g.interop_turnstile_path);
+            return Err((StatusCode::TOO_MANY_REQUESTS, format!("InteropTurnstile breaker tripped: {e}")));
+        }
+        Err(e @ InteropTurnstileError::DuplicateNullifier(_)) => {
+            return Err((StatusCode::CONFLICT, e.to_string()));
+        }
+        Err(e @ InteropTurnstileError::BreakerTripped { .. } | e @ InteropTurnstileError::ChainPaused(_)) => {
+            return Err((StatusCode::FORBIDDEN, e.to_string()));
+        }
+        Err(e) => {
+            return Err((StatusCode::BAD_REQUEST, e.to_string()));
+        }
     };
-    let rseed = blake3_hash(rseed_domain, rseed_input);
-    let note = penumbra_pq_pool::PqNote::new(asset_id_from_denom(denom), amount_base, pq_addr, rseed);
+    let qmdb_nf_key = format!("interop/nf/{nf_hex}").into_bytes();
+    if g.evm_qmdb.get(&qmdb_nf_key).is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("duplicate global interop deposit nullifier in QMDB: {nf_hex}"),
+        ));
+    }
+
+    let rseed = blake3_hash(req.rseed_domain, req.rseed_input);
+    let note =
+        penumbra_pq_pool::PqNote::new(asset_id_from_denom(req.denom), req.amount_base, pq_addr, rseed);
     let pos = g
         .pool
         .insert_bridge_note_commitment(note.commitment())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("pq pool insert failed: {e}")))?;
-    push_encrypted_note_memo(g, denom, &note, pos);
+    g.interop_turnstile
+        .commit_inbound(req.chain_id, req.denom, req.amount_base, &nf_hex, current_epoch)
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    let _ = g.evm_qmdb.put(
+        qmdb_nf_key,
+        format!("{}:{}:{}", req.chain_id, req.denom, req.amount_base).into_bytes(),
+    );
+    let _ = g.interop_turnstile.save(&g.interop_turnstile_path);
+    push_encrypted_note_memo(g, req.denom, &note, pos);
     let note_hex = postcard::to_allocvec(&note).ok().map(hex::encode);
-    Ok((Some(pos), note_hex))
+    Ok((Some(pos), note_hex, nf_hex))
+}
+
+async fn handle_interop_turnstile_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let ts = &g.interop_turnstile;
+    Ok(Json(serde_json::json!({
+        "total_claimed_nullifiers": ts.claimed_nullifiers.len(),
+        "paused_chains": ts.paused_chains,
+        "exported_um_by_chain": ts.exported_um_by_chain,
+        "buckets": ts.buckets,
+    })))
 }
 
 fn commit_relayer_reward_tx(
@@ -6118,6 +6201,45 @@ async fn handle_eth_prove_deposit(
     })?;
     let denom = denom.as_str();
 
+    let cur_height = g.height;
+    let eth_cid = penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID;
+    let fast_filler = {
+        let key = format!("{eth_cid}:{}", log.nonce);
+        g.fast_bridge
+            .fills
+            .get(&key)
+            .filter(|f| {
+                !f.settled
+                    && f.denom == denom
+                    && f.gross_amount_micro == amount_micro
+                    && f.recipient_sha256 == log.recipient_sha256
+            })
+            .map(|f| f.filler_pq_addr.clone())
+    };
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_position, pq_note_hex, _) = mint_via_interop_turnstile(
+        &mut g,
+        InteropMintRequest {
+            chain_id: eth_cid,
+            proof_id: penumbra_consensus_simplex::interop_turnstile::InteropProofId::VaultNonce {
+                vault: vault_bytes,
+                nonce: log.nonce,
+            },
+            recipient: mint_to,
+            denom,
+            amount_base: amount_micro,
+            rseed_domain: b"penumbra2-eth-mpt-deposit-v1",
+            rseed_input: format!("11155111:{}:{denom}", log.nonce).as_bytes(),
+        },
+    )?;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        eth_cid,
+        log.nonce,
+        denom,
+        amount_micro,
+        log.recipient_sha256,
+        cur_height,
+    );
     g.eth_lc.claimed_deposit_nonces.insert(log.nonce);
     g.eth_lc.total_verified_deposits = g.eth_lc.total_verified_deposits.saturating_add(1);
     let _ = g.evm_qmdb.put(
@@ -6128,25 +6250,6 @@ async fn handle_eth_prove_deposit(
         .evm_qmdb
         .commit()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let cur_height = g.height;
-    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
-        penumbra_consensus_simplex::eth_light_client::SEPOLIA_CHAIN_ID,
-        log.nonce,
-        denom,
-        amount_micro,
-        log.recipient_sha256,
-        cur_height,
-    );
-    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
-    let (pq_position, pq_note_hex) = mint_shielded_note_if_valid_addr(
-        &mut g,
-        mint_to,
-        denom,
-        amount_micro,
-        b"penumbra2-eth-mpt-deposit-v1",
-        format!("11155111:{}:{denom}", log.nonce).as_bytes(),
-    )?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -6607,6 +6710,45 @@ async fn handle_bsc_prove_deposit(
     })?;
     let denom = denom.as_str();
 
+    let cur_height = g.height;
+    let bsc_cid = penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID;
+    let fast_filler = {
+        let key = format!("{bsc_cid}:{}", log.nonce);
+        g.fast_bridge
+            .fills
+            .get(&key)
+            .filter(|f| {
+                !f.settled
+                    && f.denom == denom
+                    && f.gross_amount_micro == amount_micro
+                    && f.recipient_sha256 == log.recipient_sha256
+            })
+            .map(|f| f.filler_pq_addr.clone())
+    };
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_position, pq_note_hex, _) = mint_via_interop_turnstile(
+        &mut g,
+        InteropMintRequest {
+            chain_id: bsc_cid,
+            proof_id: penumbra_consensus_simplex::interop_turnstile::InteropProofId::VaultNonce {
+                vault: vault_bytes,
+                nonce: log.nonce,
+            },
+            recipient: mint_to,
+            denom,
+            amount_base: amount_micro,
+            rseed_domain: b"penumbra2-bsc-mpt-deposit-v1",
+            rseed_input: format!("97:{}:{denom}", log.nonce).as_bytes(),
+        },
+    )?;
+    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
+        bsc_cid,
+        log.nonce,
+        denom,
+        amount_micro,
+        log.recipient_sha256,
+        cur_height,
+    );
     g.bsc_lc.claimed_deposit_nonces.insert(log.nonce);
     g.bsc_lc.total_verified_deposits = g.bsc_lc.total_verified_deposits.saturating_add(1);
     let _ = g.evm_qmdb.put(
@@ -6617,25 +6759,6 @@ async fn handle_bsc_prove_deposit(
         .evm_qmdb
         .commit()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let cur_height = g.height;
-    let fast_filler = g.fast_bridge.resolve_canonical_settlement(
-        penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID,
-        log.nonce,
-        denom,
-        amount_micro,
-        log.recipient_sha256,
-        cur_height,
-    );
-    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
-    let (pq_position, pq_note_hex) = mint_shielded_note_if_valid_addr(
-        &mut g,
-        mint_to,
-        denom,
-        amount_micro,
-        b"penumbra2-bsc-mpt-deposit-v1",
-        format!("97:{}:{denom}", log.nonce).as_bytes(),
-    )?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -6760,14 +6883,16 @@ fn default_tempo_decimals() -> u8 {
 struct TempoProveDepositRequest {
     block_number: u64,
     /// Optional TIP-20 `TransferWithMemo` receipt MPT mode fields:
+    /// NOTE: `token_decimals` is NEVER accepted from the caller — decimals come strictly from
+    /// `evm_bridge::curated_evm_tokens()` (uncurated tokens must use `PenumbraV2BridgeVaultV2`).
     #[serde(default)]
     tx_index: Option<u64>,
+    #[serde(default)]
+    log_index: Option<usize>,
     #[serde(default)]
     receipt_proof_hex: Vec<String>,
     #[serde(default)]
     token_address: Option<String>,
-    #[serde(default = "default_tempo_decimals")]
-    token_decimals: u8,
     /// Optional `PenumbraV2BridgeVaultV2` EIP-1186 storage proof mode fields:
     #[serde(default)]
     account_proof_hex: Vec<String>,
@@ -6790,6 +6915,10 @@ async fn handle_tempo_light_client_status(
         .lock()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let lc = &g.tempo_lc;
+    let tip20_custody = format!(
+        "0x{}",
+        hex::encode(penumbra_consensus_simplex::tempo_light_client::tempo_tip20_direct_custody_address())
+    );
     Ok(Json(serde_json::json!({
         "chain_id": lc.chain_id,
         "network_identity_hex": lc.network_identity_hex,
@@ -6800,6 +6929,7 @@ async fn handle_tempo_light_client_status(
         "cached_headers": lc.verified_headers.len(),
         "total_verified_headers": lc.total_verified_headers,
         "total_verified_deposits": lc.total_verified_deposits,
+        "tip20_direct_custody_evm": tip20_custody,
         "verification": "commonware-simplex-bls12381-minsig+keccak-mpt",
     })))
 }
@@ -6899,7 +7029,7 @@ async fn handle_tempo_prove_deposit(
             )
         })?;
 
-    let (replay_key, fast_nonce, token_bytes, amount_raw, token_decimals, recip_sha256, mode_label) =
+    let (replay_key, proof_id, fast_nonce, token_bytes, amount_raw, token_decimals, recip_sha256, mode_label) =
         if !req.receipt_proof_hex.is_empty() {
             let tx_index = req.tx_index.ok_or_else(|| {
                 (
@@ -6913,25 +7043,47 @@ async fn handle_tempo_prove_deposit(
                 .unwrap_or(penumbra_consensus_simplex::evm_bridge::TEMPO_PATH_USD_ADDR);
             let token = penumbra_consensus_simplex::parse_evm_address(token_hex)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let token_lower = format!("0x{}", hex::encode(token));
+            // Strictly look up canonical decimals from curated registry — NEVER trust caller input!
+            let curated = penumbra_consensus_simplex::evm_bridge::curated_evm_tokens()
+                .into_iter()
+                .find(|t| t.chain_id == chain_id && t.address.eq_ignore_ascii_case(&token_lower))
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "uncurated TIP-20 token {token_lower} must deposit via PenumbraV2BridgeVaultV2 EIP-1186 storage proof"
+                        ),
+                    )
+                })?;
             let proof_nodes: Vec<Vec<u8>> = req
                 .receipt_proof_hex
                 .iter()
                 .map(|h| decode_hex_bytes(h))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
+            // Use disjoint direct TIP-20 custody address (NEVER vault_bytes) to prevent double-minting.
+            let custody_addr =
+                penumbra_consensus_simplex::tempo_light_client::tempo_tip20_direct_custody_address();
             let xfer = penumbra_consensus_simplex::tempo_light_client::verify_tempo_tip20_transfer_receipt_proof(
                 verified_header.receipts_root,
                 tx_index,
                 &proof_nodes,
                 token,
-                vault_bytes,
+                custody_addr,
+                req.log_index,
             )
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("Tempo TIP-20 receipt proof failed: {e}")))?;
             (
-                format!("tip20:{}:{tx_index}", req.block_number),
+                format!("tip20:{}:{tx_index}:{}", req.block_number, xfer.log_index),
+                penumbra_consensus_simplex::interop_turnstile::InteropProofId::Tip20ReceiptLog {
+                    block_number: req.block_number,
+                    tx_index,
+                    log_index: xfer.log_index,
+                },
                 req.nonce,
                 xfer.token,
                 xfer.amount_raw,
-                req.token_decimals,
+                curated.decimals,
                 xfer.memo,
                 "tempo-commonware-bls12381+tip20-receipt-mpt",
             )
@@ -6983,6 +7135,10 @@ async fn handle_tempo_prove_deposit(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("Tempo EIP-1186 storage proof failed: {e}")))?;
             (
                 format!("vault:{}", dep_dto.nonce),
+                penumbra_consensus_simplex::interop_turnstile::InteropProofId::VaultNonce {
+                    vault: vault_bytes,
+                    nonce: dep_dto.nonce,
+                },
                 Some(dep_dto.nonce),
                 token,
                 amount_raw,
@@ -7057,18 +7213,51 @@ async fn handle_tempo_prove_deposit(
     })?;
     let denom_str = denom.as_str();
 
-    g.tempo_lc.claimed_deposits.insert(replay_key.clone());
-    g.tempo_lc.total_verified_deposits = g.tempo_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(
-        qmdb_key,
-        format!("{denom_str}:{amount_micro}:{recipient}").into_bytes(),
-    );
-    let qmdb_root = g
-        .evm_qmdb
-        .commit()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Validate recipient PQ address BEFORE mutating claimed_deposits / evm_qmdb / fast_bridge
+    // so an invalid address can never permanently burn a proven deposit!
+    if penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient.trim()).is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid recipient_pq_addr: must be a valid penumbra2_ address".to_string(),
+        ));
+    }
 
     let cur_height = g.height;
+    let pending_filler_addr = fast_nonce.and_then(|n| {
+        let key = format!("{chain_id}:{n}");
+        g.fast_bridge
+            .fills
+            .get(&key)
+            .filter(|f| {
+                !f.settled
+                    && f.denom == denom_str
+                    && f.gross_amount_micro == amount_micro
+                    && f.recipient_sha256 == recip_sha256
+            })
+            .map(|f| f.filler_pq_addr.clone())
+    });
+    if let Some(ref filler_addr) = pending_filler_addr {
+        if penumbra_pq_pool::PqAddress::from_penumbra2_string(filler_addr.trim()).is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid fast-bridge filler_pq_addr".to_string(),
+            ));
+        }
+    }
+
+    let mint_to = pending_filler_addr.as_deref().unwrap_or(&recipient);
+    let (pq_position, pq_note_hex, _) = mint_via_interop_turnstile(
+        &mut g,
+        InteropMintRequest {
+            chain_id,
+            proof_id,
+            recipient: mint_to,
+            denom: denom_str,
+            amount_base: amount_micro,
+            rseed_domain: b"penumbra2-tempo-mpt-deposit-v1",
+            rseed_input: format!("{chain_id}:{replay_key}:{denom_str}").as_bytes(),
+        },
+    )?;
     let fast_filler = fast_nonce.and_then(|n| {
         g.fast_bridge.resolve_canonical_settlement(
             chain_id,
@@ -7079,15 +7268,17 @@ async fn handle_tempo_prove_deposit(
             cur_height,
         )
     });
-    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
-    let (pq_position, pq_note_hex) = mint_shielded_note_if_valid_addr(
-        &mut g,
-        mint_to,
-        denom_str,
-        amount_micro,
-        b"penumbra2-tempo-mpt-deposit-v1",
-        format!("{chain_id}:{replay_key}:{denom_str}").as_bytes(),
-    )?;
+
+    g.tempo_lc.claimed_deposits.insert(replay_key.clone());
+    g.tempo_lc.total_verified_deposits = g.tempo_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(
+        qmdb_key,
+        format!("{denom_str}:{amount_micro}:{recipient}").into_bytes(),
+    );
+    let qmdb_root = g
+        .evm_qmdb
+        .commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
         persist_pq_pool_fsync(&g.pq_state_path, &bytes);
     }
@@ -7459,11 +7650,36 @@ async fn handle_base_prove_deposit(
     let amount_micro =
         penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(log.amount_raw, log.token_decimals)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
-    g.base_lc.claimed_deposit_nonces.insert(log.nonce);
-    g.base_lc.total_verified_deposits = g.base_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cur_height = g.height;
+    let fast_filler = {
+        let key = format!("{cid}:{}", log.nonce);
+        g.fast_bridge
+            .fills
+            .get(&key)
+            .filter(|f| {
+                !f.settled
+                    && f.denom == denom
+                    && f.gross_amount_micro == amount_micro
+                    && f.recipient_sha256 == log.recipient_sha256
+            })
+            .map(|f| f.filler_pq_addr.clone())
+    };
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
+        &mut g,
+        InteropMintRequest {
+            chain_id: cid,
+            proof_id: penumbra_consensus_simplex::interop_turnstile::InteropProofId::VaultNonce {
+                vault,
+                nonce: log.nonce,
+            },
+            recipient: mint_to,
+            denom: &denom,
+            amount_base: amount_micro,
+            rseed_domain: b"penumbra2-base-l2-deposit-v1",
+            rseed_input: format!("{cid}:{}:{denom}", log.nonce).as_bytes(),
+        },
+    )?;
     let fast_filler = g.fast_bridge.resolve_canonical_settlement(
         cid,
         log.nonce,
@@ -7472,15 +7688,10 @@ async fn handle_base_prove_deposit(
         log.recipient_sha256,
         cur_height,
     );
-    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
-    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
-        &mut g,
-        mint_to,
-        &denom,
-        amount_micro,
-        b"penumbra2-base-l2-deposit-v1",
-        format!("{cid}:{}:{denom}", log.nonce).as_bytes(),
-    )?;
+    g.base_lc.claimed_deposit_nonces.insert(log.nonce);
+    g.base_lc.total_verified_deposits = g.base_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -7844,11 +8055,36 @@ async fn handle_arb_prove_deposit(
     let amount_micro =
         penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(log.amount_raw, log.token_decimals)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
-    g.arb_lc.claimed_deposit_nonces.insert(log.nonce);
-    g.arb_lc.total_verified_deposits = g.arb_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cur_height = g.height;
+    let fast_filler = {
+        let key = format!("{cid}:{}", log.nonce);
+        g.fast_bridge
+            .fills
+            .get(&key)
+            .filter(|f| {
+                !f.settled
+                    && f.denom == denom
+                    && f.gross_amount_micro == amount_micro
+                    && f.recipient_sha256 == log.recipient_sha256
+            })
+            .map(|f| f.filler_pq_addr.clone())
+    };
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
+        &mut g,
+        InteropMintRequest {
+            chain_id: cid,
+            proof_id: penumbra_consensus_simplex::interop_turnstile::InteropProofId::VaultNonce {
+                vault,
+                nonce: log.nonce,
+            },
+            recipient: mint_to,
+            denom: &denom,
+            amount_base: amount_micro,
+            rseed_domain: b"penumbra2-arb-l2-deposit-v1",
+            rseed_input: format!("{cid}:{}:{denom}", log.nonce).as_bytes(),
+        },
+    )?;
     let fast_filler = g.fast_bridge.resolve_canonical_settlement(
         cid,
         log.nonce,
@@ -7857,15 +8093,10 @@ async fn handle_arb_prove_deposit(
         log.recipient_sha256,
         cur_height,
     );
-    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
-    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
-        &mut g,
-        mint_to,
-        &denom,
-        amount_micro,
-        b"penumbra2-arb-l2-deposit-v1",
-        format!("{cid}:{}:{denom}", log.nonce).as_bytes(),
-    )?;
+    g.arb_lc.claimed_deposit_nonces.insert(log.nonce);
+    g.arb_lc.total_verified_deposits = g.arb_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -8146,11 +8377,36 @@ async fn handle_inj_prove_deposit(
         req.deposit.token_decimals,
     )
     .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
-    g.inj_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
-    g.inj_lc.total_verified_deposits = g.inj_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cur_height = g.height;
+    let fast_filler = {
+        let key = format!("{cid}:{}", req.deposit.nonce);
+        g.fast_bridge
+            .fills
+            .get(&key)
+            .filter(|f| {
+                !f.settled
+                    && f.denom == denom
+                    && f.gross_amount_micro == amount_micro
+                    && f.recipient_sha256 == req.deposit.recipient_sha256
+            })
+            .map(|f| f.filler_pq_addr.clone())
+    };
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
+        &mut g,
+        InteropMintRequest {
+            chain_id: cid,
+            proof_id: penumbra_consensus_simplex::interop_turnstile::InteropProofId::VaultNonce {
+                vault,
+                nonce: req.deposit.nonce,
+            },
+            recipient: mint_to,
+            denom: &denom,
+            amount_base: amount_micro,
+            rseed_domain: b"penumbra2-inj-ics23-deposit-v1",
+            rseed_input: format!("{cid}:{}:{denom}", req.deposit.nonce).as_bytes(),
+        },
+    )?;
     let fast_filler = g.fast_bridge.resolve_canonical_settlement(
         cid,
         req.deposit.nonce,
@@ -8159,15 +8415,10 @@ async fn handle_inj_prove_deposit(
         req.deposit.recipient_sha256,
         cur_height,
     );
-    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
-    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
-        &mut g,
-        mint_to,
-        &denom,
-        amount_micro,
-        b"penumbra2-inj-ics23-deposit-v1",
-        format!("{cid}:{}:{denom}", req.deposit.nonce).as_bytes(),
-    )?;
+    g.inj_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
+    g.inj_lc.total_verified_deposits = g.inj_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -8487,11 +8738,36 @@ async fn handle_dot_prove_deposit(
         req.deposit.token_decimals,
     )
     .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid deposit amount".to_string()))?;
-    g.dot_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
-    g.dot_lc.total_verified_deposits = g.dot_lc.total_verified_deposits.saturating_add(1);
-    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
-    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cur_height = g.height;
+    let fast_filler = {
+        let key = format!("{cid}:{}", req.deposit.nonce);
+        g.fast_bridge
+            .fills
+            .get(&key)
+            .filter(|f| {
+                !f.settled
+                    && f.denom == denom
+                    && f.gross_amount_micro == amount_micro
+                    && f.recipient_sha256 == req.deposit.recipient_sha256
+            })
+            .map(|f| f.filler_pq_addr.clone())
+    };
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_pos, pq_note, _) = mint_via_interop_turnstile(
+        &mut g,
+        InteropMintRequest {
+            chain_id: cid,
+            proof_id: penumbra_consensus_simplex::interop_turnstile::InteropProofId::VaultNonce {
+                vault,
+                nonce: req.deposit.nonce,
+            },
+            recipient: mint_to,
+            denom: &denom,
+            amount_base: amount_micro,
+            rseed_domain: b"penumbra2-dot-trie-deposit-v1",
+            rseed_input: format!("{cid}:{}:{denom}", req.deposit.nonce).as_bytes(),
+        },
+    )?;
     let fast_filler = g.fast_bridge.resolve_canonical_settlement(
         cid,
         req.deposit.nonce,
@@ -8500,15 +8776,10 @@ async fn handle_dot_prove_deposit(
         req.deposit.recipient_sha256,
         cur_height,
     );
-    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
-    let (pq_pos, pq_note) = mint_shielded_note_if_valid_addr(
-        &mut g,
-        mint_to,
-        &denom,
-        amount_micro,
-        b"penumbra2-dot-trie-deposit-v1",
-        format!("{cid}:{}:{denom}", req.deposit.nonce).as_bytes(),
-    )?;
+    g.dot_lc.claimed_deposit_nonces.insert(req.deposit.nonce);
+    g.dot_lc.total_verified_deposits = g.dot_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(qmdb_key, format!("{denom}:{amount_micro}:{recipient}").into_bytes());
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if fast_filler.is_some() {
         let _ = g.fast_bridge.save(&g.fast_bridge_path);
     }
@@ -10020,7 +10291,52 @@ async fn handle_voc_rollup_add_collator(
     State(st): State<PqHttpState>,
     Json(mut req): Json<VocRollupAddCollatorRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // Optionally verify & lock a real shielded Ligerito VOC-coin escrow bond note.
+    // Enforce mandatory shielded syndicate share-coin bond whenever min_collator_bond_micro > 0.
+    let (escrow_addr, bond_denom, bond_asset_id, min_bond) = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        let rec = g
+            .voc_rollups
+            .rollups
+            .get(req.rollup_id.trim())
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("rollup '{}' not found", req.rollup_id),
+                )
+            })?;
+        if rec.collators.iter().any(|c| c.collator_id == req.collator.collator_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("duplicate collator '{}'", req.collator.collator_id),
+            ));
+        }
+        if req.collator.bond_micro < rec.min_collator_bond_micro {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "insufficient bond: got {}, min {}",
+                    req.collator.bond_micro, rec.min_collator_bond_micro
+                ),
+            ));
+        }
+        let escrow_addr = voc_bond_escrow_key(&g.chain_id).address(0);
+        let (bond_denom, bond_asset_id) =
+            resolve_voc_bond_asset(&g.launchpad, &rec.voc_token_id);
+        (escrow_addr, bond_denom, bond_asset_id, rec.min_collator_bond_micro)
+    };
+
+    if min_bond > 0 && (req.bond_tx_hex.is_none() || req.bond_note_hex.is_none()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "bond_tx_hex and bond_note_hex are required when min_collator_bond_micro > 0 (must lock '{bond_denom}')"
+            ),
+        ));
+    }
+
     if let (Some(tx_hex), Some(note_hex)) = (req.bond_tx_hex.as_deref(), req.bond_note_hex.as_deref()) {
         let out_idx = req.bond_output_index.unwrap_or(0);
         let tx_bytes = hex::decode(tx_hex.trim())
@@ -10031,41 +10347,6 @@ async fn handle_voc_rollup_add_collator(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid bond_note_hex: {e}")))?;
         let bond_note: PqNote = postcard::from_bytes(&note_raw)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode bond_note: {e:?}")))?;
-        let (escrow_addr, bond_denom, bond_asset_id) = {
-            let g = st
-                .bridge
-                .lock()
-                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-            let rec = g
-                .voc_rollups
-                .rollups
-                .get(req.rollup_id.trim())
-                .ok_or_else(|| {
-                    (
-                        StatusCode::NOT_FOUND,
-                        format!("rollup '{}' not found", req.rollup_id),
-                    )
-                })?;
-            if rec.collators.iter().any(|c| c.collator_id == req.collator.collator_id) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("duplicate collator '{}'", req.collator.collator_id),
-                ));
-            }
-            if req.collator.bond_micro < rec.min_collator_bond_micro {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "insufficient bond: got {}, min {}",
-                        req.collator.bond_micro, rec.min_collator_bond_micro
-                    ),
-                ));
-            }
-            let escrow_addr = voc_bond_escrow_key(&g.chain_id).address(0);
-            let (bond_denom, bond_asset_id) =
-                resolve_voc_bond_asset(&g.launchpad, &rec.voc_token_id);
-            (escrow_addr, bond_denom, bond_asset_id)
-        };
         if bond_note.address != escrow_addr
             || bond_note.asset_id != bond_asset_id
             || bond_note.amount != req.collator.bond_micro
@@ -15197,6 +15478,10 @@ pub async fn run_simplex_node(
         tempo_lc: penumbra_consensus_simplex::tempo_light_client::TempoLightClientStore::load_or_init_moderato(
             &data_dir.join("tempo_light_client.json"),
         ),
+        interop_turnstile_path: data_dir.join("interop_turnstile.json"),
+        interop_turnstile: penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_or_init(
+            &data_dir.join("interop_turnstile.json"),
+        ),
         base_lc_path: data_dir.join("base_light_client.json"),
         base_lc: {
             let mut s = penumbra_consensus_simplex::l2_light_client::BaseLightClientStore::load_or_default(
@@ -18340,6 +18625,7 @@ pub async fn run_simplex_node(
         .route("/bridge/bsc/register-claim", post(handle_bsc_register_claim))
         .route("/bridge/bsc/prove-deposit", post(handle_bsc_prove_deposit))
         .route("/bridge/tempo/status", get(handle_tempo_light_client_status))
+        .route("/bridge/turnstile", get(handle_interop_turnstile_status))
         .route("/bridge/tempo/register-claim", post(handle_tempo_register_claim))
         .route("/bridge/tempo/header", post(handle_tempo_header))
         .route("/bridge/tempo/prove-deposit", post(handle_tempo_prove_deposit))

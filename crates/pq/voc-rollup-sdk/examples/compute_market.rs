@@ -222,11 +222,19 @@ async fn main() {
         "[compute-market] MPP 402 WWW-Authenticate: {}",
         format_www_authenticate(&sess_ch)
     );
+    let channel_id_bytes = blake3_hash(b"mpp-channel", b"sess-9001");
     let mut pw_client = MppPaywordClient::new(
-        blake3_hash(b"mpp-channel", b"sess-9001"),
+        channel_id_bytes,
         blake3_hash(b"payword", b"sess-9001"),
         5_000,
     );
+    mpp.register_verified_channel(
+        &hex::encode(channel_id_bytes),
+        &pw_client.root_hex(),
+        5_000,
+        now_unix + 3_600,
+    )
+    .expect("register verified PayWord channel");
     let v1 = pw_client.next_voucher_header(sess_ch.clone(), 1_000).expect("voucher 1");
     let (r1, d1) = mpp.verify_session_header(&v1, 1_000, now_unix + 1).expect("verify v1");
     let v2 = pw_client.next_voucher_header(sess_ch, 1_500).expect("voucher 2");

@@ -17,9 +17,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use penumbra_consensus_simplex::eth_mpt::keccak256;
 use penumbra_consensus_simplex::tempo_light_client::tip20_transfer_with_memo_topic0;
 use penumbra_pq_pool::compute::{chain_hash, payword_token};
 use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, Hash32, PqAddress, PqNote};
@@ -53,6 +53,10 @@ pub enum MppError {
     InvalidPaywordChain(&'static str),
     SessionNotMonotonic { last: u64, got: u64 },
     InsufficientDelta { required: u64, got: u64 },
+    RealmMismatch { expected: String, got: String },
+    UnknownSessionChannel(String),
+    SessionExpired { expires: u64, now: u64 },
+    ChainIdMismatch { expected: u64, got: u64 },
     Rpc(String),
 }
 
@@ -92,6 +96,18 @@ impl fmt::Display for MppError {
             }
             Self::InsufficientDelta { required, got } => {
                 write!(f, "PayWord delta too small: required >= {required}, got {got}")
+            }
+            Self::RealmMismatch { expected, got } => {
+                write!(f, "MPP realm mismatch: expected '{expected}', got '{got}'")
+            }
+            Self::UnknownSessionChannel(id) => {
+                write!(f, "unregistered or unfunded PayWord session channel: {id}")
+            }
+            Self::SessionExpired { expires, now } => {
+                write!(f, "PayWord session channel expired at {expires} (now={now})")
+            }
+            Self::ChainIdMismatch { expected, got } => {
+                write!(f, "Tempo RPC chain_id mismatch: expected {expected}, got {got}")
             }
             Self::Rpc(e) => write!(f, "Penumbra RPC error: {e}"),
         }
@@ -206,10 +222,6 @@ pub fn build_private_tempo_proxy_intent(
     })
 }
 
-fn erc20_transfer_topic0() -> [u8; 32] {
-    keccak256(b"Transfer(address,address,uint256)")
-}
-
 fn parse_u128_hex_quantity(s: &str) -> Result<u128, MppError> {
     let trimmed = s.trim();
     let body = trimmed
@@ -269,8 +281,16 @@ pub struct MppReceipt {
 struct MppSessionState {
     root: Hash32,
     max_units: u64,
+    expiry_unix: u64,
     last_units_paid: u64,
     last_preimage: Hash32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct MppReplaySnapshot {
+    spent_challenge_ids: BTreeMap<String, u64>,
+    spent_note_commitments: BTreeSet<(u64, String)>,
+    spent_tempo_txs: BTreeSet<(u64, String)>,
 }
 
 fn b64url_encode_json<T: Serialize>(v: &T) -> Result<String, MppError> {
@@ -308,6 +328,12 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+fn push_lp_field(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
 fn compute_challenge_id(
     secret: &[u8; 32],
     realm: &str,
@@ -317,16 +343,11 @@ fn compute_challenge_id(
     expires: Option<u64>,
 ) -> String {
     let mut buf = Vec::with_capacity(64 + realm.len() + method.len() + request.len());
-    buf.extend_from_slice(secret);
-    buf.push(0);
-    buf.extend_from_slice(realm.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(method.as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(intent.as_str().as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(request.as_bytes());
-    buf.push(0);
+    push_lp_field(&mut buf, secret);
+    push_lp_field(&mut buf, realm.as_bytes());
+    push_lp_field(&mut buf, method.as_bytes());
+    push_lp_field(&mut buf, intent.as_str().as_bytes());
+    push_lp_field(&mut buf, request.as_bytes());
     if let Some(exp) = expires {
         buf.push(1);
         buf.extend_from_slice(&exp.to_le_bytes());
@@ -398,10 +419,10 @@ pub fn parse_www_authenticate(header: &str) -> Result<Vec<MppChallenge>, MppErro
         let mut kv = BTreeMap::new();
         for pair in split_auth_params(body) {
             let Some((k, v)) = pair.split_once('=') else {
-                continue;
+                return Err(MppError::MalformedHeader("parameter missing '='"));
             };
             let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().trim_matches('"').to_string();
+            let val = unquote_auth_value(v.trim())?;
             kv.insert(key, val);
         }
         let id = kv.remove("id").ok_or(MppError::MalformedHeader("missing id"))?;
@@ -444,9 +465,15 @@ pub fn parse_www_authenticate(header: &str) -> Result<Vec<MppChallenge>, MppErro
 fn split_auth_params(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut in_quotes = false;
+    let mut escaped = false;
     let mut start = 0;
     for (i, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match ch {
+            '\\' if in_quotes => escaped = true,
             '"' => in_quotes = !in_quotes,
             ',' if !in_quotes => {
                 let s = input[start..i].trim();
@@ -463,6 +490,34 @@ fn split_auth_params(input: &str) -> Vec<&str> {
         parts.push(tail);
     }
     parts
+}
+
+fn unquote_auth_value(raw: &str) -> Result<String, MppError> {
+    if !raw.starts_with('"') {
+        return Ok(raw.to_string());
+    }
+    if raw.len() < 2 || !raw.ends_with('"') {
+        return Err(MppError::MalformedHeader("unterminated quoted value"));
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Err(MppError::MalformedHeader("unescaped quote in value"));
+        } else {
+            out.push(ch);
+        }
+    }
+    if escaped {
+        return Err(MppError::MalformedHeader("dangling escape in quoted value"));
+    }
+    Ok(out)
 }
 
 /// Extract the first `method="penumbra"` challenge from a (possibly multi-rail) `WWW-Authenticate` header.
@@ -580,9 +635,10 @@ pub struct MppServer {
     pub rpc_url: String,
     secret_key: [u8; 32],
     http: reqwest::Client,
-    spent_challenge_ids: BTreeSet<String>,
+    spent_challenge_ids: BTreeMap<String, u64>,
     spent_note_commitments: BTreeSet<(u64, String)>,
     spent_tempo_txs: BTreeSet<(u64, String)>,
+    replay_path: Option<PathBuf>,
     channels: BTreeMap<String, MppSessionState>,
 }
 
@@ -594,11 +650,78 @@ impl MppServer {
             rpc_url: rpc_url.into().trim_end_matches('/').to_string(),
             secret_key,
             http: reqwest::Client::new(),
-            spent_challenge_ids: BTreeSet::new(),
+            spent_challenge_ids: BTreeMap::new(),
             spent_note_commitments: BTreeSet::new(),
             spent_tempo_txs: BTreeSet::new(),
+            replay_path: None,
             channels: BTreeMap::new(),
         }
+    }
+
+    /// Attach a persistent replay-protection snapshot file (loaded if present, atomically saved on redemption).
+    pub fn with_replay_path(mut self, path: impl Into<PathBuf>) -> Self {
+        let p = path.into();
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(snap) = serde_json::from_str::<MppReplaySnapshot>(&raw) {
+                self.spent_challenge_ids = snap.spent_challenge_ids;
+                self.spent_note_commitments = snap.spent_note_commitments;
+                self.spent_tempo_txs = snap.spent_tempo_txs;
+            }
+        }
+        self.replay_path = Some(p);
+        self
+    }
+
+    /// Evict expired challenge IDs so in-memory/on-disk replay tracking stays bounded.
+    pub fn prune_expired_challenges(&mut self, now_unix: u64) {
+        self.spent_challenge_ids.retain(|_, exp| *exp == u64::MAX || *exp >= now_unix);
+    }
+
+    fn persist_replay_state(&self) {
+        let Some(ref path) = self.replay_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let snap = MppReplaySnapshot {
+            spent_challenge_ids: self.spent_challenge_ids.clone(),
+            spent_note_commitments: self.spent_note_commitments.clone(),
+            spent_tempo_txs: self.spent_tempo_txs.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&snap) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    /// Register a funded, L1-verified PayWord channel before accepting session vouchers.
+    pub fn register_verified_channel(
+        &mut self,
+        channel_id_hex: &str,
+        root_hex: &str,
+        max_units: u64,
+        expiry_unix: u64,
+    ) -> Result<(), MppError> {
+        let cid = channel_id_hex.trim().to_ascii_lowercase();
+        let _ = decode_hex32(&cid, "channel_id_hex")?;
+        let root = decode_hex32(root_hex, "root_hex")?;
+        if max_units == 0 {
+            return Err(MppError::InvalidPaywordChain("max_units must be > 0"));
+        }
+        self.channels.insert(
+            cid,
+            MppSessionState {
+                root,
+                max_units,
+                expiry_unix,
+                last_units_paid: 0,
+                last_preimage: root,
+            },
+        );
+        Ok(())
     }
 
     pub fn issue_charge_challenge(
@@ -767,6 +890,12 @@ impl MppServer {
         if !ch.method.eq_ignore_ascii_case(expected_method) {
             return Err(MppError::MissingPenumbraChallenge);
         }
+        if ch.realm != self.realm {
+            return Err(MppError::RealmMismatch {
+                expected: self.realm.clone(),
+                got: ch.realm.clone(),
+            });
+        }
         if ch.intent != expected_intent {
             return Err(MppError::WrongIntent {
                 expected: expected_intent,
@@ -802,8 +931,9 @@ impl MppServer {
         onchain_commitment_hex: &str,
         now_unix: u64,
     ) -> Result<MppReceipt, MppError> {
+        self.prune_expired_challenges(now_unix);
         self.verify_challenge_mac(&cred.challenge, MPP_METHOD_PENUMBRA, MppIntent::Charge, now_unix)?;
-        if self.spent_challenge_ids.contains(&cred.challenge.id) {
+        if self.spent_challenge_ids.contains_key(&cred.challenge.id) {
             return Err(MppError::ChallengeReplayed);
         }
         let req: ChargeRequest = b64url_decode_json(&cred.challenge.request)?;
@@ -848,8 +978,10 @@ impl MppServer {
         if self.spent_note_commitments.contains(&replay_key) {
             return Err(MppError::NoteReplayed);
         }
-        self.spent_challenge_ids.insert(cred.challenge.id.clone());
+        self.spent_challenge_ids
+            .insert(cred.challenge.id.clone(), cred.challenge.expires.unwrap_or(u64::MAX));
         self.spent_note_commitments.insert(replay_key);
+        self.persist_replay_state();
 
         Ok(MppReceipt {
             method: MPP_METHOD_PENUMBRA.to_string(),
@@ -898,16 +1030,18 @@ impl MppServer {
     }
 
     /// Verify a `method="tempo", intent="charge"` payment credential against an
-    /// `eth_getTransactionReceipt` JSON response (supporting both TIP-20 `TransferWithMemo`
-    /// and standard ERC-20 `Transfer` logs) with replay protection on `(chain_id, tx_hash)`.
+    /// `eth_getTransactionReceipt` JSON response. Strictly requires TIP-20 `TransferWithMemo`
+    /// with exact 12 zero padding bytes on `topic2` and matching `memo_hex` (NO memo-less
+    /// ERC-20 `Transfer` fallback) plus replay protection on `(chain_id, tx_hash)`.
     pub fn verify_tempo_receipt_json(
         &mut self,
         cred: &MppCredential,
         receipt_json: &serde_json::Value,
         now_unix: u64,
     ) -> Result<MppReceipt, MppError> {
+        self.prune_expired_challenges(now_unix);
         self.verify_challenge_mac(&cred.challenge, MPP_METHOD_TEMPO, MppIntent::Charge, now_unix)?;
-        if self.spent_challenge_ids.contains(&cred.challenge.id) {
+        if self.spent_challenge_ids.contains_key(&cred.challenge.id) {
             return Err(MppError::ChallengeReplayed);
         }
         let req: TempoChargeRequest = b64url_decode_json(&cred.challenge.request)?;
@@ -928,9 +1062,15 @@ impl MppServer {
             .as_array()
             .ok_or_else(|| MppError::Rpc("missing logs array in Tempo receipt".into()))?;
         let want_memo_topic = format!("0x{}", hex::encode(tip20_transfer_with_memo_topic0()));
-        let want_erc20_topic = format!("0x{}", hex::encode(erc20_transfer_topic0()));
-        let want_to = req.recipient_evm.trim_start_matches("0x").to_ascii_lowercase();
+        let want_to_40 = req.recipient_evm.trim_start_matches("0x").to_ascii_lowercase();
+        if want_to_40.len() != 40 || hex::decode(&want_to_40).is_err() {
+            return Err(MppError::BadRecipient);
+        }
+        let want_t2_exact = format!("0x000000000000000000000000{want_to_40}");
         let want_memo = req.memo_hex.trim_start_matches("0x").to_ascii_lowercase();
+        if want_memo.len() != 64 || hex::decode(&want_memo).is_err() {
+            return Err(MppError::BadHex("memo_hex"));
+        }
         if !cred_memo_hex.trim_start_matches("0x").eq_ignore_ascii_case(&want_memo) {
             return Err(MppError::WrongPayload("credential memo_hex mismatch"));
         }
@@ -946,27 +1086,23 @@ impl MppServer {
             let Some(topics) = log["topics"].as_array() else {
                 continue;
             };
-            if topics.len() < 3 {
+            if topics.len() < 4 {
                 continue;
             }
             let t0 = topics[0].as_str().unwrap_or_default();
-            let t2 = topics[2].as_str().unwrap_or_default().to_ascii_lowercase();
-            if !t2.ends_with(&want_to) {
+            if !t0.eq_ignore_ascii_case(&want_memo_topic) {
                 continue;
             }
-            if t0.eq_ignore_ascii_case(&want_memo_topic) {
-                if topics.len() < 4 {
-                    continue;
-                }
-                let t3 = topics[3]
-                    .as_str()
-                    .unwrap_or_default()
-                    .trim_start_matches("0x")
-                    .to_ascii_lowercase();
-                if t3 != want_memo {
-                    continue;
-                }
-            } else if !t0.eq_ignore_ascii_case(&want_erc20_topic) {
+            let t2 = topics[2].as_str().unwrap_or_default().to_ascii_lowercase();
+            if t2.len() != 66 || t2 != want_t2_exact {
+                continue;
+            }
+            let t3 = topics[3]
+                .as_str()
+                .unwrap_or_default()
+                .trim_start_matches("0x")
+                .to_ascii_lowercase();
+            if t3 != want_memo {
                 continue;
             }
             let data = log["data"].as_str().unwrap_or("0x0");
@@ -983,8 +1119,10 @@ impl MppServer {
             });
         };
 
-        self.spent_challenge_ids.insert(cred.challenge.id.clone());
+        self.spent_challenge_ids
+            .insert(cred.challenge.id.clone(), cred.challenge.expires.unwrap_or(u64::MAX));
         self.spent_tempo_txs.insert(replay_key);
+        self.persist_replay_state();
         Ok(MppReceipt {
             method: MPP_METHOD_TEMPO.to_string(),
             intent: MppIntent::Charge,
@@ -1004,13 +1142,44 @@ impl MppServer {
         now_unix: u64,
     ) -> Result<MppReceipt, MppError> {
         let cred = parse_authorization(auth_header)?;
+        let req: TempoChargeRequest = b64url_decode_json(&cred.challenge.request)?;
         let tx_hash = match &cred.payload {
             MppCredentialPayload::TempoCharge { tx_hash, .. } => tx_hash.clone(),
             _ => return Err(MppError::WrongPayload("expected tempo_charge payload")),
         };
-        let body = serde_json::json!({
+        // Verify RPC chain_id matches challenge before trusting any receipt.
+        let cid_body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
+            "method": "eth_chainId",
+            "params": [],
+        });
+        let cid_resp: serde_json::Value = self
+            .http
+            .post(tempo_rpc_url)
+            .json(&cid_body)
+            .send()
+            .await
+            .map_err(|e| MppError::Rpc(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| MppError::Rpc(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| MppError::Rpc(e.to_string()))?;
+        let got_chain_id = cid_resp["result"]
+            .as_str()
+            .and_then(|s| parse_u128_hex_quantity(s).ok())
+            .and_then(|v| u64::try_from(v).ok())
+            .ok_or_else(|| MppError::Rpc("missing or invalid eth_chainId response".into()))?;
+        if got_chain_id != req.chain_id {
+            return Err(MppError::ChainIdMismatch {
+                expected: req.chain_id,
+                got: got_chain_id,
+            });
+        }
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
             "method": "eth_getTransactionReceipt",
             "params": [tx_hash],
         });
@@ -1069,56 +1238,39 @@ impl MppServer {
             return Err(MppError::InvalidPaywordChain("units exceed allowed max_units"));
         }
 
-        let delta = match self.channels.get(&channel_id_hex) {
-            None => {
-                if chain_hash(&preimage, units_paid) != root {
-                    return Err(MppError::InvalidPaywordChain("preimage does not hash to root"));
-                }
-                if units_paid < required_delta_units {
-                    return Err(MppError::InsufficientDelta {
-                        required: required_delta_units,
-                        got: units_paid,
-                    });
-                }
-                self.channels.insert(
-                    channel_id_hex.clone(),
-                    MppSessionState {
-                        root,
-                        max_units,
-                        last_units_paid: units_paid,
-                        last_preimage: preimage,
-                    },
-                );
-                units_paid
-            }
-            Some(state) => {
-                if state.root != root || state.max_units != max_units {
-                    return Err(MppError::InvalidPaywordChain("channel root/max_units changed"));
-                }
-                if units_paid <= state.last_units_paid {
-                    return Err(MppError::SessionNotMonotonic {
-                        last: state.last_units_paid,
-                        got: units_paid,
-                    });
-                }
-                let delta = units_paid - state.last_units_paid;
-                if delta < required_delta_units {
-                    return Err(MppError::InsufficientDelta {
-                        required: required_delta_units,
-                        got: delta,
-                    });
-                }
-                if chain_hash(&preimage, delta) != state.last_preimage {
-                    return Err(MppError::InvalidPaywordChain(
-                        "incremental preimage does not chain to prior voucher",
-                    ));
-                }
-                let st_mut = self.channels.get_mut(&channel_id_hex).expect("exists");
-                st_mut.last_units_paid = units_paid;
-                st_mut.last_preimage = preimage;
-                delta
-            }
-        };
+        let state = self
+            .channels
+            .get_mut(&channel_id_hex)
+            .ok_or_else(|| MppError::UnknownSessionChannel(channel_id_hex.clone()))?;
+        if now_unix > state.expiry_unix {
+            return Err(MppError::SessionExpired {
+                expires: state.expiry_unix,
+                now: now_unix,
+            });
+        }
+        if state.root != root || state.max_units != max_units {
+            return Err(MppError::InvalidPaywordChain("channel root/max_units changed"));
+        }
+        if units_paid <= state.last_units_paid {
+            return Err(MppError::SessionNotMonotonic {
+                last: state.last_units_paid,
+                got: units_paid,
+            });
+        }
+        let delta = units_paid - state.last_units_paid;
+        if delta < required_delta_units {
+            return Err(MppError::InsufficientDelta {
+                required: required_delta_units,
+                got: delta,
+            });
+        }
+        if chain_hash(&preimage, delta) != state.last_preimage {
+            return Err(MppError::InvalidPaywordChain(
+                "incremental preimage does not chain to prior voucher",
+            ));
+        }
+        state.last_units_paid = units_paid;
+        state.last_preimage = preimage;
 
         let receipt = MppReceipt {
             method: MPP_METHOD_PENUMBRA.to_string(),
@@ -1147,6 +1299,7 @@ impl MppServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use penumbra_consensus_simplex::eth_mpt::keccak256;
     use penumbra_pq_pool::PqSpendKey;
 
     fn test_addr(tag: u8) -> String {
@@ -1272,6 +1425,17 @@ mod tests {
 
         let mut client = MppPaywordClient::new([0xAAu8; 32], [0xBBu8; 32], 10_000);
         let v1 = client.next_voucher_header(ch.clone(), 1_000).unwrap();
+
+        // Unregistered/unfunded channel MUST fail closed!
+        assert!(matches!(
+            server.verify_session_header(&v1, 1_000, 2010),
+            Err(MppError::UnknownSessionChannel(_))
+        ));
+
+        // Once registered against L1-funded channel state, streaming succeeds!
+        server
+            .register_verified_channel(&hex::encode([0xAAu8; 32]), &client.root_hex(), 10_000, 3000)
+            .unwrap();
         let (r1, d1) = server.verify_session_header(&v1, 1_000, 2010).unwrap();
         assert_eq!(d1, 1_000);
         assert_eq!(r1.amount, 2_000_000);
@@ -1412,5 +1576,111 @@ mod tests {
             .issue_charge_challenge(5_000_000, "USDC", &test_addr(0x55), "memo", 300, 5000)
             .unwrap();
         assert!(build_private_tempo_proxy_intent(pen_ch, "0xabcd", 10).is_err());
+    }
+
+    #[test]
+    fn adversarial_mpp_blocks_memoless_transfer_dirty_t2_cross_realm_bad_header_and_persists_replay() {
+        let token = "0x20c0000000000000000000000000000000000000";
+        let recipient = "0x982494c173b3482821d8b2e845f044704d24fb57";
+        let memo = format!("0x{}", hex::encode([0x44u8; 32]));
+        let tmp_path = std::env::temp_dir().join(format!(
+            "mpp_replay_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let mut server = MppServer::new("stitches.net", [0x99u8; 32], "http://127.0.0.1:26657")
+            .with_replay_path(&tmp_path);
+
+        // 1. Plain memo-less ERC-20 Transfer MUST be rejected.
+        let ch = server
+            .issue_tempo_charge_challenge(1_000_000, "pathUSD", token, recipient, 42_431, &memo, 100, 1000)
+            .unwrap();
+        let cred = MppCredential {
+            challenge: ch.clone(),
+            payload: MppCredentialPayload::TempoCharge {
+                tx_hash: "0xstolen01".into(),
+                payer_evm: "0x1111111111111111111111111111111111111111".into(),
+                memo_hex: memo.clone(),
+            },
+        };
+        let plain_erc20_topic = format!("0x{}", hex::encode(keccak256(b"Transfer(address,address,uint256)")));
+        let plain_receipt = serde_json::json!({
+            "status": "0x1",
+            "logs": [{
+                "address": token,
+                "topics": [
+                    plain_erc20_topic,
+                    "0x0000000000000000000000001111111111111111111111111111111111111111",
+                    "0x000000000000000000000000982494c173b3482821d8b2e845f044704d24fb57",
+                ],
+                "data": format!("0x{:064x}", 1_000_000u64),
+            }]
+        });
+        assert!(matches!(
+            server.verify_tempo_receipt_json(&cred, &plain_receipt, 1005),
+            Err(MppError::InsufficientAmount { .. })
+        ));
+
+        // 2. Dirty upper-12-byte padding in topic2 MUST be rejected.
+        let memo_topic = format!("0x{}", hex::encode(tip20_transfer_with_memo_topic0()));
+        let dirty_receipt = serde_json::json!({
+            "status": "0x1",
+            "logs": [{
+                "address": token,
+                "topics": [
+                    memo_topic,
+                    "0x0000000000000000000000001111111111111111111111111111111111111111",
+                    "0x0000000000000000000000ff982494c173b3482821d8b2e845f044704d24fb57",
+                    memo,
+                ],
+                "data": format!("0x{:064x}", 1_000_000u64),
+            }]
+        });
+        assert!(matches!(
+            server.verify_tempo_receipt_json(&cred, &dirty_receipt, 1005),
+            Err(MppError::InsufficientAmount { .. })
+        ));
+
+        // 3. Valid receipt persists replay across server restart.
+        let good_receipt = serde_json::json!({
+            "status": "0x1",
+            "logs": [{
+                "address": token,
+                "topics": [
+                    memo_topic,
+                    "0x0000000000000000000000001111111111111111111111111111111111111111",
+                    "0x000000000000000000000000982494c173b3482821d8b2e845f044704d24fb57",
+                    memo,
+                ],
+                "data": format!("0x{:064x}", 1_000_000u64),
+            }]
+        });
+        server.verify_tempo_receipt_json(&cred, &good_receipt, 1005).unwrap();
+        let mut reloaded = MppServer::new("stitches.net", [0x99u8; 32], "http://127.0.0.1:26657")
+            .with_replay_path(&tmp_path);
+        assert!(matches!(
+            reloaded.verify_tempo_receipt_json(&cred, &good_receipt, 1010),
+            Err(MppError::ChallengeReplayed)
+        ));
+        // Expired challenge ID gets pruned cleanly.
+        reloaded.prune_expired_challenges(1200);
+        assert!(reloaded.spent_challenge_ids.is_empty());
+
+        // 4. Cross-realm challenge replay MUST fail even with shared secret key.
+        let mut other_realm = MppServer::new("other.app", [0x99u8; 32], "http://127.0.0.1:26657");
+        assert!(matches!(
+            other_realm.verify_tempo_receipt_json(&cred, &good_receipt, 1006),
+            Err(MppError::RealmMismatch { .. })
+        ));
+
+        // 5. Malformed WWW-Authenticate parameter lacking '=' MUST fail closed.
+        let bad_hdr = "Payment id=\"x\", realm=\"a\", garbage_token, method=\"penumbra\", intent=\"charge\", request=\"abc\"";
+        assert!(matches!(
+            parse_www_authenticate(bad_hdr),
+            Err(MppError::MalformedHeader(_))
+        ));
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

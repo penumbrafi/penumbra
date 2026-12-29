@@ -95,6 +95,16 @@ pub struct TempoVerifiedHeader {
     pub view: u64,
 }
 
+/// Dedicated direct TIP-20 custody address on Tempo, strictly disjoint from
+/// `PenumbraV2BridgeVaultV2` so a single transaction can never be claimed under both
+/// receipt-MPT mode (`tip20:*`) and EIP-1186 vault storage-proof mode (`vault:*`).
+pub fn tempo_tip20_direct_custody_address() -> [u8; 20] {
+    let h = eth_mpt::keccak256(b"penumbra2-tempo-tip20-direct-custody-v1");
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&h[12..32]);
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedTip20Transfer {
     pub token: [u8; 20],
@@ -102,6 +112,7 @@ pub struct VerifiedTip20Transfer {
     pub to: [u8; 20],
     pub amount_raw: u128,
     pub memo: [u8; 32],
+    pub log_index: usize,
 }
 
 /// `keccak256("TransferWithMemo(address,address,uint256,bytes32)")`
@@ -110,14 +121,18 @@ pub fn tip20_transfer_with_memo_topic0() -> [u8; 32] {
 }
 
 /// Decode a canonical unsigned LEB128 varint matching `commonware-codec`.
+/// Rejects overlong non-canonical encodings (e.g. `0x80 0x00` for `0`).
 pub fn read_varint_u64(buf: &[u8], cursor: &mut usize) -> Result<u64, TempoLcError> {
     let mut val = 0u64;
     let mut shift = 0u32;
-    for _ in 0..10 {
+    for step in 0..10 {
         let Some(&byte) = buf.get(*cursor) else {
             return Err(TempoLcError::BadVarint);
         };
         *cursor += 1;
+        if step > 0 && byte == 0 {
+            return Err(TempoLcError::BadVarint);
+        }
         let low = (byte & 0x7f) as u64;
         if shift == 63 && low > 1 {
             return Err(TempoLcError::BadVarint);
@@ -234,33 +249,16 @@ fn rlp_to_u64(item: &RlpItem, field: &str) -> Result<u64, TempoLcError> {
     if b.len() > 8 {
         return Err(TempoLcError::BadHeaderRlp(format!("{field} overflows u64")));
     }
+    if !b.is_empty() && b[0] == 0 {
+        return Err(TempoLcError::BadHeaderRlp(format!(
+            "{field}: non-canonical leading zero"
+        )));
+    }
     let mut out = 0u64;
     for &byte in b {
         out = (out << 8) | (byte as u64);
     }
     Ok(out)
-}
-
-fn rlp_to_u128(item: &RlpItem) -> Result<u128, TempoLcError> {
-    let b = item
-        .as_bytes()
-        .map_err(|e| TempoLcError::MptProof(e.to_string()))?;
-    if b.len() > 32 {
-        return Err(TempoLcError::MptProof("uint256 word > 32 bytes".into()));
-    }
-    let slice = if b.len() > 16 {
-        if b[..b.len() - 16].iter().any(|&x| x != 0) {
-            return Err(TempoLcError::MptProof("TIP-20 amount overflows u128".into()));
-        }
-        &b[b.len() - 16..]
-    } else {
-        b
-    };
-    let mut val = 0u128;
-    for &byte in slice {
-        val = (val << 8) | (byte as u128);
-    }
-    Ok(val)
 }
 
 /// Decode a Tempo RLP header:
@@ -310,12 +308,18 @@ pub fn decode_tempo_header_rlp(
 
 /// Verify a native TIP-20 `TransferWithMemo(address,address,uint256,bytes32)` event directly
 /// inside Tempo's `receiptsRoot` MPT — zero wrapper contract needed.
+///
+/// Enforces:
+/// - Exact 12 zero padding bytes on indexed `from` (`topic1`) and `to` (`topic2`).
+/// - Exact 32-byte ABI-encoded `uint256` data payload.
+/// - Optional `expected_log_index` selection so multi-deposit transactions remain individually claimable.
 pub fn verify_tempo_tip20_transfer_receipt_proof(
     receipts_root: [u8; 32],
     tx_index: u64,
     proof_nodes: &[Vec<u8>],
     expected_token: [u8; 20],
     expected_to: [u8; 20],
+    expected_log_index: Option<usize>,
 ) -> Result<VerifiedTip20Transfer, TempoLcError> {
     let key = eth_mpt::encode_rlp_u64(tx_index);
     let raw_receipt = eth_mpt::verify_mpt_proof(receipts_root, &key, proof_nodes)
@@ -348,7 +352,15 @@ pub fn verify_tempo_tip20_transfer_receipt_proof(
         .map_err(|e| TempoLcError::MptProof(format!("receipt.logs: {e}")))?;
     let want_topic0 = tip20_transfer_with_memo_topic0();
 
-    for log_item in logs {
+    let iter: Vec<(usize, &RlpItem)> = match expected_log_index {
+        Some(idx) => logs
+            .get(idx)
+            .map(|item| vec![(idx, item)])
+            .unwrap_or_default(),
+        None => logs.iter().enumerate().collect(),
+    };
+
+    for (log_index, log_item) in iter {
         let Ok(log_fields) = log_item.as_list() else {
             continue;
         };
@@ -378,22 +390,27 @@ pub fn verify_tempo_tip20_transfer_receipt_proof(
         if t0.len() != 32 || t1.len() != 32 || t2.len() != 32 || t3.len() != 32 {
             continue;
         }
+        // Reject dirty non-zero upper 12 bytes on indexed EVM addresses.
+        if t1[..12] != [0u8; 12] || t2[..12] != [0u8; 12] {
+            continue;
+        }
         if t0 != want_topic0 || &t2[12..32] != expected_to {
             continue;
         }
         let data = log_fields[2]
             .as_bytes()
             .map_err(|e| TempoLcError::MptProof(format!("log.data: {e}")))?;
-        let amount_raw = if data.len() == 32 {
-            if data[..16].iter().any(|&x| x != 0) {
-                return Err(TempoLcError::MptProof("TIP-20 amount overflows u128".into()));
-            }
-            let mut arr = [0u8; 16];
-            arr.copy_from_slice(&data[16..32]);
-            u128::from_be_bytes(arr)
-        } else {
-            rlp_to_u128(&log_fields[2])?
-        };
+        if data.len() != 32 {
+            return Err(TempoLcError::MptProof(
+                "TIP-20 TransferWithMemo data must be exact 32-byte ABI uint256".into(),
+            ));
+        }
+        if data[..16].iter().any(|&x| x != 0) {
+            return Err(TempoLcError::MptProof("TIP-20 amount overflows u128".into()));
+        }
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(&data[16..32]);
+        let amount_raw = u128::from_be_bytes(arr);
         if amount_raw == 0 {
             continue;
         }
@@ -407,11 +424,19 @@ pub fn verify_tempo_tip20_transfer_receipt_proof(
             to: expected_to,
             amount_raw,
             memo,
+            log_index,
         });
     }
     Err(TempoLcError::MissingTransferWithMemoLog)
 }
 
+/// Persisted Tempo light client state (`tempo_light_client.json`).
+///
+/// **Mainnet Gate (Finding #9):** Tempo's `network_identity.rs` rotates the 96-byte G2 threshold
+/// identity during full-DKG transitions committed inside epoch-boundary `extraData`
+/// (`OnchainDkgOutcome`). Testnet currently pins `TEMPO_MODERATO_IDENTITY_HEX` statically;
+/// mainnet activation MUST verify `OnchainDkgOutcome` epoch transitions before advancing
+/// past a full-DKG rotation boundary.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TempoLightClientStore {
     pub chain_id: u64,
@@ -634,17 +659,99 @@ mod tests {
         let key = eth_mpt::encode_rlp_u64(0);
         let (root, proof) = eth_mpt::build_mpt_proof(&[(key.clone(), receipt)], &key).unwrap();
         let parsed =
-            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to).unwrap();
+            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, None).unwrap();
         assert_eq!(parsed.token, token);
         assert_eq!(parsed.from, from);
         assert_eq!(parsed.to, to);
         assert_eq!(parsed.amount_raw, amount_raw);
         assert_eq!(parsed.memo, memo);
+        assert_eq!(parsed.log_index, 0);
 
         // Wrong recipient MUST fail
         assert!(matches!(
-            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, [0x99u8; 20]),
+            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, [0x99u8; 20], None),
             Err(TempoLcError::MissingTransferWithMemoLog)
+        ));
+    }
+
+    #[test]
+    fn rejects_non_canonical_varint_and_rlp_leading_zeros() {
+        // Overlong LEB128 encoding for 0: [0x80, 0x00]
+        let mut cur = 0;
+        assert!(matches!(
+            read_varint_u64(&[0x80, 0x00], &mut cur),
+            Err(TempoLcError::BadVarint)
+        ));
+        // Valid 0: [0x00]
+        cur = 0;
+        assert_eq!(read_varint_u64(&[0x00], &mut cur).unwrap(), 0);
+        // Non-canonical RLP integer with leading zero byte
+        let item = RlpItem::Bytes(vec![0x00, 0x01]);
+        assert!(matches!(
+            rlp_to_u64(&item, "status"),
+            Err(TempoLcError::BadHeaderRlp(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_dirty_topic_padding_and_non_32byte_data_and_supports_log_index() {
+        let token = [0x20u8; 20];
+        let from = [0xAAu8; 20];
+        let to = tempo_tip20_direct_custody_address();
+        let memo1 = [0x11u8; 32];
+        let memo2 = [0x22u8; 32];
+
+        let mk_log = |dirty_pad: bool, data_bytes: Vec<u8>, memo: [u8; 32]| {
+            let mut t1 = [0u8; 32];
+            t1[12..32].copy_from_slice(&from);
+            let mut t2 = [0u8; 32];
+            if dirty_pad {
+                t2[0] = 0x01; // non-zero upper 12-byte padding MUST be rejected
+            }
+            t2[12..32].copy_from_slice(&to);
+            let topics = eth_mpt::encode_rlp_list(&[
+                eth_mpt::encode_rlp_bytes(&tip20_transfer_with_memo_topic0()),
+                eth_mpt::encode_rlp_bytes(&t1),
+                eth_mpt::encode_rlp_bytes(&t2),
+                eth_mpt::encode_rlp_bytes(&memo),
+            ]);
+            eth_mpt::encode_rlp_list(&[
+                eth_mpt::encode_rlp_bytes(&token),
+                topics,
+                eth_mpt::encode_rlp_bytes(&data_bytes),
+            ])
+        };
+
+        let mut d32 = [0u8; 32];
+        d32[16..32].copy_from_slice(&5_000_000u128.to_be_bytes());
+        let logs = eth_mpt::encode_rlp_list(&[
+            mk_log(true, d32.to_vec(), memo1),      // log 0: dirty padding -> skipped
+            mk_log(false, d32.to_vec(), memo2),     // log 1: valid
+            mk_log(false, vec![0x01, 0x02], memo1), // log 2: non-32-byte data -> rejected
+        ]);
+        let mut receipt = vec![0x02u8];
+        receipt.extend_from_slice(&eth_mpt::encode_rlp_list(&[
+            eth_mpt::encode_rlp_u64(1),
+            eth_mpt::encode_rlp_u64(50_000),
+            eth_mpt::encode_rlp_bytes(&[0u8; 256]),
+            logs,
+        ]));
+        let key = eth_mpt::encode_rlp_u64(0);
+        let (root, proof) = eth_mpt::build_mpt_proof(&[(key.clone(), receipt)], &key).unwrap();
+
+        // log 0 fails closed (dirty padding)
+        assert!(matches!(
+            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, Some(0)),
+            Err(TempoLcError::MissingTransferWithMemoLog)
+        ));
+        // log 1 succeeds
+        let ok = verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, Some(1)).unwrap();
+        assert_eq!(ok.memo, memo2);
+        assert_eq!(ok.log_index, 1);
+        // log 2 fails closed (non-32-byte data)
+        assert!(matches!(
+            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, Some(2)),
+            Err(TempoLcError::MptProof(_))
         ));
     }
 }
