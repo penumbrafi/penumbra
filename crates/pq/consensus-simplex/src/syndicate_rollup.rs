@@ -822,7 +822,7 @@ impl SyndicateRollupRecord {
     }
 
     fn header_key(rollup_height: u64, collator_id: &str) -> String {
-        format!("{rollup_height}:{collator_id}")
+        format!("{rollup_height:020}:{collator_id}")
     }
 }
 
@@ -1079,14 +1079,16 @@ fn validate_sovereign_governance_rotation(
         if rec.slashed_collators.contains_key(&c.collator_id) {
             return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
         }
+        if rec.pending_unbonds.iter().any(|u| u.collator_id == c.collator_id) {
+            return Err(SyndicateRollupError::Invalid(
+                "governance rotation cannot add or reactivate an unbonding collator",
+            ));
+        }
         if let Some(prev) = prev_map.get(c.collator_id.as_str()) {
             if prev.slashed {
                 return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
             }
-            if !prev.active
-                || rec.pending_unbonds.iter().any(|u| u.collator_id == c.collator_id)
-                || prev.bond_micro < rec.min_collator_bond_micro
-            {
+            if !prev.active || prev.bond_micro < rec.min_collator_bond_micro {
                 return Err(SyndicateRollupError::Invalid(
                     "governance rotation cannot reactivate an inactive, unbonding, or underbonded collator",
                 ));
@@ -2268,6 +2270,9 @@ impl SyndicateRollupStore {
             pre.extend_from_slice(&(rec.pending_unbonds.len() as u64).to_le_bytes());
             for u in &rec.pending_unbonds {
                 push_lp(&mut pre, u.collator_id.as_bytes());
+                pre.extend_from_slice(&u.entity_id.to_le_bytes());
+                pre.extend_from_slice(&u.wots_epoch.to_le_bytes());
+                push_lp(&mut pre, u.wots_root_hex.as_bytes());
                 push_lp(&mut pre, u.pq_payout_addr.as_bytes());
                 pre.extend_from_slice(&u.bond_micro.to_le_bytes());
                 pre.push(u8::from(u.bond_locked_on_l1));
@@ -3917,6 +3922,11 @@ mod tests {
         store.request_unbond(chain, "rot", "col-0", &usig, 11).unwrap();
         assert!(!store.rollups["rot"].collators[0].bond_locked_on_l1);
         assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[c0.clone()]).is_err());
-        assert!(store.add_collator("rot", c0).is_err());
+        assert!(store.add_collator("rot", c0.clone()).is_err());
+        // Even with min_collator_bond_micro == 0 and collator removed from active set,
+        // pending_unbonds still blocks re-adding the same collator_id via governance rotation.
+        store.rollups.get_mut("rot").unwrap().min_collator_bond_micro = 0;
+        store.rollups.get_mut("rot").unwrap().collators.retain(|c| c.collator_id != "col-0");
+        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[c0]).is_err());
     }
 }

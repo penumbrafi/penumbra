@@ -4822,16 +4822,26 @@ async fn run_margin_trader_task(
                                                     )
                                                 };
                                                 let r_vault = agent_rseed(&mut ag, "r1cs-vault-r");
+                                                let pre_maint_bps: u32 = pre_ms
+                                                    .as_ref()
+                                                    .and_then(|ms| {
+                                                        ms.get("markets")?.as_array()?.iter().find(|m| {
+                                                            m.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str())
+                                                        })?.get("maintenance_ratio_bps")?.as_u64()
+                                                    })
+                                                    .unwrap_or(10_800) as u32;
                                                 let pre_wit = VaultSolvencyWitness {
                                                     collateral_micro: exp_col,
                                                     debt_principal_micro: exp_debt,
                                                     apr_bps: pre_apr,
-                                                    maint_bps: 10_800,
+                                                    maint_bps: pre_maint_bps,
                                                     window_blocks: 24,
                                                     r_vault,
                                                 };
                                                 let pre_cm = vault_commitment(&pre_wit, is_long);
                                                 let pre_th = vault_terms_hash(pre_wit.apr_bps, pre_wit.maint_bps, pre_wit.window_blocks);
+                                                // Pass r_vault_hex + window_blocks so pd computes and binds the canonical
+                                                // Vision-4 commitment from the actual fee-netted matched vault parameters.
                                                 let link_body = serde_json::json!({
                                                     "market_id": market_id,
                                                     "is_long": is_long,
@@ -4840,8 +4850,6 @@ async fn run_margin_trader_task(
                                                     "max_apr_bps": 2_500,
                                                     "owner_label": ag.name,
                                                     "position_id_hex": hex::encode(onchain_pos_id),
-                                                    "r1cs_vault_cm": hex::encode(pre_cm),
-                                                    "terms_hash": hex::encode(pre_th),
                                                     "r_vault_hex": hex::encode(r_vault),
                                                     "window_blocks": pre_wit.window_blocks,
                                                 });
@@ -4862,11 +4870,33 @@ async fn run_margin_trader_task(
                                                         let debt = mp.get("debt_principal_micro").and_then(|v| v.as_u64()).unwrap_or(exp_debt);
                                                         let apr = mp.get("blended_apr_bps").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
                                                         let oh = mp.get("opened_height").and_then(|v| v.as_u64()).unwrap_or(resp.height);
-                                                        let exact_match = col == exp_col && debt == exp_debt && apr == pre_wit.apr_bps;
-                                                        if exact_match {
-                                                            (Some(pre_wit), pre_cm, pre_th, oh)
+                                                        let maint_bps = msnap
+                                                            .get("markets")
+                                                            .and_then(|v| v.as_array())
+                                                            .and_then(|arr| {
+                                                                arr.iter().find(|m| {
+                                                                    m.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str())
+                                                                })?.get("maintenance_ratio_bps")?.as_u64()
+                                                            })
+                                                            .unwrap_or(pre_maint_bps as u64) as u32;
+                                                        let wit = VaultSolvencyWitness {
+                                                            collateral_micro: col,
+                                                            debt_principal_micro: debt,
+                                                            apr_bps: apr,
+                                                            maint_bps,
+                                                            window_blocks: pre_wit.window_blocks,
+                                                            r_vault,
+                                                        };
+                                                        let cm = vault_commitment(&wit, is_long);
+                                                        let th = vault_terms_hash(wit.apr_bps, wit.maint_bps, wit.window_blocks);
+                                                        let bound_matches = mp
+                                                            .get("r1cs_vault_cm")
+                                                            .and_then(|v| v.as_str())
+                                                            .is_some_and(|s| s.eq_ignore_ascii_case(&hex::encode(cm)));
+                                                        if bound_matches {
+                                                            (Some(wit), cm, th, oh)
                                                         } else {
-                                                            (None, pre_cm, pre_th, oh)
+                                                            (None, cm, th, oh)
                                                         }
                                                     } else {
                                                         (None, pre_cm, pre_th, resp.height)

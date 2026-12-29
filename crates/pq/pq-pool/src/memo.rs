@@ -287,6 +287,15 @@ pub struct PqKemEncryptedMemo {
 }
 
 impl PqKemEncryptedMemo {
+    /// Return `true` if `recipient_ek` decodes to a valid ML-KEM-768 encapsulation key.
+    pub fn validate_mlkem768_ek(recipient_ek: &[u8; MLKEM768_EK_BYTES]) -> bool {
+        let Ok(ek_arr) = ml_kem::Key::<EncapsulationKey768>::try_from(recipient_ek.as_slice())
+        else {
+            return false;
+        };
+        EncapsulationKey768::new(&ek_arr).is_ok()
+    }
+
     /// Encapsulate a fresh symmetric key to a diversified `recipient_ek`, binding `H(recipient_ek)`
     /// into both the KDF and AEAD AAD (`P2K2` envelope) for contributory key binding and
     /// diversified address unlinkability.

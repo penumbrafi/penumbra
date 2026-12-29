@@ -807,6 +807,8 @@ struct PqBridgeState {
     consensus_faults: Vec<ConsensusFaultEvidence>,
     ibc_relayed_msgs: u64,
     encrypted_notes: Vec<PqEncryptedNoteEntry>,
+    encrypted_notes_dirty: bool,
+    rollup_exec_proofs: BTreeMap<u64, (Vec<[u8; 32]>, penumbra_consensus_simplex::QmdbInclusionProof)>,
     app_version: u64,
     chain_halted: bool,
     next_upgrade_height: Option<u64>,
@@ -1345,9 +1347,15 @@ fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usi
             let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
             continue;
         }
-        let _ = g
+        if let Err(e) = g
             .evm_qmdb
-            .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec());
+            .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec())
+        {
+            tracing::error!(burn = %burn_hash_hex, error = %e, "evm_qmdb put next_seq failed");
+            let _ = g.evm_qmdb.delete(consumed_key.as_bytes());
+            let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
+            continue;
+        }
         let qmdb_root = match g.evm_qmdb.commit() {
             Ok(root) => {
                 g.evm_next_seq = next_seq;
@@ -1359,7 +1367,10 @@ fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usi
                 let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
                 if let Some(prev) = prev_next_seq_bytes {
                     let _ = g.evm_qmdb.put(b"ibcv2/meta/next_seq".to_vec(), prev);
+                } else {
+                    let _ = g.evm_qmdb.delete(b"ibcv2/meta/next_seq");
                 }
+                let _ = g.evm_qmdb.commit();
                 continue;
             }
         };
@@ -2407,9 +2418,14 @@ fn build_validator_public_entries(
 fn archived_replicated_to_dto(
     blk: penumbra_consensus_simplex::ArchivedReplicatedBlock,
     post_app_hash_hex: String,
+    exec_proof: Option<(Vec<[u8; 32]>, penumbra_consensus_simplex::QmdbInclusionProof)>,
 ) -> crate::simplex_join::ArchivedBlockDto {
     use base64::Engine as _;
     let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let (executed_rollup_tx_hashes, executed_rollup_tx_proof) = match exec_proof {
+        Some((h, p)) => (Some(h), Some(p)),
+        None => (None, None),
+    };
     crate::simplex_join::ArchivedBlockDto {
         header: blk.header,
         slot_time_ms: blk.slot_time_ms,
@@ -2427,6 +2443,8 @@ fn archived_replicated_to_dto(
             .map(|(idx, v)| (*idx, enc(v)))
             .collect(),
         post_app_hash_hex,
+        executed_rollup_tx_hashes,
+        executed_rollup_tx_proof,
     }
 }
 
@@ -2506,7 +2524,7 @@ async fn handle_consensus_blocks(
 ) -> std::result::Result<Json<crate::simplex_join::ConsensusBlocksResponse>, StatusCode> {
     let limit = q.limit.unwrap_or(32).clamp(1, 64);
     if let Some(ref handle) = st.replicated_handle {
-        let (chain_id, latest_height, post_hashes) = {
+        let (chain_id, latest_height, post_hashes, exec_proofs) = {
             let g = st
                 .bridge
                 .lock()
@@ -2516,7 +2534,8 @@ async fn handle_consensus_blocks(
                 .iter()
                 .map(|(&h, b)| (h, b.post_app_hash_hex.clone()))
                 .collect();
-            (g.chain_id.clone(), g.height, ph)
+            let ep = g.rollup_exec_proofs.clone();
+            (g.chain_id.clone(), g.height, ph, ep)
         };
         let (earliest, raw_blocks) = handle.archived_blocks_from(q.from, limit);
         let next_app_roots: HashMap<u64, String> = raw_blocks
@@ -2552,7 +2571,7 @@ async fn handle_consensus_blocks(
                         .cloned()
                         .or_else(|| next_app_roots.get(&h).cloned())
                         .unwrap_or_default();
-                    archived_replicated_to_dto(blk, ph)
+                    archived_replicated_to_dto(blk, ph, exec_proofs.get(&h).cloned())
                 })
                 .collect(),
         }));
@@ -3055,10 +3074,8 @@ async fn handle_pq_submit_tx(
             .filter(|s| !s.is_empty())
             .and_then(penumbra_pq_pool::PqAddress::from_penumbra2_string)
     };
-    // Security fix: bound encrypted_memos count and per-memo size to prevent OOM/disk stalls.
-    if req.encrypted_memos.len() > 64
-        || req.encrypted_memos.iter().any(|m| m.len() > 4096 || (m.len() % 2 != 0))
-    {
+    // Security fix: validate encrypted_memos count, per-memo size, and hex encoding.
+    if let Err((_, msg)) = validate_encrypted_memos(&req.encrypted_memos) {
         return Json(PqSubmitTxResponse {
             ok: false,
             height: 0,
@@ -3070,7 +3087,7 @@ async fn handle_pq_submit_tx(
             zoda_root: String::new(),
             notarize_bytes: 0,
             finalize_bytes: 0,
-            error: Some("encrypted_memos exceeds size or count bounds".to_string()),
+            error: Some(msg),
             swap_output_notes: Vec::new(),
         });
     }
@@ -4436,16 +4453,6 @@ async fn handle_evm_withdraw(
             asset_id_from_denom(&asset.to_lowercase()),
         ]
     };
-    let clean_dest_hash: [u8; 32] = {
-        let mut h = Sha256::new();
-        h.update(clean_addr.as_bytes());
-        h.finalize().into()
-    };
-    let raw_dest_hash: [u8; 32] = {
-        let mut h = Sha256::new();
-        h.update(req.recipient_evm_addr.trim().as_bytes());
-        h.finalize().into()
-    };
     let requested_burn_hex = req
         .pq_burn_tx_hash
         .as_deref()
@@ -4510,7 +4517,10 @@ async fn handle_evm_withdraw(
         let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
         if let Some(prev) = prev_next_seq_bytes {
             let _ = g.evm_qmdb.put(b"ibcv2/meta/next_seq".to_vec(), prev);
+        } else {
+            let _ = g.evm_qmdb.delete(b"ibcv2/meta/next_seq");
         }
+        let _ = g.evm_qmdb.commit();
         (StatusCode::INTERNAL_SERVER_ERROR, format!("evm_qmdb commit failed: {e}"))
     })?;
     g.evm_next_seq = next_seq;
@@ -6313,6 +6323,32 @@ fn push_encrypted_note_memo(
     push_encrypted_note_memo_with_ek(g, denom, note, position, None);
 }
 
+const MAX_ENCRYPTED_NOTES: usize = 20_000;
+
+fn cap_encrypted_notes(notes: &mut Vec<PqEncryptedNoteEntry>) {
+    if notes.len() > MAX_ENCRYPTED_NOTES {
+        let excess = notes.len() - MAX_ENCRYPTED_NOTES;
+        notes.drain(0..excess);
+    }
+}
+
+fn flush_encrypted_notes_off_lock(st: &PqHttpState) {
+    let pending = st.bridge.lock().ok().and_then(|mut g| {
+        if !g.encrypted_notes_dirty {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&g.encrypted_notes).ok()?;
+        let path = g.encrypted_notes_path.clone();
+        g.encrypted_notes_dirty = false;
+        Some((path, bytes))
+    });
+    if let Some((path, bytes)) = pending {
+        if let Err(e) = atomic_write_fsync(&path, &bytes) {
+            tracing::warn!(error = %e, "failed to persist encrypted_notes");
+        }
+    }
+}
+
 fn push_encrypted_note_memo_with_ek(
     g: &mut PqBridgeState,
     denom: &str,
@@ -6361,11 +6397,8 @@ fn push_encrypted_note_memo_with_ek(
         commitment_hex: hex::encode(cm),
         memo_hex: hex::encode(memo_bytes),
     });
-    if let Ok(json) = serde_json::to_vec(&g.encrypted_notes) {
-        if let Err(e) = atomic_write_fsync(&g.encrypted_notes_path, &json) {
-            tracing::warn!(error = %e, "failed to persist encrypted_notes");
-        }
-    }
+    cap_encrypted_notes(&mut g.encrypted_notes);
+    g.encrypted_notes_dirty = true;
 }
 
 struct InteropMintRequest<'a> {
@@ -7436,6 +7469,15 @@ async fn handle_bsc_prove_deposit(
 
     let cur_height = g.height;
     let bsc_cid = penumbra_consensus_simplex::bsc_light_client::BSC_TESTNET_CHAIN_ID;
+    if g.fast_bridge.is_in_flight(bsc_cid, log.nonce) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "BSC deposit nonce {} has a fast-bridge fill in flight; retry shortly",
+                log.nonce
+            ),
+        ));
+    }
     let fast_filler = {
         let key = format!("{bsc_cid}:{}", log.nonce);
         g.fast_bridge
@@ -8273,8 +8315,10 @@ async fn handle_base_update(
                 format!("Sepolia L1 block #{} not yet verified", req.update.l1_block_number),
             )
         })?;
-    let verified = penumbra_consensus_simplex::l2_light_client::verify_base_l2_update(
+    let verified = penumbra_consensus_simplex::l2_light_client::verify_base_l2_update_with_l1_timestamp(
         l1_hdr.state_root,
+        l1_hdr.timestamp,
+        penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_DGF_FINALITY_DELAY_SECS,
         &req.update,
         penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_ANCHOR_STATE_REGISTRY,
         penumbra_consensus_simplex::l2_light_client::BASE_SEPOLIA_DISPUTE_GAME_FACTORY,
@@ -8551,6 +8595,8 @@ struct ArbProveDepositRequest {
     l2_block_number: u64,
     // Outbox Merkle proof mode (preferred — zero archive RPC needed!)
     #[serde(default)]
+    outbox_l2_block: Option<u64>,
+    #[serde(default)]
     outbox_leaf_index: Option<u64>,
     #[serde(default)]
     outbox_proof_hex: Vec<String>,
@@ -8804,10 +8850,20 @@ async fn handle_arb_prove_deposit(
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let l1_blk = req.outbox_l1_block.unwrap_or(0);
         let l2_ts = req.outbox_l2_timestamp.unwrap_or(0);
+        let leaf_l2_blk = req.outbox_l2_block.unwrap_or(req.l2_block_number);
+        if leaf_l2_blk > req.l2_block_number {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "outbox_l2_block ({leaf_l2_blk}) exceeds verified l2_block_number ({})",
+                    req.l2_block_number
+                ),
+            ));
+        }
         let leaf = penumbra_consensus_simplex::l2_light_client::arb_outbox_leaf_hash(
             vault,
             vault,
-            req.l2_block_number,
+            leaf_l2_blk,
             l1_blk,
             l2_ts,
             0,
@@ -10385,13 +10441,62 @@ async fn handle_fast_bridge_fill(
         ));
     }
 
-    let resp = match tokio::time::timeout(Duration::from_secs(20), reply_rx).await {
-        Ok(Ok(r)) => r,
-        _ => {
-            release_on_err(&st, req.chain_id, req.nonce);
+    let mut reply_rx = reply_rx;
+    let resp = tokio::select! {
+        r = &mut reply_rx => match r {
+            Ok(resp) => resp,
+            Err(_) => {
+                release_on_err(&st, req.chain_id, req.nonce);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "simplex block driver dropped fill reply channel".to_string(),
+                ));
+            }
+        },
+        _ = tokio::time::sleep(Duration::from_secs(20)) => {
+            // Do NOT release the in-flight reservation while the queued fill tx may still land!
+            let st_bg = st.clone();
+            let req_chain_id = req.chain_id;
+            let req_nonce = req.nonce;
+            let req_denom = req.denom.clone();
+            let req_gross = req.gross_amount_micro;
+            let req_net = req.net_amount_micro;
+            let req_recip = req.recipient_pq_addr.clone();
+            let req_filler = req.filler_pq_addr.clone();
+            let req_out_idx = req.recipient_output_index;
+            let effect_hash_bg = effect_hash_hex.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(Duration::from_secs(120), reply_rx).await {
+                    Ok(Ok(r)) if r.ok => {
+                        let fill_output_position = r.first_output_pos.saturating_add(req_out_idx as u64);
+                        if let Ok(mut g) = st_bg.bridge.lock() {
+                            let _ = g.fast_bridge.commit_fill(
+                                penumbra_consensus_simplex::fast_bridge::CommitFillInput {
+                                    chain_id: req_chain_id,
+                                    nonce: req_nonce,
+                                    denom: req_denom,
+                                    gross_amount_micro: req_gross,
+                                    net_amount_micro: req_net,
+                                    recipient_pq_addr: req_recip,
+                                    filler_pq_addr: req_filler,
+                                    fill_height: r.height,
+                                    fill_output_position,
+                                    fill_tx_effect_hash_hex: effect_hash_bg,
+                                    now_unix: now_unix_ms() / 1000,
+                                },
+                            );
+                            let _ = g.fast_bridge.save(&g.fast_bridge_path);
+                        }
+                    }
+                    _ => {
+                        release_on_err(&st_bg, req_chain_id, req_nonce);
+                    }
+                }
+            });
             return Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                "timed out waiting for Simplex block finality".to_string(),
+                StatusCode::ACCEPTED,
+                "fill tx still pending Simplex finality; in-flight reservation held until finalized or rejected"
+                    .to_string(),
             ));
         }
     };
@@ -10775,8 +10880,37 @@ async fn release_keyed_escrow_note_to(
                 Some(ek_hex),
             );
         }
+        flush_encrypted_notes_off_lock(st);
     }
     Ok((out_note_hex, resp.first_output_pos, tx_hash, resp.height))
+}
+
+fn validate_optional_mlkem_ek_hex(
+    ek: Option<&str>,
+    field: &str,
+) -> std::result::Result<Option<String>, (StatusCode, String)> {
+    let Some(raw) = ek.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let bytes = hex::decode(raw)
+        .map_err(|_| (StatusCode::BAD_REQUEST, format!("invalid {field}: not valid hex")))?;
+    let arr: [u8; penumbra_pq_pool::MLKEM768_EK_BYTES] = bytes.try_into().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid {field}: must be {} bytes ({} hex chars)",
+                penumbra_pq_pool::MLKEM768_EK_BYTES,
+                penumbra_pq_pool::MLKEM768_EK_BYTES * 2
+            ),
+        )
+    })?;
+    if !penumbra_pq_pool::PqKemEncryptedMemo::validate_mlkem768_ek(&arr) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid {field}: failed ML-KEM-768 encapsulation key validation"),
+        ));
+    }
+    Ok(Some(raw.to_ascii_lowercase()))
 }
 
 async fn handle_dex_intents_list(
@@ -10793,7 +10927,7 @@ async fn handle_dex_intents_list(
 
 async fn handle_dex_intent_submit(
     State(st): State<PqHttpState>,
-    Json(req): Json<DexIntentSubmitRequest>,
+    Json(mut req): Json<DexIntentSubmitRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     if !st.submit_tx_limiter.allow() {
         return Err((
@@ -10801,6 +10935,8 @@ async fn handle_dex_intent_submit(
             "rate limit exceeded for dex intent submit".to_string(),
         ));
     }
+    req.maker_memo_ek_hex =
+        validate_optional_mlkem_ek_hex(req.maker_memo_ek_hex.as_deref(), "maker_memo_ek_hex")?;
     let _maker_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(req.maker_pq_addr.trim())
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid maker_pq_addr".to_string()))?;
     let tx_bytes = hex::decode(req.escrow_tx_hex.trim())
@@ -10936,7 +11072,7 @@ async fn handle_dex_intent_submit(
 
 async fn handle_dex_intent_fill(
     State(st): State<PqHttpState>,
-    Json(req): Json<DexIntentFillRequest>,
+    Json(mut req): Json<DexIntentFillRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     if !st.submit_tx_limiter.allow() {
         return Err((
@@ -10944,6 +11080,8 @@ async fn handle_dex_intent_fill(
             "rate limit exceeded for dex intent fill".to_string(),
         ));
     }
+    req.solver_memo_ek_hex =
+        validate_optional_mlkem_ek_hex(req.solver_memo_ek_hex.as_deref(), "solver_memo_ek_hex")?;
     if penumbra_pq_pool::PqAddress::from_penumbra2_string(req.solver_pq_addr.trim()).is_none() {
         return Err((StatusCode::BAD_REQUEST, "invalid solver_pq_addr".to_string()));
     }
@@ -11185,6 +11323,8 @@ async fn handle_dex_intent_retry_release(
         ));
     }
     let is_priv = require_privileged_caller(peer, &headers, st.admin_token.as_deref()).is_ok();
+    let validated_req_ek =
+        validate_optional_mlkem_ek_hex(req.solver_memo_ek_hex.as_deref(), "solver_memo_ek_hex")?;
     let reserved = {
         let mut g = st
             .bridge
@@ -11194,19 +11334,21 @@ async fn handle_dex_intent_retry_release(
             .begin_retry_release(&req.intent_id)
             .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
     };
-    let eff_ek = reserved
-        .solver_memo_ek_hex
-        .as_deref()
-        .or(req.solver_memo_ek_hex.as_deref());
-    if !is_priv && eff_ek.is_none() {
+    // Never allow an unprivileged caller to inject an arbitrary EK when none was bound at fill time.
+    let eff_ek = if let Some(bound) = reserved.solver_memo_ek_hex.as_deref() {
+        Some(bound)
+    } else if is_priv {
+        validated_req_ek.as_deref()
+    } else {
         if let Ok(mut g) = st.bridge.lock() {
             g.dex_intents.release_reservation(&req.intent_id);
         }
         return Err((
             StatusCode::FORBIDDEN,
-            "retry-release requires privileged caller or bound solver_memo_ek_hex so payout note is recoverable".to_string(),
+            "retry-release requires privileged caller when no solver_memo_ek_hex was bound at fill time"
+                .to_string(),
         ));
-    }
+    };
     let solver_addr = reserved
         .filled_by
         .as_deref()
@@ -14594,6 +14736,12 @@ async fn handle_margin_open(
             rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut r_vault);
         }
         let window_blocks = req.window_blocks.unwrap_or(24).max(1);
+        if window_blocks > u16::MAX as u32 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "window_blocks must be within 1..=65535".to_string(),
+            ));
+        }
         let mut trial_margin = g.margin.clone();
         let (pos, syn_fee) = trial_margin
             .open_margin(
@@ -17513,6 +17661,8 @@ pub async fn run_simplex_node(
         consensus_faults: Vec::new(),
         ibc_relayed_msgs: 0,
         encrypted_notes: restored_encrypted_notes,
+        encrypted_notes_dirty: false,
+        rollup_exec_proofs: BTreeMap::new(),
         app_version: initial_app_version,
         chain_halted: false,
         next_upgrade_height: initial_next_upgrade_height,
@@ -17963,7 +18113,7 @@ pub async fn run_simplex_node(
                     resp.blocks.clone()
                 };
 
-                for blk in blocks {
+                for (blk_idx, blk) in blocks.iter().cloned().enumerate() {
                     let h = blk.header.height;
                     if !tip_anchored && h > 1 && current_height == 0 {
                         tracing::info!(
@@ -18153,6 +18303,98 @@ pub async fn run_simplex_node(
                         );
                         break;
                     };
+                    // Verify validator-committed QMDB rollup execution proof BEFORE advancing
+                    // observer state or accepting block H so deferring/rejecting never skips H.
+                    let has_rollup_tx = pq_txs.iter().any(|raw_pq| {
+                        matches!(
+                            penumbra_consensus_simplex::syndicate_rollup::decode_rollup_consensus_tx(raw_pq),
+                            Some(Ok(_))
+                        )
+                    });
+                    let exec_key = format!("consensus/rollup_exec/{h:012}").into_bytes();
+                    let verified_exec_set: Option<std::collections::BTreeSet<[u8; 32]>> = if let (
+                        Some(ref hashes),
+                        Some(ref proof),
+                    ) = (
+                        &blk.executed_rollup_tx_hashes,
+                        &blk.executed_rollup_tx_proof,
+                    ) {
+                        let auth_qmdb_root_opt: Option<[u8; 32]> = if blk.da_mode == "single_host" {
+                            Some(blk.header.app_state_root)
+                        } else if let Some(next_blk) = blocks.get(blk_idx + 1) {
+                            if next_blk.header.height == h.saturating_add(1)
+                                && next_blk.header.parent_hash == digest
+                            {
+                                let ndec = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).ok();
+                                let nv1: Option<Vec<Vec<u8>>> = next_blk.v1_txs_b64.iter().map(|s| ndec(s)).collect();
+                                let npq: Option<Vec<Vec<u8>>> = next_blk.pq_txs_b64.iter().map(|s| ndec(s)).collect();
+                                let nnot: Option<Vec<(usize, Vec<u8>)>> = next_blk.notarize_votes_b64.iter().map(|(i, s)| ndec(s).map(|b| (*i, b))).collect();
+                                let nfin: Option<Vec<(usize, Vec<u8>)>> = next_blk.finalize_votes_b64.iter().map(|(i, s)| ndec(s).map(|b| (*i, b))).collect();
+                                match (nv1, npq, nnot, nfin) {
+                                    (Some(v1), Some(pq), Some(notv), Some(finv)) => {
+                                        let nda = if next_blk.da_mode == "replicated" {
+                                            penumbra_consensus_simplex::encode_replicated_da_payload(next_blk.slot_time_ms, &v1, &pq).unwrap_or_default()
+                                        } else {
+                                            let mut c = Vec::with_capacity(v1.len() + pq.len());
+                                            c.extend(v1);
+                                            c.extend(pq);
+                                            postcard::to_allocvec(&c).unwrap_or_default()
+                                        };
+                                        let nids: Vec<ValidatorIdentity> = active_ids
+                                            .iter()
+                                            .map(|base_id| {
+                                                epoch_reg
+                                                    .iter()
+                                                    .find(|((_, idx), reg_id)| {
+                                                        *idx == base_id.index && reg_id.registration.contains(next_blk.header.view)
+                                                    })
+                                                    .map(|(_, reg_id)| reg_id.clone())
+                                                    .unwrap_or_else(|| base_id.clone())
+                                            })
+                                            .collect();
+                                        if verify_observer_block_qc(&next_blk.header, &nda, zoda_cfg, &notv, &finv, &nids).is_ok() {
+                                            Some(next_blk.header.app_state_root)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        match auth_qmdb_root_opt {
+                            Some(auth_root) => {
+                                let ok = postcard::to_allocvec(hashes).ok().is_some_and(|val| {
+                                    penumbra_consensus_simplex::verify_qmdb_inclusion(
+                                        &auth_root,
+                                        &exec_key,
+                                        &val,
+                                        proof,
+                                    )
+                                });
+                                if !ok {
+                                    tracing::error!(height = h, "observer REJECTED block (invalid rollup_exec QMDB proof)");
+                                    break;
+                                }
+                                Some(hashes.iter().copied().collect())
+                            }
+                            None if has_rollup_tx => {
+                                // Defer block H until H+1 arrives so H's QMDB root is QC-authenticated.
+                                break;
+                            }
+                            None => None,
+                        }
+                    } else if has_rollup_tx {
+                        tracing::error!(height = h, "observer REJECTED block (missing rollup_exec proof for rollup tx)");
+                        break;
+                    } else {
+                        None
+                    };
+
                     tip_anchored = true;
                     current_height = h;
                     last_app_hash = post_app_hash;
@@ -18181,10 +18423,17 @@ pub async fn run_simplex_node(
                             pg.blocks.retain(|&bh, _| bh > cutoff);
                         }
                     }
+
                     // Replay P2RL rollup transactions in observer mode with cryptographic verification,
                     // offloading expensive ZK proof verification to spawn_blocking outside the mutex.
                     let mut obs_zk_count = 0usize;
                     for raw_pq in &pq_txs {
+                        if let Some(ref exec_set) = verified_exec_set {
+                            let txk = penumbra_consensus_simplex::tx_dedup_key(2, raw_pq);
+                            if !exec_set.contains(&txk) {
+                                continue;
+                            }
+                        }
                         let Some(Ok(rtx)) =
                             penumbra_consensus_simplex::syndicate_rollup::decode_rollup_consensus_tx(raw_pq)
                         else {
@@ -19202,6 +19451,7 @@ pub async fn run_simplex_node(
                 .unwrap_or(0);
             let mut batch_any_committed = false;
             let mut encrypted_notes_dirty = false;
+            let mut executed_rollup_tx_hashes: Vec<[u8; 32]> = Vec::new();
             let mut rollup_blocks_finalized_this_l1: Vec<(String, u64)> = Vec::new();
             let mut rollup_zk_proofs_verified_this_l1: usize = 0;
             let mut rejected_pq_keys: Vec<Hash32> = Vec::new();
@@ -19269,6 +19519,7 @@ pub async fn run_simplex_node(
                                                     );
                                                     included_pq_txs.push(pq_tx_bytes.clone());
                                                     included_tx_blobs.push(pq_tx_bytes);
+                                                    executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                                     Ok((0, 0))
                                                 }
                                                 Err(e) => Err(e.to_string()),
@@ -19440,6 +19691,7 @@ pub async fn run_simplex_node(
                                             );
                                             included_pq_txs.push(pq_tx_bytes.clone());
                                             included_tx_blobs.push(pq_tx_bytes);
+                                            executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                             Ok((first_pos, out_count))
                                         })();
                                         res
@@ -19801,6 +20053,7 @@ pub async fn run_simplex_node(
                                                                     );
                                                                     included_pq_txs.push(pq_tx_bytes.clone());
                                                                     included_tx_blobs.push(pq_tx_bytes);
+                                                                    executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                                                     Ok((header.rollup_height, disbursed.len()))
                                                                 }
                                                                 Err(e) => Err(e.to_string()),
@@ -19870,6 +20123,7 @@ pub async fn run_simplex_node(
                                             );
                                             included_pq_txs.push(pq_tx_bytes.clone());
                                             included_tx_blobs.push(pq_tx_bytes);
+                                            executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                             Ok((pos, 1))
                                         })();
                                         res
@@ -19975,6 +20229,7 @@ pub async fn run_simplex_node(
                                             }
                                             included_pq_txs.push(pq_tx_bytes.clone());
                                             included_tx_blobs.push(pq_tx_bytes);
+                                            executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                             Ok((first_pos, out_count))
                                         })();
                                         res
@@ -19999,6 +20254,7 @@ pub async fn run_simplex_node(
                                         Ok(pend) => {
                                             included_pq_txs.push(pq_tx_bytes.clone());
                                             included_tx_blobs.push(pq_tx_bytes);
+                                            executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                             Ok((pend.ready_l1_height, 0))
                                         }
                                         Err(e) => Err(e.to_string()),
@@ -20073,6 +20329,7 @@ pub async fn run_simplex_node(
                                         }
                                         included_pq_txs.push(pq_tx_bytes.clone());
                                         included_tx_blobs.push(pq_tx_bytes);
+                                        executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                         Ok((out_pos, out_cnt))
                                     })();
                                     res
@@ -20180,6 +20437,7 @@ pub async fn run_simplex_node(
                                                 }
                                                 included_pq_txs.push(pq_tx_bytes.clone());
                                                 included_tx_blobs.push(pq_tx_bytes);
+                                                executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                                 Ok((rollup_height, 0))
                                             }
                                             Err(e) => Err(e.to_string()),
@@ -20300,6 +20558,7 @@ pub async fn run_simplex_node(
                                                         if !m_trimmed.is_empty()
                                                             && m_trimmed.len() <= 4096
                                                             && m_trimmed.len() % 2 == 0
+                                                            && m_trimmed.bytes().all(|b| b.is_ascii_hexdigit())
                                                             && idx < 64
                                                         {
                                                             g.encrypted_notes.push(
@@ -20312,6 +20571,8 @@ pub async fn run_simplex_node(
                                                                         .to_string(),
                                                                 },
                                                             );
+                                                            cap_encrypted_notes(&mut g.encrypted_notes);
+                                                            g.encrypted_notes_dirty = true;
                                                             encrypted_notes_dirty = true;
                                                         }
                                                     }
@@ -20598,6 +20859,7 @@ pub async fn run_simplex_node(
                                             }
                                             included_pq_txs.push(pq_tx_bytes.clone());
                                             included_tx_blobs.push(pq_tx_bytes);
+                                            executed_rollup_tx_hashes.push(pq_tx_key_for_evict);
                                             Ok((first_pos, out_count))
                                         }
                                         Err(e) => Err(e.to_string()),
@@ -20739,16 +21001,20 @@ pub async fn run_simplex_node(
             }
             let t_tree_flush = Instant::now();
             if batch_any_committed || encrypted_notes_dirty {
-                if let Ok(mut g) = driver_bridge.lock() {
+                let notes_to_write = driver_bridge.lock().ok().and_then(|mut g| {
                     if batch_any_committed && g.pool.state_tree.len() > batch_tree_start {
                         g.pool.flush_deferred_state_tree(batch_tree_start);
                     }
-                    if encrypted_notes_dirty {
-                        if let Ok(json) = serde_json::to_vec(&g.encrypted_notes) {
-                            if let Err(e) = atomic_write_fsync(&encrypted_notes_path, &json) {
-                                tracing::warn!(error = %e, "failed to persist encrypted_notes");
-                            }
-                        }
+                    if encrypted_notes_dirty || g.encrypted_notes_dirty {
+                        g.encrypted_notes_dirty = false;
+                        serde_json::to_vec(&g.encrypted_notes).ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(json) = notes_to_write {
+                    if let Err(e) = atomic_write_fsync(&encrypted_notes_path, &json) {
+                        tracing::warn!(error = %e, "failed to persist encrypted_notes");
                     }
                 }
             }
@@ -21210,7 +21476,7 @@ pub async fn run_simplex_node(
             {
                 use base64::Engine as _;
                 let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-                let archived_dto = crate::simplex_join::ArchivedBlockDto {
+                let mut archived_dto = crate::simplex_join::ArchivedBlockDto {
                     header: p2p_header.clone(),
                     slot_time_ms,
                     da_mode: "replicated_p2p".to_string(),
@@ -21225,16 +21491,24 @@ pub async fn run_simplex_node(
                         .map(|(i, v)| (*i, enc(v)))
                         .collect(),
                     post_app_hash_hex: hex::encode(last_app_hash),
+                    executed_rollup_tx_hashes: None,
+                    executed_rollup_tx_proof: None,
                 };
-                let (qmdb_app_root, pending_rot_kv) = if let Ok(mut bg) = driver_bridge.lock() {
+                executed_rollup_tx_hashes.sort();
+                executed_rollup_tx_hashes.dedup();
+                let exec_key = format!("consensus/rollup_exec/{current_height:012}").into_bytes();
+                let exec_val = postcard::to_allocvec(&executed_rollup_tx_hashes).unwrap_or_default();
+                let commit_res = if let Ok(mut bg) = driver_bridge.lock() {
                     let _ = emit_consensus_ibcv2_packets(&mut bg, current_height);
-                    let _ = bg
-                        .evm_qmdb
-                        .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
                     let vr_root = bg.syndicate_rollups.commitment().to_vec();
-                    let _ = bg
+                    let put_res = bg
                         .evm_qmdb
-                        .put(b"consensus/syndicate_rollups_root".to_vec(), vr_root);
+                        .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec())
+                        .and_then(|_| {
+                            bg.evm_qmdb
+                                .put(b"consensus/syndicate_rollups_root".to_vec(), vr_root)
+                        })
+                        .and_then(|_| bg.evm_qmdb.put(exec_key.clone(), exec_val.clone()));
                     let rot_kv = p2p_next_epoch_identities.as_ref().and_then(|(next_ep, next_ids)| {
                         let next_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> = next_ids
                             .iter()
@@ -21248,14 +21522,44 @@ pub async fn run_simplex_node(
                             .collect();
                         postcard::to_allocvec(&next_vals).ok().map(|v| {
                             let k = format!("consensus/epochs/{next_ep}").into_bytes();
-                            let _ = bg.evm_qmdb.put(k.clone(), v.clone());
                             (*next_ep, k, v)
                         })
                     });
-                    let root = bg.evm_qmdb.commit().unwrap_or_else(|_| bg.evm_qmdb.root());
-                    (root, rot_kv)
+                    let put_res = if let Some((_, ref k, ref v)) = rot_kv {
+                        put_res.and_then(|_| bg.evm_qmdb.put(k.clone(), v.clone()))
+                    } else {
+                        put_res
+                    };
+                    match put_res.and_then(|_| bg.evm_qmdb.commit()) {
+                        Ok(root) => {
+                            if let Some(ep) = bg.evm_qmdb.prove_inclusion(&exec_key) {
+                                archived_dto.executed_rollup_tx_hashes = Some(executed_rollup_tx_hashes.clone());
+                                archived_dto.executed_rollup_tx_proof = Some(ep.clone());
+                                bg.rollup_exec_proofs.insert(current_height, (executed_rollup_tx_hashes.clone(), ep));
+                                while bg.rollup_exec_proofs.len() > 4096 {
+                                    if let Some(&oldest) = bg.rollup_exec_proofs.keys().next() {
+                                        bg.rollup_exec_proofs.remove(&oldest);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok((root, rot_kv))
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
-                    (last_app_hash, None)
+                    Err(penumbra_consensus_simplex::QmdbError::Io(
+                        std::io::Error::new(std::io::ErrorKind::Other, "driver_bridge lock poisoned"),
+                    ))
+                };
+                let (qmdb_app_root, pending_rot_kv) = match commit_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        tracing::error!(height = current_height, error = %e, "evm_qmdb commit failed; refusing to send commit_ack with unsynced root");
+                        drop(commit_ack);
+                        continue;
+                    }
                 };
                 // If block H-1 committed an epoch-rotation KV into evm_qmdb, its root is NOW
                 // anchored in this block H's `p2p_header.app_state_root`. Build & verify the proof!
@@ -21346,21 +21650,50 @@ pub async fn run_simplex_node(
                         } else {
                             None
                         };
-                    let qmdb_app_root = if let Ok(mut bg) = driver_bridge.lock() {
-                        let _ = emit_consensus_ibcv2_packets(&mut bg, current_height);
-                        let _ = bg
-                            .evm_qmdb
-                            .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
-                        let vr_root = bg.syndicate_rollups.commitment().to_vec();
-                        let _ = bg
-                            .evm_qmdb
-                            .put(b"consensus/syndicate_rollups_root".to_vec(), vr_root);
-                        if let Some((_, ref k, ref v)) = pending_epoch_rot {
-                            let _ = bg.evm_qmdb.put(k.clone(), v.clone());
+                    executed_rollup_tx_hashes.sort();
+                    executed_rollup_tx_hashes.dedup();
+                    let exec_key = format!("consensus/rollup_exec/{current_height:012}").into_bytes();
+                    let exec_val = postcard::to_allocvec(&executed_rollup_tx_hashes).unwrap_or_default();
+                    let (qmdb_app_root, exec_proof_opt) = match driver_bridge.lock() {
+                        Ok(mut bg) => {
+                            let _ = emit_consensus_ibcv2_packets(&mut bg, current_height);
+                            let vr_root = bg.syndicate_rollups.commitment().to_vec();
+                            let mut put_res = bg
+                                .evm_qmdb
+                                .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec())
+                                .and_then(|_| {
+                                    bg.evm_qmdb
+                                        .put(b"consensus/syndicate_rollups_root".to_vec(), vr_root)
+                                })
+                                .and_then(|_| bg.evm_qmdb.put(exec_key.clone(), exec_val.clone()));
+                            if let Some((_, ref k, ref v)) = pending_epoch_rot {
+                                put_res = put_res.and_then(|_| bg.evm_qmdb.put(k.clone(), v.clone()));
+                            }
+                            match put_res.and_then(|_| bg.evm_qmdb.commit()) {
+                                Ok(root) => {
+                                    let ep = bg.evm_qmdb.prove_inclusion(&exec_key);
+                                    if let Some(ref p) = ep {
+                                        bg.rollup_exec_proofs.insert(current_height, (executed_rollup_tx_hashes.clone(), p.clone()));
+                                        while bg.rollup_exec_proofs.len() > 4096 {
+                                            if let Some(&oldest) = bg.rollup_exec_proofs.keys().next() {
+                                                bg.rollup_exec_proofs.remove(&oldest);
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    (root, ep)
+                                }
+                                Err(e) => {
+                                    tracing::error!(height = current_height, error = %e, "evm_qmdb commit failed in single-host block driver");
+                                    continue;
+                                }
+                            }
                         }
-                        bg.evm_qmdb.commit().unwrap_or_else(|_| bg.evm_qmdb.root())
-                    } else {
-                        last_app_hash
+                        Err(_) => {
+                            tracing::error!(height = current_height, "driver_bridge lock poisoned before evm_qmdb commit");
+                            continue;
+                        }
                     };
                     let header = SimplexBlockHeader {
                         height: current_height,
@@ -21435,6 +21768,10 @@ pub async fn run_simplex_node(
                             .map(|(i, v)| (*i, enc(&v.to_bytes())))
                             .collect(),
                         post_app_hash_hex: hex::encode(last_app_hash),
+                        executed_rollup_tx_hashes: exec_proof_opt
+                            .as_ref()
+                            .map(|_| executed_rollup_tx_hashes.clone()),
+                        executed_rollup_tx_proof: exec_proof_opt,
                     };
                     let rot_proof_out: Option<(u64, Vec<u8>)> =
                         if let Some((next_epoch, k, v)) = pending_epoch_rot {
@@ -22641,6 +22978,8 @@ mod pacer_tests {
             notarize_votes_b64: nots,
             finalize_votes_b64: fins,
             post_app_hash_hex: hex::encode(*qmdb_root),
+            executed_rollup_tx_hashes: None,
+            executed_rollup_tx_proof: None,
         };
         let validators = crate::bridge_proofs::validator_entries_from_public(&pub_entries).expect("vals");
         let (proof_bytes, root_out) = crate::bridge_proofs::build_and_verify_bridge_packet_proof(

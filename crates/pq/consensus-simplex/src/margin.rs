@@ -1010,6 +1010,9 @@ impl LendingMarginEngine {
                 pos.liq_price_micro,
             );
         }
+        // Collateral mutated -> reset Vision-4 commitment slot to BLAKE3 placeholder so stale
+        // proofs are rejected and the borrower can re-bind canonically for the new collateral.
+        pos.r1cs_vault_cm = pos.vault_commitment.clone();
         Ok(pos.clone())
     }
 
@@ -1086,7 +1089,17 @@ impl LendingMarginEngine {
             .get(&market_id)
             .ok_or_else(|| MarginError::UnknownMarket(market_id.clone()))?
             .maintenance_ratio_bps;
+        if window_blocks == 0 || window_blocks > u16::MAX as u32 {
+            return Err(MarginError::InvalidProof(
+                "window_blocks must be within 1..=65535 for vault R1CS circuit".into(),
+            ));
+        }
         let pos = &self.positions[pos_idx];
+        if pos.blended_apr_bps > u16::MAX as u32 || maint_bps > u16::MAX as u32 {
+            return Err(MarginError::InvalidProof(
+                "apr_bps and maint_bps must fit in u16 for vault R1CS circuit".into(),
+            ));
+        }
         let wit = penumbra_pq_pool::vault_circuit::VaultSolvencyWitness {
             collateral_micro: pos.collateral_amount_micro,
             debt_principal_micro: pos.debt_principal_micro,
@@ -1596,20 +1609,32 @@ impl LendingMarginEngine {
             .map(|s| (s.principal_micro as u128).saturating_add(s.accrued_interest_micro as u128))
             .sum();
         let denom_owed = total_slice_owed.max(1);
-        let mut repaid_acc = 0u128;
         let loan_len = self.positions[pos_idx].matched_loans.len();
+        let owed_vec: Vec<u128> = self.positions[pos_idx]
+            .matched_loans
+            .iter()
+            .map(|s| (s.principal_micro as u128).saturating_add(s.accrued_interest_micro as u128))
+            .collect();
+        let mut shares: Vec<u128> = owed_vec
+            .iter()
+            .map(|&so| ((repay as u128).saturating_mul(so) / denom_owed).min(so))
+            .collect();
+        let mut rem_repay = (repay as u128).saturating_sub(shares.iter().copied().sum::<u128>());
+        for i in (0..loan_len).rev() {
+            if rem_repay == 0 {
+                break;
+            }
+            let headroom = owed_vec[i].saturating_sub(shares[i]);
+            let add = rem_repay.min(headroom);
+            shares[i] = shares[i].saturating_add(add);
+            rem_repay = rem_repay.saturating_sub(add);
+        }
         for i in 0..loan_len {
             let slice_offer_id = self.positions[pos_idx].matched_loans[i].offer_id;
             let slice_principal = self.positions[pos_idx].matched_loans[i].principal_micro;
             let slice_interest = self.positions[pos_idx].matched_loans[i].accrued_interest_micro;
             let slice_folded = self.positions[pos_idx].matched_loans[i].folded_interest_micro;
-            let slice_owed = (slice_principal as u128).saturating_add(slice_interest as u128);
-            let share = if i + 1 == loan_len {
-                (repay as u128).saturating_sub(repaid_acc)
-            } else {
-                (repay as u128).saturating_mul(slice_owed) / denom_owed
-            };
-            repaid_acc = repaid_acc.saturating_add(share);
+            let share = shares[i];
             let share_u64 = share.min(u64::MAX as u128) as u64;
             let int_cut = share_u64.min(slice_interest);
             let after_int = share_u64.saturating_sub(int_cut);
@@ -1696,6 +1721,8 @@ impl LendingMarginEngine {
             };
             pos.coarse_liq_bucket_micro =
                 compute_coarse_liq_bucket(is_long, pos.entry_price_micro, pos.liq_price_micro);
+            // Partial restore mutated collateral/debt -> allow fresh canonical R1CS binding.
+            pos.r1cs_vault_cm = pos.vault_commitment.clone();
             if let Some(m) = self.markets.get_mut(&market_id) {
                 m.auction_bids_filled = m.auction_bids_filled.saturating_add(1);
             }
@@ -2487,5 +2514,22 @@ mod tests {
         // Active challenge also forbids mutating commitment.
         eng.challenge_position_as_lender(pos.id, "lender".into(), Some(1), 15, 20).unwrap();
         assert!(eng.set_vault_r1cs_commitment(pos.id, cm, th).is_err());
+        // window_blocks > u16::MAX rejected.
+        let (pos2, _) = eng.open_margin("UM-USDC", true, 50_000_000, 2.0, 1_000, "carol".into(), 10).unwrap();
+        assert!(eng
+            .set_vault_r1cs_commitment_bound(pos2.id, [0x11u8; 32], u16::MAX as u32 + 1, None, None)
+            .is_err());
+        let (c2a, _) = eng
+            .set_vault_r1cs_commitment_bound(pos2.id, [0x11u8; 32], 24, None, None)
+            .unwrap();
+        // add_collateral unlocks placeholder so borrower can re-bind canonically once.
+        eng.add_collateral(pos2.id, 10_000_000).unwrap();
+        let (c2b, _) = eng
+            .set_vault_r1cs_commitment_bound(pos2.id, [0x12u8; 32], 24, None, None)
+            .unwrap();
+        assert_ne!(c2a, c2b);
+        assert!(eng
+            .set_vault_r1cs_commitment_bound(pos2.id, [0x13u8; 32], 24, None, None)
+            .is_err());
     }
 }

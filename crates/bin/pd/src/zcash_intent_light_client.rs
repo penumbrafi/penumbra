@@ -637,7 +637,14 @@ pub struct Nu5OrchardAnchorProof {
     /// Byte offset where the 32-byte `orchard_anchor` resides in `leaf_preimage_bytes`.
     pub orchard_anchor_offset: usize,
     pub orchard_anchor: [u8; 32],
+    #[serde(default)]
     pub mmr_steps: Vec<Zip221MmrStep>,
+    /// Full ZIP-221 V2 MMR root node authenticating `chain_history_root`.
+    #[serde(default)]
+    pub mmr_root_node: Option<Zip221NodeV2>,
+    /// Full ZIP-221 V2 MMR inclusion path proving `leaf_preimage_bytes` inside `mmr_root_node`.
+    #[serde(default)]
+    pub zip221_path: Vec<Zip221NodeProofStep>,
 }
 
 fn compact_size_len(val: u64) -> usize {
@@ -1587,6 +1594,9 @@ impl ZcashHeaderChain {
     }
 
     fn record_verified_anchor(&mut self, height: u32, anchor: [u8; 32]) {
+        if height == self.checkpoint_height && self.verified_orchard_anchors.contains_key(&height) {
+            return;
+        }
         if self.verified_orchard_anchors.len() >= MAX_ZCASH_ANCHOR_HISTORY {
             if let Some(&oldest) = self.verified_orchard_anchors.keys().next() {
                 self.verified_orchard_anchors.remove(&oldest);
@@ -1699,15 +1709,34 @@ impl ZcashHeaderChain {
         ) {
             return Err(ZcashLightClientError::BlockCommitmentsMismatch);
         }
-        verify_zip221_orchard_anchor(
-            nu5_proof.branch_id,
-            &nu5_proof.chain_history_root,
-            &nu5_proof.leaf_preimage_bytes,
-            nu5_proof.orchard_anchor_offset,
-            &nu5_proof.orchard_anchor,
-            &nu5_proof.mmr_steps,
-        )?;
         let node = Zip221NodeV2::from_bytes(nu5_proof.branch_id, &nu5_proof.leaf_preimage_bytes)?;
+        if node.to_bytes().as_slice() != nu5_proof.leaf_preimage_bytes.as_slice() {
+            return Err(ZcashLightClientError::InvalidZip221Node(
+                "non-canonical ZIP-221 leaf preimage encoding".to_string(),
+            ));
+        }
+        let expected_offset = 32usize
+            + 4 * 4
+            + 32 * 2
+            + 32
+            + compact_size_len(node.start_height)
+            + compact_size_len(node.end_height)
+            + compact_size_len(node.sapling_tx)
+            + 32;
+        if nu5_proof.orchard_anchor_offset != expected_offset {
+            return Err(ZcashLightClientError::InvalidAnchorOffset);
+        }
+        let end = nu5_proof
+            .orchard_anchor_offset
+            .checked_add(32)
+            .ok_or(ZcashLightClientError::InvalidAnchorOffset)?;
+        if end > nu5_proof.leaf_preimage_bytes.len()
+            || &node.end_orchard_root != &nu5_proof.orchard_anchor
+            || &nu5_proof.leaf_preimage_bytes[nu5_proof.orchard_anchor_offset..end]
+                != &nu5_proof.orchard_anchor
+        {
+            return Err(ZcashLightClientError::AnchorLeafMismatch);
+        }
         let expected_leaf_height = height.saturating_sub(1) as u64;
         if node.start_height != expected_leaf_height || node.end_height != expected_leaf_height {
             return Err(ZcashLightClientError::InvalidZip221Node(format!(
@@ -1715,6 +1744,26 @@ impl ZcashHeaderChain {
                 node.start_height, node.end_height
             )));
         }
+        if node.subtree_commitment != self.tip_block_hash {
+            return Err(ZcashLightClientError::InvalidZip221Node(
+                "ZIP-221 leaf subtree_commitment does not match tip_block_hash".to_string(),
+            ));
+        }
+        let mmr_root_node = nu5_proof.mmr_root_node.as_ref().ok_or_else(|| {
+            ZcashLightClientError::InvalidZip221Node(
+                "missing ZIP-221 V2 mmr_root_node for chain_history_root".to_string(),
+            )
+        })?;
+        if mmr_root_node.consensus_branch_id != nu5_proof.branch_id
+            || mmr_root_node.hash() != nu5_proof.chain_history_root
+        {
+            return Err(ZcashLightClientError::Zip221MmrMismatch);
+        }
+        verify_zip221_node_inclusion_with_work_offset(
+            mmr_root_node,
+            &node,
+            &nu5_proof.zip221_path,
+        )?;
         let ironwood_root = node.ironwood.map(|iw| iw.end_ironwood_root);
         let cur_work = block_work_from_bits(header.bits)?;
         if self.verify_pow && self.tip_last_block_work != [0u8; 32] {
@@ -2413,7 +2462,7 @@ impl ZcashIntentEscrow {
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
         let res = (|| -> std::io::Result<()> {
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
@@ -2659,11 +2708,15 @@ mod tests {
         (cur.to_bytes(), path)
     }
 
-    fn build_nu5_anchor_proof(orchard_anchor: [u8; 32], leaf_height: u64) -> (Nu5OrchardAnchorProof, [u8; 32]) {
+    fn build_nu5_anchor_proof_for_tip(
+        orchard_anchor: [u8; 32],
+        leaf_height: u64,
+        tip_block_hash: [u8; 32],
+    ) -> (Nu5OrchardAnchorProof, [u8; 32]) {
         let branch_id = NU5_TESTNET_BRANCH_ID;
         let node = Zip221NodeV2 {
             consensus_branch_id: branch_id,
-            subtree_commitment: [0xaa; 32],
+            subtree_commitment: tip_block_hash,
             start_time: 1_700_000_000,
             end_time: 1_700_000_000,
             start_target: 0x1f07_ffff,
@@ -2682,6 +2735,7 @@ mod tests {
         let leaf = node.to_bytes();
         let offset = 32 + 16 + 64 + 32 + 3 + 32;
 
+        // Keep legacy `mmr_steps` populated for backward-compatible unit assertions of helper.
         let leaf_hash = zip221_history_hash(branch_id, &leaf);
         let sib0 = [0x11u8; 32];
         let sib1 = [0x22u8; 32];
@@ -2691,10 +2745,21 @@ mod tests {
         let n1 = zip221_history_hash(branch_id, &p);
         p[0..32].copy_from_slice(&sib1);
         p[32..64].copy_from_slice(&n1);
-        let history_root = zip221_history_hash(branch_id, &p);
+        let legacy_history_root = zip221_history_hash(branch_id, &p);
+
+        // Genuine ZIP-221 V2 MMR proof rooted at `mmr_root_node`.
+        let right_leaf = Zip221NodeV2 {
+            subtree_commitment: [0xcc; 32],
+            start_height: leaf_height + 1,
+            end_height: leaf_height + 1,
+            ..node.clone()
+        };
+        let mmr_root_node = Zip221NodeV2::combine(&node, &right_leaf).expect("combine zip221");
+        let history_root = mmr_root_node.hash();
 
         let auth_data_root = [0x33u8; 32];
         let block_commitments = compute_nu5_block_commitments(&history_root, &auth_data_root);
+        let _ = legacy_history_root;
         let proof = Nu5OrchardAnchorProof {
             branch_id,
             chain_history_root: history_root,
@@ -2712,8 +2777,17 @@ mod tests {
                     sibling_on_right: false,
                 },
             ],
+            mmr_root_node: Some(mmr_root_node),
+            zip221_path: vec![Zip221NodeProofStep {
+                sibling: right_leaf,
+                sibling_on_right: true,
+            }],
         };
         (proof, block_commitments)
+    }
+
+    fn build_nu5_anchor_proof(orchard_anchor: [u8; 32], leaf_height: u64) -> (Nu5OrchardAnchorProof, [u8; 32]) {
+        build_nu5_anchor_proof_for_tip(orchard_anchor, leaf_height, [0xaa; 32])
     }
 
     fn advance_synthetic_header(
@@ -2721,7 +2795,8 @@ mod tests {
         height: u32,
         anchor: [u8; 32],
     ) {
-        let (nu5, block_commitments) = build_nu5_anchor_proof(anchor, height.saturating_sub(1) as u64);
+        let (nu5, block_commitments) =
+            build_nu5_anchor_proof_for_tip(anchor, height.saturating_sub(1) as u64, chain.tip_block_hash);
         let hdr = ZcashBlockHeader {
             version: 5,
             prev_block_hash: chain.tip_block_hash,
@@ -3057,6 +3132,26 @@ mod tests {
             ),
             Err(ZcashLightClientError::InvalidAnchorOffset)
         );
+        // submit_header MUST reject leaf whose subtree_commitment != tip_block_hash.
+        let mut tip_check_chain =
+            ZcashHeaderChain::from_checkpoint("test", 10, [0x01; 32], [0x02; 32], 6);
+        tip_check_chain.verify_pow = false;
+        let (wrong_tip_nu5, wrong_tip_bc) =
+            build_nu5_anchor_proof_for_tip([0x03; 32], 10, [0x99; 32]);
+        let wrong_tip_hdr = ZcashBlockHeader {
+            version: 5,
+            prev_block_hash: [0x01; 32],
+            merkle_root: [0u8; 32],
+            block_commitments: wrong_tip_bc,
+            time: 1_700_000_000,
+            bits: 0x1f07_ffff,
+            nonce: [0u8; 32],
+            solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+        };
+        assert!(matches!(
+            tip_check_chain.submit_header(11, &wrong_tip_hdr, &wrong_tip_nu5),
+            Err(ZcashLightClientError::InvalidZip221Node(_))
+        ));
         // Regtest PowLimit (0x207fffff) MUST be rejected on both mainnet and testnet.
         assert_eq!(
             check_zcash_pow_limit("mainnet", 0x207f_ffff),

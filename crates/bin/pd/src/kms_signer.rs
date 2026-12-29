@@ -348,6 +348,20 @@ fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bo
 
 fn load_or_create_ed25519_seed(path: &Path) -> Result<[u8; 32]> {
     if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::metadata(path)
+                .with_context(|| format!("stat KMS key file {}", path.display()))?;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(anyhow!(
+                    "refusing to load KMS key file {} with overly permissive mode {:o}; expected 0600",
+                    path.display(),
+                    mode
+                ));
+            }
+        }
         let raw = Zeroizing::new(
             std::fs::read_to_string(path)
                 .with_context(|| format!("read KMS key file {}", path.display()))?,
@@ -398,10 +412,12 @@ fn persist_watermark_atomic(path: &Path, wm: &KmsWatermark) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("watermark.json");
-    let tmp = path.with_file_name(format!("{file_name}.tmp"));
-    {
+    static WM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    let write_res: Result<()> = (|| {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -414,9 +430,16 @@ fn persist_watermark_atomic(path: &Path, wm: &KmsWatermark) -> Result<()> {
             .with_context(|| format!("write temp watermark {}", tmp.display()))?;
         f.sync_all()
             .with_context(|| format!("fsync temp watermark {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("atomically replace KMS watermark {}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("atomically replace KMS watermark {}", path.display()));
+    }
     fsync_parent_dir(path)?;
     Ok(())
 }

@@ -479,6 +479,20 @@ pub fn init_orchard_zoda_committee(
         .with_context(|| format!("create committee out_dir {}", out_dir.display()))?;
 
     let mut sk = if let Some(vpath) = existing_vault_path {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let meta = std::fs::metadata(vpath)
+                .with_context(|| format!("stat existing vault {}", vpath.display()))?;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(anyhow!(
+                    "refusing to read existing vault {} with overly permissive mode {:o}; expected 0600",
+                    vpath.display(),
+                    mode
+                ));
+            }
+        }
         let raw = Zeroizing::new(
             std::fs::read_to_string(vpath)
                 .with_context(|| format!("read existing vault {}", vpath.display()))?,

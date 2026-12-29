@@ -475,7 +475,7 @@ impl CometBftLightClientStore {
             clock_drift: Duration::from_secs(60),
         };
         let now = Time::from_unix_timestamp(now_unix_secs as i64, 0)
-            .unwrap_or_else(|_| untrusted_sh.header.time);
+            .map_err(|_| CometBftLcError::VerificationFailed("invalid now_unix_secs timestamp".into()))?;
         let verifier = ProdVerifier::default();
         match verifier.verify_update_header(untrusted_state, trusted_state, &opts, now) {
             Verdict::Success => {

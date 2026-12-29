@@ -31,6 +31,7 @@ pub enum DexIntentStatus {
     Filled,
     Cancelled,
     Expired,
+    Refunded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +87,8 @@ pub struct DexIntentSnapshot {
     pub open_intents: Vec<DexIntent>,
     #[serde(default)]
     pub pending_releases: Vec<DexIntent>,
+    #[serde(default)]
+    pub expired_unrefunded: Vec<DexIntent>,
     pub recent_fills: Vec<DexIntent>,
     pub total_submitted: u64,
     pub total_filled: u64,
@@ -187,6 +190,29 @@ impl DexIntentStore {
 
     /// Strictly load from disk; returns an empty store only when the file does not exist.
     pub fn load_strict(path: &Path) -> Result<Self, DexIntentError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            match std::fs::metadata(path) {
+                Ok(meta) => {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if (mode & 0o077) != 0 {
+                        return Err(DexIntentError::Io(format!(
+                            "refusing to load {} with overly permissive mode {:o}; expected 0600",
+                            path.display(),
+                            mode
+                        )));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+                Err(e) => {
+                    return Err(DexIntentError::Io(format!(
+                        "stat dex_intents at {}: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
         match std::fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str(&raw)
                 .map_err(|e| DexIntentError::Io(format!("corrupt dex_intents at {}: {e}", path.display()))),
@@ -211,7 +237,7 @@ impl DexIntentStore {
             serde_json::to_vec_pretty(self).map_err(|e| DexIntentError::Io(e.to_string()))?;
         let res = (|| -> std::io::Result<()> {
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
@@ -243,7 +269,12 @@ impl DexIntentStore {
             .intents
             .iter()
             .filter(|(_, it)| {
-                it.status != DexIntentStatus::Open && it.status != DexIntentStatus::PendingRelease
+                matches!(
+                    it.status,
+                    DexIntentStatus::Filled
+                        | DexIntentStatus::Cancelled
+                        | DexIntentStatus::Refunded
+                )
             })
             .map(|(id, it)| (it.fill_height.unwrap_or(it.created_height), id.clone()))
             .collect();
@@ -274,7 +305,12 @@ impl DexIntentStore {
             .intents
             .values()
             .filter(|it| {
-                it.status != DexIntentStatus::Open && it.status != DexIntentStatus::PendingRelease
+                matches!(
+                    it.status,
+                    DexIntentStatus::Filled
+                        | DexIntentStatus::Cancelled
+                        | DexIntentStatus::Refunded
+                )
             })
             .count();
         if self
@@ -449,6 +485,9 @@ impl DexIntentStore {
             .intents
             .get_mut(intent_id)
             .ok_or_else(|| DexIntentError::NotFound(intent_id.to_string()))?;
+        if intent.status != DexIntentStatus::Open {
+            return Err(DexIntentError::NotOpen(intent_id.to_string(), intent.status));
+        }
         intent.status = DexIntentStatus::PendingRelease;
         intent.filled_by = Some(filled_by);
         intent.solver_label = Some(solver_label);
@@ -596,7 +635,8 @@ impl DexIntentStore {
         }
         let improvement_bps = ((fill_output_amount.saturating_sub(intent.min_output_amount) as u128)
             * 10_000u128
-            / (intent.min_output_amount.max(1) as u128)) as u64;
+            / (intent.min_output_amount.max(1) as u128))
+            .min(u64::MAX as u128) as u64;
         intent.status = DexIntentStatus::Filled;
         intent.filled_by = Some(solver_pq_addr.trim().to_string());
         intent.solver_label = Some(if solver_label.trim().is_empty() {
@@ -708,7 +748,7 @@ impl DexIntentStore {
             .get_mut(id)
             .ok_or_else(|| DexIntentError::NotFound(id.to_string()))?;
         intent.status = if expired {
-            DexIntentStatus::Expired
+            DexIntentStatus::Refunded
         } else {
             DexIntentStatus::Cancelled
         };
@@ -719,6 +759,7 @@ impl DexIntentStore {
     pub fn snapshot(&self, escrow_pq_addr: String, current_height: u64) -> DexIntentSnapshot {
         let mut open_intents = Vec::new();
         let mut pending_releases = Vec::new();
+        let mut expired_unrefunded = Vec::new();
         let mut recent_fills = Vec::new();
         let mut solver_map: BTreeMap<String, (String, u64, u128, u128)> = BTreeMap::new();
 
@@ -735,6 +776,12 @@ impl DexIntentStore {
                     redacted.escrow_note_hex.clear();
                     redacted.release_note_hex = None;
                     pending_releases.push(redacted);
+                }
+                DexIntentStatus::Expired => {
+                    let mut redacted = intent.clone();
+                    redacted.escrow_note_hex.clear();
+                    redacted.release_note_hex = None;
+                    expired_unrefunded.push(redacted);
                 }
                 DexIntentStatus::Filled => {
                     let mut redacted = intent.clone();
@@ -791,6 +838,7 @@ impl DexIntentStore {
             escrow_pq_addr,
             open_intents,
             pending_releases,
+            expired_unrefunded,
             recent_fills,
             total_submitted: self.total_submitted,
             total_filled: self.total_filled,
@@ -889,8 +937,13 @@ mod tests {
             .unwrap();
         assert!(expired);
         let done = store.complete_cancel(&intent.intent_id, expired).unwrap();
-        assert_eq!(done.status, DexIntentStatus::Expired);
+        assert_eq!(done.status, DexIntentStatus::Refunded);
         assert_eq!(store.total_cancelled, 1);
+        // Already-refunded expired intent MUST reject repeat cancel attempts.
+        assert!(matches!(
+            store.validate_and_reserve_cancel(&intent.intent_id, "penumbra2_other", 112),
+            Err(DexIntentError::NotOpen(_, DexIntentStatus::Refunded))
+        ));
 
         // Maker can cancel before expiry only with valid cancel preimage (or privileged auth).
         let pre = [0x42u8; 32];
@@ -996,5 +1049,41 @@ mod tests {
             store.reserve_register_intent(&r2),
             Err(DexIntentError::CapacityReached)
         ));
+    }
+
+    #[test]
+    fn unrefunded_expired_intent_is_never_pruned_and_cannot_double_cancel() {
+        let mut store = DexIntentStore::default();
+        for i in 0..MAX_DEX_INTENTS {
+            let it = store.register_intent(mk_input(&format!("exp-{i}"), 1_000, 10, 5)).unwrap();
+            if i == 0 {
+                store.intents.get_mut(&it.intent_id).unwrap().status = DexIntentStatus::Expired;
+            }
+        }
+        // Unrefunded Expired intent counts as active/unprunable so new registrations fail closed.
+        assert!(matches!(
+            store.precheck_register_intent(&mk_input("exp-new", 1_000, 20, 5)),
+            Err(DexIntentError::CapacityReached)
+        ));
+        let exp_id = store
+            .intents
+            .values()
+            .find(|it| it.status == DexIntentStatus::Expired)
+            .unwrap()
+            .intent_id
+            .clone();
+        let snap = store.snapshot("escrow".into(), 20);
+        assert_eq!(snap.expired_unrefunded.len(), 1);
+        assert!(snap.expired_unrefunded[0].escrow_note_hex.is_empty());
+        let (_it, was_exp) = store.validate_and_reserve_cancel(&exp_id, "anyone", 20).unwrap();
+        assert!(was_exp);
+        let done = store.complete_cancel(&exp_id, was_exp).unwrap();
+        assert_eq!(done.status, DexIntentStatus::Refunded);
+        assert!(matches!(
+            store.validate_and_reserve_cancel(&exp_id, "anyone", 21),
+            Err(DexIntentError::NotOpen(_, DexIntentStatus::Refunded))
+        ));
+        // Now 1 closed (Refunded) slot is available!
+        assert!(store.precheck_register_intent(&mk_input("exp-new", 1_000, 21, 5)).is_ok());
     }
 }

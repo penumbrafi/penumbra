@@ -372,6 +372,8 @@ pub struct VerifiedExecutionHeader {
     pub parent_hash: [u8; 32],
     pub state_root: [u8; 32],
     pub receipts_root: [u8; 32],
+    #[serde(default)]
+    pub timestamp: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -597,6 +599,7 @@ impl EthLightClientState {
                     parent_hash: h.parent_hash,
                     state_root: h.state_root,
                     receipts_root: h.receipts_root,
+                    timestamp: h.timestamp,
                 },
             );
         }
@@ -658,6 +661,7 @@ impl EthLightClientState {
                     parent_hash: h.parent_hash,
                     state_root: h.state_root,
                     receipts_root: h.receipts_root,
+                    timestamp: h.timestamp,
                 },
             );
         }

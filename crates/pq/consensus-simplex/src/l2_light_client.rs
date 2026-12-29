@@ -233,9 +233,33 @@ pub fn parse_base_game_cwia(code: &[u8]) -> Result<([u8; 32], u64), L2LcError> {
     Ok((root_claim, u64::from_be_bytes(num_buf)))
 }
 
+/// Base Sepolia OP Stack `DISPUTE_GAME_FINALITY_DELAY_SECONDS` airgap before accepting
+/// resolved `FaultDisputeGame` entries from `DisputeGameFactory`.
+pub const BASE_SEPOLIA_DGF_FINALITY_DELAY_SECS: u64 = 12;
+
 /// Verify a Base Sepolia OP Stack update purely offline against a verified Sepolia L1 `state_root`.
 pub fn verify_base_l2_update(
     l1_state_root: [u8; 32],
+    update: &BaseL2Update,
+    asr_address: [u8; 20],
+    dgf_address: [u8; 20],
+) -> Result<VerifiedBaseHeader, L2LcError> {
+    verify_base_l2_update_with_l1_timestamp(
+        l1_state_root,
+        0,
+        0,
+        update,
+        asr_address,
+        dgf_address,
+    )
+}
+
+/// Verify a Base OP Stack update against a verified L1 `state_root` and `l1_timestamp`,
+/// enforcing `l1_timestamp >= resolved_at + min_dgf_finality_delay_secs` for DGF-sourced games.
+pub fn verify_base_l2_update_with_l1_timestamp(
+    l1_state_root: [u8; 32],
+    l1_timestamp: u64,
+    min_dgf_finality_delay_secs: u64,
     update: &BaseL2Update,
     asr_address: [u8; 20],
     dgf_address: [u8; 20],
@@ -311,6 +335,12 @@ pub fn verify_base_l2_update(
                 || status != 2
                 || created_at == 0
                 || resolved_at < created_at
+            {
+                return Err(L2LcError::GameNotDefenderWins(status));
+            }
+            if min_dgf_finality_delay_secs > 0
+                && (l1_timestamp == 0
+                    || l1_timestamp < resolved_at.saturating_add(min_dgf_finality_delay_secs))
             {
                 return Err(L2LcError::GameNotDefenderWins(status));
             }
@@ -847,6 +877,7 @@ mod tests {
                 3 => encode_rlp_bytes(&state_root),
                 5 => encode_rlp_bytes(&receipts_root),
                 8 => encode_rlp_u64(number),
+                11 => encode_rlp_u64(1_700_000_000),
                 _ => encode_rlp_bytes(&[0u8; 32]),
             });
         }
@@ -971,6 +1002,29 @@ mod tests {
         };
         assert!(verify_base_l2_update(
             l1_state_root,
+            &upd_dgf,
+            BASE_SEPOLIA_ANCHOR_STATE_REGISTRY,
+            BASE_SEPOLIA_DISPUTE_GAME_FACTORY,
+        )
+        .is_ok());
+
+        // Premature DGF resolution before finality delay expires MUST be rejected.
+        // Test fixture sets resolvedAt = 1_735_003_600.
+        assert!(matches!(
+            verify_base_l2_update_with_l1_timestamp(
+                l1_state_root,
+                1_735_003_611,
+                BASE_SEPOLIA_DGF_FINALITY_DELAY_SECS,
+                &upd_dgf,
+                BASE_SEPOLIA_ANCHOR_STATE_REGISTRY,
+                BASE_SEPOLIA_DISPUTE_GAME_FACTORY,
+            ),
+            Err(L2LcError::GameNotDefenderWins(2))
+        ));
+        assert!(verify_base_l2_update_with_l1_timestamp(
+            l1_state_root,
+            1_735_003_612,
+            BASE_SEPOLIA_DGF_FINALITY_DELAY_SECS,
             &upd_dgf,
             BASE_SEPOLIA_ANCHOR_STATE_REGISTRY,
             BASE_SEPOLIA_DISPUTE_GAME_FACTORY,

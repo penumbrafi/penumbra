@@ -614,32 +614,42 @@ impl QmdbStore {
         let mut new_loc = 0u64;
         let mut new_bytes = 0u64;
 
-        for (k, v) in live {
-            let op = QmdbOp::Put { key: k, value: v };
-            let payload =
-                postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
-            let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
-            let len = u32::try_from(payload.len())
-                .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?
-                .to_le_bytes();
-            let mut frame = Vec::with_capacity(36 + payload.len());
-            frame.extend_from_slice(&len);
-            frame.extend_from_slice(&checksum);
-            frame.extend_from_slice(&payload);
-            tmp_file.write_all(&frame)?;
-            new_bytes += frame.len() as u64;
-            Self::apply_in_mem(
-                &mut new_index,
-                &mut new_mmr,
-                &mut new_bitmap,
-                &mut new_loc,
-                op,
-            )?;
-        }
-        tmp_file.sync_all()?;
+        let write_res: Result<(), QmdbError> = (|| {
+            for (k, v) in live {
+                let op = QmdbOp::Put { key: k, value: v };
+                let payload =
+                    postcard::to_allocvec(&op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
+                let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
+                let len = u32::try_from(payload.len())
+                    .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?
+                    .to_le_bytes();
+                let mut frame = Vec::with_capacity(36 + payload.len());
+                frame.extend_from_slice(&len);
+                frame.extend_from_slice(&checksum);
+                frame.extend_from_slice(&payload);
+                tmp_file.write_all(&frame)?;
+                new_bytes += frame.len() as u64;
+                Self::apply_in_mem(
+                    &mut new_index,
+                    &mut new_mmr,
+                    &mut new_bitmap,
+                    &mut new_loc,
+                    op,
+                )?;
+            }
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
         drop(tmp_file);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
 
-        fs::rename(&tmp_path, &self.log_path)?;
+        if let Err(e) = fs::rename(&tmp_path, &self.log_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         if let Ok(dir_f) = File::open(&self.dir) {
             let _ = dir_f.sync_all();
         }
@@ -667,15 +677,36 @@ impl QmdbStore {
         let bytes =
             postcard::to_allocvec(shard).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
         let path = self.shards_dir.join(format!("{height:012}.shard"));
-        let tmp_path = self
-            .shards_dir
-            .join(format!("{height:012}.shard.tmp.{}", std::process::id()));
+        static SHARD_SAVE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = SHARD_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self.shards_dir.join(format!(
+            "{height:012}.shard.tmp.{}.{}",
+            std::process::id(),
+            seq
+        ));
         {
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
         }
-        fs::rename(&tmp_path, &path)?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        if let Ok(dir_f) = File::open(&self.shards_dir) {
+            let _ = dir_f.sync_all();
+        }
         if max_retained_shards > 0 && height > max_retained_shards as u64 {
             let cutoff = height - max_retained_shards as u64;
             if let Ok(entries) = fs::read_dir(&self.shards_dir) {

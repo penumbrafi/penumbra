@@ -1241,12 +1241,24 @@ impl MppServer {
         let note_raw = hex::decode(note_hex.trim()).map_err(|_| MppError::BadHex("note_postcard_hex"))?;
         let note: PqNote =
             postcard::from_bytes(&note_raw).map_err(|e| MppError::BadNote(format!("{e:?}")))?;
-        if let Some(nonce_hex) = client_nonce_hex {
-            let nonce = decode_hex32(nonce_hex, "client_nonce_hex")?;
-            let expected_rseed = derive_mpp_charge_rseed(&cred.challenge.id, &nonce);
-            if note.rseed != expected_rseed {
-                return Err(MppError::WrongPayload("note rseed does not bind challenge_id and client_nonce"));
-            }
+        let cm_hex = hex::encode(note.commitment());
+        let expected_cm = onchain_commitment_hex.trim().to_ascii_lowercase();
+        if cm_hex != expected_cm {
+            return Err(MppError::CommitmentMismatch {
+                expected: expected_cm,
+                got: cm_hex,
+            });
+        }
+        let replay_key = (output_pos, cm_hex.clone());
+        if self.spent_note_commitments.contains(&replay_key) {
+            return Err(MppError::NoteReplayed);
+        }
+        let nonce_hex = client_nonce_hex
+            .ok_or(MppError::WrongPayload("missing client_nonce_hex binding challenge_id"))?;
+        let nonce = decode_hex32(nonce_hex, "client_nonce_hex")?;
+        let expected_rseed = derive_mpp_charge_rseed(&cred.challenge.id, &nonce);
+        if note.rseed != expected_rseed {
+            return Err(MppError::WrongPayload("note rseed does not bind challenge_id and client_nonce"));
         }
         let expected_recipient = PqAddress::from_penumbra2_string(&req.recipient)
             .ok_or(MppError::BadRecipient)?;
@@ -1265,18 +1277,6 @@ impl MppServer {
                 expected: req.amount,
                 got: note.amount,
             });
-        }
-        let cm_hex = hex::encode(note.commitment());
-        let expected_cm = onchain_commitment_hex.trim().to_ascii_lowercase();
-        if cm_hex != expected_cm {
-            return Err(MppError::CommitmentMismatch {
-                expected: expected_cm,
-                got: cm_hex,
-            });
-        }
-        let replay_key = (output_pos, cm_hex.clone());
-        if self.spent_note_commitments.contains(&replay_key) {
-            return Err(MppError::NoteReplayed);
         }
         self.spent_challenge_ids
             .insert(cred.challenge.id.clone(), cred.challenge.expires.unwrap_or(u64::MAX));
@@ -1702,14 +1702,22 @@ mod tests {
             )
             .unwrap();
 
+        let nonce = [0x44u8; 32];
         let note = PqNote::new(
             asset_id_from_denom("USDC"),
             10_000_000,
             recipient_addr,
-            [0x55u8; 32],
+            derive_mpp_charge_rseed(&ch.id, &nonce),
         );
         let cm_hex = hex::encode(note.commitment());
-        let cred = build_charge_credential(ch.clone(), "0xtx_ord_101".into(), 42, &note).unwrap();
+        let cred = build_charge_credential_with_nonce(
+            ch.clone(),
+            "0xtx_ord_101".into(),
+            42,
+            &note,
+            Some(nonce),
+        )
+        .unwrap();
         let auth = format_authorization(&cred).unwrap();
         let parsed = parse_authorization(&auth).unwrap();
 
@@ -1737,7 +1745,14 @@ mod tests {
                 1052,
             )
             .unwrap();
-        let cred2 = build_charge_credential(ch2, "0xtx_ord_101".into(), 42, &note).unwrap();
+        let cred2 = build_charge_credential_with_nonce(
+            ch2,
+            "0xtx_ord_101".into(),
+            42,
+            &note,
+            Some(nonce),
+        )
+        .unwrap();
         assert!(matches!(
             server.verify_charge_note_locally(&cred2, &cm_hex, 1053),
             Err(MppError::NoteReplayed)
@@ -1767,10 +1782,17 @@ mod tests {
             asset_id_from_denom("USDT"),
             10_000_000,
             recipient_addr,
-            [0x66u8; 32],
+            derive_mpp_charge_rseed(&ch3.id, &nonce),
         );
         let wrong_cm = hex::encode(wrong_note.commitment());
-        let wrong_cred = build_charge_credential(ch3, "0xwrong".into(), 44, &wrong_note).unwrap();
+        let wrong_cred = build_charge_credential_with_nonce(
+            ch3,
+            "0xwrong".into(),
+            44,
+            &wrong_note,
+            Some(nonce),
+        )
+        .unwrap();
         assert!(matches!(
             server.verify_charge_note_locally(&wrong_cred, &wrong_cm, 1055),
             Err(MppError::BadAsset { .. })

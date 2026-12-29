@@ -655,15 +655,43 @@ impl BscLightClientStore {
     pub fn save(&self, path: &Path) -> Result<(), BscLcError> {
         use std::io::Write as _;
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| BscLcError::Io(format!("mkdir {}: {e}", parent.display())))?;
+            }
+        }
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| BscLcError::Io(format!("serialize: {e}")))?;
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| BscLcError::Io(format!("create tmp: {e}")))?;
-        f.write_all(&json).map_err(|e| BscLcError::Io(format!("write tmp: {e}")))?;
-        f.sync_all().map_err(|e| BscLcError::Io(format!("sync tmp: {e}")))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| BscLcError::Io(format!("create tmp: {e}")))?;
+        if let Err(e) = f.write_all(&json).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BscLcError::Io(format!("write/sync tmp: {e}")));
+        }
         drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| BscLcError::Io(format!("rename: {e}")))?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(BscLcError::Io(format!("rename: {e}")));
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -773,6 +801,7 @@ mod tests {
                 3 => encode_rlp_bytes(&[0x33; 32]),
                 5 => encode_rlp_bytes(&receipts_root),
                 8 => encode_rlp_u64(block_number),
+                11 => encode_rlp_u64(1_700_000_000),
                 12 => encode_rlp_bytes(&extra),
                 _ => encode_rlp_bytes(&[0u8; 32]),
             };

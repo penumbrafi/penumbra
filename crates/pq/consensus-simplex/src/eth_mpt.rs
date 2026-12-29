@@ -365,6 +365,8 @@ pub struct DecodedExecutionHeader {
     pub state_root: [u8; 32],
     pub receipts_root: [u8; 32],
     pub block_number: u64,
+    #[serde(default)]
+    pub timestamp: u64,
 }
 
 fn to_32(bytes: &[u8], field: &str) -> Result<[u8; 32], EthMptError> {
@@ -391,6 +393,7 @@ pub fn verify_and_decode_execution_header(
     let state_root = to_32(fields[3].as_bytes()?, "stateRoot")?;
     let receipts_root = to_32(fields[5].as_bytes()?, "receiptsRoot")?;
     let block_number = parse_be_u64(fields[8].as_bytes()?)?;
+    let timestamp = parse_be_u64(fields[11].as_bytes()?)?;
 
     Ok(DecodedExecutionHeader {
         block_hash: got_hash,
@@ -398,6 +401,7 @@ pub fn verify_and_decode_execution_header(
         state_root,
         receipts_root,
         block_number,
+        timestamp,
     })
 }
 
@@ -1127,6 +1131,7 @@ mod tests {
                 3 => encode_rlp_bytes(&state_root),
                 5 => encode_rlp_bytes(&receipts_root),
                 8 => encode_rlp_u64(12_387_658),
+                11 => encode_rlp_u64(1_700_000_000),
                 _ => encode_rlp_bytes(&[0u8; 32]),
             };
             fields.push(f);

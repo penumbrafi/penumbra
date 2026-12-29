@@ -47,10 +47,22 @@ async fn main() {
         "[embroidery-rsi-zk] MPP 402 WWW-Authenticate: {}",
         format_www_authenticate(&ch)
     );
-    let note = PqNote::new(asset_id_from_denom("USDC"), 10_000_000, author_addr, [0x91u8; 32]);
+    let nonce = [0x91u8; 32];
+    let note = PqNote::new(
+        asset_id_from_denom("USDC"),
+        10_000_000,
+        author_addr,
+        penumbra_rollup_sdk::mpp::derive_mpp_charge_rseed(&ch.id, &nonce),
+    );
     let cm_hex = hex::encode(note.commitment());
-    let cred = build_charge_credential(ch, "0xtx_demo_ord_101".into(), 0, &note)
-        .expect("build charge credential");
+    let cred = penumbra_rollup_sdk::mpp::build_charge_credential_with_nonce(
+        ch,
+        "0xtx_demo_ord_101".into(),
+        0,
+        &note,
+        Some(nonce),
+    )
+    .expect("build charge credential");
     let auth_hdr = format_authorization(&cred).expect("format Authorization");
     let parsed = parse_authorization(&auth_hdr).expect("parse Authorization");
     let receipt = mpp

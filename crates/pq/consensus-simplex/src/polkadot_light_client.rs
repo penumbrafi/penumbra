@@ -315,6 +315,11 @@ pub fn decode_grandpa_justification(bytes: &[u8]) -> Result<GrandpaJustification
     for _ in 0..anc_count {
         votes_ancestries.push(decode_header_from_cursor(&mut c)?);
     }
+    if c.pos != c.buf.len() {
+        return Err(PolkadotLcError::Scale(
+            "trailing bytes in GrandpaJustification".into(),
+        ));
+    }
     Ok(GrandpaJustification {
         round,
         target_hash,
@@ -359,21 +364,28 @@ pub fn verify_grandpa_justification(
         return Err(PolkadotLcError::EmptyAuthoritySet);
     }
 
-    // Build ancestry parent map so any precommit on a descendant of `target_hash` verifies.
-    let mut parent_map: HashMap<[u8; 32], [u8; 32]> =
+    // Build ancestry parent & number maps so any precommit on a descendant of `target_hash` verifies.
+    let mut parent_map: HashMap<[u8; 32], ([u8; 32], u32)> =
         HashMap::with_capacity(justification.votes_ancestries.len());
     for h in &justification.votes_ancestries {
-        parent_map.insert(h.header_hash, h.parent_hash);
+        parent_map.insert(h.header_hash, (h.parent_hash, h.number));
     }
 
-    let is_descendant = |start: [u8; 32]| -> bool {
+    let is_descendant = |start: [u8; 32], start_num: u32| -> bool {
+        if start == justification.target_hash {
+            return start_num == justification.target_number;
+        }
+        match parent_map.get(&start) {
+            Some(&(_, n)) if n == start_num => {}
+            _ => return false,
+        }
         let mut cur = start;
         for _ in 0..=parent_map.len() {
             if cur == justification.target_hash {
                 return true;
             }
             match parent_map.get(&cur) {
-                Some(&p) => cur = p,
+                Some(&(p, _)) => cur = p,
                 None => return false,
             }
         }
@@ -390,7 +402,7 @@ pub fn verify_grandpa_justification(
         if !seen.insert(pc.id) {
             return Err(PolkadotLcError::DuplicateAuthority);
         }
-        if !is_descendant(pc.target_hash) {
+        if !is_descendant(pc.target_hash, pc.target_number) {
             return Err(PolkadotLcError::InvalidAncestry);
         }
         // SCALE((Message::Precommit = 1u8, target_hash, target_number: u32, round: u64, set_id: u64))
@@ -845,6 +857,9 @@ impl PolkadotLightClientStore {
             self.pending_change = None;
         }
         if let Some((ref next_auths, delay)) = relay_hdr.scheduled_authority_change {
+            if next_auths.is_empty() {
+                return Err(PolkadotLcError::EmptyAuthoritySet);
+            }
             if delay == 0 {
                 self.set_authorities(self.set_id.saturating_add(1), next_auths);
                 self.pending_change = None;

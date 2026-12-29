@@ -240,6 +240,8 @@ mod tests {
             notarize_votes_b64: notarizations,
             finalize_votes_b64: finalizations,
             post_app_hash_hex: hex::encode([0xab; 32]),
+            executed_rollup_tx_hashes: None,
+            executed_rollup_tx_proof: None,
         };
 
         let validators = validator_entries_from_public(&pub_entries).expect("entries");

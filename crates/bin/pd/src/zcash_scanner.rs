@@ -284,15 +284,15 @@ impl ZcashVaultRuntime {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        let mode = meta.permissions().mode() & 0o777;
-                        if (mode & 0o077) != 0 {
-                            return Err(format!(
-                                "refusing to load vault {} with overly permissive mode {:o}; expected 0600",
-                                path.display(),
-                                mode
-                            ));
-                        }
+                    let meta = std::fs::metadata(&path)
+                        .map_err(|e| format!("stat vault {}: {e}", path.display()))?;
+                    let mode = meta.permissions().mode() & 0o777;
+                    if (mode & 0o077) != 0 {
+                        return Err(format!(
+                            "refusing to load vault {} with overly permissive mode {:o}; expected 0600",
+                            path.display(),
+                            mode
+                        ));
                     }
                 }
                 let raw = std::fs::read_to_string(&path)
@@ -520,23 +520,9 @@ impl ZcashVaultRuntime {
         let raw = addr.to_raw_address_bytes();
         let ua = encode_orchard_ua(raw, self.network)?;
         if !self.routes.contains_key(&raw) && self.routes.len() >= MAX_ZCASH_ROUTES {
-            // Evict one unfunded route (never evict addresses with credited deposits)
-            // so unauthenticated GET requests cannot permanently lock out real users.
-            let funded: std::collections::BTreeSet<&str> = self
-                .minted_notes
-                .iter()
-                .map(|n| n.recipient_pq_addr.as_str())
-                .collect();
-            let victim = self
-                .routes
-                .iter()
-                .find(|(_, addr)| !funded.contains(addr.as_str()))
-                .map(|(k, _)| *k);
-            if let Some(v) = victim {
-                self.routes.remove(&v);
-            } else {
-                return Err("zcash deposit route registry capacity reached".to_string());
-            }
+            // Fail closed instead of evicting existing routes so in-flight deposits can never be
+            // blackholed when the registry reaches capacity.
+            return Err("zcash deposit route registry capacity reached".to_string());
         }
         if self.routes.get(&raw).map(|s| s.as_str()) != Some(clean) {
             self.routes.insert(raw, clean.to_string());

@@ -65,6 +65,10 @@ pub struct ArchivedBlockDto {
     pub notarize_votes_b64: Vec<(usize, String)>,
     pub finalize_votes_b64: Vec<(usize, String)>,
     pub post_app_hash_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_rollup_tx_hashes: Option<Vec<[u8; 32]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_rollup_tx_proof: Option<penumbra_consensus_simplex::QmdbInclusionProof>,
 }
 
 /// Response payload for `GET /consensus/blocks?from=<H>&limit=<N>`.

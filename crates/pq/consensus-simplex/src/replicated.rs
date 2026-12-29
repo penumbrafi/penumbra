@@ -893,9 +893,11 @@ fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp");
+    static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -904,12 +906,16 @@ fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut f = opts
         .open(&tmp)
         .map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write/sync {}: {e}", tmp.display()));
+    }
     drop(f);
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {}: {e}", path.display()));
+    }
     if let Some(parent) = path.parent() {
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
@@ -2014,12 +2020,17 @@ impl ReplicatedSimplexActor {
         self.voting_powers
             .iter()
             .copied()
-            .fold(0u128, |acc, p| acc.saturating_add(p.max(1) as u128))
+            .fold(0u128, |acc, p| acc.saturating_add(p as u128))
     }
 
     fn quorum_power_u128(&self) -> u128 {
-        let total = self.total_voting_power_u128().max(self.quorum as u128);
-        (total.saturating_mul(2)) / 3 + 1
+        let total = self.total_voting_power_u128();
+        let eff = if total == 0 {
+            self.quorum as u128
+        } else {
+            total
+        };
+        (eff.saturating_mul(2)) / 3 + 1
     }
 
     fn quorum_power(&self) -> u64 {
@@ -2058,7 +2069,7 @@ impl ReplicatedSimplexActor {
             .peer_verified_views
             .iter()
             .map(|(&idx, &v)| {
-                let p = self.voting_powers.get(idx).copied().unwrap_or(0).max(1) as u128;
+                let p = self.voting_powers.get(idx).copied().unwrap_or(0) as u128;
                 (v, p)
             })
             .collect();
@@ -5144,5 +5155,18 @@ mod tests {
         assert!(!actor.enqueue_tx(1, bad_v1));
         // Fresh valid tx still admitted.
         assert!(actor.enqueue_tx(1, b"good-v1-tx".to_vec()));
+
+        // Zero-voting-power validators MUST NOT inflate total/quorum power or cause halt.
+        actor.voting_powers = vec![1, 1, 0, 0];
+        assert_eq!(actor.total_voting_power_u128(), 2);
+        assert_eq!(actor.quorum_power_u128(), 2);
+        actor.voting_powers = vec![1, 1, 1, 0];
+        assert_eq!(actor.total_voting_power_u128(), 3);
+        assert_eq!(actor.quorum_power_u128(), 3);
+        actor.voting_powers = vec![100, 100, 100, 0];
+        assert_eq!(actor.total_voting_power_u128(), 300);
+        assert_eq!(actor.quorum_power_u128(), 201);
+        actor.peer_verified_views.insert(3, 999);
+        assert_eq!(actor.verified_f_plus_1_view(), actor.view);
     }
 }

@@ -413,17 +413,31 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayL2Options) -> Result
                     let Ok(ldata) = hex_to_bytes(arb_log.get("data").and_then(|v| v.as_str()).unwrap_or("0x")) else { continue };
                     // Non-indexed ABI layout: caller(0..32), arbBlockNum(32..64), ethBlockNum(64..96), timestamp(96..128), callvalue(128..160), bytesOffset(160..192), bytesLen(192..224), bytesData(224..)
                     if ldata.len() < 224 { continue; }
+                    let vault_hex_norm = opts.vault_address.trim_start_matches("0x").to_ascii_lowercase();
+                    let caller_hex = hex::encode(&ldata[12..32]);
+                    if caller_hex != vault_hex_norm { continue; }
+                    let dest_ok = arb_log
+                        .pointer("/topics/2")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| {
+                            let clean = t.trim_start_matches("0x").to_ascii_lowercase();
+                            clean.len() == 64 && clean[24..] == vault_hex_norm
+                        });
+                    if !dest_ok { continue; }
+                    let bytes_offset = u64::from_be_bytes(ldata[184..192].try_into().unwrap_or([0; 8]));
+                    if bytes_offset != 192 { continue; }
+                    let arb_blk = u64::from_be_bytes(ldata[56..64].try_into().unwrap_or([0; 8]));
                     let l1_blk = u64::from_be_bytes(ldata[88..96].try_into().unwrap_or([0; 8]));
                     let l2_ts = u64::from_be_bytes(ldata[120..128].try_into().unwrap_or([0; 8]));
                     let payload_len = usize::try_from(u64::from_be_bytes(ldata[216..224].try_into().unwrap_or([0; 8]))).unwrap_or(0);
                     if ldata.len() < 224 + payload_len { continue; }
                     let payload_hex = format!("0x{}", hex::encode(&ldata[224..224 + payload_len]));
-                    // Query ArbSys(0x64).sendMerkleTreeState() -> selector 0x3446c806 for exact confirmed sendCount.
+                    // Query ArbSys(0x64).sendMerkleTreeState() -> selector 0x7aeecd2a (must use from=address(0)) for exact confirmed sendCount.
                     let Ok(tree_state_res) = fetch_json_rpc(
                         client,
                         &opts.arb_rpc,
                         "eth_call",
-                        json!([{"to": "0x0000000000000000000000000000000000000064", "data": "0x3446c806"}, format!("0x{finalized_l2:x}")]),
+                        json!([{"from": "0x0000000000000000000000000000000000000000", "to": "0x0000000000000000000000000000000000000064", "data": "0x7aeecd2a"}, format!("0x{finalized_l2:x}")]),
                     )
                     .await else { continue };
                     let Ok(ts_raw) = hex_to_bytes(tree_state_res.as_str().unwrap_or("0x")) else { continue };
@@ -459,6 +473,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayL2Options) -> Result
                         .post(format!("{pd}/bridge/arb/prove-deposit"))
                         .json(&json!({
                             "l2_block_number": finalized_l2,
+                            "outbox_l2_block": arb_blk,
                             "outbox_leaf_index": position,
                             "outbox_proof_hex": outbox_proof_hex,
                             "outbox_l1_block": l1_blk,
@@ -623,6 +638,13 @@ async fn cache_and_relay_base_outputs(
                                                 withdrawal_storage_root_hex: sh.to_string(),
                                             },
                                         );
+                                        while cache.games.len() > 2048 {
+                                            if let Some(&oldest) = cache.games.keys().next() {
+                                                cache.games.remove(&oldest);
+                                            } else {
+                                                break;
+                                            }
+                                        }
                                         if let Ok(serialized) = serde_json::to_vec_pretty(&cache) {
                                             let _ = atomic_write_private_json(&cache_path, &serialized);
                                         }
