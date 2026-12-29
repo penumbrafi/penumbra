@@ -797,28 +797,8 @@ impl SimplexP2pActor {
             nullified_views: self.nullified_views.clone(),
             proposed_views: self.proposed_views.clone(),
         };
-        static WAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bytes = postcard::to_allocvec(&wal).map_err(|e| format!("wal encode: {e}"))?;
-        let seq = WAL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("postcard.{}.{}.tmp", std::process::id(), seq));
-        let res = (|| -> Result<(), String> {
-            use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp).map_err(|e| format!("wal create: {e}"))?;
-            f.write_all(&bytes).map_err(|e| format!("wal write: {e}"))?;
-            f.sync_all().map_err(|e| format!("wal fsync: {e}"))?;
-            drop(f);
-            std::fs::rename(&tmp, path).map_err(|e| format!("wal rename: {e}"))?;
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
+        crate::atomic_write_private(path, &bytes).map_err(|e| format!("wal save: {e}"))
     }
 
     fn sum_power<I: IntoIterator<Item = usize>>(&self, idxs: I) -> u128 {

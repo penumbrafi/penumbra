@@ -478,6 +478,9 @@ pub fn verify_arb_outbox_merkle_proof(
     leaf_hash: [u8; 32],
     proof: &[[u8; 32]],
 ) -> Result<(), L2LcError> {
+    if proof.len() > 64 {
+        return Err(L2LcError::InvalidOutboxProof);
+    }
     let mut cur = leaf_hash;
     let mut idx = leaf_index;
     for sibling in proof {
@@ -492,7 +495,7 @@ pub fn verify_arb_outbox_merkle_proof(
         cur = keccak256(&pair);
         idx >>= 1;
     }
-    if cur != send_root {
+    if idx != 0 || cur != send_root {
         return Err(L2LcError::InvalidOutboxProof);
     }
     Ok(())
@@ -625,31 +628,8 @@ impl BaseLightClientStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), L2LcError> {
-        use std::io::Write as _;
-        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| L2LcError::Io(e.to_string()))?;
-        }
         let json = serde_json::to_vec_pretty(self).map_err(|e| L2LcError::Io(e.to_string()))?;
-        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let res = (|| -> Result<(), L2LcError> {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| L2LcError::Io(e.to_string()))?;
-            f.write_all(&json).map_err(|e| L2LcError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| L2LcError::Io(e.to_string()))?;
-            drop(f);
-            std::fs::rename(&tmp, path).map_err(|e| L2LcError::Io(e.to_string()))?;
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
+        crate::atomic_write_private(path, &json).map_err(|e| L2LcError::Io(e.to_string()))
     }
 
     pub fn record_header(&mut self, hdr: VerifiedBaseHeader) {
@@ -777,31 +757,8 @@ impl ArbLightClientStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), L2LcError> {
-        use std::io::Write as _;
-        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| L2LcError::Io(e.to_string()))?;
-        }
         let json = serde_json::to_vec_pretty(self).map_err(|e| L2LcError::Io(e.to_string()))?;
-        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let res = (|| -> Result<(), L2LcError> {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| L2LcError::Io(e.to_string()))?;
-            f.write_all(&json).map_err(|e| L2LcError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| L2LcError::Io(e.to_string()))?;
-            drop(f);
-            std::fs::rename(&tmp, path).map_err(|e| L2LcError::Io(e.to_string()))?;
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
+        crate::atomic_write_private(path, &json).map_err(|e| L2LcError::Io(e.to_string()))
     }
 
     pub fn record_header(&mut self, hdr: VerifiedArbHeader) {

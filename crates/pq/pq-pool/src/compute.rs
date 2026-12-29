@@ -128,10 +128,10 @@ pub fn propamm_effective_price_um(
     let util_bps = if capacity_tps == 0 {
         10_000u128
     } else {
-        ((active_inflight as u128 * 10_000) / capacity_tps as u128).min(10_000)
+        ((active_inflight as u128).saturating_mul(10_000) / capacity_tps as u128).min(10_000)
     };
-    let mult_bps = 10_000u128 + (slope_bps as u128 * util_bps) / 10_000u128;
-    ((base_price_um as u128 * mult_bps) / 10_000u128) as u64
+    let mult_bps = 10_000u128.saturating_add((slope_bps as u128).saturating_mul(util_bps) / 10_000u128);
+    ((base_price_um as u128).saturating_mul(mult_bps) / 10_000u128).min(u64::MAX as u128) as u64
 }
 
 /// Dynamic PropAMM quote and SLA parameters published by a bonded compute provider.

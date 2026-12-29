@@ -124,7 +124,13 @@ async fn put_blob(State(h): State<Hub>, UrlPath(hash): UrlPath<String>, body: Bo
     let dir = dest.parent().expect("blob dir");
     tokio::fs::create_dir_all(dir).await.map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let tmp = dir.join(format!("{hash}.part-{}", rand_core::RngCore::next_u64(&mut rand_core::OsRng)));
-    let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).await.map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut hasher = blake3::Hasher::new();
     let mut n = 0u64;
     let mut stream = body.into_data_stream();

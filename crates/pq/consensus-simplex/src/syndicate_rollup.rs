@@ -31,6 +31,7 @@ pub const MAX_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 43_200;
 pub const MAX_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 1_000;
 pub const MAX_MEMO_BYTES: usize = 256;
 pub const MAX_STR_FIELD_BYTES: usize = 64;
+pub const MAX_ROLLUP_INBOX: usize = 4_096;
 pub const MAX_RETAINED_CONSUMED_INBOX: usize = 256;
 pub const MAX_RETAINED_AUTHORED_HEIGHTS: usize = 1_024;
 pub const MAX_AUTH_L1_HEIGHT_LAG: u64 = 2;
@@ -111,21 +112,61 @@ pub fn rollup_bond_vault_address(chain_id: &str, rollup_id: &str) -> PqAddress {
     }
 }
 
-/// Bind `(chain_id, rollup_id, sender_pq_addr, memo, user_nonce)` into a deposit note's `rseed`
-/// so outer `DepositInbox` metadata cannot be swapped or front-run in the mempool.
+/// Validate an optional ML-KEM-768 encapsulation key hex string (`1184` bytes = `2368` hex chars).
+/// Empty/whitespace-only values normalize to `Ok(None)`.
+pub fn validate_optional_mlkem_ek_hex(raw: Option<String>) -> Result<Option<String>, SyndicateRollupError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let expected_hex = penumbra_pq_pool::memo::MLKEM768_EK_BYTES * 2;
+    if trimmed.len() != expected_hex {
+        return Err(SyndicateRollupError::Invalid(
+            "ML-KEM-768 encapsulation key must be 2368 hex chars",
+        ));
+    }
+    let bytes = hex::decode(trimmed).map_err(|_| {
+        SyndicateRollupError::Invalid("ML-KEM-768 encapsulation key must be valid hex")
+    })?;
+    let ek: [u8; penumbra_pq_pool::memo::MLKEM768_EK_BYTES] = bytes
+        .try_into()
+        .map_err(|_| SyndicateRollupError::Invalid("ML-KEM-768 encapsulation key wrong length"))?;
+    if !penumbra_pq_pool::memo::PqKemEncryptedMemo::validate_mlkem768_ek(&ek) {
+        return Err(SyndicateRollupError::Invalid(
+            "ML-KEM-768 encapsulation key failed modulus validation",
+        ));
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+/// Bind `(chain_id, rollup_id, sender_pq_addr, memo, user_nonce, sender_ek_hex)` into a deposit
+/// note's `rseed` so outer `DepositInbox` metadata cannot be swapped or front-run in the mempool.
 pub fn derive_rollup_deposit_rseed(
     chain_id: &str,
     rollup_id: &str,
     sender_pq_addr: &str,
     memo: &str,
     user_nonce: &[u8; 32],
+    sender_ek_hex: Option<&str>,
 ) -> [u8; 32] {
-    let mut pre = Vec::with_capacity(chain_id.len() + rollup_id.len() + sender_pq_addr.len() + memo.len() + 48);
+    let mut pre = Vec::with_capacity(
+        chain_id.len() + rollup_id.len() + sender_pq_addr.len() + memo.len() + 64,
+    );
     push_lp(&mut pre, chain_id.trim().as_bytes());
     push_lp(&mut pre, rollup_id.trim().as_bytes());
     push_lp(&mut pre, sender_pq_addr.trim().as_bytes());
     push_lp(&mut pre, memo.as_bytes());
     pre.extend_from_slice(user_nonce);
+    match sender_ek_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ek) => {
+            pre.push(1);
+            push_lp(&mut pre, ek.to_ascii_lowercase().as_bytes());
+        }
+        None => pre.push(0),
+    }
     blake3_hash(b"penumbra2-rollup-deposit-rseed-v1", &pre)
 }
 
@@ -443,6 +484,18 @@ pub fn compute_rollup_header_hash_v2(
         push_lp(&mut pre, d.denom.trim().as_bytes());
         pre.extend_from_slice(&d.amount_micro.to_le_bytes());
         push_lp(&mut pre, d.memo.as_bytes());
+        match d
+            .recipient_ek_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ek) => {
+                pre.push(1);
+                push_lp(&mut pre, ek.to_ascii_lowercase().as_bytes());
+            }
+            None => pre.push(0),
+        }
     }
     match next_program_id_hex {
         Some(p) => {
@@ -1079,7 +1132,19 @@ fn validate_sovereign_governance_rotation(
         if rec.slashed_collators.contains_key(&c.collator_id) {
             return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
         }
-        if rec.pending_unbonds.iter().any(|u| u.collator_id == c.collator_id) {
+        let cand_wots = c.wots_root_hex.trim().to_ascii_lowercase();
+        if rec
+            .slashed_collators
+            .values()
+            .any(|sr| sr.trim().to_ascii_lowercase() == cand_wots)
+        {
+            return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
+        }
+        if rec.pending_unbonds.iter().any(|u| {
+            u.collator_id == c.collator_id
+                || (!u.wots_root_hex.trim().is_empty()
+                    && u.wots_root_hex.trim().to_ascii_lowercase() == cand_wots)
+        }) {
             return Err(SyndicateRollupError::Invalid(
                 "governance rotation cannot add or reactivate an unbonding collator",
             ));
@@ -1425,24 +1490,8 @@ impl SyndicateRollupStore {
 
     /// Crash-safe atomic write with file and parent-directory `fsync`.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        use std::io::Write;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        {
-            let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
+        crate::atomic_write_private(path, &bytes).map_err(|e| e.to_string())
     }
 
     pub fn register_rollup(
@@ -1638,7 +1687,7 @@ impl SyndicateRollupStore {
         &mut self,
         chain_id: &str,
         authoritative_l1_height: u64,
-        input: SubmitRollupBlockInput,
+        mut input: SubmitRollupBlockInput,
     ) -> Result<RollupBlockHeader, SyndicateRollupError> {
         let rec = self
             .rollups
@@ -1655,7 +1704,7 @@ impl SyndicateRollupStore {
             return Err(SyndicateRollupError::Invalid("invalid collator_id"));
         }
         // Validate all settlement deltas up front before mutating any state.
-        for d in &input.settlement_deltas {
+        for d in &mut input.settlement_deltas {
             if has_nul(&d.denom)
                 || d.denom.trim().is_empty()
                 || d.denom.len() > MAX_STR_FIELD_BYTES
@@ -1665,6 +1714,7 @@ impl SyndicateRollupStore {
             {
                 return Err(SyndicateRollupError::Invalid("invalid settlement delta field"));
             }
+            d.recipient_ek_hex = validate_optional_mlkem_ek_hex(d.recipient_ek_hex.take())?;
             if d.amount_micro > 0
                 && !d.recipient_pq_addr.trim().is_empty()
                 && !chain_id.is_empty()
@@ -2057,10 +2107,14 @@ impl SyndicateRollupStore {
         if has_nul(&sender_pq_addr) || has_nul(&memo) || memo.len() > MAX_MEMO_BYTES {
             return Err(SyndicateRollupError::Invalid("deposit sender or memo invalid"));
         }
+        let sender_ek_clean = validate_optional_mlkem_ek_hex(sender_ek_hex)?;
         let rec = self
             .rollups
             .get_mut(rollup_id.trim())
             .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
+        if rec.inbox.len() >= MAX_ROLLUP_INBOX {
+            return Err(SyndicateRollupError::Invalid("rollup inbox capacity reached"));
+        }
         let seq = rec
             .next_inbox_seq
             .checked_add(1)
@@ -2089,7 +2143,7 @@ impl SyndicateRollupStore {
             deposited_l1_height: l1_height,
             deposit_tx_hash,
             force_exited: false,
-            sender_ek_hex,
+            sender_ek_hex: sender_ek_clean,
         };
         rec.inbox.push(entry.clone());
         Ok(entry)
@@ -3927,6 +3981,109 @@ mod tests {
         // pending_unbonds still blocks re-adding the same collator_id via governance rotation.
         store.rollups.get_mut("rot").unwrap().min_collator_bond_micro = 0;
         store.rollups.get_mut("rot").unwrap().collators.retain(|c| c.collator_id != "col-0");
-        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[c0]).is_err());
+        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[c0.clone()]).is_err());
+
+        // Renaming collator_id while reusing a pending-unbond or slashed wots_root_hex MUST also fail.
+        let mut renamed = c0.clone();
+        renamed.collator_id = "col-renamed".to_string();
+        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[renamed.clone()]).is_err());
+        store.rollups.get_mut("rot").unwrap().pending_unbonds.clear();
+        store
+            .rollups
+            .get_mut("rot")
+            .unwrap()
+            .slashed_collators
+            .insert("col-0".to_string(), c0.wots_root_hex.clone());
+        assert!(validate_sovereign_governance_rotation(&store.rollups["rot"], &[renamed]).is_err());
+    }
+
+    #[test]
+    fn test_ek_validation_binding_and_inbox_cap() {
+        let valid_ek_bytes = [0x01u8; penumbra_pq_pool::memo::MLKEM768_EK_BYTES];
+        let valid_ek_hex = hex::encode(valid_ek_bytes);
+        assert!(validate_optional_mlkem_ek_hex(Some(valid_ek_hex.clone())).is_ok());
+        assert!(validate_optional_mlkem_ek_hex(Some("deadbeef".to_string())).is_err());
+        assert!(validate_optional_mlkem_ek_hex(Some("aa".repeat(2000))).is_err());
+
+        // derive_rollup_deposit_rseed binds sender_ek_hex.
+        let r0 = derive_rollup_deposit_rseed("c1", "r1", "addr", "memo", &[7u8; 32], None);
+        let r1 = derive_rollup_deposit_rseed("c1", "r1", "addr", "memo", &[7u8; 32], Some(&valid_ek_hex));
+        assert_ne!(r0, r1);
+
+        // compute_rollup_header_hash_v2 binds recipient_ek_hex.
+        let gen = hex::encode([0x11u8; 32]);
+        let s1 = hex::encode([0x22u8; 32]);
+        let da = hex::encode([0x33u8; 32]);
+        let prog = hex::encode([0x44u8; 32]);
+        let d0 = vec![SettlementDelta {
+            recipient_pq_addr: "addr".into(),
+            denom: "UM".into(),
+            amount_micro: 100,
+            memo: "m".into(),
+            recipient_ek_hex: None,
+        }];
+        let d1 = vec![SettlementDelta {
+            recipient_ek_hex: Some(valid_ek_hex.clone()),
+            ..d0[0].clone()
+        }];
+        assert_ne!(
+            compute_rollup_header_hash_v2("c1", "r1", 1, 10, &gen, &s1, &da, &prog, "c0", &d0, None, None, 0),
+            compute_rollup_header_hash_v2("c1", "r1", 1, 10, &gen, &s1, &da, &prog, "c0", &d1, None, None, 0)
+        );
+
+        // Malformed sender_ek_hex and inbox overflow are rejected.
+        let mut store = SyndicateRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "ek-test".into(),
+                slug: "ek-test".into(),
+                share_token_id: "EK".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                min_collator_bond_micro: 0,
+                treasury_escrow_cap_micro: 0,
+                treasury_pq_addr: "t".into(),
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 10,
+                permissionless_fallback_blocks: 10,
+                initial_collators: vec![CollatorEntry {
+                    collator_id: "col-0".into(),
+                    entity_id: 1,
+                    wots_epoch: 0,
+                    wots_root_hex: hex::encode([0x55u8; 32]),
+                    pq_payout_addr: "t".into(),
+                    bond_micro: 0,
+                    active: true,
+                    slashed: false,
+                    blocks_authored: 0,
+                    bond_note_hex: None,
+                    bond_position: None,
+                    bond_tx_hash: None,
+                    bond_locked_on_l1: false,
+                    used_wots_slots: [0u64; 4],
+                }],
+                l1_height: 1,
+                genesis_state_words: None,
+            })
+            .unwrap();
+        assert!(store
+            .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), 10, "m".into(), "h".into(), 1, Some("bad".into()))
+            .is_err());
+        store.rollups.get_mut("ek-test").unwrap().inbox.reserve(MAX_ROLLUP_INBOX);
+        let dummy = RollupInboxEntry {
+            seq: 1,
+            sender_pq_addr: "a".into(),
+            denom: "UM".into(),
+            amount_micro: 1,
+            memo: "".into(),
+            deposited_l1_height: 1,
+            deposit_tx_hash: "h".into(),
+            force_exited: false,
+            sender_ek_hex: None,
+        };
+        store.rollups.get_mut("ek-test").unwrap().inbox.resize(MAX_ROLLUP_INBOX, dummy);
+        assert!(store
+            .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), 10, "m".into(), "h".into(), 1, None)
+            .is_err());
     }
 }

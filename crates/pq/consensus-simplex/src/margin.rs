@@ -975,6 +975,16 @@ impl LendingMarginEngine {
         if pos.status != "open" {
             return Err(MarginError::AlreadyClosed(position_id));
         }
+        if pos.active_challenge.is_some() {
+            return Err(MarginError::InvalidProof(
+                "cannot add collateral while a margin-call challenge is active".into(),
+            ));
+        }
+        if pos.auction.is_some() {
+            return Err(MarginError::InvalidProof(
+                "cannot add collateral while a liquidation auction is active".into(),
+            ));
+        }
         let mkt = self
             .markets
             .get(&pos.market_id)
@@ -1041,6 +1051,16 @@ impl LendingMarginEngine {
             .ok_or(MarginError::UnknownPosition(position_id))?;
         if pos.status != "open" {
             return Err(MarginError::AlreadyClosed(position_id));
+        }
+        if pos.active_challenge.is_some() {
+            return Err(MarginError::InvalidProof(
+                "cannot add collateral while a margin-call challenge is active".into(),
+            ));
+        }
+        if pos.auction.is_some() {
+            return Err(MarginError::InvalidProof(
+                "cannot add collateral while a liquidation auction is active".into(),
+            ));
         }
         if pos.active_challenge.is_some() {
             return Err(MarginError::InvalidProof(
@@ -1727,6 +1747,18 @@ impl LendingMarginEngine {
                 m.auction_bids_filled = m.auction_bids_filled.saturating_add(1);
             }
         } else {
+            let synced_debt: u128 = pos
+                .matched_loans
+                .iter()
+                .map(|s| s.principal_micro as u128)
+                .sum();
+            let synced_int: u128 = pos
+                .matched_loans
+                .iter()
+                .map(|s| s.accrued_interest_micro as u128)
+                .sum();
+            pos.debt_principal_micro = synced_debt.min(u64::MAX as u128) as u64;
+            pos.accrued_interest_micro = synced_int.min(u64::MAX as u128) as u64;
             pos.auction = Some(DutchAuctionState {
                 bids_filled: auction.bids_filled + 1,
                 debt_remaining_micro: rem_debt,
@@ -1874,21 +1906,49 @@ impl LendingMarginEngine {
             };
 
         // Distribute actual backed `lender_pool_u128` across matched lender offers.
-        let mut distributed: u128 = 0;
-        let full_lender_target = total_owed_u128.saturating_sub(reserve_cut_total_u128);
+        // When solvent, reserve receives 10% of accrued interest; when underwater, reserve cut
+        // is 0 and every lender's claim weight includes full accrued interest with capped pro-rata
+        // allocation plus reverse-order remainder redistribution (no lender ever overpaid above owed_i).
+        let is_underwater = available_from_collateral_u128 < total_owed_u128;
+        let claims: Vec<u128> = loans
+            .iter()
+            .enumerate()
+            .map(|(i, slice)| {
+                let lender_int = if is_underwater {
+                    per_loan_interest[i]
+                } else {
+                    per_loan_interest[i].saturating_sub(per_loan_interest[i] / 10)
+                };
+                (slice.principal_micro as u128).saturating_add(lender_int)
+            })
+            .collect();
+        let total_claims: u128 = claims.iter().copied().sum();
+        let mut payouts: Vec<u128> = if !is_underwater {
+            claims.clone()
+        } else if total_claims == 0 || lender_pool_u128 == 0 {
+            vec![0u128; loans.len()]
+        } else {
+            let pool_cap = lender_pool_u128.min(total_claims);
+            let mut shares: Vec<u128> = claims
+                .iter()
+                .map(|&c| (pool_cap.saturating_mul(c) / total_claims).min(c))
+                .collect();
+            let mut rem = pool_cap.saturating_sub(shares.iter().copied().sum::<u128>());
+            for i in (0..shares.len()).rev() {
+                if rem == 0 {
+                    break;
+                }
+                let room = claims[i].saturating_sub(shares[i]);
+                let add = rem.min(room);
+                shares[i] = shares[i].saturating_add(add);
+                rem = rem.saturating_sub(add);
+            }
+            shares
+        };
+        let _ = &mut payouts;
+
         for (i, slice) in loans.iter().enumerate() {
-            let full_lender_int = per_loan_interest[i].saturating_sub(per_loan_interest[i] / 10);
-            let target_share = (slice.principal_micro as u128).saturating_add(full_lender_int);
-            let paid = if available_from_collateral_u128 >= total_owed_u128 {
-                target_share
-            } else if i + 1 == loans.len() {
-                lender_pool_u128.saturating_sub(distributed)
-            } else if full_lender_target > 0 {
-                lender_pool_u128.saturating_mul(target_share) / full_lender_target
-            } else {
-                0
-            };
-            distributed = distributed.saturating_add(paid);
+            let paid = payouts[i];
             let orig_prin = (slice.principal_micro as u128)
                 .saturating_sub(slice.folded_interest_micro as u128);
             let int_earned = paid.saturating_sub(orig_prin);
@@ -2531,5 +2591,44 @@ mod tests {
         assert!(eng
             .set_vault_r1cs_commitment_bound(pos2.id, [0x13u8; 32], 24, None, None)
             .is_err());
+
+        // add_collateral MUST reject while an active challenge is open (prevents commitment deadlock).
+        eng.challenge_position_as_lender(pos2.id, "lender".into(), Some(1), 15, 20)
+            .unwrap();
+        assert!(eng.add_collateral(pos2.id, 10_000_000).is_err());
+    }
+
+    #[test]
+    fn test_underwater_multi_lender_close_uses_full_interest_weights_and_caps_payouts() {
+        let mut eng = LendingMarginEngine::new();
+        eng.markets.get_mut("UM-USDC").unwrap().reserve_buffer_micro = 0;
+        let o1 = eng
+            .post_offer("UM-USDC", "lender-a".into(), "USDC".into(), 100_000_000, 1200, 3.0, 30, 1)
+            .unwrap();
+        let o2 = eng
+            .post_offer("UM-USDC", "lender-b".into(), "USDC".into(), 100_000_000, 1200, 3.0, 30, 1)
+            .unwrap();
+        // Open $250 notional long ($100 margin + $150 debt split across o1 and o2).
+        let (pos, _) = eng
+            .open_margin("UM-USDC", true, 100_000_000, 2.5, 1_500, "alice".into(), 10)
+            .unwrap();
+        assert_eq!(pos.matched_loans.len(), 2);
+        // Zero reserve_buffer_micro AFTER open_margin (which deposits half the syndicate fee).
+        eng.markets.get_mut("UM-USDC").unwrap().reserve_buffer_micro = 0;
+        let init_o1 = eng.offers.iter().find(|o| o.offer_id == o1.offer_id).unwrap().available_micro;
+        let init_o2 = eng.offers.iter().find(|o| o.offer_id == o2.offer_id).unwrap().available_micro;
+        // Let substantial interest accrue and crash mark price well underwater.
+        eng.markets.get_mut("UM-USDC").unwrap().mark_price_micro = 400_000;
+        let closed = eng.close_margin_inner(pos.id, 10_000, true).unwrap();
+        assert_eq!(closed.status, "liquidated");
+        let after_o1 = eng.offers.iter().find(|o| o.offer_id == o1.offer_id).unwrap().available_micro;
+        let after_o2 = eng.offers.iter().find(|o| o.offer_id == o2.offer_id).unwrap().available_micro;
+        let paid1 = after_o1.saturating_sub(init_o1) as u128;
+        let paid2 = after_o2.saturating_sub(init_o2) as u128;
+        let avail_from_col = (pos.collateral_amount_micro as u128) * 400_000u128 / MICRO;
+        assert_eq!(paid1 + paid2, avail_from_col, "exact conservation on underwater close");
+        // Both lenders matched equal-rate offers; lender-a (100M) must get strictly >= lender-b (50M)
+        // and neither may receive more than their full owed amount.
+        assert!(paid1 >= paid2, "first lender must not be underpaid relative to last lender");
     }
 }

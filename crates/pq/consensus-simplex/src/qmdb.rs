@@ -568,6 +568,51 @@ impl QmdbStore {
         })
     }
 
+    /// Atomically encode, append, flush, and fsync a batch of operations to `ops.qmdb`.
+    /// On any write or sync failure, the log file is truncated back to its prior length
+    /// BEFORE mutating any in-memory index, MMR, or bitmap state.
+    pub fn commit_batch(&mut self, ops: &[QmdbOp]) -> Result<Hash32, QmdbError> {
+        if ops.is_empty() {
+            return self.commit();
+        }
+        let mut batch_buf = Vec::new();
+        for op in ops {
+            let payload =
+                postcard::to_allocvec(op).map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
+            let checksum = blake3_hash(b"penumbra2-qmdb-rec-v1", &payload);
+            let len_u32 = u32::try_from(payload.len())
+                .map_err(|_| QmdbError::Codec("QMDB record exceeds u32 length".into()))?;
+            batch_buf.reserve(36 + payload.len());
+            batch_buf.extend_from_slice(&len_u32.to_le_bytes());
+            batch_buf.extend_from_slice(&checksum);
+            batch_buf.extend_from_slice(&payload);
+        }
+        let prev_len = self.total_log_bytes;
+        let io_res = self
+            .log_file
+            .write_all(&batch_buf)
+            .and_then(|_| self.log_file.flush())
+            .and_then(|_| self.log_file.sync_data());
+        if let Err(e) = io_res {
+            use std::io::Seek as _;
+            let _ = self.log_file.set_len(prev_len);
+            let _ = self.log_file.seek(std::io::SeekFrom::End(0));
+            let _ = self.log_file.sync_data();
+            return Err(e.into());
+        }
+        self.total_log_bytes = self.total_log_bytes.saturating_add(batch_buf.len() as u64);
+        for op in ops {
+            Self::apply_in_mem(
+                &mut self.index,
+                &mut self.mmr,
+                &mut self.bitmap,
+                &mut self.next_loc,
+                op.clone(),
+            )?;
+        }
+        Ok(self.root())
+    }
+
     /// Flush appended operations to disk and return the authenticated QMDB root (`mmr || bitmap`).
     pub fn commit(&mut self) -> Result<Hash32, QmdbError> {
         self.log_file.flush()?;
@@ -606,8 +651,19 @@ impl QmdbStore {
             .collect();
         live.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let tmp_path = self.dir.join("ops.qmdb.compact");
-        let mut tmp_file = File::create(&tmp_path)?;
+        static COMPACT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COMPACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = self
+            .dir
+            .join(format!("ops.qmdb.compact.{}.{}", std::process::id(), seq));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path)?;
         let mut new_index = HashMap::with_capacity(live.len());
         let mut new_mmr = Blake3Mmr::default();
         let mut new_bitmap = ActiveBitmap::default();
@@ -653,10 +709,11 @@ impl QmdbStore {
         if let Ok(dir_f) = File::open(&self.dir) {
             let _ = dir_f.sync_all();
         }
-        self.log_file = OpenOptions::new()
+        let reopened = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.log_path)?;
+        self.log_file = reopened;
         let reclaimed = self.total_log_bytes.saturating_sub(new_bytes);
         self.index = new_index;
         self.mmr = new_mmr;
@@ -831,6 +888,46 @@ mod tests {
             ));
         }
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_qmdb_commit_batch_atomic_and_persists() {
+        let tmp = std::env::temp_dir().join(format!(
+            "penumbra2-qmdb-batch-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = {
+            let mut db = QmdbStore::open(&tmp).expect("open qmdb");
+            let r = db
+                .commit_batch(&[
+                    QmdbOp::Put {
+                        key: b"k1".to_vec(),
+                        value: b"v1".to_vec(),
+                    },
+                    QmdbOp::Put {
+                        key: b"k2".to_vec(),
+                        value: b"v2".to_vec(),
+                    },
+                    QmdbOp::Delete {
+                        key: b"k1".to_vec(),
+                    },
+                ])
+                .expect("commit_batch");
+            assert_eq!(db.get(b"k1"), None);
+            assert_eq!(db.get(b"k2"), Some(b"v2".as_slice()));
+            let p = db.prove_inclusion(b"k2").expect("proof");
+            assert!(verify_qmdb_inclusion(&r, b"k2", b"v2", &p));
+            r
+        };
+        let db2 = QmdbStore::open(&tmp).expect("reopen");
+        assert_eq!(db2.root(), root);
+        assert_eq!(db2.get(b"k1"), None);
+        assert_eq!(db2.get(b"k2"), Some(b"v2".as_slice()));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

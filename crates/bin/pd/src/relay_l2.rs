@@ -430,8 +430,9 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayL2Options) -> Result
                     let l1_blk = u64::from_be_bytes(ldata[88..96].try_into().unwrap_or([0; 8]));
                     let l2_ts = u64::from_be_bytes(ldata[120..128].try_into().unwrap_or([0; 8]));
                     let payload_len = usize::try_from(u64::from_be_bytes(ldata[216..224].try_into().unwrap_or([0; 8]))).unwrap_or(0);
-                    if ldata.len() < 224 + payload_len { continue; }
-                    let payload_hex = format!("0x{}", hex::encode(&ldata[224..224 + payload_len]));
+                    let Some(payload_end) = 224usize.checked_add(payload_len) else { continue };
+                    if ldata.len() < payload_end { continue; }
+                    let payload_hex = format!("0x{}", hex::encode(&ldata[224..payload_end]));
                     // Query ArbSys(0x64).sendMerkleTreeState() -> selector 0x7aeecd2a (must use from=address(0)) for exact confirmed sendCount.
                     let Ok(tree_state_res) = fetch_json_rpc(
                         client,

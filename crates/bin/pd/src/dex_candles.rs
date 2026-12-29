@@ -501,14 +501,33 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    let mut f = std::fs::File::create(&tmp)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
         .with_context(|| format!("create temp archive {}", tmp.display()))?;
-    f.write_all(bytes)
-        .with_context(|| format!("write temp archive {}", tmp.display()))?;
-    f.sync_all()
-        .with_context(|| format!("fsync temp archive {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+    let write_res = f
+        .write_all(bytes)
+        .and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write/fsync temp archive {}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 

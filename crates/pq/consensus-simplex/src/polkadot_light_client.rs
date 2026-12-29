@@ -765,32 +765,9 @@ impl PolkadotLightClientStore {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), PolkadotLcError> {
-        use std::io::Write as _;
-        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| PolkadotLcError::Io(e.to_string()))?;
-        }
         let json =
             serde_json::to_vec_pretty(self).map_err(|e| PolkadotLcError::Io(e.to_string()))?;
-        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let res = (|| -> Result<(), PolkadotLcError> {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| PolkadotLcError::Io(e.to_string()))?;
-            f.write_all(&json).map_err(|e| PolkadotLcError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| PolkadotLcError::Io(e.to_string()))?;
-            drop(f);
-            std::fs::rename(&tmp, path).map_err(|e| PolkadotLcError::Io(e.to_string()))?;
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res
+        crate::atomic_write_private(path, &json).map_err(|e| PolkadotLcError::Io(e.to_string()))
     }
 
     pub fn decoded_authorities(&self) -> Result<Vec<([u8; 32], u64)>, PolkadotLcError> {
@@ -848,6 +825,12 @@ impl PolkadotLightClientStore {
             None
         };
 
+        if let Some((ref next_auths, _)) = relay_hdr.scheduled_authority_change {
+            if next_auths.is_empty() {
+                return Err(PolkadotLcError::EmptyAuthoritySet);
+            }
+        }
+
         // All fallible checks passed — commit state transition atomically.
         if rotated_before_verify {
             self.set_authorities(verify_set_id, &verify_auths);
@@ -857,9 +840,6 @@ impl PolkadotLightClientStore {
             self.pending_change = None;
         }
         if let Some((ref next_auths, delay)) = relay_hdr.scheduled_authority_change {
-            if next_auths.is_empty() {
-                return Err(PolkadotLcError::EmptyAuthoritySet);
-            }
             if delay == 0 {
                 self.set_authorities(self.set_id.saturating_add(1), next_auths);
                 self.pending_change = None;
@@ -1127,5 +1107,105 @@ mod tests {
         assert!(verify_grandpa_justification(&j111_old, &store.decoded_authorities().unwrap(), store.set_id).is_err());
         assert!(verify_grandpa_justification(&j111_new, &store.decoded_authorities().unwrap(), store.set_id).is_ok());
         let _ = h100;
+    }
+
+    #[test]
+    fn polkadot_lc_rejects_empty_scheduled_change_without_mutating_state() {
+        let kp_old = Ed25519KeyPair::from_seed_unchecked(&[0x11; 32]).unwrap();
+        let pk_old: [u8; 32] = kp_old.public_key().as_ref().try_into().unwrap();
+        let kp_new = Ed25519KeyPair::from_seed_unchecked(&[0x22; 32]).unwrap();
+        let pk_new: [u8; 32] = kp_new.public_key().as_ref().try_into().unwrap();
+
+        let mut store = PolkadotLightClientStore::default();
+        store.set_authorities(5, &[(pk_old, 1)]);
+        store.finalized_relay_block = 100;
+        store.pending_change = Some(PendingAuthorityChange {
+            effective_block: 110,
+            authorities: vec![(format!("0x{}", hex::encode(pk_new)), 1)],
+        });
+
+        let encode_compact = |v: u64| -> Vec<u8> {
+            if v < 64 {
+                vec![(v as u8) << 2]
+            } else if v < (1 << 14) {
+                (((v as u16) << 2) | 1).to_le_bytes().to_vec()
+            } else {
+                (((v as u32) << 2) | 2).to_le_bytes().to_vec()
+            }
+        };
+
+        // Build minimal Asset Hub parachain header and wrap it inside a single-leaf Substrate trie proof.
+        let mut ah_hdr = Vec::new();
+        ah_hdr.extend_from_slice(&[0u8; 32]); // parent_hash
+        ah_hdr.extend_from_slice(&encode_compact(50)); // number
+        ah_hdr.extend_from_slice(&[0x44; 32]); // state_root
+        ah_hdr.extend_from_slice(&[0u8; 32]); // extrinsics_root
+        ah_hdr.extend_from_slice(&encode_compact(0)); // 0 digests
+
+        let mut head_data = encode_compact(ah_hdr.len() as u64);
+        head_data.extend_from_slice(&ah_hdr);
+
+        let key_nibbles = bytes_to_nibbles(&PASEO_PARAS_HEADS_1000_KEY);
+        assert!(key_nibbles.len() < 256);
+        let mut leaf_node = Vec::new();
+        let partial_len = key_nibbles.len();
+        if partial_len < 63 {
+            leaf_node.push(0x40 | (partial_len as u8));
+        } else {
+            leaf_node.push(0x40 | 63);
+            leaf_node.push((partial_len - 63) as u8);
+        }
+        for pair in key_nibbles.chunks(2) {
+            let b = (pair[0] << 4) | pair.get(1).copied().unwrap_or(0);
+            leaf_node.push(b);
+        }
+        leaf_node.extend_from_slice(&encode_compact(head_data.len() as u64));
+        leaf_node.extend_from_slice(&head_data);
+        let state_root = blake2b_256(&leaf_node);
+
+        // Relay header at block 111 (> effective_block 110) with an empty FRNK ScheduledChange.
+        let mut digest_bytes = Vec::new();
+        digest_bytes.extend_from_slice(&encode_compact(1)); // 1 digest item
+        digest_bytes.push(4u8); // Consensus engine item
+        digest_bytes.extend_from_slice(b"FRNK");
+        let mut frnk = vec![1u8]; // ScheduledChange tag
+        frnk.extend_from_slice(&encode_compact(0)); // 0 authorities
+        frnk.extend_from_slice(&0u32.to_le_bytes()); // delay 0
+        digest_bytes.extend_from_slice(&encode_compact(frnk.len() as u64));
+        digest_bytes.extend_from_slice(&frnk);
+
+        let mut hdr_raw = Vec::new();
+        hdr_raw.extend_from_slice(&[0u8; 32]); // parent_hash
+        hdr_raw.extend_from_slice(&encode_compact(111)); // number > effective_block 110
+        hdr_raw.extend_from_slice(&state_root);
+        hdr_raw.extend_from_slice(&[0u8; 32]); // extrinsics_root
+        hdr_raw.extend_from_slice(&digest_bytes);
+        let parsed = decode_substrate_header(&hdr_raw).expect("decode header");
+        assert_eq!(parsed.scheduled_authority_change, Some((vec![], 0)));
+
+        let mut msg = Vec::new();
+        msg.push(1u8);
+        msg.extend_from_slice(&parsed.header_hash);
+        msg.extend_from_slice(&parsed.number.to_le_bytes());
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.extend_from_slice(&6u64.to_le_bytes());
+        let sig: [u8; 64] = kp_new.sign(&msg).as_ref().try_into().unwrap();
+        let just = GrandpaJustification {
+            round: 1,
+            target_hash: parsed.header_hash,
+            target_number: parsed.number,
+            precommits: vec![GrandpaSignedPrecommit {
+                target_hash: parsed.header_hash,
+                target_number: parsed.number,
+                signature: sig,
+                id: pk_new,
+            }],
+            votes_ancestries: vec![],
+        };
+        let err = store.apply_verified_header(&parsed, &just, &[leaf_node], false);
+        assert!(matches!(err, Err(PolkadotLcError::EmptyAuthoritySet)));
+        assert_eq!(store.set_id, 5);
+        assert_eq!(store.authorities[0].0, format!("0x{}", hex::encode(pk_old)));
+        assert!(store.pending_change.is_some());
     }
 }

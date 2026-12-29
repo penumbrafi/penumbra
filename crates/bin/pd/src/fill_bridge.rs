@@ -95,10 +95,25 @@ struct FillerState {
 
 impl FillerState {
     fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode();
+            if (mode & 0o077) != 0 {
+                panic!(
+                    "filler state {} has insecure permissions {:04o}; expected 0600",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
+        match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+                panic!("failed to parse filler state {}: {e}", path.display());
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => panic!("failed to read filler state {}: {e}", path.display()),
+        }
     }
 
     fn save(&self, path: &Path) -> Result<()> {

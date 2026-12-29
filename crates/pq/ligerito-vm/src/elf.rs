@@ -457,6 +457,11 @@ impl Program {
                 "ELF e_entry {e_entry:#x} outside executable segment [{p_vaddr:#x}, {seg_vaddr_end:#x})"
             )));
         }
+        if ((e_entry.wrapping_sub(p_vaddr)) & 3) != 0 {
+            return Err(VmError::InvalidProgram(format!(
+                "ELF e_entry {e_entry:#x} is not 4-byte aligned relative to p_vaddr {p_vaddr:#x}"
+            )));
+        }
 
         let need_trampoline = e_entry > p_vaddr;
         let word_count = p_filesz / 4;
@@ -483,12 +488,9 @@ impl Program {
             }
             let linked_vaddr = p_vaddr.wrapping_add((i as u32).wrapping_mul(4));
             if opcode == 0x17 && (p_vaddr != 0 || need_trampoline) {
-                let target = linked_vaddr.wrapping_add(word & 0xffff_f000);
-                if target >= p_vaddr && target < seg_vaddr_end {
-                    return Err(VmError::InvalidProgram(
-                        "AUIPC targeting shifted executable segment is unsupported with non-zero p_vaddr or entry trampoline".into(),
-                    ));
-                }
+                return Err(VmError::InvalidProgram(
+                    "AUIPC is unsupported when linked at non-zero p_vaddr or with an entry trampoline".into(),
+                ));
             }
             instrs.push(decode_rv32i_word(word, linked_vaddr)?);
         }
@@ -686,6 +688,60 @@ mod tests {
         };
         stmt.program_digest = bad_prog.program_digest();
         assert!(stmt.validate(&bad_prog).is_err());
+    }
+
+    #[test]
+    fn elf_rejects_auipc_when_relocated_and_misaligned_entry() {
+        let build_exec_elf = |p_vaddr: u32, e_entry: u32, words: &[u32]| -> Vec<u8> {
+            let ehdr_len = 52usize;
+            let phdr_len = 32usize;
+            let code_off = ehdr_len + phdr_len;
+            let code_bytes = words.len() * 4;
+            let mut out = vec![0u8; code_off + code_bytes];
+            out[0..4].copy_from_slice(b"\x7fELF");
+            out[4] = 1;
+            out[5] = 1;
+            out[6] = 1;
+            out[16..18].copy_from_slice(&2u16.to_le_bytes());
+            out[18..20].copy_from_slice(&243u16.to_le_bytes());
+            out[20..24].copy_from_slice(&1u32.to_le_bytes());
+            out[24..28].copy_from_slice(&e_entry.to_le_bytes());
+            out[28..32].copy_from_slice(&(ehdr_len as u32).to_le_bytes());
+            out[40..42].copy_from_slice(&(ehdr_len as u16).to_le_bytes());
+            out[42..44].copy_from_slice(&(phdr_len as u16).to_le_bytes());
+            out[44..46].copy_from_slice(&1u16.to_le_bytes());
+            let ph = &mut out[ehdr_len..ehdr_len + phdr_len];
+            ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            ph[4..8].copy_from_slice(&(code_off as u32).to_le_bytes());
+            ph[8..12].copy_from_slice(&p_vaddr.to_le_bytes());
+            ph[12..16].copy_from_slice(&p_vaddr.to_le_bytes());
+            ph[16..20].copy_from_slice(&(code_bytes as u32).to_le_bytes());
+            ph[20..24].copy_from_slice(&(code_bytes as u32).to_le_bytes());
+            ph[24..28].copy_from_slice(&(PF_X | 4).to_le_bytes());
+            ph[28..32].copy_from_slice(&4u32.to_le_bytes());
+            for (i, w) in words.iter().enumerate() {
+                out[code_off + i * 4..code_off + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // AUIPC targeting outside the executable segment (data address far above 0x1000) must still be rejected.
+        let auipc_x1_far = 0x5000_0000u32 | (1u32 << 7) | 0x17u32;
+        let halt = encode_rv32i_word(Instr::Halt).unwrap();
+        let elf_reloc_auipc = build_exec_elf(0x1000, 0x1000, &[auipc_x1_far, halt]);
+        assert!(Program::from_elf(&elf_reloc_auipc).is_err());
+
+        // AUIPC with entry trampoline (p_vaddr == 0, e_entry == 4) must also be rejected.
+        let elf_trampoline_auipc = build_exec_elf(0, 4, &[halt, auipc_x1_far, halt]);
+        assert!(Program::from_elf(&elf_trampoline_auipc).is_err());
+
+        // AUIPC at p_vaddr == 0 with no trampoline remains accepted.
+        let elf_ok = build_exec_elf(0, 0, &[auipc_x1_far, halt]);
+        assert!(Program::from_elf(&elf_ok).is_ok());
+
+        // Misaligned e_entry must be rejected.
+        let elf_misaligned = build_exec_elf(0x1000, 0x1002, &[halt, halt]);
+        assert!(Program::from_elf(&elf_misaligned).is_err());
     }
 
     #[test]

@@ -340,6 +340,21 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
     let kms_token_path = opts.home.join(KMS_TOKEN_FILENAME);
     let kms_env_path = opts.home.join(KMS_ENV_FILENAME);
     let token_hex = if kms_token_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&kms_token_path)
+                .with_context(|| format!("stat {}", kms_token_path.display()))?
+                .permissions()
+                .mode();
+            if (mode & 0o077) != 0 {
+                anyhow::bail!(
+                    "KMS token {} has insecure permissions {:04o}; expected 0600",
+                    kms_token_path.display(),
+                    mode & 0o777
+                );
+            }
+        }
         let raw = std::fs::read_to_string(&kms_token_path)
             .with_context(|| format!("read {}", kms_token_path.display()))?;
         let trimmed = raw.trim().to_string();

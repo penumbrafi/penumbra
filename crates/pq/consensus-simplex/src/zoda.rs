@@ -101,6 +101,10 @@ pub struct ZodaEncodedBlock {
     pub config: ZodaConfig,
     pub original_len: usize,
     pub zoda_root: Hash32,
+    /// Pre-v2 raw Merkle root (`build_shard_merkle` output). Retained solely so historical
+    /// QC-finalized archive replay can verify pre-upgrade blocks; live shard verification and
+    /// consensus proposals strictly require v2 `zoda_root`.
+    pub legacy_v1_root: Hash32,
     pub shards: Vec<ZodaShard>,
 }
 
@@ -410,6 +414,7 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
         config: cfg,
         original_len,
         zoda_root,
+        legacy_v1_root: merkle_root,
         shards,
     })
 }
@@ -1155,5 +1160,15 @@ mod vss_tests {
             check_polys: enc.shards[0].check_polys.clone(),
         };
         assert!(!verify_shard(&bad_root, &forged_parity));
+    }
+
+    #[test]
+    fn test_zoda_legacy_v1_root_rejected_by_live_shard_verifier() {
+        let cfg = ZodaConfig::validators_7();
+        let payload = b"penumbra2-zoda-v1-v2-separation-check";
+        let enc = encode_block_da(payload, cfg).unwrap();
+        assert_ne!(enc.zoda_root, enc.legacy_v1_root);
+        assert!(verify_shard(&enc.zoda_root, &enc.shards[0]));
+        assert!(!verify_shard(&enc.legacy_v1_root, &enc.shards[0]));
     }
 }

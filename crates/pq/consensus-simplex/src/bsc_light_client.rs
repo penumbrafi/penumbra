@@ -545,6 +545,34 @@ impl BscLightClientState {
             Vec::new()
         };
 
+        // If the finalized source block skipped an exact epoch boundary, scan the
+        // authenticated descending ancestor chain for the highest epoch-boundary header
+        // carrying validator rotation data so the client never wedges on missed boundaries.
+        let ancestor_next_validators: Option<(u64, Vec<BscValidator>)> =
+            if src_hdr.header.block_number % self.epoch_length != 0 && !ancestor_headers_desc.is_empty()
+            {
+                let mut best: Option<(u64, Vec<BscValidator>)> = None;
+                for (raw, decoded) in ancestor_headers_desc.iter().zip(decoded_ancestors.iter()) {
+                    if decoded.block_number % self.epoch_length == 0 {
+                        let ep = decoded.block_number / self.epoch_length;
+                        if ep >= self.current_epoch {
+                            if let Ok(parsed) = parse_bsc_header(raw, self.epoch_length) {
+                                if let Some(vals) = parsed.epoch_validators {
+                                    if !vals.is_empty()
+                                        && best.as_ref().is_none_or(|(b_ep, _)| ep > *b_ep)
+                                    {
+                                        best = Some((ep, vals));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                best
+            } else {
+                None
+            };
+
         // All fallible checks passed — commit state transition atomically.
         let mut epoch_rotated = false;
         if let Some((next_ep, next_vals)) = promoted_next {
@@ -558,6 +586,12 @@ impl BscLightClientState {
                 if src_epoch >= self.current_epoch && !next_vals.is_empty() {
                     self.next_validators = Some((src_epoch, next_vals));
                 }
+            }
+        } else if let Some((anc_ep, anc_vals)) = ancestor_next_validators {
+            if anc_ep >= self.current_epoch
+                && self.next_validators.as_ref().is_none_or(|(cur_ep, _)| anc_ep > *cur_ep)
+            {
+                self.next_validators = Some((anc_ep, anc_vals));
             }
         }
 
@@ -942,5 +976,38 @@ mod tests {
         // Disabled spend returns 0
         store.policy.community_pool_spend_enabled = false;
         assert_eq!(store.award_header_bounty(149_911_000, true, 2), 0);
+    }
+
+    #[test]
+    fn bsc_lc_recovers_skipped_epoch_boundary_from_ancestors() {
+        let (sks0, vals0) = make_vals(0, 9);
+        let (sks1, vals1) = make_vals(100, 9);
+        let (ep1000_rlp, ep1000_hash) =
+            build_bsc_header(1000, [0x01; 32], [0xAA; 32], Some(&vals0), None);
+        let mut st = BscLightClientState::bootstrap(&ep1000_rlp, ep1000_hash, 1000)
+            .expect("bootstrap ok");
+
+        // Epoch boundary block 2000 carries vals1, followed by block 2001 whose source update skips 2000.
+        let (b2000_rlp, b2000_hash) =
+            build_bsc_header(2000, [0x20; 32], [0x21; 32], Some(&vals1), None);
+        let (b2001_rlp, b2001_hash) = build_bsc_header(2001, b2000_hash, [0x22; 32], None, None);
+        let att_2001 = sign_att(&sks0, &[0, 1, 2, 3, 4, 5, 6], 2001, b2001_hash, 2002, [0x23; 32]);
+        let (b2002_rlp, _) = build_bsc_header(2002, b2001_hash, [0x24; 32], None, Some(&att_2001));
+
+        let adv = st
+            .apply_finality_update(&b2002_rlp, &b2001_rlp, &[b2000_rlp])
+            .expect("should recover epoch boundary from authenticated ancestors");
+        assert!(!adv.epoch_rotated);
+        assert_eq!(st.next_validators.as_ref().map(|(e, _)| *e), Some(2));
+
+        // Subsequent update signed by vals1 rotates cleanly to epoch 2!
+        let (b2010_rlp, b2010_hash) = build_bsc_header(2010, [0x30; 32], [0x31; 32], None, None);
+        let att_2010 = sign_att(&sks1, &[0, 1, 2, 3, 4, 5, 6], 2010, b2010_hash, 2011, [0x32; 32]);
+        let (b2012_rlp, _) = build_bsc_header(2012, [0x32; 32], [0x33; 32], None, Some(&att_2010));
+        let adv2 = st
+            .apply_finality_update(&b2012_rlp, &b2010_rlp, &[])
+            .expect("rotation to recovered epoch 2 succeeds");
+        assert!(adv2.epoch_rotated);
+        assert_eq!(st.current_epoch, 2);
     }
 }

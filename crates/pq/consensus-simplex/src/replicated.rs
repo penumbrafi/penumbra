@@ -2632,7 +2632,14 @@ impl ReplicatedSimplexActor {
         }
         let da = encode_block_da(&da_payload, self.zoda_cfg).ok()?;
         if da.zoda_root != blk.header.zoda_root {
-            return None;
+            if da.legacy_v1_root == blk.header.zoda_root {
+                tracing::warn!(
+                    height = blk.header.height,
+                    "accepting legacy v1 ZODA root during QC-finalized sync replay"
+                );
+            } else {
+                return None;
+            }
         }
 
         Some((digest, da.shards[self.my_index].clone()))
@@ -3005,7 +3012,14 @@ impl ReplicatedSimplexActor {
                     return;
                 };
                 if da.zoda_root != header.zoda_root {
-                    return;
+                    if da.legacy_v1_root == header.zoda_root {
+                        tracing::warn!(
+                            height = header.height,
+                            "accepting legacy v1 ZODA root on QC-finalized catchup block"
+                        );
+                    } else {
+                        return;
+                    }
                 }
                 let my_shard = da.shards[self.my_index].clone();
                 self.handle_propose(None, header, slot_time_ms, v1_txs, pq_txs, my_shard);
@@ -4033,11 +4047,18 @@ pub fn verify_observer_block_qc(
     let da = encode_block_da(da_payload, zoda_cfg)
         .map_err(|e| format!("ZODA encode failed: {e}"))?;
     if da.zoda_root != header.zoda_root {
-        return Err(format!(
-            "ZODA root mismatch: header={} computed={}",
-            hex::encode(header.zoda_root),
-            hex::encode(da.zoda_root)
-        ));
+        if da.legacy_v1_root == header.zoda_root {
+            tracing::warn!(
+                height = header.height,
+                "accepting legacy v1 ZODA root during observer QC verification"
+            );
+        } else {
+            return Err(format!(
+                "ZODA root mismatch: header={} computed={}",
+                hex::encode(header.zoda_root),
+                hex::encode(da.zoda_root)
+            ));
+        }
     }
     let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
     if validators.is_empty() || total_power == 0 {

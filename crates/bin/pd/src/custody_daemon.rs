@@ -922,6 +922,21 @@ fn load_withdrawal_ledger(path: &Path) -> Result<BTreeMap<String, SignedWithdraw
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("stat custody withdrawal ledger {}", path.display()))?
+            .permissions()
+            .mode();
+        if (mode & 0o077) != 0 {
+            anyhow::bail!(
+                "custody withdrawal ledger {} has insecure permissions {:04o}; expected 0600",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read custody withdrawal ledger {}", path.display()))?;
     let map: BTreeMap<String, SignedWithdrawalRecord> = serde_json::from_str(&raw)

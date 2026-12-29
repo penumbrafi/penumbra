@@ -695,7 +695,10 @@ pub fn verify_receipt_deposit_proof(
         if t1.len() != 32 || t2.len() != 32 || t3.len() != 32 {
             continue;
         }
-        if t1[..24].iter().any(|&b| b != 0) {
+        if t1[..24].iter().any(|&b| b != 0)
+            || t2[..12].iter().any(|&b| b != 0)
+            || t3[..12].iter().any(|&b| b != 0)
+        {
             continue;
         }
         let mut cid_buf = [0u8; 8];
