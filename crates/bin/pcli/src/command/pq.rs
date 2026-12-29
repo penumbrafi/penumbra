@@ -55,11 +55,11 @@ pub enum PqSubcmd {
         #[clap(long)]
         amount: u64,
     },
-    /// Credit a finalized `opZEC` (Orchard) or `pBTC` (Taproot) FROST bridge deposit into `penumbra-2`.
+    /// Credit a finalized `TAZ` (Orchard) or `BTC.test` (Taproot) FROST bridge deposit into `penumbra-2`.
     FrostMint {
         #[clap(long, default_value = "zcash-orchard")]
         chain: String,
-        #[clap(long, default_value = "opZEC")]
+        #[clap(long, default_value = "TAZ")]
         asset: String,
         #[clap(long)]
         amount: u64,
@@ -79,7 +79,7 @@ pub enum PqSubcmd {
     Swap {
         #[clap(long, default_value = "upenumbra")]
         from: String,
-        #[clap(long, default_value = "opZEC")]
+        #[clap(long, default_value = "TAZ")]
         to_asset: String,
         #[clap(long)]
         amount: u64,
@@ -110,11 +110,11 @@ pub enum PqSubcmd {
         #[clap(long, default_value_t = 10)]
         fee: u64,
     },
-    /// Burn `opZEC` or `pBTC` in `penumbra-2` to queue a validator 67-of-100 FROST withdrawal.
+    /// Burn `TAZ` or `BTC.test` in `penumbra-2` to queue a validator 67-of-100 FROST withdrawal.
     Withdraw {
         #[clap(long, default_value = "zcash-orchard")]
         chain: String,
-        #[clap(long, default_value = "opZEC")]
+        #[clap(long, default_value = "TAZ")]
         asset: String,
         #[clap(long)]
         amount: u64,

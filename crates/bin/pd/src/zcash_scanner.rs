@@ -498,7 +498,7 @@ impl ZcashVaultRuntime {
             network: self.network_label.clone(),
             is_testnet,
             asset_in: if is_testnet { "TAZ".to_string() } else { "ZEC".to_string() },
-            asset_out: "opZEC".to_string(),
+            asset_out: if is_testnet { "TAZ".to_string() } else { "ZEC".to_string() },
             recipient_pq_addr: clean.to_string(),
             zip321_uri: format!("zcash:{ua}"),
             unified_address: ua,

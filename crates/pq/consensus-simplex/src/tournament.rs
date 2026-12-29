@@ -1,7 +1,7 @@
 //! PQ Liquidity Tournament v2 (LQT v2) & Active Validator Builder Incentives.
 //!
 //! - Non-spending `delUM` epoch votes (epoch-scoped nullifiers prevent double voting)
-//! - Both core DEX assets (`USDC`, `pBTC`, `opZEC`, `$HARD`, `$VOC`) AND validator
+//! - Both core DEX assets (`USDC`, `BTC.test`, `TAZ`, `$HARD`, `$VOC`) AND validator
 //!   `delUM_v / UM` instant-exit pools compete for UM epoch emissions
 //! - Anti-wash-trading: LP rewards scale strictly with real fee-bearing filled volume
 //! - Active Validator Builder leaderboard ranks validators by LP depth + Loop-Stake UM
@@ -130,8 +130,8 @@ impl PqLiquidityTournamentEngine {
             previous_epochs: Vec::new(),
         };
         eng.register_gauge("USDC", "USDC / UM", false, None);
-        eng.register_gauge("pBTC", "pBTC / UM", false, None);
-        eng.register_gauge("opZEC", "opZEC / UM", false, None);
+        eng.register_gauge("BTC.test", "BTC.test / UM", false, None);
+        eng.register_gauge("TAZ", "TAZ / UM", false, None);
         eng.register_gauge("HARD", "$HARD / UM", false, None);
         eng.register_gauge("VOC", "$VOC / UM", false, None);
         eng

@@ -96,16 +96,20 @@ pub fn wrapped_um_contract_hex_for_chain(chain_id: u64) -> Option<String> {
 }
 
 /// Canonical Penumbra asset denom for a verified EVM deposit.
-/// Native coins (`token == [0; 20]`) map to chain native tickers (`ETH`, `BNB`, `INJ`, `PAS`);
+/// Native coins (`token == [0; 20]`) map to origin-qualified `ASSET.origin` denoms (`ETH.sep`,
+/// `ETH.base-sep`, `ETH.arb-sep`, `BNB.test`, `INJ.test`, `PAS`);
 /// canonical `wUM` (`PENUMBRA_WUM_ADDR_<CHAIN_ID>`) unlocks native shielded `upenumbra` 1:1;
 /// all other ERC-20 / BEP-20 tokens map collision-freely to `erc20/{chain_id}/0x{lowercase_addr}`.
 pub fn canonical_evm_asset_denom(chain_id: u64, token: [u8; 20]) -> String {
     if token == [0u8; 20] {
         match chain_id {
-            CHAIN_ID_BSC_TESTNET => "BNB".to_string(),
-            CHAIN_ID_INJECTIVE_TESTNET => "INJ".to_string(),
+            CHAIN_ID_ETH_SEPOLIA => "ETH.sep".to_string(),
+            CHAIN_ID_BASE_SEPOLIA => "ETH.base-sep".to_string(),
+            CHAIN_ID_ARB_SEPOLIA => "ETH.arb-sep".to_string(),
+            CHAIN_ID_BSC_TESTNET => "BNB.test".to_string(),
+            CHAIN_ID_INJECTIVE_TESTNET => "INJ.test".to_string(),
             CHAIN_ID_POLKADOT_PASEO => "PAS".to_string(),
-            _ => "ETH".to_string(),
+            _ => "ETH.sep".to_string(),
         }
     } else if wrapped_um_address_for_chain(chain_id) == Some(token) {
         "upenumbra".to_string()
@@ -138,8 +142,8 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             chain_id: CHAIN_ID_INJECTIVE_TESTNET,
             slug: "injective-testnet".to_string(),
             name: "Injective EVM Testnet".to_string(),
-            native_symbol: "INJ".to_string(),
-            supported_assets: vec!["INJ".into(), "UM".into(), "USDT".into(), "USDC".into()],
+            native_symbol: "INJ.test".to_string(),
+            supported_assets: vec!["INJ.test".into(), "UM".into(), "USDT".into(), "USDC".into()],
             vault_contract: "0xe22b4d203b36729ab58686bcd648b85ded3e141b".to_string(),
             wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_INJECTIVE_TESTNET),
             default_rpc_url: "https://injectiveevm-testnet-rpc.polkachu.com".to_string(),
@@ -162,8 +166,8 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             chain_id: CHAIN_ID_ETH_SEPOLIA,
             slug: "ethereum-sepolia".to_string(),
             name: "Ethereum Sepolia".to_string(),
-            native_symbol: "ETH".to_string(),
-            supported_assets: vec!["ETH".into(), "UM".into(), "USDC".into(), "USDT".into()],
+            native_symbol: "ETH.sep".to_string(),
+            supported_assets: vec!["ETH.sep".into(), "UM".into(), "USDC".into(), "USDT".into()],
             vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
             wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_ETH_SEPOLIA),
             default_rpc_url: "https://ethereum-sepolia-rpc.publicnode.com".to_string(),
@@ -174,8 +178,8 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             chain_id: CHAIN_ID_BASE_SEPOLIA,
             slug: "base-sepolia".to_string(),
             name: "Base Sepolia".to_string(),
-            native_symbol: "ETH".to_string(),
-            supported_assets: vec!["ETH".into(), "UM".into(), "USDC".into()],
+            native_symbol: "ETH.base-sep".to_string(),
+            supported_assets: vec!["ETH.base-sep".into(), "UM".into(), "USDC".into()],
             vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
             wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_BASE_SEPOLIA),
             default_rpc_url: "https://sepolia.base.org".to_string(),
@@ -186,8 +190,8 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             chain_id: CHAIN_ID_ARB_SEPOLIA,
             slug: "arbitrum-sepolia".to_string(),
             name: "Arbitrum Sepolia".to_string(),
-            native_symbol: "ETH".to_string(),
-            supported_assets: vec!["ETH".into(), "UM".into(), "USDC".into()],
+            native_symbol: "ETH.arb-sep".to_string(),
+            supported_assets: vec!["ETH.arb-sep".into(), "UM".into(), "USDC".into()],
             vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
             wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_ARB_SEPOLIA),
             default_rpc_url: "https://sepolia-rollup.arbitrum.io/rpc".to_string(),
@@ -198,8 +202,8 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             chain_id: CHAIN_ID_BSC_TESTNET,
             slug: "bsc-testnet".to_string(),
             name: "BNB Smart Chain Testnet".to_string(),
-            native_symbol: "BNB".to_string(),
-            supported_assets: vec!["BNB".into(), "UM".into(), "bUSD".into(), "USDT".into(), "USDC".into()],
+            native_symbol: "BNB.test".to_string(),
+            supported_assets: vec!["BNB.test".into(), "UM".into(), "bUSD".into(), "USDT".into(), "USDC".into()],
             vault_contract: "0xe22b4d203b36729ab58686bcd648b85ded3e141b".to_string(),
             wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_BSC_TESTNET),
             default_rpc_url: "https://bsc-testnet-rpc.publicnode.com".to_string(),

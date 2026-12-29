@@ -2604,7 +2604,7 @@ mod tests {
             .json(&SignWithdrawalReq {
                 withdrawal_id: "wd-1".to_string(),
                 sighash_hex: "0123456789abcdef0123456789abcdef".to_string(),
-                asset: "opZEC".to_string(),
+                asset: "TAZ".to_string(),
                 amount: 100_000,
                 destination_hash: "dest-alice".to_string(),
             })
@@ -2870,7 +2870,7 @@ mod tests {
         let wd_req = SignWithdrawalReq {
             withdrawal_id: "wd-67-100".to_string(),
             sighash_hex: "0123456789abcdef0123456789abcdef".to_string(),
-            asset: "opZEC".to_string(),
+            asset: "TAZ".to_string(),
             amount: 500_000,
             destination_hash: "dest-charlie".to_string(),
         };
@@ -3039,7 +3039,7 @@ mod tests {
         let wreq = SignWithdrawalReq {
             withdrawal_id: "wd-frost-001".to_string(),
             sighash_hex: hex::encode(sighash_bytes),
-            asset: "opZEC".to_string(),
+            asset: "TAZ".to_string(),
             amount: 500_000_000,
             destination_hash: hex::encode([0x11u8; 32]),
         };

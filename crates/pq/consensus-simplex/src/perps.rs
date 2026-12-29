@@ -270,8 +270,8 @@ impl ShieldedPerpEngine {
             total_verify_ms: 0.0,
         };
         engine.register_market("UM-USDC", "UM", "USDC", 500_000, 10, None);
-        engine.register_market("opZEC-USDC", "opZEC", "USDC", 40_000_000, 10, None);
-        engine.register_market("pBTC-USDC", "pBTC", "USDC", 80_000_000_000, 16, None);
+        engine.register_market("TAZ-USDC", "TAZ", "USDC", 40_000_000, 10, None);
+        engine.register_market("BTC.test-USDC", "BTC.test", "USDC", 80_000_000_000, 16, None);
         engine
     }
 
@@ -731,9 +731,9 @@ mod tests {
     #[test]
     fn test_perps_fv_regression_solvency_fee_conservation_and_overflow() {
         let mut engine = ShieldedPerpEngine::new();
-        // 1. pBTC-USDC max_leverage clamped to 16 so opening > 16x (e.g. 20x) is rejected
+        // 1. BTC.test-USDC max_leverage clamped to 16 so opening > 16x (e.g. 20x) is rejected
         assert!(matches!(
-            engine.open_position("pBTC-USDC", true, 10_000_000, 20.0, 1),
+            engine.open_position("BTC.test-USDC", true, 10_000_000, 20.0, 1),
             Err(PerpError::ExcessiveLeverage { max_x: 16, .. })
         ));
         // 2. Syndicate perp fee conservation: insurance_delta + syndicate_share == fee

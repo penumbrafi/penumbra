@@ -1921,7 +1921,7 @@ fn v1_commit_votes(vals: &[V1GenesisValidator]) -> Vec<tendermint::abci::types::
         .collect()
 }
 
-/// Seed DEX realistic multi-level DEX orderbooks (`UM/USDC`, `opZEC/USDC`, `pBTC/USDC`, `UM/opZEC`)
+/// Seed DEX realistic multi-level DEX orderbooks (`UM/USDC`, `TAZ/USDC`, `BTC.test/USDC`, `TAZ/ETH.sep`)
 /// directly into `penumbra_sdk_dex` so Veil `/trade`, `/api/book/v2`, and `SimulateTrade`
 /// immediately display live concentrated liquidity!
 async fn seed_initial_dex_liquidity(
@@ -1955,17 +1955,17 @@ async fn seed_initial_dex_liquidity(
     let usdc = REGISTRY
         .parse_denom(NOBLE_USDC_DENOM)
         .ok_or_else(|| anyhow!("failed to parse NOBLE_USDC_DENOM"))?;
-    let pzec = REGISTRY
-        .parse_denom("opZEC")
-        .ok_or_else(|| anyhow!("failed to parse opZEC"))?;
-    let pbtc = REGISTRY
-        .parse_denom("pBTC")
-        .ok_or_else(|| anyhow!("failed to parse pBTC"))?;
+    let taz = REGISTRY
+        .parse_denom("TAZ")
+        .ok_or_else(|| anyhow!("failed to parse TAZ"))?;
+    let btc_test = REGISTRY
+        .parse_denom("BTC.test")
+        .ok_or_else(|| anyhow!("failed to parse BTC.test"))?;
 
     app.register_asset_denom(&um).await;
     app.register_asset_denom(&usdc).await;
-    app.register_asset_denom(&pzec).await;
-    app.register_asset_denom(&pbtc).await;
+    app.register_asset_denom(&taz).await;
+    app.register_asset_denom(&btc_test).await;
 
     let mut count = 0usize;
 
@@ -1982,36 +1982,37 @@ async fn seed_initial_dex_liquidity(
         count += 2;
     }
 
-    // 2. opZEC / USDC wide backstop (8-dec opZEC vs 6-dec USDC, base ~$22): bids $19..$16, asks $25..$28
-    let pzec_to_usdc = DirectedTradingPair::new(pzec.id(), usdc.id());
+    // 2. TAZ / USDC wide backstop (8-dec TAZ vs 6-dec USDC, base ~$22): bids $19..$16, asks $25..$28
+    let taz_to_usdc = DirectedTradingPair::new(taz.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = next_pos(pzec_to_usdc, 20, 19 - i, 100, 0, 10_000 * 1_000_000);
+        let bid = next_pos(taz_to_usdc, 20, 19 - i, 100, 0, 10_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = next_pos(pzec_to_usdc, 20, 25 + i, 100, 400 * 100_000_000, 0);
+        let ask = next_pos(taz_to_usdc, 20, 25 + i, 100, 400 * 100_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
 
-    // 3. pBTC / USDC wide backstop (8-dec pBTC vs 6-dec USDC, base ~$35): bids $30..$24, asks $40..$46
-    let pbtc_to_usdc = DirectedTradingPair::new(pbtc.id(), usdc.id());
+    // 3. BTC.test / USDC wide backstop (8-dec BTC.test vs 6-dec USDC, base ~$35): bids $30..$24, asks $40..$46
+    let btc_to_usdc = DirectedTradingPair::new(btc_test.id(), usdc.id());
     for i in 0..4u128 {
-        let bid = next_pos(pbtc_to_usdc, 20, 30 - i * 2, 100, 0, 12_000 * 1_000_000);
+        let bid = next_pos(btc_to_usdc, 20, 30 - i * 2, 100, 0, 12_000 * 1_000_000);
         app.seed_dex_position(bid).await?;
-        let ask = next_pos(pbtc_to_usdc, 20, 40 + i * 2, 100, 300 * 100_000_000, 0);
+        let ask = next_pos(btc_to_usdc, 20, 40 + i * 2, 100, 300 * 100_000_000, 0);
         app.seed_dex_position(ask).await?;
         count += 2;
     }
 
     tracing::info!(
         positions = count,
-        "seeded concentrated DEX liquidity positions (UM/USDC, opZEC/USDC, pBTC/USDC)"
+        "seeded concentrated DEX liquidity positions (UM/USDC, TAZ/USDC, BTC.test/USDC)"
     );
     let _ = ensure_evm_bridge_dex_liquidity(app, None, chain_id, deterministic).await?;
     Ok(())
 }
 
-/// Idempotently register bridged EVM assets (`INJ`, `PAS`, `ETH`, `BNB`) and seed wide
-/// testnet-scarcity `ASSET/USDC` backstop orderbooks (all 6-decimal micro units) when absent.
+/// Idempotently register bridged EVM assets (`INJ.test`, `PAS`, `ETH.sep`, `ETH.base-sep`,
+/// `ETH.arb-sep`, `BNB.test`) and seed wide testnet-scarcity `ASSET/USDC` backstop orderbooks
+/// (plus thin 10-bps 1:1 parity pools `ETH.base-sep/ETH.sep` & `ETH.arb-sep/ETH.sep`) when absent.
 async fn ensure_evm_bridge_dex_liquidity(
     app: &mut App,
     snap: Option<&cnidarium::Snapshot>,
@@ -2046,13 +2047,13 @@ async fn ensure_evm_bridge_dex_liquidity(
         }
     };
 
-    // Wide testnet-scarcity backstops (tBNB #1 > Sepolia ETH #2 > pBTC #3 > opZEC #4 > INJ #5 > UM #6 > PAS #7).
+    // Wide testnet-scarcity backstops (BNB.test #1 > ETH.sep #2 > BTC.test #3 > TAZ #4 > INJ.test #5 > UM #6 > PAS #7).
     // (symbol, bid_top_cents, bid_step_cents, ask_base_cents, ask_step_cents, base_reserve_units, quote_reserve_usdc)
     let specs: [(&str, u128, u128, u128, u128, u128, u128); 4] = [
-        ("INJ", 650, 40, 2_200, 100, 600 * 1_000_000, 8_000 * 1_000_000),
+        ("INJ.test", 650, 40, 2_200, 100, 600 * 1_000_000, 8_000 * 1_000_000),
         ("PAS", 18, 2, 75, 5, 15_000 * 1_000_000, 5_000 * 1_000_000),
-        ("ETH", 4_800, 300, 16_000, 500, 120 * 1_000_000, 12_000 * 1_000_000),
-        ("BNB", 15_500, 1_000, 46_000, 2_000, 50 * 1_000_000, 15_000 * 1_000_000),
+        ("ETH.sep", 4_800, 300, 16_000, 500, 120 * 1_000_000, 12_000 * 1_000_000),
+        ("BNB.test", 15_500, 1_000, 46_000, 2_000, 50 * 1_000_000, 15_000 * 1_000_000),
     ];
 
     let mut count = 0usize;
@@ -2066,7 +2067,7 @@ async fn ensure_evm_bridge_dex_liquidity(
                 continue;
             }
         }
-        if sym == "ETH" {
+        if sym == "ETH.sep" {
             eth_newly_registered = true;
         }
         app.register_asset_denom(&meta).await;
@@ -2080,30 +2081,42 @@ async fn ensure_evm_bridge_dex_liquidity(
         }
     }
 
-    // Seed wide opZEC/ETH backstop book when ETH is newly registered (scarcity ratio ~$22 / $60..$110 ≈ 0.20..0.37).
-    // Display price P (ETH per opZEC) -> raw p/q = P * 10^(6-8) = P/100; with q = 100_000_000, p = P * 1_000_000.
+    // Seed wide TAZ/ETH.sep backstop book and 10-bps 1:1 parity pools for Base/Arbitrum Sepolia ETH.
     if eth_newly_registered {
-        if let (Some(opzec), Some(eth)) = (REGISTRY.parse_denom("opZEC"), REGISTRY.parse_denom("ETH")) {
-            app.register_asset_denom(&opzec).await;
-            app.register_asset_denom(&eth).await;
-            let opzec_to_eth = DirectedTradingPair::new(opzec.id(), eth.id());
-            for i in 0..4u128 {
-                let bid_p = 150_000 - i * 10_000; // 0.150, 0.140, 0.130, 0.120 ETH/opZEC
-                let bid = next_pos(opzec_to_eth, 25, bid_p, 100_000_000, 0, 15 * 1_000_000);
-                app.seed_dex_position(bid).await?;
-                let ask_p = 420_000 + i * 20_000; // 0.420, 0.440, 0.460, 0.480 ETH/opZEC
-                let ask = next_pos(opzec_to_eth, 25, ask_p, 100_000_000, 40 * 100_000_000, 0);
-                app.seed_dex_position(ask).await?;
-                count += 2;
+        if let Some(eth_sep) = REGISTRY.parse_denom("ETH.sep") {
+            app.register_asset_denom(&eth_sep).await;
+            if let Some(taz) = REGISTRY.parse_denom("TAZ") {
+                app.register_asset_denom(&taz).await;
+                let taz_to_eth = DirectedTradingPair::new(taz.id(), eth_sep.id());
+                for i in 0..4u128 {
+                    let bid_p = 150_000 - i * 10_000; // 0.150, 0.140, 0.130, 0.120 ETH.sep/TAZ
+                    let bid = next_pos(taz_to_eth, 25, bid_p, 100_000_000, 0, 15 * 1_000_000);
+                    app.seed_dex_position(bid).await?;
+                    let ask_p = 420_000 + i * 20_000; // 0.420, 0.440, 0.460, 0.480 ETH.sep/TAZ
+                    let ask = next_pos(taz_to_eth, 25, ask_p, 100_000_000, 40 * 100_000_000, 0);
+                    app.seed_dex_position(ask).await?;
+                    count += 2;
+                }
+                tracing::info!("seeded wide TAZ/ETH.sep backstop DEX liquidity (0.120..0.150 / 0.420..0.480)");
             }
-            tracing::info!("seeded wide opZEC/ETH backstop DEX liquidity (0.120..0.150 / 0.420..0.480)");
+            for l2_sym in ["ETH.base-sep", "ETH.arb-sep"] {
+                if let Some(l2_eth) = REGISTRY.parse_denom(l2_sym) {
+                    app.register_asset_denom(&l2_eth).await;
+                    let pair = DirectedTradingPair::new(l2_eth.id(), eth_sep.id());
+                    let bid = next_pos(pair, 10, 999, 1_000, 0, 50 * 1_000_000);
+                    let ask = next_pos(pair, 10, 1_001, 1_000, 50 * 1_000_000, 0);
+                    app.seed_dex_position(bid).await?;
+                    app.seed_dex_position(ask).await?;
+                    count += 2;
+                }
+            }
         }
     }
 
     if count > 0 {
         tracing::info!(
             positions = count,
-            "seeded EVM bridge DEX liquidity positions (INJ/USDC, PAS/USDC, ETH/USDC, BNB/USDC, opZEC/ETH)"
+            "seeded EVM bridge DEX liquidity positions (INJ.test/USDC, PAS/USDC, ETH.sep/USDC, BNB.test/USDC, TAZ/ETH.sep, ETH.base-sep/ETH.sep, ETH.arb-sep/ETH.sep)"
         );
     }
     Ok(count)
@@ -2117,18 +2130,33 @@ fn map_pq_asset_to_sdk_id(pq_asset: &Hash32) -> Option<penumbra_sdk_asset::asset
         || *pq_asset == asset_id_from_denom(NOBLE_USDC_DENOM)
     {
         REGISTRY.parse_denom(NOBLE_USDC_DENOM).map(|m| m.id())
-    } else if *pq_asset == asset_id_from_denom("opZEC") || *pq_asset == asset_id_from_denom("pZEC") {
-        REGISTRY.parse_denom("opZEC").map(|m| m.id())
-    } else if *pq_asset == asset_id_from_denom("pBTC") {
-        REGISTRY.parse_denom("pBTC").map(|m| m.id())
-    } else if *pq_asset == asset_id_from_denom("INJ") {
-        REGISTRY.parse_denom("INJ").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("TAZ")
+        || *pq_asset == asset_id_from_denom("opZEC")
+        || *pq_asset == asset_id_from_denom("pZEC")
+    {
+        REGISTRY.parse_denom("TAZ").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("BTC.test")
+        || *pq_asset == asset_id_from_denom("pBTC")
+    {
+        REGISTRY.parse_denom("BTC.test").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("INJ.test")
+        || *pq_asset == asset_id_from_denom("INJ")
+    {
+        REGISTRY.parse_denom("INJ.test").map(|m| m.id())
     } else if *pq_asset == asset_id_from_denom("PAS") {
         REGISTRY.parse_denom("PAS").map(|m| m.id())
-    } else if *pq_asset == asset_id_from_denom("ETH") {
-        REGISTRY.parse_denom("ETH").map(|m| m.id())
-    } else if *pq_asset == asset_id_from_denom("BNB") {
-        REGISTRY.parse_denom("BNB").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("ETH.sep")
+        || *pq_asset == asset_id_from_denom("ETH")
+    {
+        REGISTRY.parse_denom("ETH.sep").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("ETH.base-sep") {
+        REGISTRY.parse_denom("ETH.base-sep").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("ETH.arb-sep") {
+        REGISTRY.parse_denom("ETH.arb-sep").map(|m| m.id())
+    } else if *pq_asset == asset_id_from_denom("BNB.test")
+        || *pq_asset == asset_id_from_denom("BNB")
+    {
+        REGISTRY.parse_denom("BNB.test").map(|m| m.id())
     } else {
         None
     }
@@ -2140,18 +2168,22 @@ fn map_sdk_id_to_pq_denom(sdk_id: &penumbra_sdk_asset::asset::Id) -> Option<&'st
         Some("upenumbra")
     } else if REGISTRY.parse_denom(NOBLE_USDC_DENOM).map(|m| m.id()) == Some(*sdk_id) {
         Some("USDC")
-    } else if REGISTRY.parse_denom("opZEC").map(|m| m.id()) == Some(*sdk_id) {
-        Some("opZEC")
-    } else if REGISTRY.parse_denom("pBTC").map(|m| m.id()) == Some(*sdk_id) {
-        Some("pBTC")
-    } else if REGISTRY.parse_denom("INJ").map(|m| m.id()) == Some(*sdk_id) {
-        Some("INJ")
+    } else if REGISTRY.parse_denom("TAZ").map(|m| m.id()) == Some(*sdk_id) {
+        Some("TAZ")
+    } else if REGISTRY.parse_denom("BTC.test").map(|m| m.id()) == Some(*sdk_id) {
+        Some("BTC.test")
+    } else if REGISTRY.parse_denom("INJ.test").map(|m| m.id()) == Some(*sdk_id) {
+        Some("INJ.test")
     } else if REGISTRY.parse_denom("PAS").map(|m| m.id()) == Some(*sdk_id) {
         Some("PAS")
-    } else if REGISTRY.parse_denom("ETH").map(|m| m.id()) == Some(*sdk_id) {
-        Some("ETH")
-    } else if REGISTRY.parse_denom("BNB").map(|m| m.id()) == Some(*sdk_id) {
-        Some("BNB")
+    } else if REGISTRY.parse_denom("ETH.sep").map(|m| m.id()) == Some(*sdk_id) {
+        Some("ETH.sep")
+    } else if REGISTRY.parse_denom("ETH.base-sep").map(|m| m.id()) == Some(*sdk_id) {
+        Some("ETH.base-sep")
+    } else if REGISTRY.parse_denom("ETH.arb-sep").map(|m| m.id()) == Some(*sdk_id) {
+        Some("ETH.arb-sep")
+    } else if REGISTRY.parse_denom("BNB.test").map(|m| m.id()) == Some(*sdk_id) {
+        Some("BNB.test")
     } else {
         None
     }
@@ -3090,8 +3122,8 @@ async fn handle_escrow_zcash_address(
     Ok(Json(crate::zcash_scanner::ZcashUserAddressInfo {
         network: format!("external-{} ({})", dto.backend, dto.network),
         is_testnet,
-        asset_in: "ZEC".to_string(),
-        asset_out: "opZEC".to_string(),
+        asset_in: if is_testnet { "TAZ".to_string() } else { "ZEC".to_string() },
+        asset_out: if is_testnet { "TAZ".to_string() } else { "ZEC".to_string() },
         recipient_pq_addr: recipient.to_string(),
         unified_address: dto.zcash_unified_address,
         zip321_uri,
@@ -3301,11 +3333,11 @@ async fn handle_escrow_withdraw(
     let sig = if is_btc {
         g.bitcoin_frost
             .sign_withdrawal_by_validators(&authorized_signers, &sighash)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("pBTC FROST sign failed: {e}")))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("BTC.test FROST sign failed: {e}")))?
     } else {
         g.zcash_frost
             .sign_withdrawal_by_validators(&authorized_signers, &sighash)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("opZEC FROST sign failed: {e}")))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("TAZ FROST sign failed: {e}")))?
     };
 
     let receipt = EscrowWithdrawReceipt {
@@ -4298,17 +4330,17 @@ async fn handle_testnet_faucet(
         )
     })?;
 
-    // Default generous testnet kit: 10,000 UM + 25,000 USDC + 100 opZEC + 2 pBTC
+    // Default generous testnet kit: 10,000 UM + 25,000 USDC + 100 TAZ + 2 BTC.test
     let um_amt = req.um.unwrap_or(10_000_000_000).min(1_000_000_000_000);
     let usdc_amt = req.usdc.unwrap_or(25_000_000_000).min(1_000_000_000_000);
-    let opzec_amt = req.opzec.unwrap_or(10_000_000_000).min(1_000_000_000_000);
-    let pbtc_amt = req.pbtc.unwrap_or(200_000_000).min(100_000_000_000);
+    let taz_amt = req.opzec.unwrap_or(10_000_000_000).min(1_000_000_000_000);
+    let btc_amt = req.pbtc.unwrap_or(200_000_000).min(100_000_000_000);
 
     let specs = [
         ("UM", "upenumbra", um_amt, 1_000_000.0),
         ("USDC", NOBLE_USDC_DENOM, usdc_amt, 1_000_000.0),
-        ("opZEC", "opZEC", opzec_amt, 100_000_000.0),
-        ("pBTC", "pBTC", pbtc_amt, 100_000_000.0),
+        ("TAZ", "TAZ", taz_amt, 100_000_000.0),
+        ("BTC.test", "BTC.test", btc_amt, 100_000_000.0),
     ];
 
     let mut notes = Vec::new();
@@ -4485,7 +4517,7 @@ async fn handle_pow_faucet_challenge(
             (
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "unsupported faucet asset '{asset_req}': faucet only drips native testnet UM (bridge real testnet coins via Deposit for ETH, BNB, INJ, PAS, or ZEC)"
+                    "unsupported faucet asset '{asset_req}': faucet only drips native testnet UM (bridge real testnet coins via Deposit for ETH.sep, BNB.test, INJ.test, PAS, or TAZ)"
                 ),
             )
         })?;
@@ -4787,11 +4819,15 @@ async fn handle_pow_faucet_claim(
 const TURNSTILE_ASSETS: &[(&str, &str, u64)] = &[
     ("UM", "upenumbra", 100_000_000_000),
     ("USDC", "USDC", 100_000_000_000_000),
-    ("opZEC", "opZEC", 21_000_000_000_000),
-    ("pBTC", "pBTC", 21_000_000_000_000),
-    ("ETH", "ETH", 10_000_000_000_000),
+    ("TAZ", "TAZ", 21_000_000_000_000),
+    ("BTC.test", "BTC.test", 21_000_000_000_000),
+    ("ETH.sep", "ETH.sep", 10_000_000_000_000),
+    ("ETH.base-sep", "ETH.base-sep", 10_000_000_000_000),
+    ("ETH.arb-sep", "ETH.arb-sep", 10_000_000_000_000),
+    ("INJ.test", "INJ.test", 10_000_000_000_000),
+    ("PAS", "PAS", 100_000_000_000_000),
+    ("BNB.test", "BNB.test", 10_000_000_000_000),
     ("OSMO", "OSMO", 100_000_000_000_000),
-    ("BNB", "BNB", 10_000_000_000_000),
     ("GM", "GM", 1_000_000_000_000),
 ];
 
@@ -4801,13 +4837,39 @@ fn normalize_migrate_denom(raw: &str) -> String {
         "upenumbra".to_string()
     } else if trimmed.eq_ignore_ascii_case("usdc") || trimmed.contains("uusdc") {
         "USDC".to_string()
-    } else if trimmed.eq_ignore_ascii_case("zec")
+    } else if trimmed.eq_ignore_ascii_case("taz")
+        || trimmed.eq_ignore_ascii_case("zec")
         || trimmed.eq_ignore_ascii_case("pzec")
         || trimmed.eq_ignore_ascii_case("opzec")
     {
-        "opZEC".to_string()
-    } else if trimmed.eq_ignore_ascii_case("btc") || trimmed.eq_ignore_ascii_case("pbtc") {
-        "pBTC".to_string()
+        "TAZ".to_string()
+    } else if trimmed.eq_ignore_ascii_case("btc.test")
+        || trimmed.eq_ignore_ascii_case("tbtc")
+        || trimmed.eq_ignore_ascii_case("btc")
+        || trimmed.eq_ignore_ascii_case("pbtc")
+    {
+        "BTC.test".to_string()
+    } else if trimmed.eq_ignore_ascii_case("eth.sep")
+        || trimmed.eq_ignore_ascii_case("sepeth")
+        || trimmed.eq_ignore_ascii_case("eth")
+    {
+        "ETH.sep".to_string()
+    } else if trimmed.eq_ignore_ascii_case("eth.base-sep") {
+        "ETH.base-sep".to_string()
+    } else if trimmed.eq_ignore_ascii_case("eth.arb-sep") {
+        "ETH.arb-sep".to_string()
+    } else if trimmed.eq_ignore_ascii_case("bnb.test")
+        || trimmed.eq_ignore_ascii_case("tbnb")
+        || trimmed.eq_ignore_ascii_case("bnb")
+    {
+        "BNB.test".to_string()
+    } else if trimmed.eq_ignore_ascii_case("inj.test")
+        || trimmed.eq_ignore_ascii_case("tinj")
+        || trimmed.eq_ignore_ascii_case("inj")
+    {
+        "INJ.test".to_string()
+    } else if trimmed.eq_ignore_ascii_case("pas") {
+        "PAS".to_string()
     } else {
         trimmed.to_uppercase()
     }
@@ -5789,7 +5851,7 @@ async fn handle_eth_bootstrap(
     push_tape(
         &mut g,
         "bridge",
-        "ETH",
+        "ETH.sep",
         "sepolia-lc",
         format!("Sepolia Beacon LC bootstrapped at slot #{slot}"),
         None,
@@ -5904,7 +5966,7 @@ async fn handle_eth_update(
     push_tape(
         &mut g,
         "bridge",
-        "ETH",
+        "ETH.sep",
         "sepolia-lc",
         format!(
             "Sepolia Beacon LC -> slot #{} ({}/512 BLS, bounty {} UM)",
@@ -6388,7 +6450,7 @@ async fn handle_bsc_update(
     push_tape(
         &mut g,
         "bridge",
-        "BNB",
+        "BNB.test",
         "bsc-lc",
         format!(
             "BSC Parlia LC -> block #{} ({}/{} BLS, bounty {} UM)",
@@ -11821,11 +11883,14 @@ pub async fn run_simplex_node(
         if let Some(usdc) = REGISTRY.parse_denom(NOBLE_USDC_DENOM) {
             genesis.dex_content.dex_params.fixed_candidates.push(usdc.id());
         }
-        if let Some(pzec) = REGISTRY.parse_denom("opZEC") {
-            genesis.dex_content.dex_params.fixed_candidates.push(pzec.id());
+        if let Some(taz) = REGISTRY.parse_denom("TAZ") {
+            genesis.dex_content.dex_params.fixed_candidates.push(taz.id());
         }
-        if let Some(pbtc) = REGISTRY.parse_denom("pBTC") {
-            genesis.dex_content.dex_params.fixed_candidates.push(pbtc.id());
+        if let Some(btc_test) = REGISTRY.parse_denom("BTC.test") {
+            genesis.dex_content.dex_params.fixed_candidates.push(btc_test.id());
+        }
+        if let Some(eth_sep) = REGISTRY.parse_denom("ETH.sep") {
+            genesis.dex_content.dex_params.fixed_candidates.push(eth_sep.id());
         }
         app.init_chain(&AppState::Content(genesis)).await;
         if seed_dex {
@@ -12402,7 +12467,7 @@ pub async fn run_simplex_node(
             },
         );
         // Allocate portion of $VOC permanent treasury into co-owned hard assets (Bitcoin, Gold, S&P 500)
-        let _ = launchpad.allocate_treasury_asset(&voc.token_id, "pBTC", 40_000_000);
+        let _ = launchpad.allocate_treasury_asset(&voc.token_id, "BTC.test", 40_000_000);
         let _ = launchpad.allocate_treasury_asset(&voc.token_id, "tGOLD", 25_000_000);
         let _ = launchpad.allocate_treasury_asset(&voc.token_id, "tSPY", 20_000_000);
         // Pre-attach a Delaware DAO LLC statutory wrapper onto flagship $VOC so users see a wrapped Syndicate
@@ -12447,7 +12512,7 @@ pub async fn run_simplex_node(
         );
         let _ = launchpad.subscribe_voc_ipo(&hard.token_id, "zurich_desk".to_string(), 180_000_000, 1);
         let _ = launchpad.subscribe_voc_ipo(&hard.token_id, "singapore_coop".to_string(), 140_000_000, 2);
-        let _ = launchpad.allocate_treasury_asset(&hard.token_id, "pBTC", 100_000_000);
+        let _ = launchpad.allocate_treasury_asset(&hard.token_id, "BTC.test", 100_000_000);
         let _ = launchpad.allocate_treasury_asset(&hard.token_id, "tNVDA", 65_000_000);
         let _ = launchpad.allocate_treasury_asset(&hard.token_id, "tSPY", 45_000_000);
         let _ = launchpad.allocate_treasury_asset(&hard.token_id, "tGOLD", 25_000_000);
@@ -12506,7 +12571,7 @@ pub async fn run_simplex_node(
         let _ = launchpad.subscribe_voc_ipo(&comp.token_id, "helsinki_datacenter".to_string(), 65_000_000, 2);
         let _ = launchpad.subscribe_voc_ipo(&comp.token_id, "bangkok_operators".to_string(), 45_000_000, 3);
         let _ = launchpad.allocate_treasury_asset(&comp.token_id, "tNVDA", 35_000_000);
-        let _ = launchpad.allocate_treasury_asset(&comp.token_id, "pBTC", 20_000_000);
+        let _ = launchpad.allocate_treasury_asset(&comp.token_id, "BTC.test", 20_000_000);
         seed_candles(
             &mut launchpad,
             &comp.token_id,
@@ -12550,7 +12615,7 @@ pub async fn run_simplex_node(
         TokenLaunchParams {
             name: "Poker Guild".to_string(),
             symbol: "POKER".to_string(),
-            quote_asset: "opZEC".to_string(),
+            quote_asset: "TAZ".to_string(),
             total_supply: 1_000_000,
             start_price_micro: 100,
             end_price_micro: 1_200,
@@ -12598,7 +12663,7 @@ pub async fn run_simplex_node(
         let _ = launchpad.create_proposal(
             &zpoker.token_id,
             "Fund zk.poker Tournament Escrow Prize Pool".to_string(),
-            "Allocate 0.10 opZEC from keyless treasury into a 2-of-3 Penumbra nested escrow prize pool.".to_string(),
+            "Allocate 0.10 TAZ from keyless treasury into a 2-of-3 Penumbra nested escrow prize pool.".to_string(),
             GovernanceAction::FundNestedEscrowMilestone {
                 recipient_label: "zk.poker Sunday Main Event".to_string(),
                 quote_amount: 100_000,
@@ -12657,7 +12722,7 @@ pub async fn run_simplex_node(
         TokenLaunchParams {
             name: "FOMO Family".to_string(),
             symbol: "FOMO".to_string(),
-            quote_asset: "pBTC".to_string(),
+            quote_asset: "BTC.test".to_string(),
             total_supply: 1_000_000,
             start_price_micro: 20,
             end_price_micro: 300,
@@ -12939,9 +13004,9 @@ pub async fn run_simplex_node(
                     category: "Access / Tickets".to_string(),
                     seller_label: "zk-poker-guild".to_string(),
                     price_micro: 1_500_000,
-                    quote_asset: "opZEC".to_string(),
+                    quote_asset: "TAZ".to_string(),
                     seller_bond_micro: 5_000_000,
-                    bond_asset: Some("opZEC".to_string()),
+                    bond_asset: Some("TAZ".to_string()),
                     buyer_bond_micro: 0,
                     inspection_hours: Some(24),
                     expected_payload_hash: None,
@@ -16145,7 +16210,7 @@ pub async fn run_simplex_node(
                 };
                 let rseed = blake3_hash(b"penumbra2-zcash-deposit-rseed-v1", &dep.nullifier);
                 let note = penumbra_pq_pool::PqNote::new(
-                    asset_id_from_denom("opZEC"),
+                    asset_id_from_denom("TAZ"),
                     dep.value_zat,
                     pq_addr,
                     rseed,
@@ -16253,7 +16318,7 @@ pub async fn run_simplex_node(
                             value_zat = dep.value_zat,
                             pq_position = pos,
                             recipient = %recipient_pq_addr,
-                            "minted real shielded opZEC note from live Zcash transaction"
+                            "minted real shielded TAZ note from live Zcash transaction"
                         );
                         if let Ok(mut zv) = scanner_vault.lock() {
                             let znet = zv.network_label.clone();
@@ -16267,7 +16332,7 @@ pub async fn run_simplex_node(
                                     zcash_nullifier_hex: nf_hex,
                                     zcash_cmx_hex: hex::encode(dep.cmx),
                                     value_zat: dep.value_zat,
-                                    asset: "opZEC".to_string(),
+                                    asset: "TAZ".to_string(),
                                     pq_position: pos,
                                     pq_commitment_hex: hex::encode(cm),
                                     pq_rseed_hex: hex::encode(rseed),

@@ -36,7 +36,7 @@ use crate::zoda::{
 };
 
 pub const MAX_SECRET_PAYLOAD_BYTES: usize = 32 * 1024;
-pub const ALLOWED_MARKET_QUOTES: &[&str] = &["UM", "USDC", "opZEC", "pBTC", "bUSD"];
+pub const ALLOWED_MARKET_QUOTES: &[&str] = &["UM", "USDC", "TAZ", "BTC.test", "bUSD"];
 
 /// Happy-path P2P settlement & auto-release fee: 0 bps (FREE by default; governance-switchable <= 50 bps).
 pub const SETTLEMENT_FEE_BPS: u64 = 0;
@@ -82,7 +82,7 @@ pub enum MarketError {
     InvalidPayload,
     #[error("price must be > 0")]
     InvalidPrice,
-    #[error("unsupported asset '{0}' (expected UM, USDC, opZEC, pBTC, bUSD)")]
+    #[error("unsupported asset '{0}' (expected UM, USDC, TAZ, BTC.test, bUSD)")]
     UnsupportedQuote(String),
     #[error("listing '{0}' not found")]
     ListingNotFound(String),
@@ -140,8 +140,8 @@ pub fn swap_to_um_micro(amount_micro: u64, asset: &str) -> u64 {
     let um = match asset {
         "UM" => amt,
         "USDC" | "bUSD" => amt.saturating_mul(2),
-        "opZEC" => amt.saturating_mul(80),
-        "pBTC" => amt.saturating_mul(160_000),
+        "TAZ" => amt.saturating_mul(80),
+        "BTC.test" => amt.saturating_mul(160_000),
         _ => amt,
     };
     um.min(u64::MAX as u128) as u64
@@ -156,8 +156,8 @@ pub fn swap_asset_to_quote(amount_micro: u64, from_asset: &str, to_asset: &str) 
     let out = match to_asset {
         "UM" => um,
         "USDC" | "bUSD" => um / 2,
-        "opZEC" => um / 80,
-        "pBTC" => um / 160_000,
+        "TAZ" => um / 80,
+        "BTC.test" => um / 160_000,
         _ => um,
     };
     out.min(u64::MAX as u128) as u64

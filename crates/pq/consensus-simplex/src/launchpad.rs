@@ -89,8 +89,8 @@ pub struct TreasuryHolding {
 /// Catalog of real-world & crypto assets a Syndicate treasury can co-own (mark prices in micro-USDC).
 pub fn treasury_asset_spec(symbol: &str) -> Option<(&'static str, &'static str, &'static str, u64)> {
     match symbol.trim().to_uppercase().as_str() {
-        "PBTC" | "BTC" => Some(("pBTC", "Bitcoin", "Crypto", 80_000_000_000)),
-        "OPZEC" | "ZEC" => Some(("opZEC", "Zcash", "Crypto", 40_000_000)),
+        "PBTC" | "BTC" | "BTC.TEST" | "TBTC" => Some(("BTC.test", "Bitcoin Testnet", "Crypto", 80_000_000_000)),
+        "OPZEC" | "PZEC" | "ZEC" | "TAZ" => Some(("TAZ", "Zcash Testnet", "Crypto", 40_000_000)),
         "UM" => Some(("UM", "Penumbra", "Crypto", 500_000)),
         "TSPY" | "SPY" => Some(("tSPY", "S&P 500 ETF (Tokenized)", "Tokenized Equity", 585_000_000)),
         "TNVDA" | "NVDA" => Some(("tNVDA", "NVIDIA Corp. (Tokenized)", "Tokenized Equity", 138_000_000)),
@@ -368,7 +368,7 @@ pub struct LaunchedToken {
     /// (e.g., Delaware DAO LLC under § 18-1101, Wyoming DUNA, Marshall Islands DAO LLC).
     #[serde(default)]
     pub legal_entity: Option<LegalEntityAttestation>,
-    /// Co-owned multi-asset holdings inside this Syndicate's programmatic treasury (pBTC, tNVDA, tSPY, tGOLD, etc.).
+    /// Co-owned multi-asset holdings inside this Syndicate's programmatic treasury (BTC.test, tNVDA, tSPY, tGOLD, etc.).
     #[serde(default)]
     pub treasury_holdings: Vec<TreasuryHolding>,
     /// Total Net Asset Value (cash `treasury_quote_balance` + sum of `treasury_holdings` market values) in micro-quote.
@@ -1762,7 +1762,7 @@ impl TokenLaunchpad {
     }
 
     /// Directly allocate cash from a Syndicate's programmatic treasury into a co-owned hard asset
-    /// or tokenized equity (`pBTC`, `tSPY`, `tNVDA`, `tAAPL`, `tTSLA`, `tGOLD`, `tTBILL`, `opZEC`, `UM`).
+    /// or tokenized equity (`BTC.test`, `tSPY`, `tNVDA`, `tAAPL`, `tTSLA`, `tGOLD`, `tTBILL`, `TAZ`, `UM`).
     pub fn allocate_treasury_asset(
         &mut self,
         token_id: &str,
@@ -1776,7 +1776,7 @@ impl TokenLaunchpad {
             treasury_asset_spec(asset_symbol)
         else {
             return Err(LaunchpadError::InvalidParams(format!(
-                "unsupported treasury asset '{asset_symbol}' (supported: pBTC, opZEC, UM, tSPY, tNVDA, tAAPL, tTSLA, tGOLD, tTBILL)"
+                "unsupported treasury asset '{asset_symbol}' (supported: BTC.test, TAZ, UM, tSPY, tNVDA, tAAPL, tTSLA, tGOLD, tTBILL)"
             )));
         };
         let token = self
@@ -1841,10 +1841,10 @@ mod tests {
                 TokenLaunchParams {
                     name: "ZK Poker DAO".into(),
                     symbol: "ZPOKER".into(),
-                    quote_asset: "pZEC".into(),
+                    quote_asset: "TAZ".into(),
                     total_supply: 1_000_000,
-                    start_price_micro: 100,   // 0.0001 pZEC
-                    end_price_micro: 1_000,   // 0.001 pZEC
+                    start_price_micro: 100,   // 0.0001 TAZ
+                    end_price_micro: 1_000,   // 0.001 TAZ
                     curve: CurveType::Exponential,
                     num_positions: 20,
                     fee_bps: 100, // 1% into keyless community treasury
@@ -1886,11 +1886,11 @@ mod tests {
         );
         assert_eq!(fills[0].amount_out, fills[1].amount_out);
 
-        // 1% fee from both buys (200,000 micro-pZEC) automatically flowed into the keyless treasury!
+        // 1% fee from both buys (200,000 micro-TAZ) automatically flowed into the keyless treasury!
         let t_state = &lp.tokens[&tok.token_id];
         assert_eq!(t_state.treasury_quote_balance, 200_000);
 
-        // Shielded holder governance: propose BuybackAndBurn using 100,000 micro-pZEC from keyless treasury
+        // Shielded holder governance: propose BuybackAndBurn using 100,000 micro-TAZ from keyless treasury
         let prop = lp
             .create_proposal(
                 &tok.token_id,
@@ -2082,7 +2082,7 @@ mod tests {
         // 2. Fund treasury via IPO subscription, then verify dust & zero allocations are rejected
         lp.subscribe_voc_ipo(&tok.token_id, "seed".into(), 1_000_000, 1).unwrap();
         assert!(matches!(
-            lp.allocate_treasury_asset(&tok.token_id, "pBTC", 1),
+            lp.allocate_treasury_asset(&tok.token_id, "BTC.test", 1),
             Err(LaunchpadError::InvalidParams(_))
         ));
         let p_zero = lp
@@ -2091,7 +2091,7 @@ mod tests {
                 "Zero alloc".into(),
                 "must fail".into(),
                 GovernanceAction::AllocateTreasuryAsset {
-                    asset_symbol: "pBTC".into(),
+                    asset_symbol: "BTC.test".into(),
                     quote_amount: 0,
                 },
             )

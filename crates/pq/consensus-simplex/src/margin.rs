@@ -66,7 +66,7 @@ pub struct LendingOffer {
     pub offer_id: u64,
     pub market_id: String,
     pub lender_label: String,
-    /// Asset being lent (`USDC` funds Longs; `UM`/`pBTC`/`opZEC` funds Shorts; `UM` funds Loop-Stake).
+    /// Asset being lent (`USDC` funds Longs; `UM`/`BTC.test`/`TAZ` funds Shorts; `UM` funds Loop-Stake).
     pub lend_asset: String,
     /// Collateral asset accepted by this lender.
     pub collateral_asset: String,
@@ -216,8 +216,8 @@ impl LendingMarginEngine {
         };
         // Core isolated spot-margin pairs (max 3x leverage, zero ADL!)
         engine.register_spot_market("UM-USDC", "UM", "USDC", 500_000, 3.0, None);
-        engine.register_spot_market("pBTC-USDC", "pBTC", "USDC", 80_000_000_000, 3.0, None);
-        engine.register_spot_market("opZEC-USDC", "opZEC", "USDC", 40_000_000, 3.0, None);
+        engine.register_spot_market("BTC.test-USDC", "BTC.test", "USDC", 80_000_000_000, 3.0, None);
+        engine.register_spot_market("TAZ-USDC", "TAZ", "USDC", 40_000_000, 3.0, None);
         engine
     }
 
@@ -446,8 +446,8 @@ impl LendingMarginEngine {
         let notional_micro = notional_u128 as u64;
         let borrow_quote_micro = notional_micro.saturating_sub(margin_micro);
 
-        // Long / Loop-Stake borrows QUOTE (e.g. USDC or UM) to buy BASE (UM/pBTC/delUM_v).
-        // Short borrows BASE (e.g. UM/pBTC) to sell for QUOTE (USDC).
+        // Long / Loop-Stake borrows QUOTE (e.g. USDC or UM) to buy BASE (UM/BTC.test/delUM_v).
+        // Short borrows BASE (e.g. UM/BTC.test) to sell for QUOTE (USDC).
         let (debt_asset, debt_needed_micro, collateral_asset, collateral_amount_micro) = if is_long {
             let base_bought_u128 = (notional_micro as u128)
                 .checked_mul(MICRO)

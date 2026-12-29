@@ -1,8 +1,9 @@
 //! Unified On-Chain Asset Registry stored in Penumbra QMDB state with ZODA DA hash-pinned icons.
 //!
 //! Replaces external GitHub/npm `@penumbrafi/registry` PRs with one protocol-level source of truth:
-//! - **Canonical tier (genesis / governance)**: `UM`, `opZEC`, `pBTC`, `USDC`, `ETH`, `BNB` with reserved
-//!   tickers (including future `bpZEC` for Bonsai) so no arbitrary launch can spoof core assets.
+//! - **Canonical tier (genesis / governance)**: `UM`, `TAZ`, `BTC.test`, `USDC`, `ETH.sep`, `ETH.base-sep`,
+//!   `ETH.arb-sep`, `BNB.test`, `INJ.test`, `PAS` with reserved tickers (including legacy `opZEC`/`pBTC`/`bpZEC`)
+//!   so no arbitrary launch can spoof core assets.
 //! - **Community -> Verified tier (TokenFactory)**: Every fair-launch token automatically registers
 //!   its core metadata (`~250 B` in QMDB state: `symbol`, `name`, `decimals`, `description`,
 //!   `icon_hash = BLAKE3(icon_bytes)`, `launch_zoda_root`) in the launch block.
@@ -20,8 +21,8 @@ pub const MAX_ICON_BYTES: usize = 16 * 1024;
 
 /// Core tickers permanently reserved for `Canonical` / governance-registered assets.
 pub const RESERVED_TICKERS: &[&str] = &[
-    "UM", "PENUMBRA", "USDC", "USDT", "BUSD", "ZEC", "PZEC", "OPZEC", "BPZEC", "BTC", "PBTC",
-    "ETH", "PETH", "WBTC", "BNB",
+    "UM", "PENUMBRA", "USDC", "USDT", "BUSD", "ZEC", "TAZ", "PZEC", "OPZEC", "BPZEC", "BTC",
+    "PBTC", "ETH", "PETH", "WBTC", "BNB", "INJ", "PAS", "DOT",
 ];
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -266,22 +267,22 @@ impl OnChainRegistry {
                 "#f49c43",
             ),
             (
-                "opZEC",
-                "opZEC",
-                "Orchard Penumbra Zcash",
+                "TAZ",
+                "TAZ",
+                "Zcash Testnet (TAZ)",
                 8,
-                "1:1 Zcash Orchard asset backed by Penumbra Quantum-Recoverable 67-of-100 FROST custody.",
+                "1:1 Zcash Orchard Testnet asset backed by Penumbra Quantum-Recoverable 67-of-100 FROST custody.",
                 AssetOrigin::FrostEscrow {
                     chain_tag: "zcash-orchard".into(),
                 },
                 "#e8c127",
             ),
             (
-                "pBTC",
-                "pBTC",
-                "Shielded Bitcoin",
+                "BTC.test",
+                "BTC.test",
+                "Bitcoin Testnet (BTC.test)",
                 8,
-                "1:1 Bitcoin Taproot (BIP-341) asset backed by Penumbra stake-weighted 67-of-100 FROST custody.",
+                "1:1 Bitcoin Taproot (BIP-341) testnet asset backed by Penumbra stake-weighted 67-of-100 FROST custody.",
                 AssetOrigin::FrostEscrow {
                     chain_tag: "bitcoin-taproot".into(),
                 },
@@ -300,11 +301,11 @@ impl OnChainRegistry {
                 "#53aea8",
             ),
             (
-                "ibcv2/1/eth",
-                "ETH",
-                "Ether",
-                18,
-                "Bridged Ether via IBC v2 Ethereum/Base/Arbitrum light-client bridge.",
+                "ETH.sep",
+                "ETH.sep",
+                "Sepolia ETH (ETH.sep)",
+                6,
+                "Bridged Ether via IBC v2 Ethereum Sepolia light-client bridge.",
                 AssetOrigin::IbcV2Evm {
                     evm_chain_id: 11_155_111,
                     contract: "0x0000000000000000000000000000000000000000".into(),
@@ -312,16 +313,64 @@ impl OnChainRegistry {
                 "#a3a3a3",
             ),
             (
-                "ibcv2/97/bnb",
-                "BNB",
-                "BNB",
-                18,
-                "Bridged BNB via IBC v2 BNB Smart Chain (BSC Testnet) bridge.",
+                "ETH.base-sep",
+                "ETH.base-sep",
+                "Base Sepolia ETH (ETH.base-sep)",
+                6,
+                "Bridged Ether via IBC v2 Base Sepolia L2 light-client bridge.",
+                AssetOrigin::IbcV2Evm {
+                    evm_chain_id: 84_532,
+                    contract: "0x0000000000000000000000000000000000000000".into(),
+                },
+                "#3b82f6",
+            ),
+            (
+                "ETH.arb-sep",
+                "ETH.arb-sep",
+                "Arbitrum Sepolia ETH (ETH.arb-sep)",
+                6,
+                "Bridged Ether via IBC v2 Arbitrum Sepolia L2 light-client bridge.",
+                AssetOrigin::IbcV2Evm {
+                    evm_chain_id: 421_614,
+                    contract: "0x0000000000000000000000000000000000000000".into(),
+                },
+                "#38bdf8",
+            ),
+            (
+                "BNB.test",
+                "BNB.test",
+                "BSC Testnet BNB (BNB.test)",
+                6,
+                "Bridged BNB via IBC v2 BNB Smart Chain Testnet bridge.",
                 AssetOrigin::IbcV2Evm {
                     evm_chain_id: 97,
                     contract: "0x0000000000000000000000000000000000000000".into(),
                 },
                 "#f3ba2f",
+            ),
+            (
+                "INJ.test",
+                "INJ.test",
+                "Injective Testnet (INJ.test)",
+                6,
+                "Bridged INJ via IBC v2 Injective EVM Testnet bridge.",
+                AssetOrigin::IbcV2Evm {
+                    evm_chain_id: 1_439,
+                    contract: "0x0000000000000000000000000000000000000000".into(),
+                },
+                "#00b8ff",
+            ),
+            (
+                "PAS",
+                "PAS",
+                "Polkadot Paseo Testnet (PAS)",
+                6,
+                "Bridged PAS via IBC v2 Polkadot Hub Paseo Testnet bridge.",
+                AssetOrigin::IbcV2Evm {
+                    evm_chain_id: 420_420_417,
+                    contract: "0x0000000000000000000000000000000000000000".into(),
+                },
+                "#e6007a",
             ),
         ];
 
@@ -508,10 +557,10 @@ mod tests {
     #[test]
     fn test_onchain_registry_canonical_anti_spoof_icon_pinning_and_graduation() {
         let mut reg = OnChainRegistry::with_canonical_genesis("penumbra-1");
-        assert_eq!(reg.assets.len(), 6); // UM, opZEC, pBTC, USDC, ETH, BNB
+        assert_eq!(reg.assets.len(), 10); // UM, TAZ, BTC.test, USDC, ETH.sep, ETH.base-sep, ETH.arb-sep, BNB.test, INJ.test, PAS
 
-        // 1. Spoofing reserved canonical tickers (USDC / opZEC / bpZEC / UM / BTC) MUST fail closed!
-        for spoof in ["USDC", "opZEC", "bpZEC", "um", "BTC"] {
+        // 1. Spoofing reserved canonical tickers (USDC / TAZ / opZEC / bpZEC / UM / BTC / PAS) MUST fail closed!
+        for spoof in ["USDC", "TAZ", "opZEC", "bpZEC", "um", "BTC", "PAS"] {
             assert!(matches!(
                 reg.register_token_factory_asset(
                     "tok1",
@@ -565,6 +614,6 @@ mod tests {
         // 4. Bonding-curve graduation promotes Community -> Verified!
         let promoted = reg.promote_to_verified(&expected_asset_id).unwrap();
         assert_eq!(promoted.tier, AssetTier::Verified);
-        assert_eq!(reg.snapshot().total_assets, 7);
+        assert_eq!(reg.snapshot().total_assets, 11);
     }
 }

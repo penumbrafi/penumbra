@@ -112,10 +112,10 @@ enum Command {
         /// Sleep between rounds in milliseconds (0 = no sleep).
         #[clap(long, default_value_t = 0)]
         round_sleep_ms: u64,
-        /// Base asset denomination (e.g. `upenumbra` or `opZEC`).
+        /// Base asset denomination (e.g. `upenumbra` or `TAZ`).
         #[clap(long, default_value = "upenumbra")]
         base_denom: String,
-        /// Base asset display decimals (6 for UM, 8 for opZEC/pBTC).
+        /// Base asset display decimals (6 for UM, 8 for TAZ/BTC.test).
         #[clap(long, default_value_t = 6)]
         base_decimals: u32,
         /// Minimum display price bound for quoting & CMM inventory curve.
@@ -151,11 +151,11 @@ enum Command {
         rpc: String,
         #[clap(long, default_value = "ZECETH")]
         binance_symbol: String,
-        #[clap(long, default_value = "opZEC")]
+        #[clap(long, default_value = "TAZ")]
         base_denom: String,
         #[clap(long, default_value_t = 8)]
         base_decimals: u32,
-        #[clap(long, default_value = "ETH")]
+        #[clap(long, default_value = "ETH.sep")]
         quote_denom: String,
         #[clap(long, default_value_t = 6)]
         quote_decimals: u32,
@@ -2910,7 +2910,11 @@ struct LiveMarketConfig {
 }
 
 fn assert_no_unbacked_taz(denom: &str) -> Result<(), String> {
-    if denom.eq_ignore_ascii_case("opZEC") || denom.eq_ignore_ascii_case("TAZ") {
+    if denom.eq_ignore_ascii_case("TAZ")
+        || denom.eq_ignore_ascii_case("ZEC")
+        || denom.eq_ignore_ascii_case("opZEC")
+        || denom.eq_ignore_ascii_case("pZEC")
+    {
         return Err(format!("refusing to mint unbacked {denom} via devnet faucet"));
     }
     Ok(())
@@ -3795,10 +3799,10 @@ async fn run_live_market(
 
     let configs = vec![
         LiveMarketConfig {
-            label: "BNB/USDC",
-            base_denom: "BNB",
+            label: "BNB.test/USDC",
+            base_denom: "BNB.test",
             quote_denom: "USDC",
-            base_symbol: "BNB",
+            base_symbol: "BNB.test",
             quote_symbol: "USDC",
             base_decimals: 6,
             quote_decimals: 6,
@@ -3832,10 +3836,10 @@ async fn run_live_market(
             start_delay_secs: 0,
         },
         LiveMarketConfig {
-            label: "ETH/USDC",
-            base_denom: "ETH",
+            label: "ETH.sep/USDC",
+            base_denom: "ETH.sep",
             quote_denom: "USDC",
-            base_symbol: "ETH",
+            base_symbol: "ETH.sep",
             quote_symbol: "USDC",
             base_decimals: 6,
             quote_decimals: 6,
@@ -3869,10 +3873,10 @@ async fn run_live_market(
             start_delay_secs: 1,
         },
         LiveMarketConfig {
-            label: "pBTC/USDC",
-            base_denom: "pBTC",
+            label: "BTC.test/USDC",
+            base_denom: "BTC.test",
             quote_denom: "USDC",
-            base_symbol: "pBTC",
+            base_symbol: "BTC.test",
             quote_symbol: "USDC",
             base_decimals: 8,
             quote_decimals: 6,
@@ -3901,10 +3905,10 @@ async fn run_live_market(
             start_delay_secs: 2,
         },
         LiveMarketConfig {
-            label: "INJ/USDC",
-            base_denom: "INJ",
+            label: "INJ.test/USDC",
+            base_denom: "INJ.test",
             quote_denom: "USDC",
-            base_symbol: "INJ",
+            base_symbol: "INJ.test",
             quote_symbol: "USDC",
             base_decimals: 6,
             quote_decimals: 6,
