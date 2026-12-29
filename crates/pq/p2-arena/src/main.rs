@@ -2439,12 +2439,12 @@ struct UmFairValueEngine {
 
 impl UmFairValueEngine {
     fn new(start_fair: f64, rng_seed: u64) -> Self {
-        let clamped = start_fair.clamp(0.48, 0.535);
+        let clamped = start_fair.clamp(0.42, 0.62);
         let mut rng = Rng64::new(rng_seed);
-        let ticks = rng.next_range_u64(15, 45) as u32;
+        let ticks = rng.next_range_u64(12, 36) as u32;
         Self {
             fair: clamped,
-            macro_anchor: clamped.clamp(0.49, 0.535),
+            macro_anchor: clamped.clamp(0.42, 0.62),
             regime: MarketRegime::ChoppyMeanRevert,
             regime_ticks_left: ticks,
             tick_count: 0,
@@ -2460,15 +2460,15 @@ impl UmFairValueEngine {
             MarketRegime::TrendingUp
         } else if r < 0.56 {
             MarketRegime::TrendingDown
-        } else if r < 0.80 {
+        } else if r < 0.78 {
             MarketRegime::ChoppyMeanRevert
         } else {
             MarketRegime::VolBurst
         };
         self.regime_ticks_left = if self.regime == MarketRegime::VolBurst {
-            self.rng.next_range_u64(10, 22) as u32
+            self.rng.next_range_u64(8, 20) as u32
         } else {
-            self.rng.next_range_u64(15, 45) as u32
+            self.rng.next_range_u64(12, 36) as u32
         };
     }
 
@@ -2495,40 +2495,121 @@ impl UmFairValueEngine {
             }
             self.last_zec_mid = Some(zm);
         }
-        beta_ret = beta_ret.clamp(-0.015, 0.015);
+        beta_ret = beta_ret.clamp(-0.025, 0.025);
 
-        // Regime drift & volatility in bps (brisk 2s ticks for visible candles).
+        // Energetic regime drift & volatility in bps (visible swings on 500ms blocks / 2s ticks).
         let (drift_bps, vol_bps, revert_gain) = match self.regime {
-            MarketRegime::TrendingUp => (self.rng.next_range(5.0, 14.0), 18.0, 0.012),
-            MarketRegime::TrendingDown => (self.rng.next_range(-14.0, -5.0), 18.0, 0.012),
-            MarketRegime::ChoppyMeanRevert => (0.0, 22.0, 0.030),
+            MarketRegime::TrendingUp => (self.rng.next_range(10.0, 28.0), 32.0, 0.008),
+            MarketRegime::TrendingDown => (self.rng.next_range(-28.0, -10.0), 32.0, 0.008),
+            MarketRegime::ChoppyMeanRevert => (0.0, 42.0, 0.022),
             MarketRegime::VolBurst => {
                 let sign = if self.tick_count % 2 == 0 { 1.0 } else { -1.0 };
-                (sign * 10.0, 35.0, 0.015)
+                (sign * 24.0, 75.0, 0.010)
             }
         };
 
-        // Slowly drift macro_anchor within [0.49, 0.535].
-        let anchor_step = self.rng.next_normal() * 0.0004;
-        self.macro_anchor = (self.macro_anchor * (1.0 + anchor_step)).clamp(0.49, 0.535);
+        // Slowly drift macro_anchor within [0.42, 0.62].
+        let anchor_step = self.rng.next_normal() * 0.0012;
+        self.macro_anchor = (self.macro_anchor * (1.0 + anchor_step)).clamp(0.42, 0.62);
 
         let ou_pull = -revert_gain * (self.fair / self.macro_anchor).ln();
         let noise = self.rng.next_normal() * (vol_bps * 1e-4);
         let log_ret = (drift_bps * 1e-4) + noise + ou_pull + beta_ret;
-        self.fair = (self.fair * log_ret.clamp(-0.025, 0.025).exp()).clamp(0.46, 0.545);
+        self.fair = (self.fair * log_ret.clamp(-0.045, 0.045).exp()).clamp(0.35, 0.72);
         let ret_bps = (self.fair - prev) / prev * 10_000.0;
         (self.fair, ret_bps)
     }
 
     fn buy_bias(&self, last_ret_bps: f64) -> f64 {
         let base = match self.regime {
-            MarketRegime::TrendingUp => 0.65,
-            MarketRegime::TrendingDown => 0.35,
+            MarketRegime::TrendingUp => 0.68,
+            MarketRegime::TrendingDown => 0.32,
             MarketRegime::ChoppyMeanRevert => 0.50,
             MarketRegime::VolBurst => 0.50,
         };
-        let momentum_adj = (last_ret_bps / 150.0).clamp(-0.12, 0.12);
-        (base + momentum_adj).clamp(0.25, 0.75)
+        let momentum_adj = (last_ret_bps / 150.0).clamp(-0.15, 0.15);
+        (base + momentum_adj).clamp(0.22, 0.78)
+    }
+}
+
+/// Mean-reverting local volatility overlay for Binance-anchored pairs so markets stay
+/// tethered near live spot (`mult ∈ [0.92, 1.08]`) while producing lively intraday candles.
+struct LocalVolOverlay {
+    mult: f64,
+    scale: f64,
+    regime: MarketRegime,
+    regime_ticks_left: u32,
+    tick_count: u64,
+    rng: Rng64,
+}
+
+impl LocalVolOverlay {
+    fn new(scale: f64, rng_seed: u64) -> Self {
+        let mut rng = Rng64::new(rng_seed);
+        let ticks = rng.next_range_u64(10, 28) as u32;
+        Self {
+            mult: 1.0,
+            scale: scale.max(0.0),
+            regime: MarketRegime::ChoppyMeanRevert,
+            regime_ticks_left: ticks,
+            tick_count: 0,
+            rng,
+        }
+    }
+
+    fn pick_next_regime(&mut self) {
+        let r = self.rng.next_f64();
+        self.regime = if r < 0.27 {
+            MarketRegime::TrendingUp
+        } else if r < 0.54 {
+            MarketRegime::TrendingDown
+        } else if r < 0.77 {
+            MarketRegime::ChoppyMeanRevert
+        } else {
+            MarketRegime::VolBurst
+        };
+        self.regime_ticks_left = if self.regime == MarketRegime::VolBurst {
+            self.rng.next_range_u64(6, 16) as u32
+        } else {
+            self.rng.next_range_u64(10, 28) as u32
+        };
+    }
+
+    fn step(&mut self) -> (f64, f64) {
+        let prev = self.mult;
+        self.tick_count = self.tick_count.wrapping_add(1);
+        if self.regime_ticks_left == 0 {
+            self.pick_next_regime();
+        } else {
+            self.regime_ticks_left -= 1;
+        }
+        let (drift_bps, vol_bps, revert_gain) = match self.regime {
+            MarketRegime::TrendingUp => (self.rng.next_range(8.0, 22.0), 22.0, 0.035),
+            MarketRegime::TrendingDown => (self.rng.next_range(-22.0, -8.0), 22.0, 0.035),
+            MarketRegime::ChoppyMeanRevert => (0.0, 30.0, 0.055),
+            MarketRegime::VolBurst => {
+                let sign = if self.tick_count % 2 == 0 { 1.0 } else { -1.0 };
+                (sign * 18.0, 55.0, 0.040)
+            }
+        };
+        let ou_pull = -revert_gain * self.mult.ln();
+        let noise = self.rng.next_normal() * (vol_bps * self.scale * 1e-4);
+        let drift = drift_bps * self.scale * 1e-4;
+        let log_ret = (drift + noise + ou_pull).clamp(-0.035, 0.035);
+        self.mult = (self.mult * log_ret.exp()).clamp(0.92, 1.08);
+        let ret_bps = (self.mult - prev) / prev * 10_000.0;
+        (self.mult, ret_bps)
+    }
+
+    fn buy_bias(&self, combined_ret_bps: f64) -> f64 {
+        let base = match self.regime {
+            MarketRegime::TrendingUp => 0.66,
+            MarketRegime::TrendingDown => 0.34,
+            MarketRegime::ChoppyMeanRevert => 0.50,
+            MarketRegime::VolBurst => 0.50,
+        };
+        let momentum_adj = (combined_ret_bps / 140.0).clamp(-0.15, 0.15);
+        (base + momentum_adj).clamp(0.24, 0.76)
     }
 }
 
@@ -2637,6 +2718,7 @@ struct LiveMarketConfig {
     base_decimals: u32,
     quote_decimals: u32,
     binance_symbol: Option<&'static str>,
+    local_vol_scale: f64,
     maker_fees_bps: Vec<f64>,
     levels: usize,
     maker_seed_base: f64,
@@ -3277,12 +3359,28 @@ async fn run_live_market_loop(
         None
     };
 
-    let (mut live_bid, mut live_ask, mut live_mid) = if let Some(sym) = cfg.binance_symbol {
+    let mut local_overlay = cfg.binance_symbol.map(|sym| {
+        let seed_hash = blake3_hash(b"p2-arena-local-vol", sym.as_bytes());
+        let seed_u64 = u64::from_le_bytes(seed_hash[..8].try_into().unwrap());
+        LocalVolOverlay::new(cfg.local_vol_scale, now_ms() ^ seed_u64)
+    });
+
+    let (mut base_bid, mut base_ask, mut base_mid) = if let Some(sym) = cfg.binance_symbol {
+        let mut attempts = 0u32;
         loop {
             match fetch_binance_book_ticker(&binance_http, sym).await {
                 Ok(v) => break v,
                 Err(e) => {
-                    eprintln!("[live-bots][{}] waiting for Binance {sym}: {e}", cfg.label);
+                    attempts += 1;
+                    eprintln!("[live-bots][{}] waiting for Binance {sym} (attempt {attempts}): {e}", cfg.label);
+                    if attempts >= 4 {
+                        if let Ok((Some(bb), Some(ba), Some(bm))) =
+                            client.fetch_book_touch(&veil_url, cfg.base_symbol, cfg.quote_symbol).await
+                        {
+                            eprintln!("[live-bots][{}] falling back to live book touch mid={bm:.6}", cfg.label);
+                            break (bb, ba, bm);
+                        }
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                         _ = shutdown.changed() => return Ok(()),
@@ -3294,6 +3392,7 @@ async fn run_live_market_loop(
         let mid = um_engine.as_ref().map(|e| e.fair).unwrap_or(0.515);
         (mid * 0.999, mid * 1.001, mid)
     };
+    let (mut live_bid, mut live_ask, mut live_mid) = (base_bid, base_ask, base_mid);
 
     let pair = PairSpec {
         base_denom: cfg.base_denom.to_string(),
@@ -3386,21 +3485,35 @@ async fn run_live_market_loop(
 
         // 1. Update fair value.
         if let Some(sym) = cfg.binance_symbol {
+            let mut ext_ret_bps = 0.0;
             match fetch_binance_book_ticker(&binance_http, sym).await {
                 Ok((b, a, m)) => {
-                    last_ret_bps = (m - live_mid) / live_mid * 10_000.0;
-                    live_bid = b;
-                    live_ask = a;
-                    live_mid = m;
-                    book.best_bid = b;
-                    book.best_ask = a;
-                    book.mid = m;
-                    book.vol_ewma_bps = 0.8 * book.vol_ewma_bps + 0.2 * last_ret_bps.abs().max(4.0);
+                    ext_ret_bps = (m - base_mid) / base_mid.max(1e-9) * 10_000.0;
+                    base_bid = b;
+                    base_ask = a;
+                    base_mid = m;
                 }
                 Err(e) => {
                     eprintln!("[live-bots][{}] Binance {sym} warn: {e}", cfg.label);
                 }
             }
+            let (mult, ov_ret_bps) = local_overlay
+                .as_mut()
+                .map(|ov| ov.step())
+                .unwrap_or((1.0, 0.0));
+            let prev_mid = live_mid;
+            live_bid = base_bid * mult;
+            live_ask = base_ask * mult;
+            live_mid = base_mid * mult;
+            last_ret_bps = if prev_mid > 0.0 {
+                (live_mid - prev_mid) / prev_mid * 10_000.0
+            } else {
+                ext_ret_bps + ov_ret_bps
+            };
+            book.best_bid = live_bid;
+            book.best_ask = live_ask;
+            book.mid = live_mid;
+            book.vol_ewma_bps = 0.75 * book.vol_ewma_bps + 0.25 * last_ret_bps.abs().max(8.0);
         } else if let Some(ref mut eng) = um_engine {
             let eth_mid = fetch_binance_book_ticker(&binance_http, "ETHUSDT")
                 .await
@@ -3418,12 +3531,13 @@ async fn run_live_market_loop(
             book.best_bid = live_bid;
             book.best_ask = live_ask;
             book.mid = fair;
-            book.vol_ewma_bps = 0.8 * book.vol_ewma_bps + 0.2 * ret.abs().max(6.0);
+            book.vol_ewma_bps = 0.75 * book.vol_ewma_bps + 0.25 * ret.abs().max(10.0);
         }
 
         let buy_bias = um_engine
             .as_ref()
             .map(|e| e.buy_bias(last_ret_bps))
+            .or_else(|| local_overlay.as_ref().map(|ov| ov.buy_bias(last_ret_bps)))
             .unwrap_or_else(|| (0.5 + (last_ret_bps / 120.0).clamp(-0.18, 0.18)).clamp(0.30, 0.70));
         let _ = fair_tx.send(FairState {
             fair: live_mid,
@@ -3446,6 +3560,7 @@ async fn run_live_market_loop(
             let regime_tag = um_engine
                 .as_ref()
                 .map(|e| format!(" {}", e.regime.label()))
+                .or_else(|| local_overlay.as_ref().map(|ov| format!(" {}", ov.regime.label())))
                 .unwrap_or_default();
             let prev_makers = std::mem::take(&mut makers);
             let mut m_handles = Vec::with_capacity(prev_makers.len());
@@ -3522,6 +3637,28 @@ async fn run_live_market(
         nonce_store.clear_all();
     }
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    // Wait for pd RPC to be ready before funding bots (handles restarts cleanly).
+    {
+        let client = PqClient::new(rpc)?;
+        let mut ok = false;
+        for attempt in 1..=30 {
+            if *shutdown_rx.borrow() {
+                return Ok(());
+            }
+            if client.status().await.is_ok() {
+                ok = true;
+                break;
+            }
+            eprintln!("[live-bots] waiting for pd RPC at {rpc} (attempt {attempt}/30)...");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        if !ok {
+            return Err(format!("pd RPC at {rpc} did not become ready after 60s"));
+        }
+    }
+
     let configs = vec![
         LiveMarketConfig {
             label: "UM/USDC",
@@ -3532,25 +3669,84 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             binance_symbol: None,
-            maker_fees_bps: vec![10.0, 16.0, 26.0],
-            levels: 4,
-            maker_seed_base: 40_000.0,
-            maker_seed_quote: 20_000.0,
-            reprice_bps: 5.0,
-            max_age_secs: 20,
-            taker_seed_base: 15_000.0,
-            taker_seed_quote: 8_000.0,
-            taker_names: vec!["um-arb", "um-momentum", "um-meanrev", "um-hft-1", "um-hft-2"],
+            local_vol_scale: 1.0,
+            maker_fees_bps: vec![8.0, 15.0, 25.0],
+            levels: 5,
+            maker_seed_base: 250_000.0,
+            maker_seed_quote: 125_000.0,
+            reprice_bps: 4.0,
+            max_age_secs: 12,
+            taker_seed_base: 100_000.0,
+            taker_seed_quote: 50_000.0,
+            taker_names: vec!["um-arb", "um-momentum", "um-meanrev", "um-hft", "um-whale"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 2500, clip_min: 25.0, clip_max: 110.0 },
-                TakerKind::Flow { min_ms: 1800, max_ms: 4200, clip_min: 15.0, clip_max: 95.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2000, max_ms: 4800, clip_min: 15.0, clip_max: 85.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 1500, max_ms: 3500, clip_min: 6.0, clip_max: 55.0, bias_mode: 0 },
-                TakerKind::Flow { min_ms: 2200, max_ms: 5000, clip_min: 10.0, clip_max: 130.0, bias_mode: 0 },
+                TakerKind::ArbOnly { poll_ms: 1500, clip_min: 150.0, clip_max: 1200.0 },
+                TakerKind::Flow { min_ms: 1200, max_ms: 2800, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 1500, max_ms: 3400, clip_min: 100.0, clip_max: 1200.0, bias_mode: -1 },
+                TakerKind::Flow { min_ms: 1000, max_ms: 2200, clip_min: 60.0, clip_max: 600.0, bias_mode: 0 },
+                TakerKind::Flow { min_ms: 2800, max_ms: 6500, clip_min: 500.0, clip_max: 3500.0, bias_mode: 1 },
             ],
-            arb_edge_bps: 15.0,
+            arb_edge_bps: 10.0,
             poll_secs: 2,
             start_delay_secs: 0,
+        },
+        LiveMarketConfig {
+            label: "ETH/USDC",
+            base_denom: "ETH",
+            quote_denom: "USDC",
+            base_symbol: "ETH",
+            quote_symbol: "USDC",
+            base_decimals: 6,
+            quote_decimals: 6,
+            binance_symbol: Some("ETHUSDT"),
+            local_vol_scale: 0.9,
+            maker_fees_bps: vec![8.0, 15.0, 24.0],
+            levels: 5,
+            maker_seed_base: 80.0,
+            maker_seed_quote: 200_000.0,
+            reprice_bps: 5.0,
+            max_age_secs: 15,
+            taker_seed_base: 30.0,
+            taker_seed_quote: 75_000.0,
+            taker_names: vec!["eth-arb", "eth-momentum", "eth-meanrev", "eth-whale"],
+            taker_kinds: vec![
+                TakerKind::ArbOnly { poll_ms: 1800, clip_min: 200.0, clip_max: 1800.0 },
+                TakerKind::Flow { min_ms: 1600, max_ms: 3600, clip_min: 150.0, clip_max: 2200.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 150.0, clip_max: 1600.0, bias_mode: -1 },
+                TakerKind::Flow { min_ms: 3500, max_ms: 8000, clip_min: 600.0, clip_max: 4500.0, bias_mode: 0 },
+            ],
+            arb_edge_bps: 12.0,
+            poll_secs: 2,
+            start_delay_secs: 1,
+        },
+        LiveMarketConfig {
+            label: "pBTC/USDC",
+            base_denom: "pBTC",
+            quote_denom: "USDC",
+            base_symbol: "pBTC",
+            quote_symbol: "USDC",
+            base_decimals: 8,
+            quote_decimals: 6,
+            binance_symbol: Some("BTCUSDT"),
+            local_vol_scale: 0.85,
+            maker_fees_bps: vec![8.0, 15.0, 24.0],
+            levels: 5,
+            maker_seed_base: 4.0,
+            maker_seed_quote: 350_000.0,
+            reprice_bps: 5.0,
+            max_age_secs: 15,
+            taker_seed_base: 1.5,
+            taker_seed_quote: 120_000.0,
+            taker_names: vec!["btc-arb", "btc-momentum", "btc-meanrev", "btc-whale"],
+            taker_kinds: vec![
+                TakerKind::ArbOnly { poll_ms: 2000, clip_min: 300.0, clip_max: 2500.0 },
+                TakerKind::Flow { min_ms: 1800, max_ms: 4000, clip_min: 250.0, clip_max: 3000.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2200, max_ms: 4800, clip_min: 200.0, clip_max: 2200.0, bias_mode: -1 },
+                TakerKind::Flow { min_ms: 4000, max_ms: 9000, clip_min: 1000.0, clip_max: 6000.0, bias_mode: 0 },
+            ],
+            arb_edge_bps: 12.0,
+            poll_secs: 2,
+            start_delay_secs: 2,
         },
         LiveMarketConfig {
             label: "BNB/USDC",
@@ -3561,22 +3757,24 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             binance_symbol: Some("BNBUSDT"),
+            local_vol_scale: 1.1,
             maker_fees_bps: vec![10.0, 18.0],
-            levels: 4,
-            maker_seed_base: 60.0,
-            maker_seed_quote: 30_000.0,
-            reprice_bps: 6.0,
-            max_age_secs: 30,
-            taker_seed_base: 20.0,
-            taker_seed_quote: 10_000.0,
-            taker_names: vec!["bnb-arb", "bnb-flow"],
+            levels: 5,
+            maker_seed_base: 300.0,
+            maker_seed_quote: 180_000.0,
+            reprice_bps: 5.0,
+            max_age_secs: 18,
+            taker_seed_base: 100.0,
+            taker_seed_quote: 60_000.0,
+            taker_names: vec!["bnb-arb", "bnb-momentum", "bnb-flow"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 4000, clip_min: 30.0, clip_max: 160.0 },
-                TakerKind::Flow { min_ms: 3500, max_ms: 8500, clip_min: 15.0, clip_max: 120.0, bias_mode: 0 },
+                TakerKind::ArbOnly { poll_ms: 2200, clip_min: 150.0, clip_max: 1400.0 },
+                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 150.0, clip_max: 1800.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2500, max_ms: 5500, clip_min: 100.0, clip_max: 1200.0, bias_mode: -1 },
             ],
-            arb_edge_bps: 18.0,
-            poll_secs: 3,
-            start_delay_secs: 2,
+            arb_edge_bps: 14.0,
+            poll_secs: 2,
+            start_delay_secs: 3,
         },
         LiveMarketConfig {
             label: "INJ/USDC",
@@ -3587,21 +3785,23 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             binance_symbol: Some("INJUSDT"),
-            maker_fees_bps: vec![12.0, 22.0],
-            levels: 4,
-            maker_seed_base: 5_000.0,
-            maker_seed_quote: 25_000.0,
-            reprice_bps: 6.0,
-            max_age_secs: 30,
-            taker_seed_base: 2_000.0,
-            taker_seed_quote: 10_000.0,
-            taker_names: vec!["inj-arb", "inj-flow"],
+            local_vol_scale: 1.25,
+            maker_fees_bps: vec![10.0, 20.0],
+            levels: 5,
+            maker_seed_base: 25_000.0,
+            maker_seed_quote: 150_000.0,
+            reprice_bps: 5.0,
+            max_age_secs: 18,
+            taker_seed_base: 10_000.0,
+            taker_seed_quote: 50_000.0,
+            taker_names: vec!["inj-arb", "inj-momentum", "inj-flow"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 4000, clip_min: 20.0, clip_max: 110.0 },
-                TakerKind::Flow { min_ms: 3500, max_ms: 8500, clip_min: 12.0, clip_max: 90.0, bias_mode: 0 },
+                TakerKind::ArbOnly { poll_ms: 2200, clip_min: 120.0, clip_max: 1200.0 },
+                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2500, max_ms: 5500, clip_min: 100.0, clip_max: 1000.0, bias_mode: -1 },
             ],
-            arb_edge_bps: 20.0,
-            poll_secs: 3,
+            arb_edge_bps: 14.0,
+            poll_secs: 2,
             start_delay_secs: 4,
         },
         LiveMarketConfig {
@@ -3613,26 +3813,27 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             binance_symbol: Some("DOTUSDT"),
-            maker_fees_bps: vec![14.0, 24.0],
-            levels: 4,
-            maker_seed_base: 25_000.0,
-            maker_seed_quote: 15_000.0,
-            reprice_bps: 8.0,
-            max_age_secs: 35,
-            taker_seed_base: 10_000.0,
-            taker_seed_quote: 6_000.0,
-            taker_names: vec!["pas-arb", "pas-flow"],
+            local_vol_scale: 1.3,
+            maker_fees_bps: vec![12.0, 22.0],
+            levels: 5,
+            maker_seed_base: 120_000.0,
+            maker_seed_quote: 120_000.0,
+            reprice_bps: 6.0,
+            max_age_secs: 20,
+            taker_seed_base: 40_000.0,
+            taker_seed_quote: 40_000.0,
+            taker_names: vec!["pas-arb", "pas-momentum", "pas-flow"],
             taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 5000, clip_min: 15.0, clip_max: 85.0 },
-                TakerKind::Flow { min_ms: 4500, max_ms: 10000, clip_min: 10.0, clip_max: 70.0, bias_mode: 0 },
+                TakerKind::ArbOnly { poll_ms: 2500, clip_min: 100.0, clip_max: 1000.0 },
+                TakerKind::Flow { min_ms: 2200, max_ms: 5000, clip_min: 100.0, clip_max: 1400.0, bias_mode: 1 },
+                TakerKind::Flow { min_ms: 2800, max_ms: 6000, clip_min: 80.0, clip_max: 900.0, bias_mode: -1 },
             ],
-            arb_edge_bps: 20.0,
-            poll_secs: 4,
-            start_delay_secs: 6,
+            arb_edge_bps: 15.0,
+            poll_secs: 2,
+            start_delay_secs: 5,
         },
     ];
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut handles = Vec::with_capacity(configs.len());
     for cfg in configs {
         let rpc_c = rpc.to_string();
@@ -3640,10 +3841,32 @@ async fn run_live_market(
         let seed_c = seed.to_string();
         let w_c = base_w.clone();
         let ns_c = nonce_store.clone();
-        let rx_c = shutdown_rx.clone();
+        let mut rx_c = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(e) = run_live_market_loop(cfg.clone(), rpc_c, veil_c, seed_c, w_c, ns_c, rx_c).await {
-                eprintln!("[live-bots][{}] loop exited with error: {e}", cfg.label);
+            loop {
+                if *rx_c.borrow() {
+                    break;
+                }
+                match run_live_market_loop(
+                    cfg.clone(),
+                    rpc_c.clone(),
+                    veil_c.clone(),
+                    seed_c.clone(),
+                    w_c.clone(),
+                    ns_c.clone(),
+                    rx_c.clone(),
+                )
+                .await
+                {
+                    Ok(()) => break,
+                    Err(e) => {
+                        eprintln!("[live-bots][{}] loop error: {e} — retrying in 5s", cfg.label);
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            _ = rx_c.changed() => break,
+                        }
+                    }
+                }
             }
         }));
     }
@@ -3777,13 +4000,27 @@ mod tests {
             let eth = 1600.0 + (i as f64 * 0.1).sin() * 15.0;
             let zec = 800.0 + (i as f64 * 0.07).cos() * 10.0;
             let (p, _ret) = eng.step(Some(eth), Some(zec));
-            assert!(p >= 0.46 && p <= 0.545, "fair value out of bounds: {p}");
+            assert!(p >= 0.35 && p <= 0.72, "fair value out of bounds: {p}");
             min_p = min_p.min(p);
             max_p = max_p.max(p);
             regimes_seen.insert(eng.regime.label());
         }
-        assert!(max_p > min_p * 1.01, "expected non-zero volatility: min={min_p} max={max_p}");
+        assert!(max_p > min_p * 1.03, "expected energetic volatility: min={min_p} max={max_p}");
         assert!(regimes_seen.len() >= 2, "expected regime transitions: {regimes_seen:?}");
+    }
+
+    #[test]
+    fn local_vol_overlay_stays_anchored_and_produces_swings() {
+        let mut ov = LocalVolOverlay::new(1.1, 1337);
+        let mut min_m = f64::INFINITY;
+        let mut max_m = 0.0f64;
+        for _ in 0..200 {
+            let (m, _ret) = ov.step();
+            assert!((0.92..=1.08).contains(&m), "overlay mult out of bounds: {m}");
+            min_m = min_m.min(m);
+            max_m = max_m.max(m);
+        }
+        assert!(max_m > min_m * 1.015, "expected overlay volatility: min={min_m} max={max_m}");
     }
 
     #[test]
