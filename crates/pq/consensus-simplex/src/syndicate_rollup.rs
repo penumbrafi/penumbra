@@ -1094,14 +1094,19 @@ fn normalize_collator_set(
         return Err(SyndicateRollupError::Invalid("collator set exceeds maximum size"));
     }
     let mut seen = std::collections::BTreeSet::new();
+    let mut seen_wots = std::collections::BTreeSet::new();
     let mut out = Vec::with_capacity(cols.len());
     for mut c in cols {
         c.collator_id = validate_clean_field(&c.collator_id, MAX_STR_FIELD_BYTES, "invalid collator_id")?;
         if has_nul(&c.pq_payout_addr) || !is_hex32(&c.wots_root_hex) {
             return Err(SyndicateRollupError::Invalid("invalid collator entry"));
         }
+        let wots_norm = c.wots_root_hex.trim().to_ascii_lowercase();
         if !seen.insert(c.collator_id.clone()) {
             return Err(SyndicateRollupError::DuplicateCollator(c.collator_id));
+        }
+        if !seen_wots.insert(wots_norm.clone()) {
+            return Err(SyndicateRollupError::Invalid("duplicate collator wots_root_hex"));
         }
         if c.bond_micro < min_bond {
             return Err(SyndicateRollupError::InsufficientBond {
@@ -1111,7 +1116,7 @@ fn normalize_collator_set(
         }
         c.active = true;
         c.slashed = false;
-        c.wots_root_hex = c.wots_root_hex.trim().to_ascii_lowercase();
+        c.wots_root_hex = wots_norm;
         c.pq_payout_addr = c.pq_payout_addr.trim().to_string();
         // Never accept caller-supplied escrow metadata.
         c.clear_private_bond_fields();
@@ -1129,17 +1134,31 @@ fn validate_sovereign_governance_rotation(
         .iter()
         .map(|c| (c.collator_id.as_str(), c))
         .collect();
+    let mut seen_wots = std::collections::BTreeSet::new();
     for c in next_cols {
         if rec.slashed_collators.contains_key(&c.collator_id) {
             return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
         }
         let cand_wots = c.wots_root_hex.trim().to_ascii_lowercase();
+        if !seen_wots.insert(cand_wots.clone()) {
+            return Err(SyndicateRollupError::Invalid(
+                "duplicate collator wots_root_hex in governance rotation",
+            ));
+        }
         if rec
             .slashed_collators
             .values()
             .any(|sr| sr.trim().to_ascii_lowercase() == cand_wots)
         {
             return Err(SyndicateRollupError::AlreadySlashed(c.collator_id.clone()));
+        }
+        if rec.collators.iter().any(|existing| {
+            existing.collator_id != c.collator_id
+                && existing.wots_root_hex.trim().to_ascii_lowercase() == cand_wots
+        }) {
+            return Err(SyndicateRollupError::Invalid(
+                "governance rotation cannot reuse another collator's wots_root_hex",
+            ));
         }
         if rec.pending_unbonds.iter().any(|u| {
             u.collator_id == c.collator_id
@@ -1552,14 +1571,19 @@ impl SyndicateRollupStore {
             return Err(SyndicateRollupError::Invalid("initial_collators exceeds maximum size"));
         }
         let mut seen = std::collections::BTreeSet::new();
+        let mut seen_wots = std::collections::BTreeSet::new();
         let mut cols = Vec::with_capacity(input.initial_collators.len());
         for mut c in input.initial_collators {
             c.collator_id = validate_clean_field(&c.collator_id, MAX_STR_FIELD_BYTES, "invalid collator entry")?;
             if has_nul(&c.pq_payout_addr) || !is_hex32(&c.wots_root_hex) {
                 return Err(SyndicateRollupError::Invalid("invalid collator entry"));
             }
+            let wots_norm = c.wots_root_hex.trim().to_ascii_lowercase();
             if !seen.insert(c.collator_id.clone()) {
                 return Err(SyndicateRollupError::DuplicateCollator(c.collator_id));
+            }
+            if !seen_wots.insert(wots_norm.clone()) {
+                return Err(SyndicateRollupError::Invalid("duplicate collator wots_root_hex"));
             }
             if c.bond_micro < input.min_collator_bond_micro {
                 return Err(SyndicateRollupError::InsufficientBond {
@@ -1573,7 +1597,7 @@ impl SyndicateRollupStore {
             c.active = true;
             c.slashed = false;
             c.blocks_authored = 0;
-            c.wots_root_hex = c.wots_root_hex.trim().to_ascii_lowercase();
+            c.wots_root_hex = wots_norm;
             c.pq_payout_addr = c.pq_payout_addr.trim().to_string();
             cols.push(c);
         }
@@ -1657,6 +1681,15 @@ impl SyndicateRollupStore {
             .any(|c| c.collator_id == collator.collator_id)
         {
             return Err(SyndicateRollupError::DuplicateCollator(collator.collator_id));
+        }
+        if rec
+            .collators
+            .iter()
+            .any(|c| c.wots_root_hex.trim().to_ascii_lowercase() == cand_wots)
+        {
+            return Err(SyndicateRollupError::Invalid(
+                "duplicate collator wots_root_hex already registered on this rollup",
+            ));
         }
         if rec.pending_unbonds.iter().any(|u| {
             u.collator_id == collator.collator_id
@@ -1822,6 +1855,14 @@ impl SyndicateRollupStore {
             let col_entity = rec.collators[col_idx].entity_id;
             let col_epoch = rec.collators[col_idx].wots_epoch;
             let col_root = rec.collators[col_idx].wots_root_hex.clone();
+            let col_root_norm = col_root.trim().to_ascii_lowercase();
+            if rec
+                .slashed_collators
+                .values()
+                .any(|sr| sr.trim().to_ascii_lowercase() == col_root_norm)
+            {
+                return Err(SyndicateRollupError::AlreadySlashed(input.collator_id));
+            }
 
             let sig_ok = if chain_id.is_empty() {
                 verify_collator_sig(col_entity, col_epoch, &col_root, &header_hash, &input.sig)
@@ -2131,6 +2172,15 @@ impl SyndicateRollupStore {
             .next_inbox_seq
             .checked_add(1)
             .ok_or(SyndicateRollupError::Invalid("inbox sequence overflow"))?;
+        let new_cap = if rec.require_funded_vault {
+            Some(
+                rec.treasury_escrow_cap_micro
+                    .checked_add(amount_micro)
+                    .ok_or(SyndicateRollupError::Invalid("treasury cap overflow"))?,
+            )
+        } else {
+            None
+        };
         let pend = rec
             .pending_inbox_escrow_micro
             .entry(denom_clean.clone())
@@ -2138,11 +2188,8 @@ impl SyndicateRollupStore {
         *pend = pend
             .checked_add(amount_micro as u128)
             .ok_or(SyndicateRollupError::Invalid("pending inbox escrow overflow"))?;
-        if rec.require_funded_vault {
-            rec.treasury_escrow_cap_micro = rec
-                .treasury_escrow_cap_micro
-                .checked_add(amount_micro)
-                .ok_or(SyndicateRollupError::Invalid("treasury cap overflow"))?;
+        if let Some(cap) = new_cap {
+            rec.treasury_escrow_cap_micro = cap;
         }
         rec.next_inbox_seq = seq;
         rec.sync_vault_summary();
@@ -2177,14 +2224,14 @@ impl SyndicateRollupStore {
             .iter()
             .find(|e| e.seq == inbox_seq)
             .ok_or(SyndicateRollupError::InboxEntryNotFound(inbox_seq))?;
+        if entry.force_exited {
+            return Err(SyndicateRollupError::InboxAlreadyForceExited(inbox_seq));
+        }
         if inbox_seq <= rec.consumed_inbox_seq {
             return Err(SyndicateRollupError::InboxAlreadyConsumed {
                 seq: inbox_seq,
                 consumed_seq: rec.consumed_inbox_seq,
             });
-        }
-        if entry.force_exited {
-            return Err(SyndicateRollupError::InboxAlreadyForceExited(inbox_seq));
         }
         let delay = rec.effective_escape_hatch_delay_blocks();
         let mature_at = entry.deposited_l1_height.saturating_add(delay);
@@ -2245,7 +2292,37 @@ impl SyndicateRollupStore {
             .find(|e| e.seq == inbox_seq)
             .ok_or(SyndicateRollupError::InboxEntryNotFound(inbox_seq))?;
         entry.force_exited = true;
-        Ok(entry.clone())
+        let out_entry = entry.clone();
+        // Advance `consumed_inbox_seq` past contiguous leading force-exited entries so stalled
+        // rollups never wedge deposits behind refunded tombstones.
+        while let Some(next_e) = rec.inbox.iter().find(|e| e.seq == rec.consumed_inbox_seq + 1) {
+            if next_e.force_exited {
+                rec.consumed_inbox_seq += 1;
+            } else {
+                break;
+            }
+        }
+        let keep_from = rec.consumed_inbox_seq.saturating_sub(MAX_RETAINED_CONSUMED_INBOX as u64);
+        rec.inbox.retain(|e| e.seq > keep_from);
+        // Even if an earlier deposit remains un-exited, cap retained force-exited tombstones
+        // so recyclable deposit+ForceExit loops cannot exhaust `rec.inbox.len()`.
+        let mut excess_exited = rec
+            .inbox
+            .iter()
+            .filter(|e| e.force_exited)
+            .count()
+            .saturating_sub(MAX_RETAINED_CONSUMED_INBOX);
+        if excess_exited > 0 {
+            rec.inbox.retain(|e| {
+                if excess_exited > 0 && e.force_exited {
+                    excess_exited -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        Ok(out_entry)
     }
 
     /// Store proof-verified DA batch words (bounded to [`MAX_RECENT_DA_BATCHES`]) and optional ZODA root.
@@ -2594,6 +2671,10 @@ impl SyndicateRollupStore {
             l1_height: current_l1_height,
             slash_tx_hash: None,
         });
+        if rec.equivocation_slashes.len() > MAX_RETAINED_CONSUMED_INBOX {
+            let drain = rec.equivocation_slashes.len() - MAX_RETAINED_CONSUMED_INBOX;
+            rec.equivocation_slashes.drain(0..drain);
+        }
         Ok((
             rec.share_token_id.clone(),
             rec.treasury_pq_addr.clone(),
@@ -4109,5 +4190,68 @@ mod tests {
         assert!(store
             .deposit_inbox_with_ek("ek-test", "addr".into(), "UM".into(), MIN_ROLLUP_DEPOSIT_MICRO, "m".into(), "h2".into(), 2, None)
             .is_ok());
+    }
+
+    #[test]
+    fn test_wots_root_uniqueness_and_force_exit_tombstone_pruning() {
+        let mut store = SyndicateRollupStore::default();
+        let kp0 = CollatorWotsKeypair::derive_for_rollup(&[0x61; 32], "test-chain", "uniq-test", 61, 0);
+        let kp1 = CollatorWotsKeypair::derive_for_rollup(&[0x62; 32], "test-chain", "uniq-test", 62, 0);
+        let (mut c0, _) = mk_collator("col-0", 0x61, 61, 10_000_000);
+        c0.wots_root_hex = kp0.root_hex();
+        let (mut c1, _) = mk_collator("col-1", 0x62, 62, 10_000_000);
+        c1.wots_root_hex = kp1.root_hex();
+        let mut c_alias = c0.clone();
+        c_alias.collator_id = "col-alias".to_string();
+        let prog = hex::encode([0x12u8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "uniq-test".into(),
+                slug: "uniq-test".into(),
+                share_token_id: "UNIQ".into(),
+                program_id_hex: prog,
+                genesis_state_root_hex: gen,
+                min_collator_bond_micro: 1_000_000,
+                treasury_escrow_cap_micro: 1_000_000,
+                treasury_pq_addr: "t".into(),
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 5,
+                permissionless_fallback_blocks: 10,
+                initial_collators: vec![c0.clone(), c1],
+                l1_height: 1,
+                genesis_state_words: None,
+            })
+            .unwrap();
+        // Active alias with same wots_root_hex rejected.
+        assert!(store.add_collator("uniq-test", c_alias.clone()).is_err());
+        // After request_unbond + claim_unbond, inactive alias with same wots_root_hex STILL rejected.
+        let unbond_hash = compute_unbond_auth_hash("test-chain", "uniq-test", "col-0", c0.wots_epoch);
+        let sig = kp0.sign_header(0, &unbond_hash).unwrap();
+        store.request_unbond("test-chain", "uniq-test", "col-0", &sig, 2).unwrap();
+        store.claim_unbond("uniq-test", "col-0", 10).unwrap();
+        assert!(store.add_collator("uniq-test", c_alias.clone()).is_err());
+        // Governance rotation reusing another collator's wots_root_hex rejected.
+        let rec = &store.rollups["uniq-test"];
+        assert!(validate_sovereign_governance_rotation(rec, &[c_alias]).is_err());
+
+        // Deposit seq 1 stays un-exited while seq 2..=300 force-exit -> tombstones stay bounded at 256.
+        store
+            .deposit_inbox_with_ek("uniq-test", "a".into(), "UM".into(), MIN_ROLLUP_DEPOSIT_MICRO, "".into(), "d1".into(), 10, None)
+            .unwrap();
+        for i in 2u64..=300 {
+            let e = store
+                .deposit_inbox_with_ek("uniq-test", "a".into(), "UM".into(), MIN_ROLLUP_DEPOSIT_MICRO, "".into(), format!("d{i}"), 10, None)
+                .unwrap();
+            store.commit_force_exit("uniq-test", e.seq, 20).unwrap();
+        }
+        let exited_count = store.rollups["uniq-test"]
+            .inbox
+            .iter()
+            .filter(|e| e.force_exited)
+            .count();
+        assert!(exited_count <= MAX_RETAINED_CONSUMED_INBOX);
+        // And seq 1 is still preserved un-exited!
+        assert!(store.rollups["uniq-test"].inbox.iter().any(|e| e.seq == 1 && !e.force_exited));
     }
 }

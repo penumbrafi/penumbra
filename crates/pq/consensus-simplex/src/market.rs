@@ -1940,34 +1940,40 @@ impl EncryptedMarketplace {
         now_ms: u64,
     ) -> Result<Vec<DrawnJurorSeat>, MarketError> {
         let target_sc = if round >= 3 { "general" } else { subcourt_id };
-        let mut eligible: Vec<(String, String, u64)> = self
+        let mut eligible: Vec<(String, String, u64, usize)> = self
             .jurors
             .values()
-            .filter(|j| {
-                j.active
-                    && j.staked_um_micro.saturating_sub(j.locked_um_micro) >= JUROR_SEAT_LOCK_UM
+            .filter_map(|j| {
+                let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
+                let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
+                if j.active
+                    && max_seats > 0
                     && j.subcourts.iter().any(|s| s == target_sc)
                     && !j.handle.eq_ignore_ascii_case(buyer_label)
                     && !j.handle.eq_ignore_ascii_case(seller_label)
+                {
+                    Some((j.juror_id.clone(), j.handle.clone(), avail, max_seats))
+                } else {
+                    None
+                }
             })
-            .map(|j| (j.juror_id.clone(), j.handle.clone(), j.staked_um_micro))
             .collect();
         if eligible.is_empty() {
             eligible = self
                 .jurors
                 .values()
-                .filter(|j| {
-                    j.active
-                        && j.staked_um_micro.saturating_sub(j.locked_um_micro) >= JUROR_SEAT_LOCK_UM
+                .filter_map(|j| {
+                    let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
+                    let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
+                    if j.active
+                        && max_seats > 0
                         && !j.handle.eq_ignore_ascii_case(buyer_label)
                         && !j.handle.eq_ignore_ascii_case(seller_label)
-                })
-                .map(|j| {
-                    (
-                        j.juror_id.clone(),
-                        j.handle.clone(),
-                        j.staked_um_micro.saturating_sub(j.locked_um_micro),
-                    )
+                    {
+                        Some((j.juror_id.clone(), j.handle.clone(), avail, max_seats))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
         }
@@ -1976,42 +1982,41 @@ impl EncryptedMarketplace {
         }
         eligible.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let total_weight: u128 = eligible.iter().map(|(_, _, w)| *w as u128).sum();
-        if total_weight == 0 {
+        let mut remaining_weight: u128 = eligible.iter().map(|(_, _, w, _)| *w as u128).sum();
+        if remaining_weight == 0 {
             return Err(MarketError::NoEligibleJurors(target_sc.to_string()));
         }
 
         let mut seat_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
         let mut draw_idx = 0usize;
         let mut assigned = 0usize;
-        while assigned < target_seats && draw_idx < target_seats.saturating_mul(16) {
+        while assigned < target_seats && !eligible.is_empty() && remaining_weight > 0 {
             let seed_msg = format!("{order_id}|{target_sc}|{round}|{draw_idx}|{now_ms}");
             draw_idx += 1;
             let digest = blake3_hash(b"penumbra2-juror-draw-v1", seed_msg.as_bytes());
             let mut pick_bytes = [0u8; 16];
             pick_bytes.copy_from_slice(&digest[..16]);
-            let mut target = u128::from_le_bytes(pick_bytes) % total_weight;
-            let mut chosen = &eligible[0];
-            for cand in &eligible {
+            let mut target = u128::from_le_bytes(pick_bytes) % remaining_weight;
+            let mut chosen_idx = 0usize;
+            for (idx, cand) in eligible.iter().enumerate() {
                 let w = cand.2 as u128;
                 if target < w {
-                    chosen = cand;
+                    chosen_idx = idx;
                     break;
                 }
                 target -= w;
             }
-            let max_seats = (self
-                .jurors
-                .get(&chosen.0)
-                .map(|j| j.staked_um_micro.saturating_sub(j.locked_um_micro))
-                .unwrap_or(0)
-                / JUROR_SEAT_LOCK_UM) as usize;
+            let (cid, chandle, cweight, max_seats) = eligible[chosen_idx].clone();
             let entry = seat_counts
-                .entry(chosen.0.clone())
-                .or_insert_with(|| (chosen.1.clone(), 0));
+                .entry(cid)
+                .or_insert_with(|| (chandle, 0));
             if entry.1 < max_seats {
                 entry.1 += 1;
                 assigned += 1;
+            }
+            if entry.1 >= max_seats {
+                remaining_weight = remaining_weight.saturating_sub(cweight as u128);
+                eligible.remove(chosen_idx);
             }
         }
         if assigned == 0 {
@@ -3095,5 +3100,55 @@ mod tests {
         assert_eq!(g.avg_rating, Some(5.0));
         assert!(g.float_yield_earned_um_micro > 2_000_000);
         assert!(g.collective_reputation_score >= 90);
+    }
+
+    #[test]
+    fn draw_jurors_uses_available_stake_and_removes_saturated_jurors() {
+        let mut mkt = EncryptedMarketplace::new(ZodaConfig { k: 2, n: 4 });
+        mkt.jurors.insert(
+            "whale".to_string(),
+            JurorProfile {
+                juror_id: "whale".to_string(),
+                handle: "whale".to_string(),
+                subcourts: vec!["general".to_string()],
+                staked_um_micro: 100_000 * JUROR_SEAT_LOCK_UM,
+                locked_um_micro: 99_999 * JUROR_SEAT_LOCK_UM,
+                cases_voted: 0,
+                cases_coherent: 0,
+                cases_slashed: 0,
+                fees_earned_um_micro: 0,
+                slashed_um_micro: 0,
+                is_validator_desk: false,
+                guild_id: None,
+                active: true,
+                registered_at_ms: 0,
+            },
+        );
+        for h in ["honest1", "honest2"] {
+            mkt.jurors.insert(
+                h.to_string(),
+                JurorProfile {
+                    juror_id: h.to_string(),
+                    handle: h.to_string(),
+                    subcourts: vec!["general".to_string()],
+                    staked_um_micro: 10 * JUROR_SEAT_LOCK_UM,
+                    locked_um_micro: 0,
+                    cases_voted: 0,
+                    cases_coherent: 0,
+                    cases_slashed: 0,
+                    fees_earned_um_micro: 0,
+                    slashed_um_micro: 0,
+                    is_validator_desk: false,
+                    guild_id: None,
+                    active: true,
+                    registered_at_ms: 0,
+                },
+            );
+        }
+        let seats = mkt
+            .draw_jurors("ord-1", "general", 1, 3, "buyer", "seller", 1_700_000_000_000)
+            .expect("draw 3 seats");
+        let total_seats: usize = seats.iter().map(|s| s.seat_weight).sum();
+        assert_eq!(total_seats, 3, "whale must not collapse panel to 1 seat");
     }
 }

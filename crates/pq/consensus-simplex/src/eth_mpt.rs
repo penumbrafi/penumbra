@@ -167,10 +167,12 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     arr
 }
 
+const MAX_RLP_DEPTH: usize = 32;
+
 /// Strictly decode a single canonical RLP item (rejects non-canonical prefixes,
-/// leading-zero lengths, truncated buffers, and trailing bytes).
+/// leading-zero lengths, truncated buffers, trailing bytes, and excessive nesting depth).
 pub fn decode_rlp(bytes: &[u8]) -> Result<RlpItem, EthMptError> {
-    let (item, rest) = decode_rlp_prefix(bytes)?;
+    let (item, rest) = decode_rlp_prefix(bytes, 0)?;
     if !rest.is_empty() {
         return Err(EthMptError::InvalidRlp(format!(
             "trailing bytes ({})",
@@ -180,7 +182,10 @@ pub fn decode_rlp(bytes: &[u8]) -> Result<RlpItem, EthMptError> {
     Ok(item)
 }
 
-fn decode_rlp_prefix(bytes: &[u8]) -> Result<(RlpItem, &[u8]), EthMptError> {
+fn decode_rlp_prefix(bytes: &[u8], depth: usize) -> Result<(RlpItem, &[u8]), EthMptError> {
+    if depth > MAX_RLP_DEPTH {
+        return Err(EthMptError::InvalidRlp("RLP nesting depth exceeded".into()));
+    }
     let &prefix = bytes
         .first()
         .ok_or_else(|| EthMptError::InvalidRlp("unexpected EOF".into()))?;
@@ -224,7 +229,7 @@ fn decode_rlp_prefix(bytes: &[u8]) -> Result<(RlpItem, &[u8]), EthMptError> {
             if bytes.len() < 1 + len {
                 return Err(EthMptError::InvalidRlp("truncated short list".into()));
             }
-            let items = decode_rlp_list_body(&bytes[1..1 + len])?;
+            let items = decode_rlp_list_body(&bytes[1..1 + len], depth + 1)?;
             Ok((RlpItem::List(items), &bytes[1 + len..]))
         }
         0xf8..=0xff => {
@@ -245,16 +250,16 @@ fn decode_rlp_prefix(bytes: &[u8]) -> Result<(RlpItem, &[u8]), EthMptError> {
             if bytes.len() < end {
                 return Err(EthMptError::InvalidRlp("truncated long list".into()));
             }
-            let items = decode_rlp_list_body(&bytes[start..end])?;
+            let items = decode_rlp_list_body(&bytes[start..end], depth + 1)?;
             Ok((RlpItem::List(items), &bytes[end..]))
         }
     }
 }
 
-fn decode_rlp_list_body(mut body: &[u8]) -> Result<Vec<RlpItem>, EthMptError> {
+fn decode_rlp_list_body(mut body: &[u8], depth: usize) -> Result<Vec<RlpItem>, EthMptError> {
     let mut items = Vec::new();
     while !body.is_empty() {
-        let (item, rest) = decode_rlp_prefix(body)?;
+        let (item, rest) = decode_rlp_prefix(body, depth)?;
         items.push(item);
         body = rest;
     }
@@ -1212,5 +1217,21 @@ mod tests {
         assert_eq!(log.amount_raw, amount_raw);
         assert_eq!(log.recipient_sha256, recip);
         assert_eq!(log.nonce, nonce);
+    }
+
+    #[test]
+    fn rejects_deeply_nested_canonical_long_list_rlp() {
+        let mut payload = vec![0x80u8; 60];
+        for _ in 0..200 {
+            let len = payload.len();
+            let len_bytes = (len as u16).to_be_bytes();
+            let mut next = Vec::with_capacity(3 + len);
+            next.push(0xf9);
+            next.extend_from_slice(&len_bytes);
+            next.extend_from_slice(&payload);
+            payload = next;
+        }
+        let err = decode_rlp(&payload).expect_err("deep nesting must be rejected");
+        assert!(matches!(err, EthMptError::InvalidRlp(_)));
     }
 }

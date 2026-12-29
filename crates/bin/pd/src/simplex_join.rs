@@ -327,11 +327,11 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
     let mut seed = if seed_path.exists() {
         load_validator_seed_file(&seed_path, false)?
     } else {
-        let mut s = [0u8; 32];
-        OsRng.fill_bytes(&mut s);
-        let hex_seed = format!("{}\n", hex::encode(s));
+        let mut s = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *s);
+        let hex_seed = zeroize::Zeroizing::new(format!("{}\n", hex::encode(&*s)));
         write_secret_file(&seed_path, &hex_seed)?;
-        s
+        *s
     };
     let upper_depth = info.epoch_upper_depth;
     let bonsai_pk = validator_bonsai_pk_from_seed(&seed);

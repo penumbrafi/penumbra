@@ -365,13 +365,17 @@ impl TieredSyndicateChat {
 
         let mut blinding = [0u8; 32];
         OsRng.fill_bytes(&mut blinding);
+        let token_id_hash =
+            penumbra_pq_pool::vault_circuit::ownership_tier_token_id_hash(token_id);
         let commitment = penumbra_pq_pool::vault_circuit::ownership_tier_commitment(
+            &token_id_hash,
             held_shares,
             verified_bps,
             &blinding,
         );
         let pub_in = penumbra_pq_pool::vault_circuit::OwnershipTierPublic {
             commitment,
+            token_id_hash,
             verified_bps,
             total_supply: supply,
             epoch: self.epoch,

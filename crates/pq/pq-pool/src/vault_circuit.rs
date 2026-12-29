@@ -395,6 +395,7 @@ pub fn verify_vault_solvency_with_policy(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnershipTierPublic {
     pub commitment: [u8; 32],
+    pub token_id_hash: [u8; 32],
     pub verified_bps: u16,
     pub total_supply: u64,
     pub epoch: u64,
@@ -402,8 +403,9 @@ pub struct OwnershipTierPublic {
 
 impl OwnershipTierPublic {
     pub fn context_bytes(&self) -> Vec<u8> {
-        let mut ctx = Vec::with_capacity(50);
+        let mut ctx = Vec::with_capacity(82);
         ctx.extend_from_slice(&self.commitment);
+        ctx.extend_from_slice(&self.token_id_hash);
         ctx.extend_from_slice(&self.verified_bps.to_le_bytes());
         ctx.extend_from_slice(&self.total_supply.to_le_bytes());
         ctx.extend_from_slice(&self.epoch.to_le_bytes());
@@ -411,15 +413,31 @@ impl OwnershipTierPublic {
     }
 }
 
+pub fn ownership_tier_token_id_hash(token_id: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"penumbra2-ownership-tier-token-v1\0");
+    h.update(token_id.trim().as_bytes());
+    *h.finalize().as_bytes()
+}
+
 pub fn ownership_tier_commitment(
+    token_id_hash: &[u8; 32],
     held_shares: u64,
     verified_bps: u16,
     blinding: &[u8; 32],
 ) -> [u8; 32] {
+    let t = vision::digest_from_bytes(token_id_hash);
     let r = vision::digest_from_bytes(blinding);
     vision::digest_to_bytes(vision::hash_elems(
         D_OWNERSHIP_TIER_CM,
-        &[fe(held_shares as u128), fe(verified_bps as u128), r[0], r[1]],
+        &[
+            t[0],
+            t[1],
+            fe(held_shares as u128),
+            fe(verified_bps as u128),
+            r[0],
+            r[1],
+        ],
     ))
 }
 
@@ -450,10 +468,13 @@ fn synthesize_ownership_tier(
     let rhs_plus_slack = add_bits_no_overflow(cs, &rhs_bits, &slack_bits);
     enforce_bits_eq(cs, &rhs_plus_slack, &lhs_bits);
 
+    let tok = vision::digest_from_bytes(&pub_in.token_id_hash);
     let cm = hash_elems(
         cs,
         D_OWNERSHIP_TIER_CM,
         &[
+            Lc::constant(tok[0]),
+            Lc::constant(tok[1]),
             held_packed,
             Lc::constant(fe(pub_in.verified_bps as u128)),
             r0,
@@ -492,45 +513,75 @@ pub fn verify_ownership_tier_r1cs(pub_in: &OwnershipTierPublic, proof: &R1csProo
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PerpTransitionPublic {
     pub commitment: [u8; 32],
+    pub market_id_hash: [u8; 32],
+    pub position_id: u64,
     pub action_tag: u32,
     pub is_long: bool,
     pub margin_micro: u64,
     pub liq_bucket_micro: u64,
+    pub entry_price_micro: u64,
     pub price_micro: u64,
+    pub max_leverage: u32,
+    pub maint_margin_bps: u16,
 }
 
 impl PerpTransitionPublic {
     pub fn context_bytes(&self) -> Vec<u8> {
-        let mut ctx = Vec::with_capacity(61);
+        let mut ctx = Vec::with_capacity(115);
         ctx.extend_from_slice(&self.commitment);
+        ctx.extend_from_slice(&self.market_id_hash);
+        ctx.extend_from_slice(&self.position_id.to_le_bytes());
         ctx.extend_from_slice(&self.action_tag.to_le_bytes());
         ctx.push(u8::from(self.is_long));
         ctx.extend_from_slice(&self.margin_micro.to_le_bytes());
         ctx.extend_from_slice(&self.liq_bucket_micro.to_le_bytes());
+        ctx.extend_from_slice(&self.entry_price_micro.to_le_bytes());
         ctx.extend_from_slice(&self.price_micro.to_le_bytes());
+        ctx.extend_from_slice(&self.max_leverage.to_le_bytes());
+        ctx.extend_from_slice(&self.maint_margin_bps.to_le_bytes());
         ctx
     }
 }
 
+pub fn perp_market_id_hash(market_id: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"penumbra2-perp-market-v1\0");
+    h.update(market_id.trim().as_bytes());
+    *h.finalize().as_bytes()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn perp_state_commitment(
+    market_id_hash: &[u8; 32],
+    position_id: u64,
     action_tag: u32,
     is_long_u32: u32,
     size_base_micro: u64,
     margin_micro: u64,
+    entry_price_micro: u64,
     price_micro: u64,
     liq_bucket_micro: u64,
+    max_leverage: u32,
+    maint_margin_bps: u16,
     blinding: &[u8; 32],
 ) -> [u8; 32] {
+    let m = vision::digest_from_bytes(market_id_hash);
     let r = vision::digest_from_bytes(blinding);
     vision::digest_to_bytes(vision::hash_elems(
         D_PERP_STATE_CM,
         &[
+            m[0],
+            m[1],
+            fe(position_id as u128),
             fe(action_tag as u128),
             fe(is_long_u32 as u128),
             fe(size_base_micro as u128),
             fe(margin_micro as u128),
+            fe(entry_price_micro as u128),
             fe(price_micro as u128),
             fe(liq_bucket_micro as u128),
+            fe(max_leverage as u128),
+            fe(maint_margin_bps as u128),
             r[0],
             r[1],
         ],
@@ -546,20 +597,92 @@ fn synthesize_perp_transition(
         Some((sz, b)) => (sz as u128, vision::digest_from_bytes(b)),
         None => (0u128, [F::zero(), F::zero()]),
     };
-    let (_size_bits, size_packed) = alloc_bits(cs, size_v, 64);
+    let liq_dir_ok = if pub_in.is_long {
+        pub_in.liq_bucket_micro >= 1 && pub_in.liq_bucket_micro <= pub_in.entry_price_micro
+    } else {
+        pub_in.liq_bucket_micro >= pub_in.entry_price_micro
+    };
+    if pub_in.entry_price_micro == 0
+        || pub_in.margin_micro == 0
+        || pub_in.max_leverage == 0
+        || pub_in.maint_margin_bps == 0
+        || !liq_dir_ok
+    {
+        cs.enforce_eq(Lc::constant(F::one()), Lc::zero());
+        return;
+    }
+
+    let (size_bits, size_packed) = alloc_bits(cs, size_v, 64);
+    let (size_m1_bits, _) = alloc_bits(cs, size_v.saturating_sub(1), 64);
     let r0 = Lc::var(cs.witness(|| r_v[0]));
     let r1 = Lc::var(cs.witness(|| r_v[1]));
 
+    // Enforce size_base_micro >= 1 (size_m1 + 1 == size with no carry).
+    let one_bits = const_bits(1, 64);
+    let size_check = add_bits_no_overflow(cs, &size_m1_bits, &one_bits);
+    enforce_bits_eq(cs, &size_check, &size_bits);
+
+    // Enforce leverage & maintenance-margin caps:
+    //   size_base_micro * entry_price_micro <= min(margin * max_leverage * MICRO, margin * BPS * MICRO / maint_bps)
+    let entry_v = pub_in.entry_price_micro as u128;
+    let margin_v = pub_in.margin_micro as u128;
+    let lev_cap = margin_v
+        .saturating_mul(pub_in.max_leverage as u128)
+        .saturating_mul(MICRO);
+    let maint_cap = margin_v
+        .saturating_mul(BPS)
+        .saturating_mul(MICRO)
+        / (pub_in.maint_margin_bps as u128);
+    let rhs_cap = lev_cap.min(maint_cap);
+    let notional_scaled_v = size_v.saturating_mul(entry_v);
+    let slack_lev_v = if witness.is_some() {
+        rhs_cap.saturating_sub(notional_scaled_v)
+    } else {
+        0
+    };
+    let (slack_lev_bits, _) = alloc_bits(cs, slack_lev_v, 128);
+    let lhs_lev = mul_bits_const(cs, &size_bits, entry_v, 128);
+    let lhs_lev_plus = add_bits_no_overflow(cs, &lhs_lev, &slack_lev_bits);
+    let rhs_cap_bits = const_bits(rhs_cap, 128);
+    enforce_bits_eq(cs, &lhs_lev_plus, &rhs_cap_bits);
+
+    // Enforce conservative liquidation bucket solvency:
+    //   size_base_micro * |entry_price_micro - liq_bucket_micro| <= margin_micro * MICRO
+    let liq_dist_v = if pub_in.is_long {
+        (pub_in.entry_price_micro - pub_in.liq_bucket_micro) as u128
+    } else {
+        (pub_in.liq_bucket_micro - pub_in.entry_price_micro) as u128
+    };
+    let rhs_liq = margin_v.saturating_mul(MICRO);
+    let liq_loss_v = size_v.saturating_mul(liq_dist_v);
+    let slack_liq_v = if witness.is_some() {
+        rhs_liq.saturating_sub(liq_loss_v)
+    } else {
+        0
+    };
+    let (slack_liq_bits, _) = alloc_bits(cs, slack_liq_v, 128);
+    let lhs_liq = mul_bits_const(cs, &size_bits, liq_dist_v, 128);
+    let lhs_liq_plus = add_bits_no_overflow(cs, &lhs_liq, &slack_liq_bits);
+    let rhs_liq_bits = const_bits(rhs_liq, 128);
+    enforce_bits_eq(cs, &lhs_liq_plus, &rhs_liq_bits);
+
+    let m = vision::digest_from_bytes(&pub_in.market_id_hash);
     let cm = hash_elems(
         cs,
         D_PERP_STATE_CM,
         &[
+            Lc::constant(m[0]),
+            Lc::constant(m[1]),
+            Lc::constant(fe(pub_in.position_id as u128)),
             Lc::constant(fe(pub_in.action_tag as u128)),
             Lc::constant(fe(u128::from(pub_in.is_long))),
             size_packed,
             Lc::constant(fe(pub_in.margin_micro as u128)),
+            Lc::constant(fe(pub_in.entry_price_micro as u128)),
             Lc::constant(fe(pub_in.price_micro as u128)),
             Lc::constant(fe(pub_in.liq_bucket_micro as u128)),
+            Lc::constant(fe(pub_in.max_leverage as u128)),
+            Lc::constant(fe(pub_in.maint_margin_bps as u128)),
             r0,
             r1,
         ],
@@ -667,33 +790,126 @@ mod tests {
 
     #[test]
     fn ownership_tier_and_perp_r1cs_enforce_constraints() {
+        let voc_hash = ownership_tier_token_id_hash("VOC");
+        let scam_hash = ownership_tier_token_id_hash("SCAM");
         let tier_pub = OwnershipTierPublic {
-            commitment: ownership_tier_commitment(15_000, 100, &[0x44u8; 32]),
+            commitment: ownership_tier_commitment(&voc_hash, 15_000, 100, &[0x44u8; 32]),
+            token_id_hash: voc_hash,
             verified_bps: 100,
             total_supply: 1_000_000,
             epoch: 1,
         };
         let pf = prove_ownership_tier_r1cs(&tier_pub, 15_000, &[0x44u8; 32]).expect("tier prove");
         assert!(verify_ownership_tier_r1cs(&tier_pub, &pf));
+        // Cross-token replay MUST fail verification.
+        let wrong_tok_pub = OwnershipTierPublic {
+            token_id_hash: scam_hash,
+            ..tier_pub.clone()
+        };
+        assert!(!verify_ownership_tier_r1cs(&wrong_tok_pub, &pf));
         // Forged tier claim (held_shares=0 cannot satisfy verified_bps=100).
         let bad_pub = OwnershipTierPublic {
-            commitment: ownership_tier_commitment(0, 100, &[0x44u8; 32]),
+            commitment: ownership_tier_commitment(&voc_hash, 0, 100, &[0x44u8; 32]),
             ..tier_pub.clone()
         };
         assert!(prove_ownership_tier_r1cs(&bad_pub, 0, &[0x44u8; 32]).is_err());
 
+        let mkt_hash = perp_market_id_hash("UM-USDC");
+        let other_mkt_hash = perp_market_id_hash("BTC-USDC");
         let perp_pub = PerpTransitionPublic {
-            commitment: perp_state_commitment(1, 1, 1_000_000, 500_000, 1_000_000, 900_000, &[0x55u8; 32]),
+            commitment: perp_state_commitment(
+                &mkt_hash,
+                7,
+                1,
+                1,
+                1_000_000,
+                500_000,
+                1_000_000,
+                1_000_000,
+                900_000,
+                10,
+                500,
+                &[0x55u8; 32],
+            ),
+            market_id_hash: mkt_hash,
+            position_id: 7,
             action_tag: 1,
             is_long: true,
             margin_micro: 500_000,
             liq_bucket_micro: 900_000,
+            entry_price_micro: 1_000_000,
             price_micro: 1_000_000,
+            max_leverage: 10,
+            maint_margin_bps: 500,
         };
         let ppf = prove_perp_transition_r1cs(&perp_pub, 1_000_000, &[0x55u8; 32]).expect("perp prove");
         assert!(verify_perp_transition_r1cs(&perp_pub, &ppf));
+        // Cross-market / cross-position replay MUST fail verification.
+        let wrong_mkt = PerpTransitionPublic {
+            market_id_hash: other_mkt_hash,
+            ..perp_pub.clone()
+        };
+        assert!(!verify_perp_transition_r1cs(&wrong_mkt, &ppf));
+        let wrong_pos = PerpTransitionPublic {
+            position_id: 8,
+            ..perp_pub.clone()
+        };
+        assert!(!verify_perp_transition_r1cs(&wrong_pos, &ppf));
+        // Over-leveraged / insolvent position MUST fail R1CS synthesis.
+        let insolvent_pub = PerpTransitionPublic {
+            commitment: perp_state_commitment(
+                &mkt_hash,
+                7,
+                1,
+                1,
+                100_000_000,
+                500_000,
+                1_000_000,
+                1_000_000,
+                900_000,
+                10,
+                500,
+                &[0x55u8; 32],
+            ),
+            ..perp_pub.clone()
+        };
+        assert!(prove_perp_transition_r1cs(&insolvent_pub, 100_000_000, &[0x55u8; 32]).is_err());
+        // Bad liq bucket direction for long MUST fail.
+        let bad_liq = PerpTransitionPublic {
+            commitment: perp_state_commitment(
+                &mkt_hash,
+                7,
+                1,
+                1,
+                1_000_000,
+                500_000,
+                1_000_000,
+                1_000_000,
+                1_100_000,
+                10,
+                500,
+                &[0x55u8; 32],
+            ),
+            liq_bucket_micro: 1_100_000,
+            ..perp_pub.clone()
+        };
+        assert!(prove_perp_transition_r1cs(&bad_liq, 1_000_000, &[0x55u8; 32]).is_err());
+        // Commitment mismatch MUST fail.
         let bad_perp_pub = PerpTransitionPublic {
-            commitment: perp_state_commitment(1, 1, 999, 500_000, 1_000_000, 900_000, &[0x55u8; 32]),
+            commitment: perp_state_commitment(
+                &mkt_hash,
+                7,
+                1,
+                1,
+                999,
+                500_000,
+                1_000_000,
+                1_000_000,
+                900_000,
+                10,
+                500,
+                &[0x55u8; 32],
+            ),
             ..perp_pub.clone()
         };
         assert!(prove_perp_transition_r1cs(&bad_perp_pub, 1_000_000, &[0x55u8; 32]).is_err());

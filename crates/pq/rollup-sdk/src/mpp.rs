@@ -985,11 +985,18 @@ impl MppServer {
         let credits = ch["credits"]
             .as_u64()
             .ok_or_else(|| MppError::Rpc("missing credits on L1 channel".into()))?;
-        let sku_id = ch["sku_id"].as_u64();
-        let sku_obj = sku_id.and_then(|sid| {
-            resp["skus"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|s| s["sku_id"].as_u64() == Some(sid)))
+        let sku_obj = resp["skus"].as_array().and_then(|arr| {
+            if let Some(sid_str) = ch["sku_id"].as_str() {
+                arr.iter().find(|s| {
+                    s["sku_id"]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(sid_str))
+                })
+            } else if let Some(sid) = ch["sku_id"].as_u64() {
+                arr.iter().find(|s| s["sku_id"].as_u64() == Some(sid))
+            } else {
+                None
+            }
         });
         let price_um = ch["price_um"]
             .as_u64()

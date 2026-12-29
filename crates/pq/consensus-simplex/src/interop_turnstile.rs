@@ -206,6 +206,9 @@ pub struct InteropTurnstile {
     /// Tracks real `upenumbra` exported to each chain so returning `wUM` can never over-mint.
     pub exported_um_by_chain: BTreeMap<u64, u128>,
     pub paused_chains: BTreeSet<u64>,
+    /// Outbound packet sequence numbers already recorded (makes crash/WAL replay idempotent).
+    #[serde(default)]
+    pub recorded_outbound_seqs: BTreeSet<u64>,
 }
 
 impl InteropTurnstile {
@@ -414,6 +417,22 @@ impl InteropTurnstile {
         if let Some(b) = self.buckets.get_mut(&key) {
             b.net_minted_micro = b.net_minted_micro.saturating_sub(amount);
         }
+    }
+
+    /// Idempotent outbound export recorder keyed by global packet sequence number.
+    /// Returns `true` if newly applied, or `false` if `seq` was already recorded.
+    pub fn record_outbound_export_idempotent(
+        &mut self,
+        seq: u64,
+        chain_id: u64,
+        denom: &str,
+        amount_micro: u64,
+    ) -> bool {
+        if !self.recorded_outbound_seqs.insert(seq) {
+            return false;
+        }
+        self.record_outbound_export(chain_id, denom, amount_micro);
+        true
     }
 }
 

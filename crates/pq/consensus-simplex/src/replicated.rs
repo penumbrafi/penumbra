@@ -1299,20 +1299,17 @@ pub async fn spawn_replicated_simplex_driver(
     let mut block_archive: BTreeMap<u64, ArchivedReplicatedBlock> = BTreeMap::new();
     if let Some(ref bdir) = blocks_dir {
         if let Ok(entries) = std::fs::read_dir(bdir) {
-            for ent in entries.flatten() {
-                if ent.path().extension().and_then(|s| s.to_str()) == Some("postcard") {
-                    if let Ok(raw) = std::fs::read(ent.path()) {
-                        if let Ok(blk) = postcard::from_bytes::<ArchivedReplicatedBlock>(&raw) {
-                            block_archive.insert(blk.header.height, blk);
-                        }
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|ent| ent.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("postcard"))
+                .collect();
+            paths.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+            for path in paths.into_iter().take(MAX_INMEM_ARCHIVE_BLOCKS) {
+                if let Ok(raw) = std::fs::read(path) {
+                    if let Ok(blk) = postcard::from_bytes::<ArchivedReplicatedBlock>(&raw) {
+                        block_archive.insert(blk.header.height, blk);
                     }
-                }
-            }
-            while block_archive.len() > MAX_INMEM_ARCHIVE_BLOCKS {
-                if let Some(&oldest) = block_archive.keys().next() {
-                    block_archive.remove(&oldest);
-                } else {
-                    break;
                 }
             }
         }
@@ -1339,7 +1336,7 @@ pub async fn spawn_replicated_simplex_driver(
             nullified_slots = hwm.nullified_slots;
             epoch_index = view / views_per_epoch;
             restarted_from_disk = true;
-        } else if hwm.last_committed_height > 0 {
+        } else if cfg.data_dir.is_some() || hwm.last_committed_height > 0 {
             panic!(
                 "fatal: Cnidarium height {} diverges from HWM height {} with no archived block at height {}; refusing to reset view/epoch to 0",
                 cfg.initial_height, hwm.last_committed_height, cfg.initial_height
@@ -1619,6 +1616,7 @@ pub async fn spawn_replicated_simplex_driver(
         last_header_digest,
         last_app_hash: cfg.initial_app_hash,
         last_slot_time_ms,
+        last_persisted_block: None,
         nullified_slots,
         nullified_counter: nullified_counter.clone(),
         epoch_counter: epoch_counter.clone(),
@@ -1754,6 +1752,7 @@ struct ReplicatedSimplexActor {
     last_header_digest: Hash32,
     last_app_hash: Hash32,
     last_slot_time_ms: u64,
+    last_persisted_block: Option<(u64, Hash32)>,
     nullified_slots: u64,
     nullified_counter: Arc<AtomicU64>,
     epoch_counter: Arc<AtomicU64>,
@@ -1945,12 +1944,17 @@ impl ReplicatedSimplexActor {
 
     fn persist_archived_block(&mut self, blk: ArchivedReplicatedBlock) {
         let h = blk.header.height;
+        let digest = blk.header.digest();
+        if self.last_persisted_block == Some((h, digest)) {
+            return;
+        }
         if let Some(ref bdir) = self.blocks_dir {
             let p = bdir.join(format!("{h:012}.postcard"));
             if let Ok(bytes) = postcard::to_allocvec(&blk) {
                 let _ = write_atomic_fsync(&p, &bytes);
             }
         }
+        self.last_persisted_block = Some((h, digest));
         self.block_archive.insert(h, blk.clone());
         while self.block_archive.len() > MAX_INMEM_ARCHIVE_BLOCKS {
             if let Some(&oldest) = self.block_archive.keys().next() {
@@ -5138,6 +5142,7 @@ mod tests {
             last_header_digest: [0u8; 32],
             last_app_hash: [0u8; 32],
             last_slot_time_ms: 0,
+            last_persisted_block: None,
             nullified_slots: 0,
             nullified_counter: Arc::new(AtomicU64::new(0)),
             epoch_counter: Arc::new(AtomicU64::new(0)),

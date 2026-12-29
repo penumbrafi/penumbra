@@ -107,34 +107,51 @@ pub struct PerpSnapshot {
 }
 
 /// Real Ligerito Vision-4 R1CS proof binding a shielded perp state transition to its private
-/// `(size_base_micro, blinding)` witness under `Release128` (12-bit Grover-halved grinding).
+/// `(size_base_micro, blinding)` witness and public market/position/leverage parameters
+/// under `Release128` (12-bit Grover-halved grinding).
+#[allow(clippy::too_many_arguments)]
 fn prove_and_verify_perp_hvzk(
     action_tag: u32,
-    _market_id: &str,
+    market_id: &str,
+    position_id: u64,
     _commitment: &Hash32,
     is_long: bool,
     size_base_micro: u64,
+    entry_price_micro: u64,
     price_micro: u64,
     margin_micro: u64,
     liq_bucket_micro: u64,
+    max_leverage: u32,
+    maint_margin_bps: u16,
     blinding: &[u8; 32],
 ) -> Result<PerpProofSummary, PerpError> {
+    let market_id_hash = penumbra_pq_pool::vault_circuit::perp_market_id_hash(market_id);
     let commitment = penumbra_pq_pool::vault_circuit::perp_state_commitment(
+        &market_id_hash,
+        position_id,
         action_tag,
         u32::from(is_long),
         size_base_micro,
         margin_micro,
+        entry_price_micro,
         price_micro,
         liq_bucket_micro,
+        max_leverage,
+        maint_margin_bps,
         blinding,
     );
     let pub_in = penumbra_pq_pool::vault_circuit::PerpTransitionPublic {
         commitment,
+        market_id_hash,
+        position_id,
         action_tag,
         is_long,
         margin_micro,
         liq_bucket_micro,
+        entry_price_micro,
         price_micro,
+        max_leverage,
+        maint_margin_bps,
     };
     let t0 = Instant::now();
     let proof = penumbra_pq_pool::vault_circuit::prove_perp_transition_r1cs(
@@ -344,15 +361,20 @@ impl ShieldedPerpEngine {
         commit_input.extend_from_slice(&blinding);
         let commitment = blake3_hash(b"penumbra2-perp-note-v1", &commit_input);
 
+        let id = self.next_position_id;
         let proof = prove_and_verify_perp_hvzk(
             1,
             market_id,
+            id,
             &commitment,
             is_long,
             size_base_micro,
             entry,
+            entry,
             net_margin,
             liq_bucket,
+            mkt.max_leverage,
+            MAINTENANCE_MARGIN_BPS as u16,
             &blinding,
         )?;
         self.total_proofs_verified += 1;
@@ -379,7 +401,6 @@ impl ShieldedPerpEngine {
             .clone()
             .map(|tid| (tid, syndicate_share));
 
-        let id = self.next_position_id;
         self.next_position_id += 1;
         let handle = PerpPositionHandle {
             id,
@@ -453,15 +474,24 @@ impl ShieldedPerpEngine {
         commit_input.extend_from_slice(&new_liq_bucket.to_le_bytes());
         commit_input.extend_from_slice(&blinding);
         let commitment = blake3_hash(b"penumbra2-perp-margin-v1", &commit_input);
+        let max_leverage = self
+            .markets
+            .get(&market_id)
+            .map(|m| m.max_leverage)
+            .unwrap_or(10);
         let proof = prove_and_verify_perp_hvzk(
             2,
             &market_id,
+            pos_id,
             &commitment,
             is_long,
             size_base_micro,
             entry_price_micro,
+            entry_price_micro,
             new_margin,
             new_liq_bucket,
+            max_leverage,
+            MAINTENANCE_MARGIN_BPS as u16,
             &blinding,
         )?;
         self.total_proofs_verified += 1;
@@ -524,15 +554,26 @@ impl ShieldedPerpEngine {
         commit_input.extend_from_slice(&payout.to_le_bytes());
         commit_input.extend_from_slice(&blinding);
         let commitment = blake3_hash(b"penumbra2-perp-close-v1", &commit_input);
+        let max_leverage = {
+            let m = self
+                .markets
+                .get(&market_id)
+                .ok_or_else(|| PerpError::MarketNotFound(market_id.clone()))?;
+            m.max_leverage
+        };
         let proof = prove_and_verify_perp_hvzk(
             3,
             &pos.market_id,
+            pos.id,
             &commitment,
             pos.is_long,
             pos.size_base_micro,
+            pos.entry_price_micro,
             mark,
             pos.margin_micro,
             pos.liq_price_bucket_micro,
+            max_leverage,
+            MAINTENANCE_MARGIN_BPS as u16,
             &blinding,
         )?;
         self.total_proofs_verified += 1;
@@ -601,25 +642,27 @@ impl ShieldedPerpEngine {
             } else {
                 mark >= pos.liq_price_bucket_micro
             };
-            if breached {
+            let delta_p: i128 = if pos.is_long {
+                (mark as i128) - (pos.entry_price_micro as i128)
+            } else {
+                (pos.entry_price_micro as i128) - (mark as i128)
+            };
+            let price_pnl: i128 = (pos.size_base_micro as i128) * delta_p / MICRO;
+            let funding_delta = (mkt.cumulative_funding_micro as i128) - (pos.entry_funding_micro as i128);
+            let funding_owed: i128 = if pos.is_long {
+                (pos.notional_micro as i128) * funding_delta / MICRO
+            } else {
+                -((pos.notional_micro as i128) * funding_delta / MICRO)
+            };
+            let equity: i128 = (pos.margin_micro as i128) + price_pnl - funding_owed;
+            let maint: i128 = ((pos.notional_micro as u128) * (MAINTENANCE_MARGIN_BPS as u128) / 10_000) as i128;
+            if breached || equity <= maint {
                 pos.status = "liquidated".to_string();
                 pos.realized_pnl_micro = -(pos.margin_micro.min(i64::MAX as u64) as i64);
+                pos.funding_paid_micro = funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 pos.payout_micro = 0;
                 // Compute actual equity at mark price; debit bad debt from insurance fund instead of
                 // unconditionally inflating insurance on underwater gap liquidations!
-                let delta_p: i128 = if pos.is_long {
-                    (mark as i128) - (pos.entry_price_micro as i128)
-                } else {
-                    (pos.entry_price_micro as i128) - (mark as i128)
-                };
-                let price_pnl: i128 = (pos.size_base_micro as i128) * delta_p / MICRO;
-                let funding_delta = (mkt.cumulative_funding_micro as i128) - (pos.entry_funding_micro as i128);
-                let funding_owed: i128 = if pos.is_long {
-                    (pos.notional_micro as i128) * funding_delta / MICRO
-                } else {
-                    -((pos.notional_micro as i128) * funding_delta / MICRO)
-                };
-                let equity: i128 = (pos.margin_micro as i128) + price_pnl - funding_owed;
                 if equity > 0 {
                     let residual = (equity as u64).min(pos.margin_micro / 20);
                     mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_add(residual);
@@ -766,5 +809,25 @@ mod tests {
         assert!(liqs.contains(&999));
         let liq999 = engine.positions.iter().find(|p| p.id == 999).unwrap();
         assert_eq!(liq999.realized_pnl_micro, -i64::MAX);
+    }
+
+    #[test]
+    fn update_mark_and_sweep_liquidates_position_underwater_from_funding() {
+        let mut engine = ShieldedPerpEngine::new();
+        engine.register_market("FUND-USDC", "FUND", "USDC", 1_000_000, 10, Some("FUND".to_string()));
+        let (pos, _) = engine
+            .open_position("FUND-USDC", true, 10_000_000, 9.5, 1)
+            .expect("open long");
+        // Keep mark flat while forcing heavy positive funding accrual against longs.
+        let mut liquidated = false;
+        for _ in 0..10 {
+            engine.markets.get_mut("FUND-USDC").unwrap().funding_rate_bps_8h = 50_000;
+            let liqs = engine.update_mark_and_sweep("FUND-USDC", 1_000_000).unwrap();
+            if liqs.contains(&pos.id) {
+                liquidated = true;
+                break;
+            }
+        }
+        assert!(liquidated, "flat-mark position driven underwater by funding must be liquidated");
     }
 }
