@@ -26,6 +26,7 @@ pub mod registry;
 pub mod replicated;
 pub mod simplex;
 pub mod tournament;
+pub mod voc_rollup;
 pub mod watcher;
 pub mod zcash_pq_custody;
 pub mod zoda;

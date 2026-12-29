@@ -846,6 +846,8 @@ struct PqBridgeState {
     fast_bridge: penumbra_consensus_simplex::fast_bridge::FastBridgeStore,
     dex_intents_path: PathBuf,
     dex_intents: penumbra_consensus_simplex::intents::DexIntentStore,
+    voc_rollups_path: PathBuf,
+    voc_rollups: penumbra_consensus_simplex::voc_rollup::VocRollupStore,
 }
 
 /// Options for running `pd simplex-start` as a permissionless, stake-free observer / full node
@@ -9390,6 +9392,298 @@ async fn handle_dex_intent_cancel(
     })))
 }
 
+// ---------------------------------------------------------------------------
+// Polkadot-Style Multi-Sequencer VOC Sovereign Rollups (`/voc/rollups/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+struct VocRollupRegisterRequest {
+    rollup_id: String,
+    slug: String,
+    voc_token_id: String,
+    program_id_hex: String,
+    genesis_state_root_hex: String,
+    #[serde(default = "default_challenge_window")]
+    challenge_window_blocks: u64,
+    #[serde(default)]
+    min_collator_bond_micro: u64,
+    #[serde(default)]
+    treasury_escrow_cap_micro: u64,
+    initial_collators: Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>,
+}
+
+fn default_challenge_window() -> u64 {
+    6
+}
+
+#[derive(serde::Deserialize)]
+struct VocRollupAddCollatorRequest {
+    rollup_id: String,
+    collator: penumbra_consensus_simplex::voc_rollup::CollatorEntry,
+}
+
+#[derive(serde::Deserialize)]
+struct VocRollupSubmitBlockRequest {
+    rollup_id: String,
+    rollup_height: u64,
+    l1_height: u64,
+    prev_state_root_hex: String,
+    new_state_root_hex: String,
+    da_blob_hash_hex: String,
+    program_id_hex: String,
+    collator_id: String,
+    #[serde(default)]
+    settlement_deltas: Vec<penumbra_consensus_simplex::voc_rollup::SettlementDelta>,
+    sig: penumbra_consensus_simplex::voc_rollup::CollatorBlockSig,
+    #[serde(default)]
+    zk_proof_verified: bool,
+    #[serde(default)]
+    next_program_id_hex: Option<String>,
+    #[serde(default)]
+    next_collators: Option<Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+struct VocRollupChallengeRequest {
+    rollup_id: String,
+    rollup_height: u64,
+    challenger_id: String,
+    expected_state_root_hex: String,
+    #[serde(default)]
+    evidence_hex: String,
+}
+
+#[derive(serde::Deserialize)]
+struct VocRollupUpgradeProgramRequest {
+    rollup_id: String,
+    new_program_id_hex: String,
+}
+
+async fn handle_voc_rollups_list(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let mut g = st.bridge.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let h = g.height;
+    let fin = g.voc_rollups.finalize_due_blocks(h);
+    if fin > 0 {
+        let _ = g.voc_rollups.save(&g.voc_rollups_path);
+    }
+    let list: Vec<_> = g.voc_rollups.rollups.values().cloned().collect();
+    Ok(Json(serde_json::json!({
+        "l1_height": h,
+        "count": list.len(),
+        "rollups": list,
+    })))
+}
+
+async fn handle_voc_rollup_get(
+    State(st): State<PqHttpState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let h = g.height;
+    let fin = g.voc_rollups.finalize_due_blocks(h);
+    if fin > 0 {
+        let _ = g.voc_rollups.save(&g.voc_rollups_path);
+    }
+    let rec = g
+        .voc_rollups
+        .rollups
+        .get(id.trim())
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("rollup '{id}' not found")))?;
+    let (primary, fallback) = rec.expected_collators(h);
+    Ok(Json(serde_json::json!({
+        "l1_height": h,
+        "aura_primary_collator": primary,
+        "aura_fallback_collator": fallback,
+        "rollup": rec,
+    })))
+}
+
+async fn handle_voc_rollup_register(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupRegisterRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let l1_height = g.height;
+    let rec = g
+        .voc_rollups
+        .register_rollup(penumbra_consensus_simplex::voc_rollup::RegisterRollupInput {
+            rollup_id: req.rollup_id,
+            slug: req.slug,
+            voc_token_id: req.voc_token_id,
+            program_id_hex: req.program_id_hex,
+            genesis_state_root_hex: req.genesis_state_root_hex,
+            challenge_window_blocks: req.challenge_window_blocks,
+            min_collator_bond_micro: req.min_collator_bond_micro,
+            treasury_escrow_cap_micro: req.treasury_escrow_cap_micro,
+            initial_collators: req.initial_collators,
+            l1_height,
+        })
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+    push_tape(
+        &mut g,
+        "rollup",
+        &rec.rollup_id,
+        &rec.voc_token_id,
+        format!(
+            "Registered VOC rollup '{}' ({} bonded PQ collators, cap=${:.2})",
+            rec.rollup_id,
+            rec.collators.len(),
+            rec.treasury_escrow_cap_micro as f64 / 1e6
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "rollup": rec })))
+}
+
+async fn handle_voc_rollup_add_collator(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupAddCollatorRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let rec = g
+        .voc_rollups
+        .add_collator(&req.rollup_id, req.collator)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+    Ok(Json(serde_json::json!({ "ok": true, "rollup": rec })))
+}
+
+async fn handle_voc_rollup_submit_block(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupSubmitBlockRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let l1_h = g.height;
+    let _ = g.voc_rollups.finalize_due_blocks(l1_h);
+    let res = g
+        .voc_rollups
+        .submit_block(penumbra_consensus_simplex::voc_rollup::SubmitRollupBlockInput {
+            rollup_id: req.rollup_id.clone(),
+            rollup_height: req.rollup_height,
+            l1_height: req.l1_height,
+            prev_state_root_hex: req.prev_state_root_hex,
+            new_state_root_hex: req.new_state_root_hex,
+            da_blob_hash_hex: req.da_blob_hash_hex,
+            program_id_hex: req.program_id_hex,
+            collator_id: req.collator_id,
+            settlement_deltas: req.settlement_deltas,
+            sig: req.sig,
+            zk_proof_verified: req.zk_proof_verified,
+            next_program_id_hex: req.next_program_id_hex,
+            next_collators: req.next_collators,
+        });
+    match res {
+        Ok(header) => {
+            let _ = g.voc_rollups.save(&g.voc_rollups_path);
+            push_tape(
+                &mut g,
+                "rollup",
+                &header.rollup_id,
+                &header.collator_id,
+                format!(
+                    "Rollup '{}' #{} by {} (deltas={}, final={})",
+                    header.rollup_id,
+                    header.rollup_height,
+                    header.collator_id,
+                    header.settlement_deltas.len(),
+                    header.finalized
+                ),
+                None,
+            );
+            Ok(Json(serde_json::json!({ "ok": true, "header": header })))
+        }
+        Err(e) => {
+            // Persist equivocation slashes even though the block itself is rejected.
+            if matches!(
+                e,
+                penumbra_consensus_simplex::voc_rollup::VocRollupError::EquivocationSlashed { .. }
+            ) {
+                let _ = g.voc_rollups.save(&g.voc_rollups_path);
+            }
+            Err((StatusCode::CONFLICT, e.to_string()))
+        }
+    }
+}
+
+async fn handle_voc_rollup_challenge(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupChallengeRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let h = g.height;
+    let chal = g
+        .voc_rollups
+        .challenge_block(
+            &req.rollup_id,
+            req.rollup_height,
+            &req.challenger_id,
+            &req.expected_state_root_hex,
+            &req.evidence_hex,
+            h,
+        )
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+    push_tape(
+        &mut g,
+        "rollup",
+        &req.rollup_id,
+        &chal.slashed_collator_id,
+        format!(
+            "CHALLENGED '{}' #{} — slashed {}, rolled back {} blk(s)",
+            req.rollup_id, chal.rollup_height, chal.slashed_collator_id, chal.rolled_back_blocks
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "challenge": chal })))
+}
+
+async fn handle_voc_rollup_upgrade_program(
+    State(st): State<PqHttpState>,
+    Json(req): Json<VocRollupUpgradeProgramRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let rec = g
+        .voc_rollups
+        .upgrade_program(&req.rollup_id, &req.new_program_id_hex)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+    push_tape(
+        &mut g,
+        "rollup",
+        &rec.rollup_id,
+        "upgrade",
+        format!(
+            "Upgraded '{}' program_id -> {}..",
+            rec.rollup_id,
+            &rec.program_id_hex[..12.min(rec.program_id_hex.len())]
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({ "ok": true, "rollup": rec })))
+}
+
 async fn handle_stake_delegations(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
@@ -14299,6 +14593,10 @@ pub async fn run_simplex_node(
         dex_intents: penumbra_consensus_simplex::intents::DexIntentStore::load_or_init(
             &data_dir.join("dex_intents.json"),
         ),
+        voc_rollups_path: data_dir.join("voc_rollups.json"),
+        voc_rollups: penumbra_consensus_simplex::voc_rollup::VocRollupStore::load_or_init(
+            &data_dir.join("voc_rollups.json"),
+        ),
     }));
 
     // Load persisted multi-timeframe DEX candle rollup archive and catch up from Cnidarium in background.
@@ -17358,6 +17656,13 @@ pub async fn run_simplex_node(
         .route("/dex/intents/submit", post(handle_dex_intent_submit))
         .route("/dex/intents/fill", post(handle_dex_intent_fill))
         .route("/dex/intents/cancel", post(handle_dex_intent_cancel))
+        .route("/voc/rollups", get(handle_voc_rollups_list))
+        .route("/voc/rollups/:id", get(handle_voc_rollup_get))
+        .route("/voc/rollups/register", post(handle_voc_rollup_register))
+        .route("/voc/rollups/collator", post(handle_voc_rollup_add_collator))
+        .route("/voc/rollups/submit-block", post(handle_voc_rollup_submit_block))
+        .route("/voc/rollups/challenge", post(handle_voc_rollup_challenge))
+        .route("/voc/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/gov/proposals", get(handle_gov_proposals))
         .route("/stake/delegations", get(handle_stake_delegations))
