@@ -17,6 +17,8 @@ use penumbra_pq_pool::blake3_hash;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod mpp;
+
 pub use penumbra_consensus_simplex::voc_rollup::{
     RollupChallengeRecord, VocRollupError, VocRollupRecord, VocRollupStore,
 };

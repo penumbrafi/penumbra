@@ -7233,9 +7233,11 @@ dependencies = [
 name = "penumbra-voc-rollup-sdk"
 version = "2.1.1"
 dependencies = [
+ "base64 0.21.7",
  "hex",
  "penumbra-consensus-simplex",
  "penumbra-pq-pool",
+ "postcard",
  "reqwest 0.12.9",
  "serde",
  "serde_json",

@@ -1,8 +1,8 @@
-//! Example 2: **Compute Market DAO** (`compute-dao`) VOC Sovereign Rollup.
+//! Example 2: **Compute Market** (`compute-market`) Syndicate Penumbra Rollup.
 //!
 //! Demonstrates moving all experimental AI compute marketplace state — GPU host
 //! registries, dynamic pricing, PayWord settlement, SLA discounts, and SwiGLU/quality
-//! drift slashing — **OUT of Penumbra L1** and into a sovereign VOC rollup capped to
+//! drift slashing — **OUT of Penumbra L1** and into a sovereign syndicate rollup capped to
 //! its own treasury. If an ML auditing rule fails, Penumbra L1 never notices.
 //!
 //! Run live against testnet:
@@ -13,7 +13,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use penumbra_consensus_simplex::voc_rollup::SettlementDelta;
-use penumbra_pq_pool::blake3_hash;
+use penumbra_pq_pool::{blake3_hash, PqSpendKey};
+use penumbra_voc_rollup_sdk::mpp::{
+    format_www_authenticate, parse_authorization, MppCredentialPayload, MppPaywordClient, MppServer,
+};
 use penumbra_voc_rollup_sdk::{BatchOutcome, CollatorSpec, MultiCollatorCluster, VocStateMachine};
 use serde::{Deserialize, Serialize};
 
@@ -58,13 +61,13 @@ enum ComputeTx {
         payword_preimage_hex: String,
         measured_ttft_ms: u32,
     },
-    /// Experimental quality auditing lives strictly inside the Compute DAO rollup!
+    /// Experimental quality auditing lives strictly inside the Compute Market rollup!
     ReportQualityDrift {
         host_id: String,
         drift_ppm: u32,
         auditor_pq_addr: String,
     },
-    /// Self-sovereign DAO policy upgrade via `next_program_id_hex`.
+    /// Self-sovereign syndicate policy upgrade via `next_program_id_hex`.
     UpgradeRouterPolicy {
         new_policy_hash_hex: String,
         max_allowed_drift_ppm: u32,
@@ -208,6 +211,37 @@ async fn main() {
         slashes_executed: 0,
     };
 
+    // MPP (HTTP 402) `method="penumbra", intent="session"` demo using BLAKE3 PayWord streaming.
+    let provider_addr = PqSpendKey::from_seed([0x41u8; 32]).address(0).to_penumbra2_string();
+    let mut mpp = MppServer::new("compute.rotko.net", blake3_hash(b"mpp-secret", b"compute"), &rpc);
+    let now_unix = 1_767_000_000u64;
+    let sess_ch = mpp
+        .issue_session_challenge(2_000, "USDC", &provider_addr, 5_000, 600, now_unix)
+        .expect("issue MPP session challenge");
+    println!(
+        "[compute-market] MPP 402 WWW-Authenticate: {}",
+        format_www_authenticate(&sess_ch)
+    );
+    let mut pw_client = MppPaywordClient::new(
+        blake3_hash(b"mpp-channel", b"sess-9001"),
+        blake3_hash(b"payword", b"sess-9001"),
+        5_000,
+    );
+    let v1 = pw_client.next_voucher_header(sess_ch.clone(), 1_000).expect("voucher 1");
+    let (r1, d1) = mpp.verify_session_header(&v1, 1_000, now_unix + 1).expect("verify v1");
+    let v2 = pw_client.next_voucher_header(sess_ch, 1_500).expect("voucher 2");
+    let (r2, d2) = mpp.verify_session_header(&v2, 1_500, now_unix + 2).expect("verify v2");
+    let final_preimage_hex = match parse_authorization(&v2).expect("parse v2").payload {
+        MppCredentialPayload::Voucher { preimage_hex, .. } => preimage_hex,
+        _ => unreachable!(),
+    };
+    println!(
+        "[compute-market] MPP session streamed v1(+{d1}u={}) -> v2(+{d2}u={}) total={}u",
+        r1.amount,
+        r2.amount,
+        pw_client.units_paid(),
+    );
+
     let specs = CollatorSpec::demo_set("cmp", 820, 3, 10_000_000);
     let mut cluster = MultiCollatorCluster::new(state, &rpc, specs);
     cluster.register_if_needed().await.expect("register rollup");
@@ -237,7 +271,7 @@ async fn main() {
             session_id: "sess-9001".into(),
             host_id: "gpu-bkk-01".into(),
             tokens_served: 2_500_000, // $5.00 payout
-            payword_preimage_hex: hex::encode(blake3_hash(b"payword", b"sess-9001")),
+            payword_preimage_hex: final_preimage_hex,
             measured_ttft_ms: 190,
         }],
         vec![

@@ -13,7 +13,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use penumbra_consensus_simplex::voc_rollup::SettlementDelta;
-use penumbra_pq_pool::blake3_hash;
+use penumbra_pq_pool::{asset_id_from_denom, blake3_hash, PqNote, PqSpendKey};
+use penumbra_voc_rollup_sdk::mpp::{
+    build_charge_credential, format_authorization, format_payment_receipt, format_www_authenticate,
+    parse_authorization, MppServer,
+};
 use penumbra_voc_rollup_sdk::{BatchOutcome, CollatorSpec, MultiCollatorCluster, VocStateMachine};
 use serde::{Deserialize, Serialize};
 
@@ -172,6 +176,40 @@ async fn main() {
         treasury_revenue_micro: 0,
         royalties_paid_micro: 0,
     };
+
+    // MPP (HTTP 402) `method="penumbra", intent="charge"` demo for order ord-101 ($10 USDC).
+    let recipient_addr = PqSpendKey::from_seed([0x31u8; 32]).address(0);
+    let mut mpp = MppServer::new("stitches.net", blake3_hash(b"mpp-secret", b"stitches"), &rpc);
+    let now_unix = 1_767_000_000u64;
+    let ch = mpp
+        .issue_charge_challenge(
+            10_000_000,
+            "USDC",
+            &recipient_addr.to_penumbra2_string(),
+            "ord-101",
+            300,
+            now_unix,
+        )
+        .expect("issue MPP charge challenge");
+    println!(
+        "[embroidery-rsi] MPP 402 WWW-Authenticate: {}",
+        format_www_authenticate(&ch)
+    );
+    let note = PqNote::new(asset_id_from_denom("USDC"), 10_000_000, recipient_addr, [0x91u8; 32]);
+    let cm_hex = hex::encode(note.commitment());
+    let cred = build_charge_credential(ch, "0xtx_demo_ord_101".into(), 0, &note)
+        .expect("build charge credential");
+    let auth_hdr = format_authorization(&cred).expect("format Authorization");
+    let parsed = parse_authorization(&auth_hdr).expect("parse Authorization");
+    let receipt = mpp
+        .verify_charge_note_locally(&parsed, &cm_hex, now_unix + 1)
+        .expect("verify MPP charge");
+    println!(
+        "[embroidery-rsi] MPP 200 Payment-Receipt: {} ({} {})",
+        format_payment_receipt(&receipt).expect("format receipt"),
+        receipt.amount,
+        receipt.currency,
+    );
 
     let specs = CollatorSpec::demo_set("emb", 810, 3, 10_000_000);
     let mut cluster = MultiCollatorCluster::new(state, &rpc, specs);

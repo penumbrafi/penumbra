@@ -123,7 +123,33 @@ design — borrowing Polkadot XCM's typed sovereign-origin model without nested
   of `(seq, asset, amount, memo)` that rollup blocks must consume in order so
   collators cannot silently censor inbound deposits or messages.
 
-## 6. Inspecting Live Rollups
+## 6. Machine Payments Protocol (MPP / HTTP 402)
+
+`penumbra_voc_rollup_sdk::mpp` adds drop-in support for the **Machine Payments
+Protocol (MPP / HTTP `402 Payment Required`)** via `method="penumbra"` — zero
+accounts, zero API keys, and zero L1 consensus changes:
+
+- **`method="penumbra", intent="charge"` (one-shot payments):**
+  Servers respond `402` with `WWW-Authenticate: Payment id="...", realm="...",
+  method="penumbra", intent="charge", request="<base64url>"` specifying
+  `amount`, `currency` (`USDC`, `USDT`, `TAZ`, `UM`, etc.), and a shielded
+  `recipient` (`penumbra2_...`). Clients pay a real shielded `PqNote` and retry
+  with `Authorization: Payment <base64url>`. `MppServer::verify_charge_header`
+  verifies finalized commitment inclusion via
+  `GET <rpc>/pq/notes?since=<output_pos>&limit=1`, blocks replays, and returns
+  a `Payment-Receipt` header.
+- **`method="penumbra", intent="session"` (metered streaming via PayWord):**
+  Clients open one BLAKE3 PayWord hash chain (`MppPaywordClient`) and advance
+  the revealed preimage monotonically per HTTP request.
+  `MppServer::verify_session_header` verifies each step in **~1 µs** via
+  `O(delta)` hashing (`penumbra_pq_pool::compute::chain_hash`) and settles
+  on-chain once when closing the session.
+- **Multi-rail by default:** `parse_www_authenticate` handles comma-separated
+  `Payment` challenges, so a syndicate API (such as `stitches.net`) can offer
+  `method="penumbra"` right alongside `method="stripe"` or `method="tempo"` on
+  the exact same `402` response.
+
+## 7. Inspecting Live Rollups
 
 ```sh
 curl -s https://pq.penumbra2.rotko.net/syndicates/rollups | jq
