@@ -1,8 +1,8 @@
-//! Polkadot-Style Multi-Sequencer VOC Sovereign Rollup Layer (`voc_rollup`).
+//! Multi-Sequencer Syndicate ZK Rollup Layer (`syndicate_rollup`).
 //!
-//! Keeps Penumbra v2 L1 minimal and oracle-free while letting any Permanent Company (VOC)
-//! — such as `stitches-rsi` (RSI embroidery digitizing guild) or a Compute DAO — run its own
-//! sovereign rollup with:
+//! Keeps Penumbra v2 L1 minimal and oracle-free while letting any Syndicate
+//! — such as `stitches-rsi` (embroidery digitizing guild) or a compute market — run its own
+//! sovereign ZK rollup with:
 //! 1. **Bonded multi-sequencer collator set** signed with pure-BLAKE3 XMSS-lite
 //!    (`ligerito-wots` WOTS+C, depth-8 Merkle tree = 256 slots/epoch, 528 B/sig, 100% PQ).
 //! 2. **Polkadot Aura slot rotation + async-backing fallback**: primary collator is
@@ -10,9 +10,9 @@
 //!    `l1_height > last_l1_height + 1`.
 //! 3. **Objective equivocation slashing**: two distinct validly-signed headers for the same
 //!    `(rollup_height, collator_id)` slash the collator immediately and disable it.
-//! 4. **Optimistic challenge rollback + optional Ligerito validity proof instant finality**.
+//! 4. **ZK-only instant finality**: every block requires a verified Ligerito RV32I validity proof.
 //! 5. **Hard blast-radius cap**: `disbursed + pending + deltas <= treasury_escrow_cap_micro`.
-//!    No rollup bug can ever mint unbacked `UM`, touch another VOC's treasury, or halt L1.
+//!    No rollup bug can ever mint unbacked `UM`, touch another Syndicate's treasury, or halt L1.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 pub const COLLATOR_TREE_DEPTH: usize = 8;
 pub const COLLATOR_EPOCH_SLOTS: usize = 1 << COLLATOR_TREE_DEPTH; // 256
-pub const MAX_VOC_ROLLUPS: usize = 256;
+pub const MAX_SYNDICATE_ROLLUPS: usize = 256;
 pub const MAX_RECENT_FINALIZED_BLOCKS: usize = 64;
 pub const MAX_SETTLEMENT_DELTAS_PER_BLOCK: usize = 64;
 /// Wire prefix distinguishing Simplex-consensus rollup transactions inside `pq_txs`.
@@ -32,7 +32,7 @@ pub const ROLLUP_CONSENSUS_TX_MAGIC: [u8; 4] = *b"P2RL";
 pub const DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 100;
 /// Maximum recent verified DA batch word vectors retained per rollup.
 pub const MAX_RECENT_DA_BATCHES: usize = 256;
-/// Default L1 idle window before anyone can advance a `zk_required` rollup permissionlessly.
+/// Default L1 idle window before anyone can advance a ZK rollup permissionlessly.
 pub const DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 16;
 
 /// Derive the canonical keyless shielded vault `PqAddress` for a Syndicate Rollup.
@@ -40,11 +40,12 @@ pub const DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 16;
 /// No spending key (`Vision4(ivk || d)`) preimage exists for this address; funds deposited
 /// here can only be released by finalized ZK-verified L1 rollup settlement deltas or by a
 /// matured censorship-resistant `ForceExit`.
-pub fn voc_rollup_vault_address(chain_id: &str, rollup_id: &str) -> PqAddress {
+pub fn rollup_vault_address(chain_id: &str, rollup_id: &str) -> PqAddress {
     let mut pre = Vec::with_capacity(chain_id.len() + rollup_id.len() + 1);
     pre.extend_from_slice(chain_id.trim().as_bytes());
     pre.push(0);
     pre.extend_from_slice(rollup_id.trim().as_bytes());
+    // Domain tag is frozen so previously registered live vault addresses never drift.
     let div_h = blake3_hash(b"penumbra2-voc-rollup-vault-div-v1", &pre);
     let mut diversifier = [0u8; 16];
     diversifier.copy_from_slice(&div_h[..16]);
@@ -57,6 +58,7 @@ pub fn voc_rollup_vault_address(chain_id: &str, rollup_id: &str) -> PqAddress {
         spend_tag,
     }
 }
+
 
 pub fn collator_domain(entity_id: u32, epoch: u64, slot_idx: u32) -> Domain {
     let mut eid = [0u8; 16];
@@ -128,10 +130,10 @@ impl CollatorWotsKeypair {
         hex::encode(self.root())
     }
 
-    pub fn sign_header(&self, slot_idx: u32, header_hash: &[u8; 32]) -> Result<CollatorBlockSig, VocRollupError> {
+    pub fn sign_header(&self, slot_idx: u32, header_hash: &[u8; 32]) -> Result<CollatorBlockSig, SyndicateRollupError> {
         let idx = slot_idx as usize;
         if idx >= COLLATOR_EPOCH_SLOTS {
-            return Err(VocRollupError::Invalid("slot_idx out of epoch tree range"));
+            return Err(SyndicateRollupError::Invalid("slot_idx out of epoch tree range"));
         }
         let kp = &self.keys[idx];
         let sig = kp.sign(header_hash);
@@ -370,8 +372,6 @@ pub struct RollupBlockHeader {
     pub zoda_root_hex: Option<String>,
     #[serde(default)]
     pub disbursed_settlements: Vec<DisbursedSettlement>,
-    pub finalize_at_l1_height: u64,
-    pub challenged: bool,
     pub finalized: bool,
 }
 
@@ -388,24 +388,11 @@ pub struct EquivocationSlashRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RollupChallengeRecord {
-    pub rollup_height: u64,
-    pub challenger_id: String,
-    pub slashed_collator_id: String,
-    pub disputed_state_root_hex: String,
-    pub expected_state_root_hex: String,
-    pub evidence_hex: String,
-    pub rolled_back_blocks: usize,
-    pub l1_height: u64,
-    #[serde(default)]
-    pub slash_tx_hash: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VocRollupRecord {
+pub struct SyndicateRollupRecord {
     pub rollup_id: String,
     pub slug: String,
-    pub voc_token_id: String,
+    #[serde(alias = "share_token_id")]
+    pub share_token_id: String,
     pub program_id_hex: String,
     pub genesis_state_root_hex: String,
     pub state_root_hex: String,
@@ -413,15 +400,11 @@ pub struct VocRollupRecord {
     pub rollup_height: u64,
     pub finalized_height: u64,
     pub last_l1_height: u64,
-    pub challenge_window_blocks: u64,
     pub min_collator_bond_micro: u64,
     pub treasury_escrow_cap_micro: u64,
     pub treasury_disbursed_micro: u64,
-    pub treasury_pending_micro: u64,
     #[serde(default)]
     pub treasury_pq_addr: String,
-    #[serde(default)]
-    pub zk_required: bool,
     #[serde(default)]
     pub require_funded_vault: bool,
     #[serde(default)]
@@ -441,20 +424,16 @@ pub struct VocRollupRecord {
     #[serde(default)]
     pub latest_state_words: Option<Vec<u32>>,
     pub collators: Vec<CollatorEntry>,
-    pub pending_blocks: Vec<RollupBlockHeader>,
     pub finalized_blocks: Vec<RollupBlockHeader>,
     pub equivocation_slashes: Vec<EquivocationSlashRecord>,
-    pub challenges: Vec<RollupChallengeRecord>,
     #[serde(default)]
     pub authored_headers_by_height: BTreeMap<String, String>,
 }
 
-impl VocRollupRecord {
+impl SyndicateRollupRecord {
     pub fn remaining_cap_micro(&self) -> u64 {
-        let committed = self
-            .treasury_disbursed_micro
-            .saturating_add(self.treasury_pending_micro);
-        self.treasury_escrow_cap_micro.saturating_sub(committed)
+        self.treasury_escrow_cap_micro
+            .saturating_sub(self.treasury_disbursed_micro)
     }
 
     pub fn active_collators(&self) -> Vec<&CollatorEntry> {
@@ -486,9 +465,7 @@ impl VocRollupRecord {
     }
 
     pub fn is_permissionless_fallback_open(&self, l1_height: u64) -> bool {
-        self.zk_required
-            && self.pending_blocks.is_empty()
-            && l1_height >= self.last_l1_height.saturating_add(self.effective_permissionless_fallback_blocks())
+        l1_height >= self.last_l1_height.saturating_add(self.effective_permissionless_fallback_blocks())
     }
 
     fn header_key(rollup_height: u64, collator_id: &str) -> String {
@@ -497,16 +474,16 @@ impl VocRollupRecord {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct VocRollupStore {
+pub struct SyndicateRollupStore {
     #[serde(default)]
-    pub rollups: BTreeMap<String, VocRollupRecord>,
+    pub rollups: BTreeMap<String, SyndicateRollupRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum VocRollupError {
+pub enum SyndicateRollupError {
     #[error("invalid rollup request: {0}")]
     Invalid(&'static str),
-    #[error("rollup capacity ({MAX_VOC_ROLLUPS}) reached")]
+    #[error("rollup capacity ({MAX_SYNDICATE_ROLLUPS}) reached")]
     CapacityReached,
     #[error("rollup '{0}' already exists")]
     AlreadyExists(String),
@@ -539,14 +516,8 @@ pub enum VocRollupError {
         rollup_height: u64,
         slashed_bond_micro: u64,
     },
-    #[error("blast-radius cap exceeded: requested {requested} exceeds remaining VOC treasury escrow {available}")]
+    #[error("blast-radius cap exceeded: requested {requested} exceeds remaining treasury escrow {available}")]
     BlastRadiusExceeded { requested: u64, available: u64 },
-    #[error("pending block at rollup height {0} not found or already finalized")]
-    PendingBlockNotFound(u64),
-    #[error("challenge window closed for rollup height {0}")]
-    ChallengeWindowClosed(u64),
-    #[error("collator '{0}' still has unfinalized pending blocks; wait for finalization before unbonding")]
-    PendingBlocksUnfinalized(String),
     #[error("collator '{0}' has been slashed and cannot unbond")]
     AlreadySlashed(String),
     #[error("invalid consumed_inbox_seq: prev={prev}, got={got}, max={max}")]
@@ -580,14 +551,13 @@ pub enum VocRollupError {
 pub struct RegisterRollupInput {
     pub rollup_id: String,
     pub slug: String,
-    pub voc_token_id: String,
+    #[serde(alias = "share_token_id")]
+    pub share_token_id: String,
     pub program_id_hex: String,
     pub genesis_state_root_hex: String,
-    pub challenge_window_blocks: u64,
     pub min_collator_bond_micro: u64,
     pub treasury_escrow_cap_micro: u64,
     pub treasury_pq_addr: String,
-    pub zk_required: bool,
     #[serde(default)]
     pub require_funded_vault: bool,
     #[serde(default)]
@@ -665,21 +635,21 @@ pub fn decode_rollup_consensus_tx(bytes: &[u8]) -> Option<Result<RollupConsensus
 fn normalize_collator_set(
     cols: Vec<CollatorEntry>,
     min_bond: u64,
-) -> Result<Vec<CollatorEntry>, VocRollupError> {
+) -> Result<Vec<CollatorEntry>, SyndicateRollupError> {
     if cols.is_empty() {
-        return Err(VocRollupError::Invalid("collator set must be non-empty"));
+        return Err(SyndicateRollupError::Invalid("collator set must be non-empty"));
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::with_capacity(cols.len());
     for mut c in cols {
         if c.collator_id.trim().is_empty() || !is_hex32(&c.wots_root_hex) {
-            return Err(VocRollupError::Invalid("invalid collator entry"));
+            return Err(SyndicateRollupError::Invalid("invalid collator entry"));
         }
         if !seen.insert(c.collator_id.clone()) {
-            return Err(VocRollupError::DuplicateCollator(c.collator_id));
+            return Err(SyndicateRollupError::DuplicateCollator(c.collator_id));
         }
         if c.bond_micro < min_bond {
-            return Err(VocRollupError::InsufficientBond {
+            return Err(SyndicateRollupError::InsufficientBond {
                 got: c.bond_micro,
                 min: min_bond,
             });
@@ -692,7 +662,7 @@ fn normalize_collator_set(
     Ok(out)
 }
 
-fn apply_sovereign_governance_outputs(rec: &mut VocRollupRecord, blk: &RollupBlockHeader) {
+fn apply_sovereign_governance_outputs(rec: &mut SyndicateRollupRecord, blk: &RollupBlockHeader) {
     if let Some(ref next_prog) = blk.next_program_id_hex {
         rec.program_id_hex = next_prog.trim().to_ascii_lowercase();
     }
@@ -739,20 +709,20 @@ fn is_hex32(s: &str) -> bool {
     hex::decode(s.trim()).map(|b| b.len() == 32).unwrap_or(false)
 }
 
-fn sum_deltas(deltas: &[SettlementDelta]) -> Result<u64, VocRollupError> {
+fn sum_deltas(deltas: &[SettlementDelta]) -> Result<u64, SyndicateRollupError> {
     if deltas.len() > MAX_SETTLEMENT_DELTAS_PER_BLOCK {
-        return Err(VocRollupError::Invalid("too many settlement deltas in block"));
+        return Err(SyndicateRollupError::Invalid("too many settlement deltas in block"));
     }
     let mut sum = 0u64;
     for d in deltas {
         sum = sum
             .checked_add(d.amount_micro)
-            .ok_or(VocRollupError::Invalid("settlement delta overflow"))?;
+            .ok_or(SyndicateRollupError::Invalid("settlement delta overflow"))?;
     }
     Ok(sum)
 }
 
-impl VocRollupStore {
+impl SyndicateRollupStore {
     pub fn load_or_init(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -774,39 +744,39 @@ impl VocRollupStore {
     pub fn register_rollup(
         &mut self,
         input: RegisterRollupInput,
-    ) -> Result<VocRollupRecord, VocRollupError> {
+    ) -> Result<SyndicateRollupRecord, SyndicateRollupError> {
         let id = input.rollup_id.trim().to_string();
         if id.is_empty() || id.len() > 64 {
-            return Err(VocRollupError::Invalid("rollup_id must be 1..=64 chars"));
+            return Err(SyndicateRollupError::Invalid("rollup_id must be 1..=64 chars"));
         }
         if self.rollups.contains_key(&id) {
-            return Err(VocRollupError::AlreadyExists(id));
+            return Err(SyndicateRollupError::AlreadyExists(id));
         }
-        if self.rollups.len() >= MAX_VOC_ROLLUPS {
-            return Err(VocRollupError::CapacityReached);
+        if self.rollups.len() >= MAX_SYNDICATE_ROLLUPS {
+            return Err(SyndicateRollupError::CapacityReached);
         }
-        if input.voc_token_id.trim().is_empty() {
-            return Err(VocRollupError::Invalid("voc_token_id is required"));
+        if input.share_token_id.trim().is_empty() {
+            return Err(SyndicateRollupError::Invalid("share_token_id is required"));
         }
         if !is_hex32(&input.program_id_hex) || !is_hex32(&input.genesis_state_root_hex) {
-            return Err(VocRollupError::Invalid(
+            return Err(SyndicateRollupError::Invalid(
                 "program_id_hex and genesis_state_root_hex must be 32-byte hex",
             ));
         }
         if input.initial_collators.is_empty() {
-            return Err(VocRollupError::Invalid("at least one initial collator required"));
+            return Err(SyndicateRollupError::Invalid("at least one initial collator required"));
         }
         let mut seen = std::collections::BTreeSet::new();
         let mut cols = Vec::with_capacity(input.initial_collators.len());
         for mut c in input.initial_collators {
             if c.collator_id.trim().is_empty() || !is_hex32(&c.wots_root_hex) {
-                return Err(VocRollupError::Invalid("invalid collator entry"));
+                return Err(SyndicateRollupError::Invalid("invalid collator entry"));
             }
             if !seen.insert(c.collator_id.clone()) {
-                return Err(VocRollupError::DuplicateCollator(c.collator_id));
+                return Err(SyndicateRollupError::DuplicateCollator(c.collator_id));
             }
             if c.bond_micro < input.min_collator_bond_micro {
-                return Err(VocRollupError::InsufficientBond {
+                return Err(SyndicateRollupError::InsufficientBond {
                     got: c.bond_micro,
                     min: input.min_collator_bond_micro,
                 });
@@ -818,10 +788,10 @@ impl VocRollupStore {
             cols.push(c);
         }
         let gen = input.genesis_state_root_hex.trim().to_ascii_lowercase();
-        let rec = VocRollupRecord {
+        let rec = SyndicateRollupRecord {
             rollup_id: id.clone(),
             slug: input.slug.trim().to_string(),
-            voc_token_id: input.voc_token_id.trim().to_string(),
+            share_token_id: input.share_token_id.trim().to_string(),
             program_id_hex: input.program_id_hex.trim().to_ascii_lowercase(),
             genesis_state_root_hex: gen.clone(),
             state_root_hex: gen.clone(),
@@ -829,13 +799,10 @@ impl VocRollupStore {
             rollup_height: 0,
             finalized_height: 0,
             last_l1_height: input.l1_height,
-            challenge_window_blocks: input.challenge_window_blocks,
             min_collator_bond_micro: input.min_collator_bond_micro,
             treasury_escrow_cap_micro: input.treasury_escrow_cap_micro,
             treasury_disbursed_micro: 0,
-            treasury_pending_micro: 0,
             treasury_pq_addr: input.treasury_pq_addr.trim().to_string(),
-            zk_required: input.zk_required,
             require_funded_vault: input.require_funded_vault,
             escape_hatch_delay_blocks: if input.escape_hatch_delay_blocks == 0 {
                 DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS
@@ -854,10 +821,8 @@ impl VocRollupStore {
             da_batches: BTreeMap::new(),
             latest_state_words: None,
             collators: cols,
-            pending_blocks: Vec::new(),
             finalized_blocks: Vec::new(),
             equivocation_slashes: Vec::new(),
-            challenges: Vec::new(),
             authored_headers_by_height: BTreeMap::new(),
         };
         self.rollups.insert(id, rec.clone());
@@ -868,23 +833,23 @@ impl VocRollupStore {
         &mut self,
         rollup_id: &str,
         mut collator: CollatorEntry,
-    ) -> Result<VocRollupRecord, VocRollupError> {
+    ) -> Result<SyndicateRollupRecord, SyndicateRollupError> {
         let rec = self
             .rollups
             .get_mut(rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
         if collator.collator_id.trim().is_empty() || !is_hex32(&collator.wots_root_hex) {
-            return Err(VocRollupError::Invalid("invalid collator entry"));
+            return Err(SyndicateRollupError::Invalid("invalid collator entry"));
         }
         if rec
             .collators
             .iter()
             .any(|c| c.collator_id == collator.collator_id)
         {
-            return Err(VocRollupError::DuplicateCollator(collator.collator_id));
+            return Err(SyndicateRollupError::DuplicateCollator(collator.collator_id));
         }
         if collator.bond_micro < rec.min_collator_bond_micro {
-            return Err(VocRollupError::InsufficientBond {
+            return Err(SyndicateRollupError::InsufficientBond {
                 got: collator.bond_micro,
                 min: rec.min_collator_bond_micro,
             });
@@ -900,17 +865,17 @@ impl VocRollupStore {
     pub fn submit_block(
         &mut self,
         input: SubmitRollupBlockInput,
-    ) -> Result<RollupBlockHeader, VocRollupError> {
+    ) -> Result<RollupBlockHeader, SyndicateRollupError> {
         let rec = self
             .rollups
             .get_mut(input.rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(input.rollup_id.clone()))?;
+            .ok_or_else(|| SyndicateRollupError::NotFound(input.rollup_id.clone()))?;
         if !is_hex32(&input.prev_state_root_hex)
             || !is_hex32(&input.new_state_root_hex)
             || !is_hex32(&input.da_blob_hash_hex)
             || !is_hex32(&input.program_id_hex)
         {
-            return Err(VocRollupError::Invalid("state roots, da_blob_hash, and program_id must be 32-byte hex"));
+            return Err(SyndicateRollupError::Invalid("state roots, da_blob_hash, and program_id must be 32-byte hex"));
         }
         let header_hash = compute_rollup_header_hash(
             &rec.rollup_id,
@@ -927,24 +892,24 @@ impl VocRollupStore {
             input.consumed_inbox_seq,
         );
         let header_hash_hex = hex::encode(header_hash);
-        let hk = VocRollupRecord::header_key(input.rollup_height, &input.collator_id);
+        let hk = SyndicateRollupRecord::header_key(input.rollup_height, &input.collator_id);
 
         let col_idx_opt: Option<usize> = if input.permissionless_fallback {
-            if !rec.zk_required || !input.zk_proof_verified {
-                return Err(VocRollupError::Invalid(
-                    "permissionless fallback requires zk_required and a verified ZK proof",
+            if !input.zk_proof_verified {
+                return Err(SyndicateRollupError::Invalid(
+                    "permissionless fallback requires a verified Ligerito-VM ZK proof",
                 ));
             }
             if input.next_program_id_hex.is_some() || input.next_collators.is_some() {
-                return Err(VocRollupError::Invalid(
+                return Err(SyndicateRollupError::Invalid(
                     "permissionless fallback blocks cannot mutate program_id or collators",
                 ));
             }
             let opens_at = rec
                 .last_l1_height
                 .saturating_add(rec.effective_permissionless_fallback_blocks());
-            if !rec.pending_blocks.is_empty() || input.l1_height < opens_at {
-                return Err(VocRollupError::PermissionlessFallbackNotOpen {
+            if input.l1_height < opens_at {
+                return Err(SyndicateRollupError::PermissionlessFallbackNotOpen {
                     opens_at,
                     current_l1_height: input.l1_height,
                 });
@@ -955,13 +920,13 @@ impl VocRollupStore {
                 .collators
                 .iter()
                 .position(|c| c.collator_id == input.collator_id && c.active && !c.slashed)
-                .ok_or_else(|| VocRollupError::UnknownCollator(input.collator_id.clone()))?;
+                .ok_or_else(|| SyndicateRollupError::UnknownCollator(input.collator_id.clone()))?;
             let col_entity = rec.collators[col_idx].entity_id;
             let col_epoch = rec.collators[col_idx].wots_epoch;
             let col_root = rec.collators[col_idx].wots_root_hex.clone();
 
             if !verify_collator_sig(col_entity, col_epoch, &col_root, &header_hash, &input.sig) {
-                return Err(VocRollupError::InvalidSignature);
+                return Err(SyndicateRollupError::InvalidSignature);
             }
 
             // Objective equivocation check: double-signing the same (rollup_height, collator_id)
@@ -983,7 +948,7 @@ impl VocRollupStore {
                         l1_height: input.l1_height,
                         slash_tx_hash: None,
                     });
-                    return Err(VocRollupError::EquivocationSlashed {
+                    return Err(SyndicateRollupError::EquivocationSlashed {
                         collator_id: input.collator_id,
                         rollup_height: input.rollup_height,
                         slashed_bond_micro: slashed_bond,
@@ -997,7 +962,7 @@ impl VocRollupStore {
             let authorized = input.collator_id == primary
                 || fallback_opt.as_deref() == Some(input.collator_id.as_str());
             if !authorized {
-                return Err(VocRollupError::WrongSlotLeader {
+                return Err(SyndicateRollupError::WrongSlotLeader {
                     l1_height: input.l1_height,
                     got: input.collator_id,
                     primary,
@@ -1009,21 +974,21 @@ impl VocRollupStore {
 
         let expected_h = rec.rollup_height + 1;
         if input.rollup_height != expected_h {
-            return Err(VocRollupError::BadHeight {
+            return Err(SyndicateRollupError::BadHeight {
                 expected: expected_h,
                 got: input.rollup_height,
             });
         }
         let prev_norm = input.prev_state_root_hex.trim().to_ascii_lowercase();
         if prev_norm != rec.state_root_hex {
-            return Err(VocRollupError::BadPrevRoot {
+            return Err(SyndicateRollupError::BadPrevRoot {
                 expected: rec.state_root_hex.clone(),
                 got: prev_norm,
             });
         }
         let prog_norm = input.program_id_hex.trim().to_ascii_lowercase();
         if prog_norm != rec.program_id_hex {
-            return Err(VocRollupError::BadProgramId {
+            return Err(SyndicateRollupError::BadProgramId {
                 expected: rec.program_id_hex.clone(),
                 got: prog_norm,
             });
@@ -1032,7 +997,7 @@ impl VocRollupStore {
         let next_prog_norm = match input.next_program_id_hex {
             Some(ref p) => {
                 if !is_hex32(p) {
-                    return Err(VocRollupError::Invalid(
+                    return Err(SyndicateRollupError::Invalid(
                         "next_program_id_hex must be 32-byte hex",
                     ));
                 }
@@ -1045,8 +1010,8 @@ impl VocRollupStore {
             None => None,
         };
 
-        if rec.zk_required && !input.zk_proof_verified {
-            return Err(VocRollupError::Invalid(
+        if !input.zk_proof_verified {
+            return Err(SyndicateRollupError::Invalid(
                 "rollup requires a verified Ligerito-VM ZK proof for every block",
             ));
         }
@@ -1054,7 +1019,7 @@ impl VocRollupStore {
         if input.consumed_inbox_seq < rec.consumed_inbox_seq
             || input.consumed_inbox_seq > rec.next_inbox_seq
         {
-            return Err(VocRollupError::BadInboxSeq {
+            return Err(SyndicateRollupError::BadInboxSeq {
                 prev: rec.consumed_inbox_seq,
                 got: input.consumed_inbox_seq,
                 max: rec.next_inbox_seq,
@@ -1068,12 +1033,12 @@ impl VocRollupStore {
                 let entry = per_denom.entry(d.denom.trim()).or_insert(0);
                 *entry = entry
                     .checked_add(d.amount_micro)
-                    .ok_or(VocRollupError::Invalid("settlement delta sum overflow"))?;
+                    .ok_or(SyndicateRollupError::Invalid("settlement delta sum overflow"))?;
             }
             for (denom, req) in per_denom {
                 let avail = rec.vault_balances_micro.get(denom).copied().unwrap_or(0);
                 if req > avail {
-                    return Err(VocRollupError::VaultBalanceInsufficient {
+                    return Err(SyndicateRollupError::VaultBalanceInsufficient {
                         denom: denom.to_string(),
                         requested: req,
                         available: avail,
@@ -1083,14 +1048,12 @@ impl VocRollupStore {
         }
         let available = rec.remaining_cap_micro();
         if delta_sum > available {
-            return Err(VocRollupError::BlastRadiusExceeded {
+            return Err(SyndicateRollupError::BlastRadiusExceeded {
                 requested: delta_sum,
                 available,
             });
         }
 
-        let instant_final = (input.zk_proof_verified || rec.challenge_window_blocks == 0)
-            && rec.pending_blocks.is_empty();
         let new_norm = input.new_state_root_hex.trim().to_ascii_lowercase();
         let header = RollupBlockHeader {
             rollup_id: rec.rollup_id.clone(),
@@ -1104,7 +1067,7 @@ impl VocRollupStore {
             settlement_deltas: input.settlement_deltas,
             header_hash_hex: header_hash_hex.clone(),
             sig: input.sig,
-            zk_proof_verified: input.zk_proof_verified,
+            zk_proof_verified: true,
             zk_proof_mode: input.zk_proof_mode,
             zk_proof_bytes: input.zk_proof_bytes,
             next_program_id_hex: next_prog_norm,
@@ -1113,13 +1076,7 @@ impl VocRollupStore {
             permissionless_fallback: input.permissionless_fallback,
             zoda_root_hex: None,
             disbursed_settlements: Vec::new(),
-            finalize_at_l1_height: if instant_final {
-                input.l1_height
-            } else {
-                input.l1_height.saturating_add(rec.challenge_window_blocks)
-            },
-            challenged: false,
-            finalized: instant_final,
+            finalized: true,
         };
 
         if let Some(col_idx) = col_idx_opt {
@@ -1129,21 +1086,15 @@ impl VocRollupStore {
         rec.rollup_height = input.rollup_height;
         rec.state_root_hex = new_norm.clone();
         rec.last_l1_height = rec.last_l1_height.max(input.l1_height);
-
-        if instant_final {
-            rec.treasury_disbursed_micro = rec.treasury_disbursed_micro.saturating_add(delta_sum);
-            rec.consumed_inbox_seq = rec.consumed_inbox_seq.max(input.consumed_inbox_seq);
-            rec.finalized_height = input.rollup_height;
-            rec.finalized_state_root_hex = new_norm;
-            apply_sovereign_governance_outputs(rec, &header);
-            rec.finalized_blocks.push(header.clone());
-            if rec.finalized_blocks.len() > MAX_RECENT_FINALIZED_BLOCKS {
-                let drop_n = rec.finalized_blocks.len() - MAX_RECENT_FINALIZED_BLOCKS;
-                rec.finalized_blocks.drain(0..drop_n);
-            }
-        } else {
-            rec.treasury_pending_micro = rec.treasury_pending_micro.saturating_add(delta_sum);
-            rec.pending_blocks.push(header.clone());
+        rec.treasury_disbursed_micro = rec.treasury_disbursed_micro.saturating_add(delta_sum);
+        rec.consumed_inbox_seq = rec.consumed_inbox_seq.max(input.consumed_inbox_seq);
+        rec.finalized_height = input.rollup_height;
+        rec.finalized_state_root_hex = new_norm;
+        apply_sovereign_governance_outputs(rec, &header);
+        rec.finalized_blocks.push(header.clone());
+        if rec.finalized_blocks.len() > MAX_RECENT_FINALIZED_BLOCKS {
+            let drop_n = rec.finalized_blocks.len() - MAX_RECENT_FINALIZED_BLOCKS;
+            rec.finalized_blocks.drain(0..drop_n);
         }
         Ok(header)
     }
@@ -1159,18 +1110,18 @@ impl VocRollupStore {
         memo: String,
         deposit_tx_hash: String,
         l1_height: u64,
-    ) -> Result<RollupInboxEntry, VocRollupError> {
+    ) -> Result<RollupInboxEntry, SyndicateRollupError> {
         if amount_micro == 0 {
-            return Err(VocRollupError::Invalid("deposit amount_micro must be > 0"));
+            return Err(SyndicateRollupError::Invalid("deposit amount_micro must be > 0"));
         }
         let denom_clean = denom.trim().to_string();
         if denom_clean.is_empty() {
-            return Err(VocRollupError::Invalid("deposit denom cannot be empty"));
+            return Err(SyndicateRollupError::Invalid("deposit denom cannot be empty"));
         }
         let rec = self
             .rollups
             .get_mut(rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
         let seq = rec.next_inbox_seq.saturating_add(1);
         rec.next_inbox_seq = seq;
         let bal = rec
@@ -1202,24 +1153,24 @@ impl VocRollupStore {
         rollup_id: &str,
         inbox_seq: u64,
         current_l1_height: u64,
-    ) -> Result<RollupInboxEntry, VocRollupError> {
+    ) -> Result<RollupInboxEntry, SyndicateRollupError> {
         let rec = self
             .rollups
             .get(rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
         let entry = rec
             .inbox
             .iter()
             .find(|e| e.seq == inbox_seq)
-            .ok_or(VocRollupError::InboxEntryNotFound(inbox_seq))?;
+            .ok_or(SyndicateRollupError::InboxEntryNotFound(inbox_seq))?;
         if inbox_seq <= rec.consumed_inbox_seq {
-            return Err(VocRollupError::InboxAlreadyConsumed {
+            return Err(SyndicateRollupError::InboxAlreadyConsumed {
                 seq: inbox_seq,
                 consumed_seq: rec.consumed_inbox_seq,
             });
         }
         if entry.force_exited {
-            return Err(VocRollupError::InboxAlreadyForceExited(inbox_seq));
+            return Err(SyndicateRollupError::InboxAlreadyForceExited(inbox_seq));
         }
         let delay = if rec.escape_hatch_delay_blocks == 0 {
             DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS
@@ -1228,7 +1179,7 @@ impl VocRollupStore {
         };
         let mature_at = entry.deposited_l1_height.saturating_add(delay);
         if current_l1_height < mature_at {
-            return Err(VocRollupError::EscapeHatchNotMature {
+            return Err(SyndicateRollupError::EscapeHatchNotMature {
                 seq: inbox_seq,
                 mature_at,
                 current_l1_height,
@@ -1240,7 +1191,7 @@ impl VocRollupStore {
             .copied()
             .unwrap_or(0);
         if avail < entry.amount_micro {
-            return Err(VocRollupError::VaultBalanceInsufficient {
+            return Err(SyndicateRollupError::VaultBalanceInsufficient {
                 denom: entry.denom.clone(),
                 requested: entry.amount_micro,
                 available: avail,
@@ -1255,16 +1206,16 @@ impl VocRollupStore {
         rollup_id: &str,
         inbox_seq: u64,
         current_l1_height: u64,
-    ) -> Result<RollupInboxEntry, VocRollupError> {
+    ) -> Result<RollupInboxEntry, SyndicateRollupError> {
         let validated = self.validate_force_exit(rollup_id, inbox_seq, current_l1_height)?;
         let rec = self
             .rollups
             .get_mut(rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
         let bal = rec
             .vault_balances_micro
             .get_mut(&validated.denom)
-            .ok_or_else(|| VocRollupError::VaultBalanceInsufficient {
+            .ok_or_else(|| SyndicateRollupError::VaultBalanceInsufficient {
                 denom: validated.denom.clone(),
                 requested: validated.amount_micro,
                 available: 0,
@@ -1278,7 +1229,7 @@ impl VocRollupStore {
             .inbox
             .iter_mut()
             .find(|e| e.seq == inbox_seq)
-            .ok_or(VocRollupError::InboxEntryNotFound(inbox_seq))?;
+            .ok_or(SyndicateRollupError::InboxEntryNotFound(inbox_seq))?;
         entry.force_exited = true;
         Ok(entry.clone())
     }
@@ -1340,145 +1291,34 @@ impl VocRollupStore {
                 pre.extend_from_slice(&amt.to_le_bytes());
             }
         }
-        blake3_hash(b"penumbra2-voc-rollups-root-v1", &pre)
+        blake3_hash(b"penumbra2-syndicate-rollups-root-v1", &pre)
     }
 
-    pub fn finalize_due_blocks(&mut self, current_l1_height: u64) -> usize {
-        let mut finalized_cnt = 0usize;
-        for rec in self.rollups.values_mut() {
-            let mut still_pending = Vec::new();
-            let pending = std::mem::take(&mut rec.pending_blocks);
-            for mut blk in pending {
-                if !blk.challenged && current_l1_height >= blk.finalize_at_l1_height {
-                    let delta_sum: u64 = blk.settlement_deltas.iter().map(|d| d.amount_micro).sum();
-                    rec.treasury_pending_micro = rec.treasury_pending_micro.saturating_sub(delta_sum);
-                    rec.treasury_disbursed_micro = rec.treasury_disbursed_micro.saturating_add(delta_sum);
-                    blk.finalized = true;
-                    rec.consumed_inbox_seq = rec.consumed_inbox_seq.max(blk.consumed_inbox_seq);
-                    rec.finalized_height = rec.finalized_height.max(blk.rollup_height);
-                    rec.finalized_state_root_hex = blk.new_state_root_hex.clone();
-                    apply_sovereign_governance_outputs(rec, &blk);
-                    rec.finalized_blocks.push(blk);
-                    finalized_cnt += 1;
-                } else {
-                    still_pending.push(blk);
-                }
-            }
-            rec.pending_blocks = still_pending;
-            if rec.finalized_blocks.len() > MAX_RECENT_FINALIZED_BLOCKS {
-                let drop_n = rec.finalized_blocks.len() - MAX_RECENT_FINALIZED_BLOCKS;
-                rec.finalized_blocks.drain(0..drop_n);
-            }
-        }
-        finalized_cnt
-    }
-
-    pub fn challenge_block(
-        &mut self,
-        rollup_id: &str,
-        rollup_height: u64,
-        challenger_id: &str,
-        expected_state_root_hex: &str,
-        evidence_hex: &str,
-        current_l1_height: u64,
-    ) -> Result<RollupChallengeRecord, VocRollupError> {
-        let rec = self
-            .rollups
-            .get_mut(rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
-        if !is_hex32(expected_state_root_hex) {
-            return Err(VocRollupError::Invalid("expected_state_root_hex must be 32-byte hex"));
-        }
-        let Some(pos) = rec
-            .pending_blocks
-            .iter()
-            .position(|b| b.rollup_height == rollup_height)
-        else {
-            return Err(VocRollupError::PendingBlockNotFound(rollup_height));
-        };
-        if current_l1_height >= rec.pending_blocks[pos].finalize_at_l1_height {
-            return Err(VocRollupError::ChallengeWindowClosed(rollup_height));
-        }
-        let exp_norm = expected_state_root_hex.trim().to_ascii_lowercase();
-        if exp_norm == rec.pending_blocks[pos].new_state_root_hex {
-            return Err(VocRollupError::Invalid("challenge matches disputed state root"));
-        }
-        let bad_author = rec.pending_blocks[pos].collator_id.clone();
-        let bad_root = rec.pending_blocks[pos].new_state_root_hex.clone();
-
-        // Roll back disputed block and any optimistic suffix built atop it.
-        let dropped: Vec<RollupBlockHeader> = rec.pending_blocks.drain(pos..).collect();
-        let released: u64 = dropped
-            .iter()
-            .flat_map(|b| b.settlement_deltas.iter())
-            .map(|d| d.amount_micro)
-            .sum();
-        rec.treasury_pending_micro = rec.treasury_pending_micro.saturating_sub(released);
-        rec.rollup_height = rec.pending_blocks.last().map(|b| b.rollup_height).unwrap_or(rec.finalized_height);
-        rec.state_root_hex = rec
-            .pending_blocks
-            .last()
-            .map(|b| b.new_state_root_hex.clone())
-            .unwrap_or_else(|| rec.finalized_state_root_hex.clone());
-
-        if let Some(c) = rec.collators.iter_mut().find(|c| c.collator_id == bad_author) {
-            let slashed_bond = c.bond_micro;
-            c.slashed = true;
-            c.active = false;
-            c.bond_micro = 0;
-            rec.treasury_escrow_cap_micro =
-                rec.treasury_escrow_cap_micro.saturating_add(slashed_bond);
-        }
-
-        let chal = RollupChallengeRecord {
-            rollup_height,
-            challenger_id: challenger_id.trim().to_string(),
-            slashed_collator_id: bad_author,
-            disputed_state_root_hex: bad_root,
-            expected_state_root_hex: exp_norm,
-            evidence_hex: evidence_hex.trim().to_string(),
-            rolled_back_blocks: dropped.len(),
-            l1_height: current_l1_height,
-            slash_tx_hash: None,
-        };
-        rec.challenges.push(chal.clone());
-        Ok(chal)
-    }
-
-    /// Gracefully unbond an active, unslashed collator once none of its blocks remain pending.
-    /// Returns the pre-clear `CollatorEntry` so `pd` can refund any locked `UM` escrow note.
+    /// Gracefully unbond an active, unslashed collator.
+    /// Returns the pre-clear `CollatorEntry` so `pd` can refund any locked escrow note.
     pub fn unbond_collator(
         &mut self,
         rollup_id: &str,
         collator_id: &str,
-    ) -> Result<CollatorEntry, VocRollupError> {
+    ) -> Result<CollatorEntry, SyndicateRollupError> {
         let rec = self
             .rollups
             .get_mut(rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
         let active_cnt = rec.active_collators().len();
         let idx = rec
             .collators
             .iter()
             .position(|c| c.collator_id == collator_id.trim())
-            .ok_or_else(|| VocRollupError::UnknownCollator(collator_id.to_string()))?;
+            .ok_or_else(|| SyndicateRollupError::UnknownCollator(collator_id.to_string()))?;
         if rec.collators[idx].slashed {
-            return Err(VocRollupError::AlreadySlashed(collator_id.to_string()));
+            return Err(SyndicateRollupError::AlreadySlashed(collator_id.to_string()));
         }
         if !rec.collators[idx].active {
-            return Err(VocRollupError::UnknownCollator(collator_id.to_string()));
+            return Err(SyndicateRollupError::UnknownCollator(collator_id.to_string()));
         }
         if active_cnt <= 1 {
-            return Err(VocRollupError::Invalid("cannot unbond last active collator"));
-        }
-        if rec
-            .pending_blocks
-            .iter()
-            .any(|b| b.collator_id == collator_id.trim())
-        {
-            return Err(VocRollupError::PendingBlocksUnfinalized(
-                collator_id.to_string(),
-            ));
+            return Err(SyndicateRollupError::Invalid("cannot unbond last active collator"));
         }
         let snapshot = rec.collators[idx].clone();
         rec.collators[idx].active = false;
@@ -1488,7 +1328,7 @@ impl VocRollupStore {
         Ok(snapshot)
     }
 
-    /// Extract a slashed collator's locked `UM` escrow note exactly once so it can be swept
+    /// Extract a slashed collator's locked escrow note exactly once so it can be swept
     /// on-chain (prevents double-refund or double-slash).
     pub fn take_slashed_bond_escrow(
         &mut self,
@@ -1511,30 +1351,6 @@ impl VocRollupStore {
                 last.slash_tx_hash = Some(tx_hash);
             }
         }
-    }
-
-    pub fn set_last_challenge_slash_tx(&mut self, rollup_id: &str, tx_hash: String) {
-        if let Some(rec) = self.rollups.get_mut(rollup_id.trim()) {
-            if let Some(last) = rec.challenges.last_mut() {
-                last.slash_tx_hash = Some(tx_hash);
-            }
-        }
-    }
-
-    pub fn upgrade_program(
-        &mut self,
-        rollup_id: &str,
-        new_program_id_hex: &str,
-    ) -> Result<VocRollupRecord, VocRollupError> {
-        let rec = self
-            .rollups
-            .get_mut(rollup_id.trim())
-            .ok_or_else(|| VocRollupError::NotFound(rollup_id.to_string()))?;
-        if !is_hex32(new_program_id_hex) {
-            return Err(VocRollupError::Invalid("new_program_id_hex must be 32-byte hex"));
-        }
-        rec.program_id_hex = new_program_id_hex.trim().to_ascii_lowercase();
-        Ok(rec.clone())
     }
 }
 
@@ -1622,8 +1438,8 @@ mod tests {
             settlement_deltas: deltas,
             sig,
             zk_proof_verified: zk,
-            zk_proof_mode: zk.then(|| "test-verified".to_string()),
-            zk_proof_bytes: zk.then_some(12345),
+            zk_proof_mode: zk.then(|| "ligerito-rv32i-hvzk".to_string()),
+            zk_proof_bytes: zk.then_some(250_000),
             next_program_id_hex,
             next_collators,
             consumed_inbox_seq: 0,
@@ -1642,19 +1458,17 @@ mod tests {
         let s2 = hex::encode([0x02u8; 32]);
         let da = hex::encode([0xDDu8; 32]);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "stitches-rsi".into(),
                 slug: "stitches".into(),
-                voc_token_id: "STITCH".into(),
+                share_token_id: "STITCH".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 5,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: false,
                 require_funded_vault: false,
                 escape_hatch_delay_blocks: 0,
                 permissionless_fallback_blocks: 0,
@@ -1664,23 +1478,21 @@ mod tests {
             .unwrap();
 
         // L1 height 100 -> 100 % 3 == 1 (col-1 primary). col-0 MUST be rejected.
-        let wrong = sign_input("stitches-rsi", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, false);
-        assert!(matches!(store.submit_block(wrong), Err(VocRollupError::WrongSlotLeader { .. })));
+        let wrong = sign_input("stitches-rsi", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
+        assert!(matches!(store.submit_block(wrong), Err(SyndicateRollupError::WrongSlotLeader { .. })));
 
-        // Valid block 1 authored by col-1 at l1_height 100
-        let ok1 = sign_input("stitches-rsi", 1, 100, &gen, &s1, &da, &prog, "col-1", vec![], &kp1, 0, false);
-        store.submit_block(ok1).unwrap();
+        // Valid ZK block 1 authored by col-1 at l1_height 100 -> finalized immediately!
+        let ok1 = sign_input("stitches-rsi", 1, 100, &gen, &s1, &da, &prog, "col-1", vec![], &kp1, 0, true);
+        assert!(store.submit_block(ok1).unwrap().finalized);
 
         // Forged WOTS signature rejected
-        let mut forged = sign_input("stitches-rsi", 2, 101, &s1, &s2, &da, &prog, "col-2", vec![], &kp2, 1, false);
+        let mut forged = sign_input("stitches-rsi", 2, 101, &s1, &s2, &da, &prog, "col-2", vec![], &kp2, 1, true);
         forged.new_state_root_hex = hex::encode([0x99u8; 32]);
-        assert!(matches!(store.submit_block(forged), Err(VocRollupError::InvalidSignature)));
+        assert!(matches!(store.submit_block(forged), Err(SyndicateRollupError::InvalidSignature)));
 
         // Fallback allowed after missed L1 slot: at l1_height 103 (> 100 + 1), primary=col-1, fallback=col-2
-        let fb = sign_input("stitches-rsi", 2, 103, &s1, &s2, &da, &prog, "col-2", vec![], &kp2, 1, false);
-        store.submit_block(fb).unwrap();
-
-        assert_eq!(store.finalize_due_blocks(108), 2);
+        let fb = sign_input("stitches-rsi", 2, 103, &s1, &s2, &da, &prog, "col-2", vec![], &kp2, 1, true);
+        assert!(store.submit_block(fb).unwrap().finalized);
         assert_eq!(store.rollups["stitches-rsi"].finalized_height, 2);
     }
 
@@ -1694,19 +1506,17 @@ mod tests {
         let s1_alt = hex::encode([0x02u8; 32]);
         let da = hex::encode([0xEEu8; 32]);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "compute-dao".into(),
                 slug: "compute".into(),
-                voc_token_id: "CMP".into(),
+                share_token_id: "CMP".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 10,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 50_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: false,
                 require_funded_vault: false,
                 escape_hatch_delay_blocks: 0,
                 permissionless_fallback_blocks: 0,
@@ -1723,118 +1533,55 @@ mod tests {
             memo: "drain".into(),
         }];
         let bad_cap = sign_input("compute-dao", 1, 100, &gen, &s1, &da, &prog, "col-0", too_big, &kp0, 0, true);
-        assert!(matches!(store.submit_block(bad_cap), Err(VocRollupError::BlastRadiusExceeded { .. })));
+        assert!(matches!(store.submit_block(bad_cap), Err(SyndicateRollupError::BlastRadiusExceeded { .. })));
 
-        // Submit valid block 1 by col-0
-        let ok = sign_input("compute-dao", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, false);
-        store.submit_block(ok).unwrap();
+        // Submit valid ZK block 1 by col-0
+        let ok = sign_input("compute-dao", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
+        assert!(store.submit_block(ok).unwrap().finalized);
 
         // Double-sign height 1 with different state root -> objective equivocation slash!
-        let eqv = sign_input("compute-dao", 1, 100, &gen, &s1_alt, &da, &prog, "col-0", vec![], &kp0, 1, false);
-        assert!(matches!(store.submit_block(eqv), Err(VocRollupError::EquivocationSlashed { .. })));
+        let eqv = sign_input("compute-dao", 1, 100, &gen, &s1_alt, &da, &prog, "col-0", vec![], &kp0, 1, true);
+        assert!(matches!(store.submit_block(eqv), Err(SyndicateRollupError::EquivocationSlashed { .. })));
         assert!(store.rollups["compute-dao"].collators[0].slashed);
         assert_eq!(store.rollups["compute-dao"].treasury_escrow_cap_micro, 60_000_000);
 
-        // Remaining active collator col-1 can still advance cleanly.
-        // Because block 1 was optimistic (unfinalized), block 2 cannot leapfrog it silently.
+        // Remaining active collator col-1 advances cleanly with instant finality.
         let ok2 = sign_input("compute-dao", 2, 101, &s1, &s1_alt, &da, &prog, "col-1", vec![], &kp1, 0, true);
-        store.submit_block(ok2).unwrap();
-        assert_eq!(store.rollups["compute-dao"].finalized_height, 0);
-        assert_eq!(store.finalize_due_blocks(111), 2);
+        assert!(store.submit_block(ok2).unwrap().finalized);
         assert_eq!(store.rollups["compute-dao"].finalized_height, 2);
     }
 
     #[test]
-    fn optimistic_challenge_rolls_back_and_program_upgrade_works() {
-        let (c0, kp0) = mk_collator("col-0", 0x30, 20, 10_000_000);
-        let prog_v1 = hex::encode([0x11u8; 32]);
-        let prog_v2 = hex::encode([0x22u8; 32]);
-        let gen = hex::encode([0x00u8; 32]);
-        let bad_s1 = hex::encode([0xF1u8; 32]);
-        let good_s1 = hex::encode([0xA1u8; 32]);
-        let da = hex::encode([0xCCu8; 32]);
-
-        let mut store = VocRollupStore::default();
-        store
-            .register_rollup(RegisterRollupInput {
-                rollup_id: "rsi-guild".into(),
-                slug: "rsi".into(),
-                voc_token_id: "RSI".into(),
-                program_id_hex: prog_v1.clone(),
-                genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 10,
-                min_collator_bond_micro: 5_000_000,
-                treasury_escrow_cap_micro: 50_000_000,
-                treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: false,
-                require_funded_vault: false,
-                escape_hatch_delay_blocks: 0,
-                permissionless_fallback_blocks: 0,
-                initial_collators: vec![c0],
-                l1_height: 99,
-            })
-            .unwrap();
-
-        let deltas = vec![SettlementDelta {
-            recipient_pq_addr: "penumbra2_bad".into(),
-            denom: "USDC".into(),
-            amount_micro: 12_000_000,
-            memo: "fraud".into(),
-        }];
-        let bad = sign_input("rsi-guild", 1, 100, &gen, &bad_s1, &da, &prog_v1, "col-0", deltas, &kp0, 0, false);
-        store.submit_block(bad).unwrap();
-        assert_eq!(store.rollups["rsi-guild"].treasury_pending_micro, 12_000_000);
-
-        let chal = store
-            .challenge_block("rsi-guild", 1, "watcher-1", &good_s1, "deadbeef", 105)
-            .unwrap();
-        assert_eq!(chal.rolled_back_blocks, 1);
-        assert_eq!(store.rollups["rsi-guild"].rollup_height, 0);
-        assert_eq!(store.rollups["rsi-guild"].state_root_hex, gen);
-        assert_eq!(store.rollups["rsi-guild"].treasury_pending_micro, 0);
-        assert!(store.rollups["rsi-guild"].collators[0].slashed);
-
-        // RSI champion program upgrade
-        store.upgrade_program("rsi-guild", &prog_v2).unwrap();
-        assert_eq!(store.rollups["rsi-guild"].program_id_hex, prog_v2);
-    }
-
-    #[test]
-    fn sovereign_governance_outputs_activate_only_on_finalization_and_rollback_on_challenge() {
+    fn sovereign_governance_outputs_activate_immediately_on_zk_finalization() {
         let (c0, kp0) = mk_collator("col-0", 0x40, 30, 10_000_000);
-        let (c1, kp1) = mk_collator("col-1", 0x41, 31, 10_000_000);
+        let (c1, _kp1) = mk_collator("col-1", 0x41, 31, 10_000_000);
         let (c2, _kp2) = mk_collator("col-2", 0x42, 32, 10_000_000);
         let prog_v1 = hex::encode([0x11u8; 32]);
         let prog_v2 = hex::encode([0x99u8; 32]);
         let gen = hex::encode([0x00u8; 32]);
         let s1 = hex::encode([0x01u8; 32]);
-        let s2 = hex::encode([0x02u8; 32]);
         let da = hex::encode([0x55u8; 32]);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "sov-rsi".into(),
                 slug: "sov".into(),
-                voc_token_id: "STITCH".into(),
+                share_token_id: "STITCH".into(),
                 program_id_hex: prog_v1.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 5,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: false,
                 require_funded_vault: false,
                 escape_hatch_delay_blocks: 0,
                 permissionless_fallback_blocks: 0,
-                initial_collators: vec![c0.clone(), c1.clone()],
+                initial_collators: vec![c0, c1.clone()],
                 l1_height: 99,
             })
             .unwrap();
 
-        // Block 1 proposes self-sovereign upgrade to prog_v2 + rotated collator set [c1, c2]
-        // At L1 height 100, 100 % 2 == 0 -> col-0 is primary.
-        let gov_blk = sign_input_gov(
+        let ok_gov = sign_input_gov(
             "sov-rsi",
             1,
             100,
@@ -1846,48 +1593,11 @@ mod tests {
             vec![],
             &kp0,
             0,
-            false,
-            Some(prog_v2.clone()),
-            Some(vec![c1.clone(), c2.clone()]),
-        );
-        store.submit_block(gov_blk).unwrap();
-
-        // MUST NOT activate while block 1 is still pending!
-        assert_eq!(store.rollups["sov-rsi"].program_id_hex, prog_v1);
-        assert_eq!(store.rollups["sov-rsi"].collators.len(), 2);
-        assert_eq!(store.rollups["sov-rsi"].collators[0].collator_id, "col-0");
-
-        // Challenging pending block 1 discards proposed governance transition cleanly.
-        store
-            .challenge_block("sov-rsi", 1, "watcher", &s2, "bad-gov", 102)
-            .unwrap();
-        assert_eq!(store.rollups["sov-rsi"].program_id_hex, prog_v1);
-        assert_eq!(store.rollups["sov-rsi"].collators[0].collator_id, "col-0");
-        assert!(store.rollups["sov-rsi"].collators[0].slashed);
-
-        // Only col-1 remains active; submit valid governance transition and finalize past window.
-        let ok_gov = sign_input_gov(
-            "sov-rsi",
-            1,
-            103,
-            &gen,
-            &s2,
-            &da,
-            &prog_v1,
-            "col-1",
-            vec![],
-            &kp1,
-            0,
-            false,
+            true,
             Some(prog_v2.clone()),
             Some(vec![c1, c2]),
         );
-        store.submit_block(ok_gov).unwrap();
-        // Still inactive before finalize_at_l1_height (108)
-        assert_eq!(store.rollups["sov-rsi"].program_id_hex, prog_v1);
-
-        // Finalize at L1 height 108 -> BOTH program_id and collator set rotate automatically!
-        assert_eq!(store.finalize_due_blocks(108), 1);
+        assert!(store.submit_block(ok_gov).unwrap().finalized);
         assert_eq!(store.rollups["sov-rsi"].program_id_hex, prog_v2);
         let ids: Vec<&str> = store.rollups["sov-rsi"]
             .collators
@@ -1898,7 +1608,7 @@ mod tests {
     }
 
     #[test]
-    fn collator_unbond_blocked_while_pending_and_allowed_after_finalization() {
+    fn collator_unbond_works_and_prevents_removing_last_collator() {
         let (mut c0, kp0) = mk_collator("col-0", 0x50, 40, 10_000_000);
         c0.bond_note_hex = Some("deadbeef".into());
         c0.bond_position = Some(42);
@@ -1908,19 +1618,17 @@ mod tests {
         let s1 = hex::encode([0x01u8; 32]);
         let da = hex::encode([0x22u8; 32]);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "unbond-test".into(),
                 slug: "unbond".into(),
-                voc_token_id: "UB".into(),
+                share_token_id: "UB".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 5,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: false,
                 require_funded_vault: false,
                 escape_hatch_delay_blocks: 0,
                 permissionless_fallback_blocks: 0,
@@ -1929,18 +1637,9 @@ mod tests {
             })
             .unwrap();
 
-        // L1 height 100 -> 100 % 2 == 0 -> col-0 authors pending block #1
-        let b1 = sign_input("unbond-test", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, false);
-        store.submit_block(b1).unwrap();
+        let b1 = sign_input("unbond-test", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
+        assert!(store.submit_block(b1).unwrap().finalized);
 
-        // Unbonding while block #1 is still pending MUST fail!
-        assert!(matches!(
-            store.unbond_collator("unbond-test", "col-0"),
-            Err(VocRollupError::PendingBlocksUnfinalized(_))
-        ));
-
-        // After finalization, col-0 unbonds cleanly and returns locked bond escrow info.
-        assert_eq!(store.finalize_due_blocks(105), 1);
         let refunded = store.unbond_collator("unbond-test", "col-0").unwrap();
         assert_eq!(refunded.bond_position, Some(42));
         assert_eq!(refunded.bond_note_hex.as_deref(), Some("deadbeef"));
@@ -1948,12 +1647,12 @@ mod tests {
         // Cannot unbond the last remaining active collator.
         assert!(matches!(
             store.unbond_collator("unbond-test", "col-1"),
-            Err(VocRollupError::Invalid(_))
+            Err(SyndicateRollupError::Invalid(_))
         ));
     }
 
     #[test]
-    fn empty_voc_token_id_rejected_and_rotation_preserves_escrowed_bond() {
+    fn empty_share_token_id_rejected_and_rotation_preserves_escrowed_bond() {
         let (c0, kp0) = mk_collator("col-0", 0x60, 50, 10_000_000);
         let (mut c1, _kp1) = mk_collator("col-1", 0x61, 51, 10_000_000);
         c1.bond_note_hex = Some("cafebabe".into());
@@ -1965,38 +1664,34 @@ mod tests {
         let s1 = hex::encode([0x01u8; 32]);
         let da = hex::encode([0x22u8; 32]);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         let bad = store.register_rollup(RegisterRollupInput {
             rollup_id: "no-voc".into(),
             slug: "no-voc".into(),
-            voc_token_id: "   ".into(),
+            share_token_id: "   ".into(),
             program_id_hex: prog.clone(),
             genesis_state_root_hex: gen.clone(),
-            challenge_window_blocks: 5,
             min_collator_bond_micro: 5_000_000,
             treasury_escrow_cap_micro: 100_000_000,
             treasury_pq_addr: "penumbra2_treasury".into(),
-            zk_required: false,
             require_funded_vault: false,
             escape_hatch_delay_blocks: 0,
             permissionless_fallback_blocks: 0,
             initial_collators: vec![c0.clone()],
             l1_height: 99,
         });
-        assert!(matches!(bad, Err(VocRollupError::Invalid("voc_token_id is required"))));
+        assert!(matches!(bad, Err(SyndicateRollupError::Invalid("share_token_id is required"))));
 
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "bond-keep".into(),
                 slug: "bond-keep".into(),
-                voc_token_id: "STITCH".into(),
+                share_token_id: "STITCH".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 5,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: false,
                 require_funded_vault: false,
                 escape_hatch_delay_blocks: 0,
                 permissionless_fallback_blocks: 0,
@@ -2005,7 +1700,6 @@ mod tests {
             })
             .unwrap();
 
-        // Next collator entry for col-1 omits bond metadata -> must be preserved on finalization.
         let mut c1_next = c1;
         c1_next.bond_note_hex = None;
         c1_next.bond_position = None;
@@ -2023,12 +1717,11 @@ mod tests {
             vec![],
             &kp0,
             0,
-            false,
+            true,
             None,
             Some(vec![c1_next, c2]),
         );
-        store.submit_block(blk).unwrap();
-        assert_eq!(store.finalize_due_blocks(105), 1);
+        assert!(store.submit_block(blk).unwrap().finalized);
 
         let kept = store.rollups["bond-keep"]
             .collators
@@ -2041,26 +1734,24 @@ mod tests {
     }
 
     #[test]
-    fn zk_required_rejects_unproved_and_finalizes_verified_instantly() {
+    fn zk_only_rejects_unproved_and_finalizes_verified_instantly() {
         let (c0, kp0) = mk_collator("col-0", 0x70, 70, 10_000_000);
         let prog = hex::encode([0xAAu8; 32]);
         let gen = hex::encode([0x00u8; 32]);
         let s1 = hex::encode([0x01u8; 32]);
         let da = hex::encode([0xDDu8; 32]);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "zk-only".into(),
                 slug: "zk-only".into(),
-                voc_token_id: "ZK".into(),
+                share_token_id: "ZK".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 6,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: true,
                 require_funded_vault: false,
                 escape_hatch_delay_blocks: 0,
                 permissionless_fallback_blocks: 0,
@@ -2072,14 +1763,13 @@ mod tests {
         let unproved = sign_input("zk-only", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, false);
         assert!(matches!(
             store.submit_block(unproved),
-            Err(VocRollupError::Invalid("rollup requires a verified Ligerito-VM ZK proof for every block"))
+            Err(SyndicateRollupError::Invalid("rollup requires a verified Ligerito-VM ZK proof for every block"))
         ));
 
         let proved = sign_input("zk-only", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
         let hdr = store.submit_block(proved).unwrap();
         assert!(hdr.finalized);
         assert!(hdr.zk_proof_verified);
-        assert!(store.rollups["zk-only"].pending_blocks.is_empty());
         assert_eq!(store.rollups["zk-only"].finalized_height, 1);
     }
 
@@ -2091,23 +1781,21 @@ mod tests {
         let s1 = hex::encode([0x01u8; 32]);
         let da = hex::encode([0xDDu8; 32]);
 
-        let vault1 = voc_rollup_vault_address("penumbra2-testnet", "vault-rollup");
-        let vault2 = voc_rollup_vault_address("penumbra2-testnet", "other-rollup");
+        let vault1 = rollup_vault_address("penumbra2-testnet", "vault-rollup");
+        let vault2 = rollup_vault_address("penumbra2-testnet", "other-rollup");
         assert_ne!(vault1, vault2);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "vault-rollup".into(),
                 slug: "vault".into(),
-                voc_token_id: "VLT".into(),
+                share_token_id: "VLT".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 5,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 0,
                 treasury_pq_addr: vault1.to_penumbra2_string(),
-                zk_required: true,
                 require_funded_vault: true,
                 escape_hatch_delay_blocks: 10,
                 permissionless_fallback_blocks: 0,
@@ -2164,7 +1852,7 @@ mod tests {
             consumed_inbox_seq: 3,
             permissionless_fallback: false,
         };
-        assert!(matches!(store.submit_block(bad_seq), Err(VocRollupError::BadInboxSeq { .. })));
+        assert!(matches!(store.submit_block(bad_seq), Err(SyndicateRollupError::BadInboxSeq { .. })));
 
         // Cannot disburse more than vault balance (900 > 800).
         let over_deltas = vec![SettlementDelta {
@@ -2193,7 +1881,7 @@ mod tests {
             consumed_inbox_seq: 1,
             permissionless_fallback: false,
         };
-        assert!(matches!(store.submit_block(over_blk), Err(VocRollupError::VaultBalanceInsufficient { .. })));
+        assert!(matches!(store.submit_block(over_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
 
         // Valid block consumes seq 1 with 200 USDC payout.
         let ok_deltas = vec![SettlementDelta {
@@ -2229,12 +1917,12 @@ mod tests {
         // Consumed seq 1 cannot be force-exited.
         assert!(matches!(
             store.validate_force_exit("vault-rollup", 1, 200),
-            Err(VocRollupError::InboxAlreadyConsumed { .. })
+            Err(SyndicateRollupError::InboxAlreadyConsumed { .. })
         ));
         // Unconsumed seq 2 cannot exit before maturity (101 + 10 = 111).
         assert!(matches!(
             store.validate_force_exit("vault-rollup", 2, 110),
-            Err(VocRollupError::EscapeHatchNotMature { .. })
+            Err(SyndicateRollupError::EscapeHatchNotMature { .. })
         ));
         // At L1 height 111, seq 2 force-exits cleanly.
         let exited = store.commit_force_exit("vault-rollup", 2, 111).unwrap();
@@ -2243,7 +1931,7 @@ mod tests {
         // Double exit rejected.
         assert!(matches!(
             store.commit_force_exit("vault-rollup", 2, 112),
-            Err(VocRollupError::InboxAlreadyForceExited(2))
+            Err(SyndicateRollupError::InboxAlreadyForceExited(2))
         ));
 
         // Record DA batch and verify commitment is non-zero.
@@ -2276,19 +1964,17 @@ mod tests {
         let s1 = hex::encode([0x01u8; 32]);
         let da = hex::encode([0xDDu8; 32]);
 
-        let mut store = VocRollupStore::default();
+        let mut store = SyndicateRollupStore::default();
         store
             .register_rollup(RegisterRollupInput {
                 rollup_id: "jam-zk".into(),
                 slug: "jam".into(),
-                voc_token_id: "JAM".into(),
+                share_token_id: "JAM".into(),
                 program_id_hex: prog.clone(),
                 genesis_state_root_hex: gen.clone(),
-                challenge_window_blocks: 6,
                 min_collator_bond_micro: 5_000_000,
                 treasury_escrow_cap_micro: 100_000_000,
                 treasury_pq_addr: "penumbra2_treasury".into(),
-                zk_required: true,
                 require_funded_vault: false,
                 escape_hatch_delay_blocks: 10,
                 permissionless_fallback_blocks: 4,
@@ -2320,17 +2006,17 @@ mod tests {
         // 1. Before delay (103 < 100 + 4) -> rejected.
         assert!(matches!(
             store.submit_block(mk_fb(103, true, None)),
-            Err(VocRollupError::PermissionlessFallbackNotOpen { opens_at: 104, current_l1_height: 103 })
+            Err(SyndicateRollupError::PermissionlessFallbackNotOpen { opens_at: 104, current_l1_height: 103 })
         ));
         // 2. Without verified ZK proof -> rejected.
         assert!(matches!(
             store.submit_block(mk_fb(104, false, None)),
-            Err(VocRollupError::Invalid(_))
+            Err(SyndicateRollupError::Invalid(_))
         ));
         // 3. Attempting governance upgrade in fallback -> rejected.
         assert!(matches!(
             store.submit_block(mk_fb(104, true, Some(hex::encode([0x77u8; 32])))),
-            Err(VocRollupError::Invalid(_))
+            Err(SyndicateRollupError::Invalid(_))
         ));
         // 4. Valid ZK fallback at L1 height 104 advances state permissionlessly!
         let hdr = store.submit_block(mk_fb(104, true, None)).unwrap();

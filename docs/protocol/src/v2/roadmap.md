@@ -57,8 +57,8 @@ transparent, post-quantum constructions.
 - **Syndicate ZK Rollups (Simplex-consensus `P2RL`):** Live `ligerito-vm`
   RV32I HVZK `Release128` rollup verifier (`~360–415 ms` prove, `~260 KB`
   proof, instant finality) with pure-Rust RV32I ELF32 guest loading,
-  on-chain ZODA DA (`/da/:height` + `consensus/voc_rollups_root`), keyless
-  shielded vault (`voc_rollup_vault_address`), monotonic L1→Rollup inbox +
+  on-chain ZODA DA (`/da/:height` + `consensus/syndicate_rollups_root`), keyless
+  shielded vault (`rollup_vault_address`), monotonic L1→Rollup inbox +
   timeout `ForceExit` escape hatch, and JAM-style permissionless ZK
   continuation fallback (`latest_state_words`).
 - **Four isolated bridge surfaces:** `penumbra-1` rolling turnstile, Cosmos

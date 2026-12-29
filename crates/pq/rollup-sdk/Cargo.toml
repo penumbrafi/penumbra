@@ -1,12 +1,12 @@
 [package]
-name = "penumbra-voc-rollup-sdk"
+name = "penumbra-rollup-sdk"
 version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Reusable SDK for building Polkadot-style multi-sequencer sovereign VOC rollups that settle on Penumbra v2."
+description = "SDK for building Simplex-consensus post-quantum ZK Syndicate Rollups settling on Penumbra v2."
 
 [dependencies]
 base64 = { workspace = true }

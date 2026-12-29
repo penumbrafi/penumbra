@@ -851,8 +851,8 @@ struct PqBridgeState {
     fast_bridge: penumbra_consensus_simplex::fast_bridge::FastBridgeStore,
     dex_intents_path: PathBuf,
     dex_intents: penumbra_consensus_simplex::intents::DexIntentStore,
-    voc_rollups_path: PathBuf,
-    voc_rollups: penumbra_consensus_simplex::voc_rollup::VocRollupStore,
+    syndicate_rollups_path: PathBuf,
+    syndicate_rollups: penumbra_consensus_simplex::syndicate_rollup::SyndicateRollupStore,
 }
 
 /// Options for running `pd simplex-start` as a permissionless, stake-free observer / full node
@@ -10473,16 +10473,17 @@ async fn handle_dex_intent_cancel(
 }
 
 // ---------------------------------------------------------------------------
-// Polkadot-Style Multi-Sequencer VOC Sovereign Rollups (`/voc/rollups/*`)
+// Multi-Sequencer Syndicate ZK Rollups (`/syndicates/rollups/*`)
 // ---------------------------------------------------------------------------
 
-fn voc_bond_escrow_key(chain_id: &str) -> PqSpendKey {
+fn syndicate_bond_escrow_key(chain_id: &str) -> PqSpendKey {
+    // Domain tag is frozen so live collator bond escrow addresses never drift.
     let seed = blake3_hash(b"penumbra2-voc-bond-escrow-v1", chain_id.as_bytes());
     PqSpendKey::from_seed(seed)
 }
 
-fn resolve_voc_bond_asset(launchpad: &TokenLaunchpad, voc_token_id: &str) -> (String, Hash32) {
-    let key = voc_token_id.trim();
+fn resolve_syndicate_bond_asset(launchpad: &TokenLaunchpad, share_token_id: &str) -> (String, Hash32) {
+    let key = share_token_id.trim();
     let matched = launchpad.tokens.get(key).or_else(|| {
         launchpad.tokens.values().find(|t| {
             t.symbol.eq_ignore_ascii_case(key)
@@ -10500,33 +10501,30 @@ fn resolve_voc_bond_asset(launchpad: &TokenLaunchpad, voc_token_id: &str) -> (St
 }
 
 #[derive(serde::Deserialize)]
-struct VocRollupRegisterRequest {
+struct SyndicateRollupRegisterRequest {
     rollup_id: String,
     slug: String,
-    voc_token_id: String,
+    #[serde(alias = "share_token_id")]
+    share_token_id: String,
     program_id_hex: String,
     genesis_state_root_hex: String,
-    #[serde(default = "default_challenge_window")]
-    challenge_window_blocks: u64,
     #[serde(default)]
     min_collator_bond_micro: u64,
     #[serde(default)]
     treasury_escrow_cap_micro: u64,
     #[serde(default)]
     treasury_pq_addr: String,
-    #[serde(default = "default_zk_required")]
-    zk_required: bool,
     #[serde(default)]
     require_funded_vault: bool,
     #[serde(default)]
     escape_hatch_delay_blocks: u64,
     #[serde(default)]
     permissionless_fallback_blocks: u64,
-    initial_collators: Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>,
+    initial_collators: Vec<penumbra_consensus_simplex::syndicate_rollup::CollatorEntry>,
 }
 
 #[derive(serde::Deserialize)]
-struct VocRollupDepositRequest {
+struct SyndicateRollupDepositRequest {
     rollup_id: String,
     sender_pq_addr: String,
     denom: String,
@@ -10540,7 +10538,7 @@ struct VocRollupDepositRequest {
 }
 
 #[derive(serde::Deserialize)]
-struct VocRollupForceExitRequest {
+struct SyndicateRollupForceExitRequest {
     rollup_id: String,
     inbox_seq: u64,
 }
@@ -10549,9 +10547,9 @@ const MAX_ROLLUP_CONSENSUS_TX_BYTES: usize = 1024 * 1024;
 
 async fn submit_rollup_consensus_tx(
     st: &PqHttpState,
-    tx: penumbra_consensus_simplex::voc_rollup::RollupConsensusTx,
+    tx: penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx,
 ) -> std::result::Result<PqSubmitTxResponse, (StatusCode, String)> {
-    let encoded = penumbra_consensus_simplex::voc_rollup::encode_rollup_consensus_tx(&tx)
+    let encoded = penumbra_consensus_simplex::syndicate_rollup::encode_rollup_consensus_tx(&tx)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if encoded.len() > MAX_ROLLUP_CONSENSUS_TX_BYTES {
         return Err((
@@ -10600,18 +10598,10 @@ async fn submit_rollup_consensus_tx(
     Ok(resp)
 }
 
-fn default_zk_required() -> bool {
-    true
-}
-
-fn default_challenge_window() -> u64 {
-    6
-}
-
 #[derive(serde::Deserialize)]
-struct VocRollupAddCollatorRequest {
+struct SyndicateRollupAddCollatorRequest {
     rollup_id: String,
-    collator: penumbra_consensus_simplex::voc_rollup::CollatorEntry,
+    collator: penumbra_consensus_simplex::syndicate_rollup::CollatorEntry,
     #[serde(default)]
     bond_tx_hex: Option<String>,
     #[serde(default)]
@@ -10621,13 +10611,13 @@ struct VocRollupAddCollatorRequest {
 }
 
 #[derive(serde::Deserialize)]
-struct VocRollupUnbondRequest {
+struct SyndicateRollupUnbondRequest {
     rollup_id: String,
     collator_id: String,
 }
 
 #[derive(serde::Deserialize)]
-struct VocRollupSubmitBlockRequest {
+struct SyndicateRollupSubmitBlockRequest {
     rollup_id: String,
     rollup_height: u64,
     l1_height: u64,
@@ -10637,52 +10627,30 @@ struct VocRollupSubmitBlockRequest {
     program_id_hex: String,
     collator_id: String,
     #[serde(default)]
-    settlement_deltas: Vec<penumbra_consensus_simplex::voc_rollup::SettlementDelta>,
+    settlement_deltas: Vec<penumbra_consensus_simplex::syndicate_rollup::SettlementDelta>,
     #[serde(default)]
-    sig: penumbra_consensus_simplex::voc_rollup::CollatorBlockSig,
-    #[serde(default)]
-    zk_proof_verified: bool,
+    sig: penumbra_consensus_simplex::syndicate_rollup::CollatorBlockSig,
     #[serde(default)]
     zk_proof_b64: Option<String>,
     #[serde(default)]
     next_program_id_hex: Option<String>,
     #[serde(default)]
-    next_collators: Option<Vec<penumbra_consensus_simplex::voc_rollup::CollatorEntry>>,
+    next_collators: Option<Vec<penumbra_consensus_simplex::syndicate_rollup::CollatorEntry>>,
     #[serde(default)]
     consumed_inbox_seq: u64,
     #[serde(default)]
     permissionless_fallback: bool,
 }
 
-#[derive(serde::Deserialize)]
-struct VocRollupChallengeRequest {
-    rollup_id: String,
-    rollup_height: u64,
-    challenger_id: String,
-    expected_state_root_hex: String,
-    #[serde(default)]
-    evidence_hex: String,
-}
-
-#[derive(serde::Deserialize)]
-struct VocRollupUpgradeProgramRequest {
-    rollup_id: String,
-    new_program_id_hex: String,
-}
-
-async fn handle_voc_rollups_list(
+async fn handle_syndicate_rollups_list(
     State(st): State<PqHttpState>,
 ) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
-    let mut g = st.bridge.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let g = st.bridge.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let h = g.height;
-    let fin = g.voc_rollups.finalize_due_blocks(h);
-    if fin > 0 {
-        let _ = g.voc_rollups.save(&g.voc_rollups_path);
-    }
-    let bond_escrow_pq_addr = voc_bond_escrow_key(&g.chain_id)
+    let bond_escrow_pq_addr = syndicate_bond_escrow_key(&g.chain_id)
         .address(0)
         .to_penumbra2_string();
-    let list: Vec<_> = g.voc_rollups.rollups.values().cloned().collect();
+    let list: Vec<_> = g.syndicate_rollups.rollups.values().cloned().collect();
     Ok(Json(serde_json::json!({
         "l1_height": h,
         "bond_escrow_pq_addr": bond_escrow_pq_addr,
@@ -10691,31 +10659,27 @@ async fn handle_voc_rollups_list(
     })))
 }
 
-async fn handle_voc_rollup_get(
+async fn handle_syndicate_rollup_get(
     State(st): State<PqHttpState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut g = st
+    let g = st
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let h = g.height;
-    let fin = g.voc_rollups.finalize_due_blocks(h);
-    if fin > 0 {
-        let _ = g.voc_rollups.save(&g.voc_rollups_path);
-    }
     let rec = g
-        .voc_rollups
+        .syndicate_rollups
         .rollups
         .get(id.trim())
         .cloned()
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("rollup '{id}' not found")))?;
     let (primary, fallback) = rec.expected_collators(h);
-    let bond_escrow_pq_addr = voc_bond_escrow_key(&g.chain_id)
+    let bond_escrow_pq_addr = syndicate_bond_escrow_key(&g.chain_id)
         .address(0)
         .to_penumbra2_string();
-    let (bond_denom, bond_asset_id) = resolve_voc_bond_asset(&g.launchpad, &rec.voc_token_id);
-    let vault_pq_addr = penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(
+    let (bond_denom, bond_asset_id) = resolve_syndicate_bond_asset(&g.launchpad, &rec.share_token_id);
+    let vault_pq_addr = penumbra_consensus_simplex::syndicate_rollup::rollup_vault_address(
         &g.chain_id,
         &rec.rollup_id,
     )
@@ -10737,15 +10701,14 @@ async fn handle_voc_rollup_get(
         "bond_asset_id_hex": hex::encode(bond_asset_id),
         "aura_primary_collator": primary,
         "aura_fallback_collator": fallback,
-        "zk_required": rec.zk_required,
         "zk_policy": "ligerito-rv32i-release128",
         "rollup": rec,
     })))
 }
 
-async fn handle_voc_rollup_register(
+async fn handle_syndicate_rollup_register(
     State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupRegisterRequest>,
+    Json(req): Json<SyndicateRollupRegisterRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let rollup_id = req.rollup_id.trim().to_string();
     let l1_height = {
@@ -10755,17 +10718,15 @@ async fn handle_voc_rollup_register(
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
         g.height
     };
-    let input = penumbra_consensus_simplex::voc_rollup::RegisterRollupInput {
+    let input = penumbra_consensus_simplex::syndicate_rollup::RegisterRollupInput {
         rollup_id: req.rollup_id,
         slug: req.slug,
-        voc_token_id: req.voc_token_id,
+        share_token_id: req.share_token_id,
         program_id_hex: req.program_id_hex,
         genesis_state_root_hex: req.genesis_state_root_hex,
-        challenge_window_blocks: req.challenge_window_blocks,
         min_collator_bond_micro: req.min_collator_bond_micro,
         treasury_escrow_cap_micro: req.treasury_escrow_cap_micro,
         treasury_pq_addr: req.treasury_pq_addr,
-        zk_required: req.zk_required,
         require_funded_vault: req.require_funded_vault,
         escape_hatch_delay_blocks: req.escape_hatch_delay_blocks,
         permissionless_fallback_blocks: req.permissionless_fallback_blocks,
@@ -10774,7 +10735,7 @@ async fn handle_voc_rollup_register(
     };
     let resp = submit_rollup_consensus_tx(
         &st,
-        penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::RegisterRollup(input),
+        penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx::RegisterRollup(input),
     )
     .await?;
     let (rec, vault_pq_addr) = {
@@ -10782,13 +10743,13 @@ async fn handle_voc_rollup_register(
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        let r = g.voc_rollups.rollups.get(&rollup_id).cloned().ok_or_else(|| {
+        let r = g.syndicate_rollups.rollups.get(&rollup_id).cloned().ok_or_else(|| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("rollup '{rollup_id}' missing after consensus commit"),
             )
         })?;
-        let va = penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(
+        let va = penumbra_consensus_simplex::syndicate_rollup::rollup_vault_address(
             &g.chain_id,
             &rollup_id,
         )
@@ -10804,9 +10765,9 @@ async fn handle_voc_rollup_register(
     })))
 }
 
-async fn handle_voc_rollup_deposit(
+async fn handle_syndicate_rollup_deposit(
     State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupDepositRequest>,
+    Json(req): Json<SyndicateRollupDepositRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let rollup_id = req.rollup_id.trim().to_string();
     let (vault_addr, expected_asset_id) = {
@@ -10814,14 +10775,14 @@ async fn handle_voc_rollup_deposit(
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        if !g.voc_rollups.rollups.contains_key(&rollup_id) {
+        if !g.syndicate_rollups.rollups.contains_key(&rollup_id) {
             return Err((
                 StatusCode::NOT_FOUND,
                 format!("rollup '{rollup_id}' not found"),
             ));
         }
         (
-            penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(&g.chain_id, &rollup_id),
+            penumbra_consensus_simplex::syndicate_rollup::rollup_vault_address(&g.chain_id, &rollup_id),
             asset_id_from_denom(req.denom.trim()),
         )
     };
@@ -10858,7 +10819,7 @@ async fn handle_voc_rollup_deposit(
     }
     let resp = submit_rollup_consensus_tx(
         &st,
-        penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::DepositInbox {
+        penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx::DepositInbox {
             rollup_id: rollup_id.clone(),
             sender_pq_addr: req.sender_pq_addr.trim().to_string(),
             denom: req.denom.trim().to_string(),
@@ -10875,7 +10836,7 @@ async fn handle_voc_rollup_deposit(
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        let rec = g.voc_rollups.rollups.get(&rollup_id).ok_or_else(|| {
+        let rec = g.syndicate_rollups.rollups.get(&rollup_id).ok_or_else(|| {
             (StatusCode::NOT_FOUND, format!("rollup '{rollup_id}' not found"))
         })?;
         (rec.inbox.last().cloned(), rec.vault_balances_micro.clone())
@@ -10889,9 +10850,9 @@ async fn handle_voc_rollup_deposit(
     })))
 }
 
-async fn handle_voc_rollup_force_exit(
+async fn handle_syndicate_rollup_force_exit(
     State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupForceExitRequest>,
+    Json(req): Json<SyndicateRollupForceExitRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let rollup_id = req.rollup_id.trim().to_string();
     {
@@ -10899,13 +10860,13 @@ async fn handle_voc_rollup_force_exit(
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        g.voc_rollups
+        g.syndicate_rollups
             .validate_force_exit(&rollup_id, req.inbox_seq, g.height)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     }
     let resp = submit_rollup_consensus_tx(
         &st,
-        penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::ForceExit {
+        penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx::ForceExit {
             rollup_id: rollup_id.clone(),
             inbox_seq: req.inbox_seq,
         },
@@ -10916,7 +10877,7 @@ async fn handle_voc_rollup_force_exit(
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        g.voc_rollups
+        g.syndicate_rollups
             .rollups
             .get(&rollup_id)
             .and_then(|r| r.inbox.iter().find(|e| e.seq == req.inbox_seq).cloned())
@@ -10930,7 +10891,7 @@ async fn handle_voc_rollup_force_exit(
     })))
 }
 
-async fn handle_voc_rollup_da_get(
+async fn handle_syndicate_rollup_da_get(
     State(st): State<PqHttpState>,
     axum::extract::Path((id, rheight)): axum::extract::Path<(String, u64)>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -10939,7 +10900,7 @@ async fn handle_voc_rollup_da_get(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let rec = g
-        .voc_rollups
+        .syndicate_rollups
         .rollups
         .get(id.trim())
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("rollup '{id}' not found")))?;
@@ -10954,7 +10915,7 @@ async fn handle_voc_rollup_da_get(
         .find(|b| b.rollup_height == rheight);
     let da_blob_hash_hex = blk
         .map(|b| b.da_blob_hash_hex.clone())
-        .unwrap_or_else(|| penumbra_consensus_simplex::voc_rollup_zk::zk_da_blob_hash_hex(&batch_words));
+        .unwrap_or_else(|| penumbra_consensus_simplex::syndicate_rollup_zk::zk_da_blob_hash_hex(&batch_words));
     Ok(Json(serde_json::json!({
         "ok": true,
         "rollup_id": rec.rollup_id,
@@ -10966,9 +10927,9 @@ async fn handle_voc_rollup_da_get(
     })))
 }
 
-async fn handle_voc_rollup_add_collator(
+async fn handle_syndicate_rollup_add_collator(
     State(st): State<PqHttpState>,
-    Json(mut req): Json<VocRollupAddCollatorRequest>,
+    Json(mut req): Json<SyndicateRollupAddCollatorRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     // Enforce mandatory shielded syndicate share-coin bond whenever min_collator_bond_micro > 0.
     let (escrow_addr, bond_denom, bond_asset_id, min_bond) = {
@@ -10977,7 +10938,7 @@ async fn handle_voc_rollup_add_collator(
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
         let rec = g
-            .voc_rollups
+            .syndicate_rollups
             .rollups
             .get(req.rollup_id.trim())
             .ok_or_else(|| {
@@ -11001,9 +10962,9 @@ async fn handle_voc_rollup_add_collator(
                 ),
             ));
         }
-        let escrow_addr = voc_bond_escrow_key(&g.chain_id).address(0);
+        let escrow_addr = syndicate_bond_escrow_key(&g.chain_id).address(0);
         let (bond_denom, bond_asset_id) =
-            resolve_voc_bond_asset(&g.launchpad, &rec.voc_token_id);
+            resolve_syndicate_bond_asset(&g.launchpad, &rec.share_token_id);
         (escrow_addr, bond_denom, bond_asset_id, rec.min_collator_bond_micro)
     };
 
@@ -11050,29 +11011,27 @@ async fn handle_voc_rollup_add_collator(
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let rec = g
-        .voc_rollups
+        .syndicate_rollups
         .add_collator(&req.rollup_id, req.collator)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+    let _ = g.syndicate_rollups.save(&g.syndicate_rollups_path);
     Ok(Json(serde_json::json!({ "ok": true, "rollup": rec })))
 }
 
-async fn handle_voc_rollup_unbond(
+async fn handle_syndicate_rollup_unbond(
     State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupUnbondRequest>,
+    Json(req): Json<SyndicateRollupUnbondRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (chain_id, removed) = {
         let mut g = st
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        let h = g.height;
-        let _ = g.voc_rollups.finalize_due_blocks(h);
         let removed = g
-            .voc_rollups
+            .syndicate_rollups
             .unbond_collator(&req.rollup_id, &req.collator_id)
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let _ = g.voc_rollups.save(&g.voc_rollups_path);
+        let _ = g.syndicate_rollups.save(&g.syndicate_rollups_path);
         (g.chain_id.clone(), removed)
     };
     let mut refund_note_hex = None;
@@ -11082,7 +11041,7 @@ async fn handle_voc_rollup_unbond(
         let tag = format!("unbond:{}:{}", req.rollup_id, req.collator_id);
         let (nh, rp, tx_h, _) = release_keyed_escrow_note_to(
             &st,
-            voc_bond_escrow_key(&chain_id),
+            syndicate_bond_escrow_key(&chain_id),
             note_hex,
             pos,
             &removed.pq_payout_addr,
@@ -11102,12 +11061,12 @@ async fn handle_voc_rollup_unbond(
     })))
 }
 
-async fn handle_voc_rollup_submit_block(
+async fn handle_syndicate_rollup_submit_block(
     State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupSubmitBlockRequest>,
+    Json(req): Json<SyndicateRollupSubmitBlockRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     use base64::Engine as _;
-    use penumbra_consensus_simplex::voc_rollup_zk::MAX_ROLLUP_ZK_PROOF_BYTES;
+    use penumbra_consensus_simplex::syndicate_rollup_zk::MAX_ROLLUP_ZK_PROOF_BYTES;
 
     let rollup_id_trim = req.rollup_id.trim().to_string();
     let target_rollup_height = req.rollup_height;
@@ -11136,14 +11095,12 @@ async fn handle_voc_rollup_submit_block(
         // Pre-auth DoS gate: for bonded blocks check Aura slot leader & WOTS+C sig;
         // for permissionless JAM fallback check fallback window & state invariants.
         let snap_for_stmt = {
-            let mut g = st
+            let g = st
                 .bridge
                 .lock()
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-            let l1_h = g.height;
-            let _ = g.voc_rollups.finalize_due_blocks(l1_h);
             let rec = g
-                .voc_rollups
+                .syndicate_rollups
                 .rollups
                 .get(&rollup_id_trim)
                 .ok_or_else(|| {
@@ -11221,7 +11178,7 @@ async fn handle_voc_rollup_submit_block(
                         ),
                     ));
                 }
-                let hh = penumbra_consensus_simplex::voc_rollup::compute_rollup_header_hash(
+                let hh = penumbra_consensus_simplex::syndicate_rollup::compute_rollup_header_hash(
                     &req.rollup_id,
                     req.rollup_height,
                     req.l1_height,
@@ -11235,7 +11192,7 @@ async fn handle_voc_rollup_submit_block(
                     req.next_collators.as_deref(),
                     req.consumed_inbox_seq,
                 );
-                if !penumbra_consensus_simplex::voc_rollup::verify_collator_sig(
+                if !penumbra_consensus_simplex::syndicate_rollup::verify_collator_sig(
                     col.entity_id,
                     col.wots_epoch,
                     &col.wots_root_hex,
@@ -11267,7 +11224,7 @@ async fn handle_voc_rollup_submit_block(
             .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zk_proof_b64: {e}")))?;
         if req.permissionless_fallback {
-            use penumbra_consensus_simplex::voc_rollup_zk::{
+            use penumbra_consensus_simplex::syndicate_rollup_zk::{
                 build_rollup_vm_statement, RollupZkProof, RollupZkVerifyContext,
             };
             let parsed: RollupZkProof = postcard::from_bytes(&decoded)
@@ -11301,24 +11258,15 @@ async fn handle_voc_rollup_submit_block(
         }
         Some(decoded)
     } else {
-        if req.permissionless_fallback {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "permissionless fallback requires a valid Ligerito-VM zk_proof_b64".to_string(),
-            ));
-        }
-        if req.zk_proof_verified {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "zk_proof_verified cannot be asserted by caller; attach a valid Ligerito-VM zk_proof_b64".to_string(),
-            ));
-        }
-        None
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "all Syndicate Rollup blocks require a valid Ligerito-VM zk_proof_b64 (optimistic mode removed)".to_string(),
+        ));
     };
 
     let collator_id_for_sweep = req.collator_id.clone();
-    let consensus_tx = penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::SubmitBlock {
-        input: penumbra_consensus_simplex::voc_rollup::SubmitRollupBlockInput {
+    let consensus_tx = penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx::SubmitBlock {
+        input: penumbra_consensus_simplex::syndicate_rollup::SubmitRollupBlockInput {
             rollup_id: req.rollup_id.clone(),
             rollup_height: req.rollup_height,
             l1_height: req.l1_height,
@@ -11347,11 +11295,11 @@ async fn handle_voc_rollup_submit_block(
             // If consensus slashed the collator for equivocation, sweep any escrowed bond note.
             let sweep = st.bridge.lock().ok().and_then(|mut gg| {
                 let taken = gg
-                    .voc_rollups
+                    .syndicate_rollups
                     .take_slashed_bond_escrow(&rollup_id_trim, &collator_id_for_sweep)
                     .map(|(nh, pos, addr)| (gg.chain_id.clone(), nh, pos, addr));
                 if taken.is_some() {
-                    let _ = gg.voc_rollups.save(&gg.voc_rollups_path);
+                    let _ = gg.syndicate_rollups.save(&gg.syndicate_rollups_path);
                 }
                 taken
             });
@@ -11360,7 +11308,7 @@ async fn handle_voc_rollup_submit_block(
                     let tag = format!("eqv-slash:{rollup_id_trim}:{collator_id_for_sweep}");
                     if let Ok((_, _, tx_h, _)) = release_keyed_escrow_note_to(
                         &st,
-                        voc_bond_escrow_key(&chain_id),
+                        syndicate_bond_escrow_key(&chain_id),
                         &nh,
                         pos,
                         &treasury_addr,
@@ -11369,9 +11317,9 @@ async fn handle_voc_rollup_submit_block(
                     .await
                     {
                         if let Ok(mut gg) = st.bridge.lock() {
-                            gg.voc_rollups
+                            gg.syndicate_rollups
                                 .set_last_equivocation_slash_tx(&rollup_id_trim, tx_h);
-                            let _ = gg.voc_rollups.save(&gg.voc_rollups_path);
+                            let _ = gg.syndicate_rollups.save(&gg.syndicate_rollups_path);
                         }
                     }
                 }
@@ -11385,7 +11333,7 @@ async fn handle_voc_rollup_submit_block(
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        let rec = g.voc_rollups.rollups.get(&rollup_id_trim).ok_or_else(|| {
+        let rec = g.syndicate_rollups.rollups.get(&rollup_id_trim).ok_or_else(|| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("rollup '{rollup_id_trim}' missing after block commit"),
@@ -11395,12 +11343,6 @@ async fn handle_voc_rollup_submit_block(
             .iter()
             .rev()
             .find(|b| b.rollup_height == target_rollup_height)
-            .or_else(|| {
-                rec.pending_blocks
-                    .iter()
-                    .rev()
-                    .find(|b| b.rollup_height == target_rollup_height)
-            })
             .cloned()
             .ok_or_else(|| {
                 (
@@ -11415,100 +11357,6 @@ async fn handle_voc_rollup_submit_block(
         "zoda_root": resp.zoda_root,
         "header": header,
     })))
-}
-
-async fn handle_voc_rollup_challenge(
-    State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupChallengeRequest>,
-) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let (chain_id, chal, sweep) = {
-        let mut g = st
-            .bridge
-            .lock()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-        let h = g.height;
-        let chal = g
-            .voc_rollups
-            .challenge_block(
-                &req.rollup_id,
-                req.rollup_height,
-                &req.challenger_id,
-                &req.expected_state_root_hex,
-                &req.evidence_hex,
-                h,
-            )
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        let sweep = g
-            .voc_rollups
-            .take_slashed_bond_escrow(&req.rollup_id, &chal.slashed_collator_id);
-        let _ = g.voc_rollups.save(&g.voc_rollups_path);
-        push_tape(
-            &mut g,
-            "rollup",
-            &req.rollup_id,
-            &chal.slashed_collator_id,
-            format!(
-                "CHALLENGED '{}' #{} — slashed {}, rolled back {} blk(s)",
-                req.rollup_id, chal.rollup_height, chal.slashed_collator_id, chal.rolled_back_blocks
-            ),
-            None,
-        );
-        (g.chain_id.clone(), chal, sweep)
-    };
-    if let Some((nh, pos, treasury_addr)) = sweep {
-        let recipient = if penumbra_pq_pool::PqAddress::from_penumbra2_string(req.challenger_id.trim()).is_some() {
-            req.challenger_id.clone()
-        } else {
-            treasury_addr
-        };
-        if penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient.trim()).is_some() {
-            let tag = format!("chal-slash:{}:{}", req.rollup_id, chal.rollup_height);
-            if let Ok((_, _, tx_h, _)) = release_keyed_escrow_note_to(
-                &st,
-                voc_bond_escrow_key(&chain_id),
-                &nh,
-                pos,
-                &recipient,
-                tag.as_bytes(),
-            )
-            .await
-            {
-                if let Ok(mut g) = st.bridge.lock() {
-                    g.voc_rollups.set_last_challenge_slash_tx(&req.rollup_id, tx_h);
-                    let _ = g.voc_rollups.save(&g.voc_rollups_path);
-                }
-            }
-        }
-    }
-    Ok(Json(serde_json::json!({ "ok": true, "challenge": chal })))
-}
-
-async fn handle_voc_rollup_upgrade_program(
-    State(st): State<PqHttpState>,
-    Json(req): Json<VocRollupUpgradeProgramRequest>,
-) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut g = st
-        .bridge
-        .lock()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
-    let rec = g
-        .voc_rollups
-        .upgrade_program(&req.rollup_id, &req.new_program_id_hex)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _ = g.voc_rollups.save(&g.voc_rollups_path);
-    push_tape(
-        &mut g,
-        "rollup",
-        &rec.rollup_id,
-        "upgrade",
-        format!(
-            "Upgraded '{}' program_id -> {}..",
-            rec.rollup_id,
-            &rec.program_id_hex[..12.min(rec.program_id_hex.len())]
-        ),
-        None,
-    );
-    Ok(Json(serde_json::json!({ "ok": true, "rollup": rec })))
 }
 
 async fn handle_stake_delegations(
@@ -16429,10 +16277,19 @@ pub async fn run_simplex_node(
         dex_intents: penumbra_consensus_simplex::intents::DexIntentStore::load_or_init(
             &data_dir.join("dex_intents.json"),
         ),
-        voc_rollups_path: data_dir.join("voc_rollups.json"),
-        voc_rollups: penumbra_consensus_simplex::voc_rollup::VocRollupStore::load_or_init(
-            &data_dir.join("voc_rollups.json"),
-        ),
+        syndicate_rollups_path: data_dir.join("syndicate_rollups.json"),
+        syndicate_rollups: {
+            let new_path = data_dir.join("syndicate_rollups.json");
+            let legacy_path = data_dir.join("syndicate_rollups.json");
+            let load_path = if new_path.exists() || !legacy_path.exists() {
+                &new_path
+            } else {
+                &legacy_path
+            };
+            penumbra_consensus_simplex::syndicate_rollup::SyndicateRollupStore::load_or_init(
+                load_path,
+            )
+        },
     }));
 
     if let Ok(mut g) = pq_bridge.lock() {
@@ -17577,7 +17434,7 @@ pub async fn run_simplex_node(
             enum PreverifiedBatchItem {
                 PqTx(PqTransaction, penumbra_pq_pool::TxVerifyMetrics),
                 Rollup(
-                    penumbra_consensus_simplex::voc_rollup::RollupConsensusTx,
+                    penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx,
                     Option<(PqTransaction, penumbra_pq_pool::TxVerifyMetrics)>,
                 ),
             }
@@ -17599,7 +17456,7 @@ pub async fn run_simplex_node(
                         let mut cache_guard = driver_preverify_cache.lock().ok();
                         for (idx, (bytes, _, _, _)) in pq_batch.iter().enumerate() {
                             if bytes.starts_with(
-                                &penumbra_consensus_simplex::voc_rollup::ROLLUP_CONSENSUS_TX_MAGIC,
+                                &penumbra_consensus_simplex::syndicate_rollup::ROLLUP_CONSENSUS_TX_MAGIC,
                             ) {
                                 misses.push((idx, bytes.clone()));
                                 continue;
@@ -17634,13 +17491,13 @@ pub async fn run_simplex_node(
                                             chunk
                                                 .iter()
                                                 .map(|(idx, bytes)| {
-                                                    let res = if let Some(decoded_rtx) = penumbra_consensus_simplex::voc_rollup::decode_rollup_consensus_tx(bytes) {
+                                                    let res = if let Some(decoded_rtx) = penumbra_consensus_simplex::syndicate_rollup::decode_rollup_consensus_tx(bytes) {
                                                         if bytes.len() > MAX_ROLLUP_CONSENSUS_TX_BYTES {
                                                             Err("rollup consensus tx exceeds 1 MiB byte cap".to_string())
                                                         } else {
                                                             match decoded_rtx {
                                                                 Ok(rtx) => match &rtx {
-                                                                    penumbra_consensus_simplex::voc_rollup::RollupConsensusTx::DepositInbox { deposit_pq_tx_bytes, .. } => {
+                                                                    penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx::DepositInbox { deposit_pq_tx_bytes, .. } => {
                                                                         match postcard::from_bytes::<PqTransaction>(deposit_pq_tx_bytes) {
                                                                             Ok(dtx) => penumbra_pq_pool::verify_tx_independent_with_min_profile(
                                                                                 &dtx,
@@ -17743,8 +17600,8 @@ pub async fn run_simplex_node(
                 let apply_res = match pre_res {
                     Err(e) => Err(e),
                     Ok(PreverifiedBatchItem::Rollup(rtx, preverified_dep_tx)) => {
-                        use penumbra_consensus_simplex::voc_rollup::RollupConsensusTx;
-                        use penumbra_consensus_simplex::voc_rollup_zk::{
+                        use penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx;
+                        use penumbra_consensus_simplex::syndicate_rollup_zk::{
                             verify_rollup_zk_proof, AdmissionPolicy, RollupZkVerifyContext,
                         };
                         match rtx {
@@ -17752,14 +17609,14 @@ pub async fn run_simplex_node(
                                 match driver_bridge.lock() {
                                     Ok(mut g) => {
                                         input.l1_height = next_height;
-                                        match g.voc_rollups.register_rollup(input) {
+                                        match g.syndicate_rollups.register_rollup(input) {
                                             Ok(rec) => {
-                                                let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                                let _ = g.syndicate_rollups.save(&g.syndicate_rollups_path);
                                                 push_tape(
                                                     &mut g,
                                                     "rollup",
                                                     &rec.rollup_id,
-                                                    &rec.voc_token_id,
+                                                    &rec.share_token_id,
                                                     format!(
                                                         "Registered Syndicate rollup '{}' ({} bonded PQ collators, cap=${:.2})",
                                                         rec.rollup_id,
@@ -17796,7 +17653,7 @@ pub async fn run_simplex_node(
                                     Ok(mut g) => {
                                         let rid = rollup_id.trim().to_string();
                                         let res = (|| -> Result<(u64, usize), String> {
-                                            if !g.voc_rollups.rollups.contains_key(&rid) {
+                                            if !g.syndicate_rollups.rollups.contains_key(&rid) {
                                                 return Err(format!("rollup '{rid}' not found"));
                                             }
                                             if penumbra_pq_pool::PqAddress::from_penumbra2_string(
@@ -17814,7 +17671,7 @@ pub async fn run_simplex_node(
                                                 postcard::from_bytes(&deposit_note_bytes)
                                                     .map_err(|e| format!("decode deposit_note: {e:?}"))?;
                                             let vault_addr =
-                                                penumbra_consensus_simplex::voc_rollup::voc_rollup_vault_address(
+                                                penumbra_consensus_simplex::syndicate_rollup::rollup_vault_address(
                                                     &g.chain_id,
                                                     &rid,
                                                 );
@@ -17843,7 +17700,7 @@ pub async fn run_simplex_node(
                                                 .map_err(|e| e.to_string())?;
                                             let tx_hash = hex::encode(dep_tx.body.effect_hash());
                                             let entry = g
-                                                .voc_rollups
+                                                .syndicate_rollups
                                                 .deposit_inbox(
                                                     &rid,
                                                     sender_pq_addr,
@@ -17854,7 +17711,7 @@ pub async fn run_simplex_node(
                                                     next_height,
                                                 )
                                                 .map_err(|e| e.to_string())?;
-                                            let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                            let _ = g.syndicate_rollups.save(&g.syndicate_rollups_path);
                                             batch_any_committed = true;
                                             push_tape(
                                                 &mut g,
@@ -17887,9 +17744,8 @@ pub async fn run_simplex_node(
 
                                 let rid = input.rollup_id.trim().to_string();
                                 let snap_res = match driver_bridge.lock() {
-                                    Ok(mut g) => {
-                                        let _ = g.voc_rollups.finalize_due_blocks(next_height);
-                                        if let Some(rec) = g.voc_rollups.rollups.get(&rid) {
+                                    Ok(g) => {
+                                        if let Some(rec) = g.syndicate_rollups.rollups.get(&rid) {
                                             if input.l1_height < next_height.saturating_sub(64)
                                                 || input.l1_height > next_height.saturating_add(4)
                                             {
@@ -17897,7 +17753,7 @@ pub async fn run_simplex_node(
                                                     "rollup l1_height {} outside allowed window around {}",
                                                     input.l1_height, next_height
                                                 ))
-                                            } else if rec.zk_required && zk_proof_bytes.is_none() {
+                                            } else if zk_proof_bytes.is_none() {
                                                 Err("rollup requires a verified Ligerito-VM ZK proof for every block".to_string())
                                             } else if input.consumed_inbox_seq < rec.consumed_inbox_seq
                                                 || input.consumed_inbox_seq > rec.next_inbox_seq
@@ -17994,7 +17850,7 @@ pub async fn run_simplex_node(
                                                 match driver_bridge.lock() {
                                                     Ok(mut g) => {
                                                         let state_ok = g
-                                                            .voc_rollups
+                                                            .syndicate_rollups
                                                             .rollups
                                                             .get(&rid)
                                                             .map(|rec| {
@@ -18008,13 +17864,13 @@ pub async fn run_simplex_node(
                                                         if !state_ok {
                                                             Err("rollup state changed concurrently during ZK proof verification; retry".to_string())
                                                         } else {
-                                                            match g.voc_rollups.submit_block(input) {
+                                                            match g.syndicate_rollups.submit_block(input) {
                                                                 Ok(header) => {
                                                                     let mut disbursed = Vec::new();
                                                                     if header.finalized {
                                                                         // Store proof-verified DA batch words on-chain.
                                                                         if let Some(bw) = verified_batch_words {
-                                                                            g.voc_rollups.record_da_batch(
+                                                                            g.syndicate_rollups.record_da_batch(
                                                                                 &header.rollup_id,
                                                                                 header.rollup_height,
                                                                                 bw,
@@ -18022,7 +17878,7 @@ pub async fn run_simplex_node(
                                                                             );
                                                                         }
                                                                         if let Some(sw) = verified_new_state_words {
-                                                                            g.voc_rollups.record_verified_state_words(
+                                                                            g.syndicate_rollups.record_verified_state_words(
                                                                                 &header.rollup_id,
                                                                                 sw,
                                                                             );
@@ -18039,7 +17895,7 @@ pub async fn run_simplex_node(
                                                                             };
                                                                             let denom_clean = delta.denom.trim();
                                                                             let avail = g
-                                                                                .voc_rollups
+                                                                                .syndicate_rollups
                                                                                 .rollups
                                                                                 .get(&header.rollup_id)
                                                                                 .and_then(|r| r.vault_balances_micro.get(denom_clean).copied())
@@ -18065,7 +17921,7 @@ pub async fn run_simplex_node(
                                                                                 rseed,
                                                                             );
                                                                             if let Ok(pos) = g.pool.insert_bridge_note_commitment(note.commitment()) {
-                                                                                if let Some(rec) = g.voc_rollups.rollups.get_mut(&header.rollup_id) {
+                                                                                if let Some(rec) = g.syndicate_rollups.rollups.get_mut(&header.rollup_id) {
                                                                                     if let Some(bal) = rec.vault_balances_micro.get_mut(denom_clean) {
                                                                                         *bal = bal.saturating_sub(delta.amount_micro);
                                                                                     }
@@ -18073,7 +17929,7 @@ pub async fn run_simplex_node(
                                                                                 push_encrypted_note_memo(&mut g, denom_clean, &note, pos);
                                                                                 encrypted_notes_dirty = true;
                                                                                 batch_any_committed = true;
-                                                                                disbursed.push(penumbra_consensus_simplex::voc_rollup::DisbursedSettlement {
+                                                                                disbursed.push(penumbra_consensus_simplex::syndicate_rollup::DisbursedSettlement {
                                                                                     delta_index: d_idx,
                                                                                     recipient_pq_addr: delta.recipient_pq_addr.clone(),
                                                                                     denom: denom_clean.to_string(),
@@ -18084,7 +17940,7 @@ pub async fn run_simplex_node(
                                                                             }
                                                                         }
                                                                         if !disbursed.is_empty() {
-                                                                            if let Some(rec) = g.voc_rollups.rollups.get_mut(&header.rollup_id) {
+                                                                            if let Some(rec) = g.syndicate_rollups.rollups.get_mut(&header.rollup_id) {
                                                                                 if let Some(stored_blk) = rec
                                                                                     .finalized_blocks
                                                                                     .iter_mut()
@@ -18100,7 +17956,7 @@ pub async fn run_simplex_node(
                                                                             header.rollup_height,
                                                                         ));
                                                                     }
-                                                                    let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                                                    let _ = g.syndicate_rollups.save(&g.syndicate_rollups_path);
                                                                     push_tape(
                                                                         &mut g,
                                                                         "rollup",
@@ -18124,9 +17980,9 @@ pub async fn run_simplex_node(
                                                                 Err(e) => {
                                                                     if matches!(
                                                                         e,
-                                                                        penumbra_consensus_simplex::voc_rollup::VocRollupError::EquivocationSlashed { .. }
+                                                                        penumbra_consensus_simplex::syndicate_rollup::SyndicateRollupError::EquivocationSlashed { .. }
                                                                     ) {
-                                                                        let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                                                        let _ = g.syndicate_rollups.save(&g.syndicate_rollups_path);
                                                                     }
                                                                     Err(e.to_string())
                                                                 }
@@ -18145,7 +18001,7 @@ pub async fn run_simplex_node(
                                     Ok(mut g) => {
                                         let res = (|| -> Result<(u64, usize), String> {
                                             let validated = g
-                                                .voc_rollups
+                                                .syndicate_rollups
                                                 .validate_force_exit(&rollup_id, inbox_seq, next_height)
                                                 .map_err(|e| e.to_string())?;
                                             let recip_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(
@@ -18153,7 +18009,7 @@ pub async fn run_simplex_node(
                                             )
                                             .ok_or_else(|| "invalid sender_pq_addr on inbox entry".to_string())?;
                                             let committed = g
-                                                .voc_rollups
+                                                .syndicate_rollups
                                                 .commit_force_exit(&rollup_id, inbox_seq, next_height)
                                                 .map_err(|e| e.to_string())?;
                                             let rseed = blake3_hash(
@@ -18171,7 +18027,7 @@ pub async fn run_simplex_node(
                                                 .insert_bridge_note_commitment(note.commitment())
                                                 .map_err(|e| format!("force-exit note insert failed: {e}"))?;
                                             push_encrypted_note_memo(&mut g, &committed.denom, &note, pos);
-                                            let _ = g.voc_rollups.save(&g.voc_rollups_path);
+                                            let _ = g.syndicate_rollups.save(&g.syndicate_rollups_path);
                                             encrypted_notes_dirty = true;
                                             batch_any_committed = true;
                                             push_tape(
@@ -19178,11 +19034,11 @@ pub async fn run_simplex_node(
                     let _ = bg
                         .evm_qmdb
                         .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
-                    if !bg.voc_rollups.rollups.is_empty() {
-                        let vr_root = bg.voc_rollups.commitment().to_vec();
+                    if !bg.syndicate_rollups.rollups.is_empty() {
+                        let vr_root = bg.syndicate_rollups.commitment().to_vec();
                         let _ = bg
                             .evm_qmdb
-                            .put(b"consensus/voc_rollups_root".to_vec(), vr_root);
+                            .put(b"consensus/syndicate_rollups_root".to_vec(), vr_root);
                     }
                     let rot_kv = p2p_next_epoch_identities.as_ref().and_then(|(next_ep, next_ids)| {
                         let next_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> = next_ids
@@ -19292,11 +19148,11 @@ pub async fn run_simplex_node(
                         let _ = bg
                             .evm_qmdb
                             .put(b"consensus/jmt_app_hash".to_vec(), last_app_hash.to_vec());
-                        if !bg.voc_rollups.rollups.is_empty() {
-                            let vr_root = bg.voc_rollups.commitment().to_vec();
+                        if !bg.syndicate_rollups.rollups.is_empty() {
+                            let vr_root = bg.syndicate_rollups.commitment().to_vec();
                             let _ = bg
                                 .evm_qmdb
-                                .put(b"consensus/voc_rollups_root".to_vec(), vr_root);
+                                .put(b"consensus/syndicate_rollups_root".to_vec(), vr_root);
                         }
                         if let Some((_, ref k, ref v)) = pending_epoch_rot {
                             let _ = bg.evm_qmdb.put(k.clone(), v.clone());
@@ -19536,7 +19392,7 @@ pub async fn run_simplex_node(
                 if !rollup_blocks_finalized_this_l1.is_empty() {
                     let zr_hex = hex::encode(final_zoda_root);
                     for (rid, rheight) in rollup_blocks_finalized_this_l1.drain(..) {
-                        if let Some(rec) = bg.voc_rollups.rollups.get_mut(&rid) {
+                        if let Some(rec) = bg.syndicate_rollups.rollups.get_mut(&rid) {
                             if let Some(blk) = rec
                                 .finalized_blocks
                                 .iter_mut()
@@ -19547,7 +19403,7 @@ pub async fn run_simplex_node(
                             }
                         }
                     }
-                    let _ = bg.voc_rollups.save(&bg.voc_rollups_path);
+                    let _ = bg.syndicate_rollups.save(&bg.syndicate_rollups_path);
                 }
                 prepared_tm
             } else {
@@ -20020,28 +19876,15 @@ pub async fn run_simplex_node(
         .route("/dex/intents/submit", post(handle_dex_intent_submit))
         .route("/dex/intents/fill", post(handle_dex_intent_fill))
         .route("/dex/intents/cancel", post(handle_dex_intent_cancel))
-        .route("/voc/rollups", get(handle_voc_rollups_list))
-        .route("/voc/rollups/:id", get(handle_voc_rollup_get))
-        .route("/voc/rollups/:id/da/:height", get(handle_voc_rollup_da_get))
-        .route("/voc/rollups/register", post(handle_voc_rollup_register))
-        .route("/voc/rollups/collator", post(handle_voc_rollup_add_collator))
-        .route("/voc/rollups/unbond", post(handle_voc_rollup_unbond))
-        .route("/voc/rollups/submit-block", post(handle_voc_rollup_submit_block))
-        .route("/voc/rollups/deposit", post(handle_voc_rollup_deposit))
-        .route("/voc/rollups/force-exit", post(handle_voc_rollup_force_exit))
-        .route("/voc/rollups/challenge", post(handle_voc_rollup_challenge))
-        .route("/voc/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
-        .route("/syndicates/rollups", get(handle_voc_rollups_list))
-        .route("/syndicates/rollups/:id", get(handle_voc_rollup_get))
-        .route("/syndicates/rollups/:id/da/:height", get(handle_voc_rollup_da_get))
-        .route("/syndicates/rollups/register", post(handle_voc_rollup_register))
-        .route("/syndicates/rollups/collator", post(handle_voc_rollup_add_collator))
-        .route("/syndicates/rollups/unbond", post(handle_voc_rollup_unbond))
-        .route("/syndicates/rollups/submit-block", post(handle_voc_rollup_submit_block))
-        .route("/syndicates/rollups/deposit", post(handle_voc_rollup_deposit))
-        .route("/syndicates/rollups/force-exit", post(handle_voc_rollup_force_exit))
-        .route("/syndicates/rollups/challenge", post(handle_voc_rollup_challenge))
-        .route("/syndicates/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
+        .route("/syndicates/rollups", get(handle_syndicate_rollups_list))
+        .route("/syndicates/rollups/:id", get(handle_syndicate_rollup_get))
+        .route("/syndicates/rollups/:id/da/:height", get(handle_syndicate_rollup_da_get))
+        .route("/syndicates/rollups/register", post(handle_syndicate_rollup_register))
+        .route("/syndicates/rollups/collator", post(handle_syndicate_rollup_add_collator))
+        .route("/syndicates/rollups/unbond", post(handle_syndicate_rollup_unbond))
+        .route("/syndicates/rollups/submit-block", post(handle_syndicate_rollup_submit_block))
+        .route("/syndicates/rollups/deposit", post(handle_syndicate_rollup_deposit))
+        .route("/syndicates/rollups/force-exit", post(handle_syndicate_rollup_force_exit))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/gov/proposals", get(handle_gov_proposals))
         .route("/gov/vote-witness-bucket", post(handle_gov_vote_witness_bucket))

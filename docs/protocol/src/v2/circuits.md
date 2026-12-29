@@ -119,7 +119,7 @@ $$\mathsf{Vision}_4(D_{\text{NF}},\; \mathsf{nk}_0, \mathsf{nk}_1, \mathsf{cm}_0
 and bind `ak` to a blinded public commitment `spend_auth_comms[i]`:
 $$\mathsf{Vision}_4(D_{\text{AUTH\_COMM}},\; \mathsf{ak}_0, \mathsf{ak}_1, r_{\text{auth},i,0}, r_{\text{auth},i,1}) = \mathsf{auth\_comm}_i$$
 
-Each non-spending vote $j$ (Governance, LQT, and Permanent Company votes) emits
+Each non-spending vote $j$ (Governance, LQT, and Syndicate votes) emits
 an analogous blinded commitment at `spend_auth_comms[nfs.len() + j]` inside the
 same `owned_note` step, so an FVK holder (`ak`, `nk`) cannot forge votes without
 `ask`.

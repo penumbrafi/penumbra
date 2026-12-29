@@ -136,5 +136,5 @@ for the full pipeline architecture, benchmark tables, and state-growth roadmap.
 - [Migration & Rolling Turnstile](./migration_turnstile.md) — `penumbra-1` migration notes, `TxApplyPolicy::mainnet()`, and velocity circuit breakers.
 - [Permanent Capital Syndicates & Token Factory](./token_factory.md) — minimal permanent-capital charters, keyless treasuries, snapshot-anchored community voting, and hard `≤ 25%` epoch spend caps.
 - [Minimal Kernel & Syndicate Rollups](./minimal_kernel_rollups.md) — actor-risk design, shielded DEX intents & competing JIT solvers, `P2K2`-encrypted margin terms, and sovereign Penumbra Rollups (e.g., Stitches RSI, Compute Market).
-- [Syndicate Rollup Quickstart (SDK)](./voc_rollup_quickstart.md) — `penumbra-voc-rollup-sdk` starting point with copy-pasteable `embroidery_rsi` and `compute_market` examples.
+- [Syndicate ZK Rollups (SDK)](./syndicate_rollups.md) — `penumbra-rollup-sdk` starting point with copy-pasteable `embroidery_rsi` and `compute_market` ZK examples.
 - [Protocol Roadmap (v2.0 → v2.1+)](./roadmap.md) — v2.0 launch gates, v2.1 NOMT + QMDB dual storage engine, commitment-tree scaling, Tachyon bounded nullifiers, and block proof aggregation.

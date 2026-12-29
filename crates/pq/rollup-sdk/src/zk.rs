@@ -15,11 +15,11 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use ligerito_vm::{AdmissionPolicy, Instr, Program, ZkMode};
-use penumbra_consensus_simplex::voc_rollup::{
+use penumbra_consensus_simplex::syndicate_rollup::{
     compute_rollup_header_hash, CollatorEntry, CollatorWotsKeypair, RollupBlockHeader,
     RollupInboxEntry, SettlementDelta,
 };
-use penumbra_consensus_simplex::voc_rollup_zk::{
+use penumbra_consensus_simplex::syndicate_rollup_zk::{
     prove_rollup_zk_block, simulate_rollup_vm, simulate_rollup_vm_with_inbox, zk_da_blob_hash_hex,
     zk_governance_hash_words, zk_state_root_hex, RollupZkVerifyContext, HDR_OFF_CAP_HI,
     HDR_OFF_CAP_LO, HDR_OFF_DELTAS_LEN, HDR_OFF_DELTA_HI, HDR_OFF_DELTA_LO, HDR_OFF_DENOM_HASH,
@@ -790,7 +790,7 @@ pub async fn register_elf_rollup(
     rpc_url: &str,
     rollup_id: &str,
     slug: &str,
-    voc_token_id: &str,
+    share_token_id: &str,
     elf_bytes: &[u8],
     genesis_state_words: &[u32],
     initial_collators: Vec<CollatorEntry>,
@@ -809,13 +809,11 @@ pub async fn register_elf_rollup(
     let body = serde_json::json!({
         "rollup_id": rollup_id,
         "slug": slug,
-        "voc_token_id": voc_token_id,
+        "share_token_id": share_token_id,
         "program_id_hex": prog_hex,
         "genesis_state_root_hex": genesis_root,
-        "challenge_window_blocks": 6,
         "min_collator_bond_micro": min_collator_bond_micro,
         "treasury_escrow_cap_micro": treasury_escrow_cap_micro,
-        "zk_required": true,
         "require_funded_vault": require_funded_vault,
         "escape_hatch_delay_blocks": escape_hatch_delay_blocks,
         "initial_collators": initial_collators,
@@ -842,7 +840,7 @@ pub async fn register_elf_rollup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use penumbra_consensus_simplex::voc_rollup_zk::{
+    use penumbra_consensus_simplex::syndicate_rollup_zk::{
         verify_rollup_zk_proof, zk_denom_hash_words, zk_recipient_hash_words,
     };
 

@@ -53,7 +53,7 @@ members = [
   "crates/pq/pq-bridge-verifier",
   "crates/pq/pq-pool",
   "crates/pq/pq-wasm",
-  "crates/pq/voc-rollup-sdk",
+  "crates/pq/rollup-sdk",
   "crates/pq/zpq-blake2-160",
   "crates/proto",
   "crates/test/mock-client",

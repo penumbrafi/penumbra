@@ -6,7 +6,7 @@ a keyless shielded vault, censorship-resistant `ForceExit`, **JAM-style
 permissionless continuation**, and optional **MPP / HTTP `402`** monetization.
 
 > For the full ABI specification and protocol rationale, see
-> [Syndicate Rollup Quickstart](https://protocol.penumbra.fi/v2/voc_rollup_quickstart.html)
+> [Syndicate ZK Rollups](https://protocol.penumbra.fi/v2/syndicate_rollups.html)
 > on `protocol.penumbra.fi`.
 
 ---
@@ -17,15 +17,15 @@ Test the complete live ZK rollup lifecycle against `penumbra2-testnet` in one
 command:
 
 ```bash
-cargo run --offline --release -p penumbra-voc-rollup-sdk --example embroidery_rsi -- \
+cargo run --offline --release -p penumbra-rollup-sdk --example embroidery_rsi -- \
   --rpc https://pq.penumbra2.rotko.net
 ```
 
 What this exercises live on-chain:
-1. Registers `embroidery-rsi-zk-v3` via Simplex consensus (`P2RL`, `zk_required: true`, `permissionless_fallback_blocks: 2`).
+1. Registers `embroidery-rsi-zk-v4` via Simplex consensus (`P2RL`, `permissionless_fallback_blocks: 2`).
 2. Confirms a forged `zk_proof_verified: true` flag without a proof is rejected (`HTTP 400`).
-3. Proves and finalizes bonded block `#1` (`~386 ms`, `~260 KB` `ligerito-vm` RV32I HVZK `Release128` proof, instant finality) and verifies `GET /syndicates/rollups/embroidery-rsi-zk-v3/da/1`.
-4. Waits 2 idle L1 blocks for `permissionless_fallback_open == true`, syncs `latest_state_words` from L1, proves and finalizes **block `#2` permissionlessly with zero collator key**, and verifies `GET /syndicates/rollups/embroidery-rsi-zk-v3/da/2`.
+3. Proves and finalizes bonded block `#1` (`~386 ms`, `~260 KB` `ligerito-vm` RV32I HVZK `Release128` proof, instant finality) and verifies `GET /syndicates/rollups/embroidery-rsi-zk-v4/da/1`.
+4. Waits 2 idle L1 blocks for `permissionless_fallback_open == true`, syncs `latest_state_words` from L1, proves and finalizes **block `#2` permissionlessly with zero collator key**, and verifies `GET /syndicates/rollups/embroidery-rsi-zk-v4/da/2`.
 
 ---
 
@@ -36,10 +36,10 @@ You have two ways to author a sovereign RV32I guest under
 
 - **Pure-Rust RV32I ELF32 binary (recommended for larger apps):** Compile a
   little-endian RV32I ELF32 binary and register it with
-  `penumbra_voc_rollup_sdk::zk::register_elf_rollup(...)` (calls
+  `penumbra_rollup_sdk::zk::register_elf_rollup(...)` (calls
   `Program::from_elf`, lowering `AUIPC` at VM PC and `ECALL`/`EBREAK` → `Halt`,
   rejecting unsupported opcodes fail-closed).
-- **Compact `Asm` builder:** Use `penumbra_voc_rollup_sdk::zk::Asm` for tight
+- **Compact `Asm` builder:** Use `penumbra_rollup_sdk::zk::Asm` for tight
   treasury, royalty, SLA, or inbox-vault guests (see
   `embroidery_rsi_zk_program`, `compute_market_zk_program`, and
   `inbox_vault_zk_program`).
@@ -79,7 +79,7 @@ You have two ways to author a sovereign RV32I guest under
 ## 4. Keyless Vault Deposits, DA Verification & Escape Hatch
 
 Every rollup gets an unspendable BLAKE3-derived shielded vault
-(`voc_rollup_vault_address(chain_id, rollup_id)`):
+(`rollup_vault_address(chain_id, rollup_id)`):
 
 - **Deposit into inbox (`POST /syndicates/rollups/deposit`):** Submits a real
   signed L1 `PqTransaction` locking exact `(denom, amount_micro)` into
@@ -98,7 +98,7 @@ Every rollup gets an unspendable BLAKE3-derived shielded vault
 ## 5. JAM-Style Permissionless Fallback (Zero Collators Alive)
 
 If all bonded collators stop producing blocks for `permissionless_fallback_blocks`
-L1 blocks (default `16`) on a `zk_required: true` rollup:
+L1 blocks (default `16`):
 
 1. Poll `GET /syndicates/rollups/:id` until `permissionless_fallback_open` is `true`.
 2. Read `latest_state_words` (or reconstruct from genesis via `/da/1..=H`) and
@@ -116,7 +116,7 @@ L1 blocks (default `16`) on a `zk_required: true` rollup:
 
 ## 6. Monetize with MPP / HTTP `402`
 
-Use `penumbra_voc_rollup_sdk::mpp` to charge shielded `USDC` / `USDT` / `UM`
+Use `penumbra_rollup_sdk::mpp` to charge shielded `USDC` / `USDT` / `UM`
 (or Tempo TIP-20 `pathUSD`/`USDC` on the same multi-rail `402` header):
 
 - **`intent="charge"`:** One-shot shielded note payments verified against

@@ -27,9 +27,8 @@ the smallest formally verifiable core and **explicitly excludes**:
 
 1. **No founder mint keys:** Supply is fixed at genesis (`MintCapability`
    burned); nobody can dilute holders or mint into a voting proposal.
-2. **No direct treasury redemption in Permanent Capital mode:** Modeled on the
-   1602 VOC joint-stock charter, contributed capital in a Permanent Capital
-   Syndicate is **permanent** — eliminating
+2. **No direct treasury redemption in Permanent Capital mode:** Contributed
+   capital in a Permanent Capital Syndicate is **permanent** — eliminating
    oracle-manipulation NAV drains and bank-run death spirals. Holders exit by
    trading shares on the Penumbra DEX at market price.
 3. **No arbitrary treasury execution:** The keyless treasury executes only a
@@ -47,7 +46,7 @@ anti-spam creation fee `token_factory_create_fee_um >= 10 UM`):
 
 | Charter Mode | Capital Behavior | Price Discovery | Liquidity Exit |
 |---|---|---|---|
-| **Permanent Capital (`voc`)** | Contributed quote asset enters the keyless treasury permanently (no treasury redemption) | Uniform-price subscription / IPO rounds allocated from `reserve` | Freely transferable shielded shares on the DEX + pro-rata dividends |
+| **Permanent Capital Syndicate** | Contributed quote asset enters the keyless treasury permanently (no treasury redemption) | Uniform-price subscription / IPO rounds allocated from `reserve` | Freely transferable shielded shares on the DEX + pro-rata dividends |
 | **Fair-Launch Bonding Curve** | `MintCapability` and curve `LpNft`s burned at launch; fees accrue to keyless treasury | Uniform batch clearing per slot (eliminates block-0 snipers and sandwiches) | Bonding-curve liquidity / DEX pools |
 
 All share assets derive canonical IDs disjoint from native `UM`

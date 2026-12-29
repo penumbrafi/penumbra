@@ -71,21 +71,22 @@ Inspect live open intents, recent fills, and solver competition via
 
 Any **Permanent Capital Syndicate** launched via Token Factory can operate as
 a sovereign **post-quantum ZK Rollup** settling directly inside Penumbra v2
-Simplex BFT consensus (see [Syndicate Rollup Quickstart (SDK)](./voc_rollup_quickstart.md)):
+Simplex BFT consensus (see [Syndicate ZK Rollups (SDK)](./syndicate_rollups.md)):
 
 - **L1 anchors & consensus execution (`P2RL`):** `RegisterRollup`,
   `SubmitBlock`, `DepositInbox`, and `ForceExit` run as Simplex-consensus L1
-  transactions inside `pq_txs` with `voc_rollups.commitment()` anchored in
-  `evm_qmdb` (`consensus/voc_rollups_root`) under `app_state_root`.
-- **Real PQ ZK validity proofs + ELF32 guests:** By default (`zk_required: true`),
-  every block is verified on L1 via `ligerito-vm` (RV32I + HVZK +
-  `AdmissionPolicy::Release128`, `~360–415 ms` prove, `~260 KB` proof, instant
-  finality). Wire `zk_proof_verified` flags are ignored. Guests can be compiled
-  as standard little-endian RV32I ELF32 binaries (`Program::from_elf`).
+  transactions inside `pq_txs` with `SyndicateRollupStore::commitment()` anchored in
+  `evm_qmdb` (`consensus/syndicate_rollups_root`) under `app_state_root`.
+- **100% ZK validity proofs + ELF32 guests:** Every rollup block is verified
+  on L1 via `ligerito-vm` (RV32I + HVZK + `AdmissionPolicy::Release128`,
+  `~360–415 ms` prove, `~260 KB` proof, instant finality). Optimistic
+  challenge mode is removed, and wire `zk_proof_verified` flags are ignored.
+  Guests can be compiled as standard little-endian RV32I ELF32 binaries
+  (`Program::from_elf`).
 - **On-chain ZODA DA, keyless vault & escape hatch:** Verified `batch_words`
   are ZODA erasure-coded into `SimplexBlockHeader.zoda_root` and served via
   `GET /syndicates/rollups/:id/da/:height`. Deposits lock into a keyless
-  BLAKE3-derived vault (`voc_rollup_vault_address`); finalized
+  BLAKE3-derived vault (`rollup_vault_address`); finalized
   `SettlementDelta`s disburse real shielded `PqNote`s strictly when backed;
   unconsumed inbox deposits (`consumed_inbox_seq`) can be refunded via
   `ForceExit` after `escape_hatch_delay_blocks`.

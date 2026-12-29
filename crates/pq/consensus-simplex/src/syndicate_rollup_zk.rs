@@ -23,7 +23,7 @@ use penumbra_pq_pool::blake3_hash;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::voc_rollup::{
+use crate::syndicate_rollup::{
     CollatorEntry, RollupInboxEntry, SettlementDelta, MAX_SETTLEMENT_DELTAS_PER_BLOCK,
 };
 
