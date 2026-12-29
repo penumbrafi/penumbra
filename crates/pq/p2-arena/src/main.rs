@@ -13,6 +13,7 @@
 //!     ZODA/notarize/finalize overhead, and QMDB growth ceiling.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,13 +21,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand};
 use mm_core::{CmmInference, PortableCmmWeights, TakerAction, OBS_DIM};
 use penumbra_pq_pool::{
-    asset_id_from_denom, blake3_hash, AssetId, ExternalValueFlow, Hash32, MerklePath, PqNote,
-    PqSpendKey, PqSwapBody, PqTransaction, PqTransactionPlan, PqTxProver, SpendPlan,
+    asset_id_from_denom, blake3_hash, loan_offer_nft_asset_id, margin_position_nft_asset_id,
+    AssetId, ExternalValueFlow, Hash32, MerklePath, PqNote, PqSpendKey, PqSwapBody, PqTransaction,
+    PqTransactionPlan, PqTxProver, SpendPlan,
 };
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_WEIGHTS_JSON: &str =
     include_str!("/steam/rotko/terminator/terminatord/weights/cmm_zec_600_20000.json");
+const LOOP_CMM_WEIGHTS_JSON: &str =
+    include_str!("/steam/rotko/terminator/terminatord/weights/loop_cmm_zec_liq.json");
+const LOOP_CMM_SYM_WEIGHTS_JSON: &str =
+    include_str!("/steam/rotko/terminator/terminatord/weights/loop_cmm_sym_zec_liq.json");
 
 const UNIT: u64 = 1_000_000; // 6 decimals for UM (upenumbra) and USDC
 const NOBLE_USDC_DENOM: &str = "transfer/channel-2/uusdc";
@@ -191,7 +197,7 @@ enum Command {
         #[clap(long, default_value_t = 3)]
         proofs: u64,
     },
-    /// Run continuous competing CMM market makers + real swap takers/arbitrageurs across testnet pairs.
+    /// Run continuous competing neurosymbolic + heterogeneous bot zoo, P2P margin/lending/liquidations, and JSONL telemetry across testnet pairs.
     LiveMarket {
         #[clap(long, default_value = "http://127.0.0.1:26657")]
         rpc: String,
@@ -199,6 +205,8 @@ enum Command {
         veil_url: String,
         #[clap(long, default_value = "/var/lib/penumbra2-live-bots/nonces.json")]
         state_file: PathBuf,
+        #[clap(long, default_value = "/var/lib/penumbra2-live-bots/zoo_telemetry.jsonl")]
+        telemetry_file: PathBuf,
         #[clap(long, default_value = "penumbra2-live-arena-v1")]
         seed: String,
         #[clap(long)]
@@ -553,6 +561,84 @@ impl PqClient {
         let mid = dto.get("mid").and_then(|v| v.as_f64()).filter(|&x| x > 0.0);
         Ok((best_bid, best_ask, mid))
     }
+
+    async fn get_json(&self, path: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}{}", self.rpc.trim_end_matches('/'), path);
+        self.http
+            .get(&url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("GET {url}: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("GET {url} status: {e}"))?
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("parse {url}: {e}"))
+    }
+
+    async fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let url = format!("{}{}", self.rpc.trim_end_matches('/'), path);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("POST {url}: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("POST {url} HTTP {status}: {text}"));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("parse {url}: {e} ({text})"))
+    }
+
+    async fn get_pq_solvency(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/pq/solvency").await
+    }
+
+    async fn get_margin_markets(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/margin/markets").await
+    }
+
+    async fn post_margin_offer(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/margin/offer", body).await
+    }
+
+    async fn post_margin_open(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/margin/open", body).await
+    }
+
+    async fn post_margin_close(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/margin/close", body).await
+    }
+
+    async fn post_margin_challenge(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/margin/challenge", body).await
+    }
+
+    async fn post_margin_respond(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/margin/respond", body).await
+    }
+
+    async fn post_margin_sweep(&self, market_id: Option<&str>) -> Result<serde_json::Value, String> {
+        let body = serde_json::json!({ "market_id": market_id });
+        self.post_json("/margin/sweep", &body).await
+    }
+
+    async fn get_perps_markets(&self) -> Result<serde_json::Value, String> {
+        self.get_json("/perps/markets").await
+    }
+
+    async fn post_perps_open(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/perps/open", body).await
+    }
+
+    async fn post_perps_close(&self, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.post_json("/perps/close", body).await
+    }
 }
 
 fn hex32(s: &str) -> Result<Hash32, String> {
@@ -709,15 +795,20 @@ fn load_base_weights(path: Option<&PathBuf>) -> Result<PortableCmmWeights, Strin
     }
 }
 
+fn load_weights_str(label: &str, json: &str) -> Result<PortableCmmWeights, String> {
+    serde_json::from_str(json).map_err(|e| format!("parse {label} weights: {e}"))
+}
+
 /// Produce a deterministically perturbed `PortableCmmWeights` variant so competing
 /// CMM agents exhibit distinct spread/skew/tilt behaviors on identical flow.
 fn mutate_weights(base: &PortableCmmWeights, variant_idx: usize, sigma: f32) -> PortableCmmWeights {
     let mut w = base.clone();
-    w.seed = base.seed.wrapping_add((variant_idx as u64 + 1) * 9_973);
+    w.seed = base.seed.wrapping_add((variant_idx as u64 + 1).wrapping_mul(9_973));
     if variant_idx == 0 || sigma <= 0.0 {
         return w;
     }
-    let mut rng_state: u64 = 0x9e37_79b9_7f4a_7c15 ^ ((variant_idx as u64 + 1) * 0xbf58_476d_1ce4_e5b9);
+    let mut rng_state: u64 =
+        0x9e37_79b9_7f4a_7c15 ^ ((variant_idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
     let mut next_signed = || -> f32 {
         rng_state ^= rng_state << 13;
         rng_state ^= rng_state >> 7;
@@ -1798,9 +1889,12 @@ async fn main() -> Result<(), String> {
             rpc,
             veil_url,
             state_file,
+            telemetry_file,
             seed,
             weights,
-        } => run_live_market(&rpc, &veil_url, &state_file, &seed, weights).await,
+        } => {
+            run_live_market(&rpc, &veil_url, &state_file, &telemetry_file, &seed, weights).await
+        }
     }
 }
 
@@ -1943,6 +2037,7 @@ struct BinanceMmAgent {
     spend_key: PqSpendKey,
     cmm: CmmInference,
     fee_tier_bps: f64,
+    species: MakerSpecies,
     base_notes: Vec<(PqNote, u64)>,
     quote_notes: Vec<(PqNote, u64)>,
     active_nonces: Vec<Hash32>,
@@ -1962,12 +2057,18 @@ impl BinanceMmAgent {
             spend_key: PqSpendKey::from_seed(sk_seed),
             cmm,
             fee_tier_bps,
+            species: MakerSpecies::CmmV4,
             base_notes: Vec::new(),
             quote_notes: Vec::new(),
             active_nonces: Vec::new(),
             addr_idx: 0,
             nonce_seq: 0,
         }
+    }
+
+    fn with_species(mut self, species: MakerSpecies) -> Self {
+        self.species = species;
+        self
     }
 
     fn primary_addr(&self) -> String {
@@ -2867,19 +2968,247 @@ impl NonceStore {
 #[derive(Clone, Debug)]
 struct FairState {
     fair: f64,
-    #[allow(dead_code)]
     bid: f64,
-    #[allow(dead_code)]
     ask: f64,
-    #[allow(dead_code)]
     ret_bps: f64,
+    vol_ewma_bps: f64,
     buy_bias: f64,
+    lagged_mid_30s: f64,
+    ma_slow: f64,
+    std_slow: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MakerSpecies {
+    CmmV4,
+    LoopCmm,
+    NeuroSymbolicLoopSym,
+    StaticLagged,
+}
+
+impl MakerSpecies {
+    fn slug(self) -> &'static str {
+        match self {
+            MakerSpecies::CmmV4 => "cmm-v4",
+            MakerSpecies::LoopCmm => "loop-cmm",
+            MakerSpecies::NeuroSymbolicLoopSym => "ns-loop-sym",
+            MakerSpecies::StaticLagged => "static-lag",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum TakerKind {
+    NeuroSymbolicAlpha { poll_ms: u64, clip_min: f64, clip_max: f64 },
     ArbOnly { poll_ms: u64, clip_min: f64, clip_max: f64 },
-    Flow { min_ms: u64, max_ms: u64, clip_min: f64, clip_max: f64, bias_mode: i8 },
+    FomoMomentum { min_ms: u64, max_ms: u64, clip_min: f64, clip_max: f64 },
+    Contrarian { min_ms: u64, max_ms: u64, clip_min: f64, clip_max: f64 },
+    StaleRetail { min_ms: u64, max_ms: u64, clip_min: f64, clip_max: f64, lag_secs: u64 },
+    BiasedBelief { min_ms: u64, max_ms: u64, clip_min: f64, clip_max: f64, max_bias_pct: f64 },
+    Whale { min_ms: u64, max_ms: u64, clip_min: f64, clip_max: f64 },
+}
+
+impl TakerKind {
+    fn species(self) -> &'static str {
+        match self {
+            TakerKind::NeuroSymbolicAlpha { .. } => "ns-alpha",
+            TakerKind::ArbOnly { .. } => "arb",
+            TakerKind::FomoMomentum { .. } => "fomo-mom",
+            TakerKind::Contrarian { .. } => "contrarian",
+            TakerKind::StaleRetail { .. } => "stale-retail",
+            TakerKind::BiasedBelief { .. } => "biased-belief",
+            TakerKind::Whale { .. } => "whale",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LiqPairIntel {
+    nearest_long_liq_bps: Option<f64>,
+    nearest_short_liq_bps: Option<f64>,
+    open_positions: usize,
+    active_challenges: usize,
+    liquidations_count: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpeciesStats {
+    initial_equity_usd: f64,
+    last_equity_by_agent: BTreeMap<String, f64>,
+    init_equity_by_agent: BTreeMap<String, f64>,
+    trades: u64,
+    volume_usd: f64,
+    quotes: u64,
+    margin_opens: u64,
+    challenges: u64,
+    solvency_proofs: u64,
+    liquidations: u64,
+    perp_opens: u64,
+    ticks_sum: u64,
+    ticks_cnt: u64,
+}
+
+#[derive(Clone, Default)]
+struct Scoreboard {
+    inner: Arc<Mutex<BTreeMap<String, SpeciesStats>>>,
+}
+
+impl Scoreboard {
+    fn record_equity(&self, species: &str, agent: &str, equity_usd: f64) {
+        if !equity_usd.is_finite() || equity_usd <= 0.0 {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            let st = g.entry(species.to_string()).or_default();
+            st.init_equity_by_agent
+                .entry(agent.to_string())
+                .or_insert(equity_usd);
+            st.last_equity_by_agent.insert(agent.to_string(), equity_usd);
+            st.initial_equity_usd = st.init_equity_by_agent.values().sum();
+        }
+    }
+
+    fn record_trade(&self, species: &str, notional_usd: f64, ticks: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            let st = g.entry(species.to_string()).or_default();
+            st.trades += 1;
+            st.volume_usd += notional_usd.max(0.0);
+            if ticks > 0 {
+                st.ticks_sum += ticks as u64;
+                st.ticks_cnt += 1;
+            }
+        }
+    }
+
+    fn record_quote(&self, species: &str, ticks: usize) {
+        if let Ok(mut g) = self.inner.lock() {
+            let st = g.entry(species.to_string()).or_default();
+            st.quotes += 1;
+            if ticks > 0 {
+                st.ticks_sum += ticks as u64;
+                st.ticks_cnt += 1;
+            }
+        }
+    }
+
+    fn bump(&self, species: &str, field: &str, delta: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let st = g.entry(species.to_string()).or_default();
+            match field {
+                "margin_opens" => st.margin_opens += delta,
+                "challenges" => st.challenges += delta,
+                "solvency_proofs" => st.solvency_proofs += delta,
+                "liquidations" => st.liquidations += delta,
+                "perp_opens" => st.perp_opens += delta,
+                _ => {}
+            }
+        }
+    }
+
+    fn snapshot_rows(&self) -> Vec<serde_json::Value> {
+        let Ok(g) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<(f64, serde_json::Value)> = Vec::with_capacity(g.len());
+        for (species, st) in g.iter() {
+            let init_eq: f64 = st.init_equity_by_agent.values().sum();
+            let last_eq: f64 = st.last_equity_by_agent.values().sum();
+            let pnl = last_eq - init_eq;
+            let avg_ticks = if st.ticks_cnt > 0 {
+                st.ticks_sum as f64 / st.ticks_cnt as f64
+            } else {
+                0.0
+            };
+            rows.push((
+                st.volume_usd + st.quotes as f64 * 10.0,
+                serde_json::json!({
+                    "species": species,
+                    "agents": st.last_equity_by_agent.len(),
+                    "quotes": st.quotes,
+                    "trades": st.trades,
+                    "volume_usd": (st.volume_usd * 100.0).round() / 100.0,
+                    "margin_opens": st.margin_opens,
+                    "challenges": st.challenges,
+                    "solvency_proofs": st.solvency_proofs,
+                    "liquidations": st.liquidations,
+                    "perp_opens": st.perp_opens,
+                    "avg_ticks": (avg_ticks * 100.0).round() / 100.0,
+                    "pnl_usd": (pnl * 100.0).round() / 100.0,
+                }),
+            ));
+        }
+        rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        rows.into_iter().map(|(_, v)| v).collect()
+    }
+}
+
+#[derive(Clone)]
+struct TelemetryLogger {
+    tx: tokio::sync::mpsc::Sender<String>,
+}
+
+impl TelemetryLogger {
+    fn spawn(path: PathBuf) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(4096);
+        tokio::spawn(async move {
+            const MAX_BYTES: u64 = 256 * 1024 * 1024;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let open_writer = |p: &PathBuf| -> Option<(std::io::BufWriter<std::fs::File>, u64)> {
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .ok()?;
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                Some((std::io::BufWriter::new(f), len))
+            };
+            let mut state = open_writer(&path);
+            let mut written_since_flush = 0usize;
+            while let Some(line) = rx.recv().await {
+                if let Some((ref mut w, ref mut len)) = state {
+                    if *len >= MAX_BYTES {
+                        let _ = w.flush();
+                        let mut rot = path.clone();
+                        rot.set_extension("jsonl.1");
+                        let _ = std::fs::rename(&path, &rot);
+                        state = open_writer(&path);
+                    }
+                }
+                if state.is_none() {
+                    state = open_writer(&path);
+                }
+                if let Some((ref mut w, ref mut len)) = state {
+                    if w.write_all(line.as_bytes()).is_ok() && w.write_all(b"\n").is_ok() {
+                        *len += line.len() as u64 + 1;
+                        written_since_flush += 1;
+                        if written_since_flush >= 16 || rx.is_empty() {
+                            let _ = w.flush();
+                            written_since_flush = 0;
+                        }
+                    }
+                }
+            }
+            if let Some((ref mut w, _)) = state {
+                let _ = w.flush();
+            }
+        });
+        Self { tx }
+    }
+
+    fn log(&self, val: serde_json::Value) {
+        if let Ok(line) = serde_json::to_string(&val) {
+            let _ = self.tx.try_send(line);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ZooShared {
+    telemetry: TelemetryLogger,
+    scoreboard: Scoreboard,
+    liq_rx: tokio::sync::watch::Receiver<BTreeMap<String, LiqPairIntel>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2897,6 +3226,7 @@ struct LiveMarketConfig {
     vault_probe: Option<VaultProbeSpec>,
     local_vol_scale: f64,
     maker_fees_bps: Vec<f64>,
+    maker_species: Vec<MakerSpecies>,
     levels: usize,
     maker_seed_base: f64,
     maker_seed_quote: f64,
@@ -2909,6 +3239,7 @@ struct LiveMarketConfig {
     arb_edge_bps: f64,
     poll_secs: u64,
     start_delay_secs: u64,
+    short_margin_enabled: bool,
 }
 
 fn assert_no_unbacked_taz(denom: &str) -> Result<(), String> {
@@ -3013,7 +3344,7 @@ async fn execute_real_swap(
     notional_quote: f64,
     ref_price: f64,
     reason: &str,
-) -> Result<bool, String> {
+) -> Result<Option<(u64, f64)>, String> {
     assert_no_unbacked_taz(cfg.base_denom)?;
     assert_no_unbacked_taz(cfg.quote_denom)?;
 
@@ -3043,7 +3374,7 @@ async fn execute_real_swap(
             .min(taker.total_base() / 4)
     };
     if spend_units == 0 {
-        return Ok(false);
+        return Ok(None);
     }
 
     let (mut plan, picked_indices, change_note, _) =
@@ -3071,7 +3402,7 @@ async fn execute_real_swap(
             taker.name,
             resp.error.unwrap_or_else(|| "unknown".into())
         );
-        return Ok(false);
+        return Ok(None);
     }
 
     // Remove spent notes (descending index order to keep indices valid).
@@ -3108,6 +3439,11 @@ async fn execute_real_swap(
         }
     }
 
+    let actual_notional_usd = if is_buy {
+        spend_units as f64 / quote_unit as f64
+    } else {
+        (spend_units as f64 / base_unit as f64) * ref_price
+    };
     let side = if is_buy { "BUY" } else { "SELL" };
     let spend_disp = if is_buy {
         format!("{:.2} {}", spend_units as f64 / quote_unit as f64, cfg.quote_symbol)
@@ -3121,7 +3457,7 @@ async fn execute_real_swap(
         settled_summary.join(", "),
         resp.height
     );
-    Ok(true)
+    Ok(Some((resp.height, actual_notional_usd)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3136,12 +3472,19 @@ async fn run_taker_task(
     mut taker: BinanceMmAgent,
     kind: TakerKind,
     fair_rx: tokio::sync::watch::Receiver<FairState>,
+    zoo: ZooShared,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     rng_seed: u64,
 ) {
     let mut rng = Rng64::new(rng_seed);
-    // Small initial jitter so concurrent takers don't stampede on the exact millisecond.
-    let jitter_ms = rng.next_range_u64(300, 1800);
+    let species = kind.species();
+    let market_id = format!("{}-{}", cfg.base_symbol, cfg.quote_symbol);
+    let mut price_hist: VecDeque<f64> = VecDeque::with_capacity(128);
+    let mut ema_fast: Option<f64> = None;
+    let mut ema_slow: Option<f64> = None;
+    let mut ou_bias = rng.next_range(-0.04, 0.04);
+
+    let jitter_ms = rng.next_range_u64(300, 2200);
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
         _ = shutdown.changed() => return,
@@ -3152,18 +3495,111 @@ async fn run_taker_task(
             break;
         }
         let sleep_ms = match kind {
-            TakerKind::ArbOnly { poll_ms, .. } => poll_ms,
-            TakerKind::Flow { min_ms, max_ms, .. } => rng.next_range_u64(min_ms, max_ms),
+            TakerKind::NeuroSymbolicAlpha { poll_ms, .. }
+            | TakerKind::ArbOnly { poll_ms, .. } => poll_ms,
+            TakerKind::FomoMomentum { min_ms, max_ms, .. }
+            | TakerKind::Contrarian { min_ms, max_ms, .. }
+            | TakerKind::StaleRetail { min_ms, max_ms, .. }
+            | TakerKind::BiasedBelief { min_ms, max_ms, .. }
+            | TakerKind::Whale { min_ms, max_ms, .. } => rng.next_range_u64(min_ms, max_ms),
         };
         let state = fair_rx.borrow().clone();
+        price_hist.push_back(state.fair);
+        while price_hist.len() > 96 {
+            price_hist.pop_front();
+        }
+        ema_fast = Some(match ema_fast {
+            None => state.fair,
+            Some(e) => 0.25 * state.fair + 0.75 * e,
+        });
+        ema_slow = Some(match ema_slow {
+            None => state.fair,
+            Some(e) => 0.06 * state.fair + 0.94 * e,
+        });
+
+        let eq_usd = (taker.total_base() as f64 / base_unit as f64) * state.fair
+            + (taker.total_quote() as f64 / quote_unit as f64);
+        zoo.scoreboard.record_equity(species, &taker.name, eq_usd);
+        let inv_w = if eq_usd > 0.0 {
+            ((taker.total_base() as f64 / base_unit as f64) * state.fair) / eq_usd
+        } else {
+            0.5
+        };
+
+        let mut belief_fair = state.fair;
+        let mut ticks_used = 0usize;
+        let mut book_bb = None;
+        let mut book_ba = None;
+        let mut book_mid = state.fair;
+
         let action: Option<(bool, f64, &str)> = match kind {
+            TakerKind::NeuroSymbolicAlpha { clip_min, clip_max, .. } => {
+                let touch = client
+                    .fetch_book_touch(&veil_url, cfg.base_symbol, cfg.quote_symbol)
+                    .await
+                    .ok();
+                if let Some((bb, ba, m)) = touch {
+                    book_bb = bb;
+                    book_ba = ba;
+                    if let Some(mv) = m {
+                        book_mid = mv;
+                    }
+                }
+                let mut book = ArenaBook::new(book_mid, cfg.min_price * 0.4, cfg.max_price * 1.8);
+                book.best_bid = book_bb.unwrap_or(book_mid * 0.998);
+                book.best_ask = book_ba.unwrap_or(book_mid * 1.002);
+                book.vol_ewma_bps = state.vol_ewma_bps.max(15.0);
+                let obs = book.build_obs(inv_w, 0.5);
+                let dec = taker.cmm.step(&obs);
+                ticks_used = dec.ticks_used;
+
+                // Symbolic signals: EMA trend, Bollinger z-score, and liquidation-magnet hunting!
+                let z_score = if state.std_slow > 1e-9 {
+                    (book_mid - state.ma_slow) / state.std_slow
+                } else {
+                    0.0
+                };
+                let ema_sig = (ema_fast.unwrap_or(book_mid) - ema_slow.unwrap_or(book_mid))
+                    / ema_slow.unwrap_or(book_mid).max(1e-9);
+                let liq_intel = zoo.liq_rx.borrow().get(&market_id).cloned().unwrap_or_default();
+                let mut score = match dec.taker_action {
+                    TakerAction::TakeBuy => 0.7,
+                    TakerAction::TakeSell => -0.7,
+                    TakerAction::Hold => 0.0,
+                };
+                score += (ema_sig * 40.0).clamp(-0.6, 0.6);
+                score -= (z_score * 0.35).clamp(-0.6, 0.6);
+                if let Some(d_long) = liq_intel.nearest_long_liq_bps {
+                    if d_long > 0.0 && d_long < 260.0 {
+                        score -= 0.75; // push toward nearby long liq cluster
+                    }
+                }
+                if let Some(d_short) = liq_intel.nearest_short_liq_bps {
+                    if d_short > 0.0 && d_short < 260.0 {
+                        score += 0.75; // push toward nearby short liq cluster
+                    }
+                }
+                belief_fair = state.fair * (1.0 + (score * 0.008).clamp(-0.02, 0.02));
+                if score > 0.45 {
+                    Some((true, rng.next_range(clip_min, clip_max), "ns-alpha-buy"))
+                } else if score < -0.45 {
+                    Some((false, rng.next_range(clip_min, clip_max), "ns-alpha-sell"))
+                } else {
+                    None
+                }
+            }
             TakerKind::ArbOnly { clip_min, clip_max, .. } => {
                 let touch = client
                     .fetch_book_touch(&veil_url, cfg.base_symbol, cfg.quote_symbol)
                     .await
                     .ok();
                 let arb_edge = cfg.arb_edge_bps * 1e-4;
-                touch.and_then(|(bb, ba, _)| {
+                touch.and_then(|(bb, ba, m)| {
+                    book_bb = bb;
+                    book_ba = ba;
+                    if let Some(mv) = m {
+                        book_mid = mv;
+                    }
                     if let Some(ask) = ba {
                         if ask < state.fair * (1.0 - arb_edge) {
                             return Some((true, rng.next_range(clip_min, clip_max), "arb-ask"));
@@ -3177,34 +3613,65 @@ async fn run_taker_task(
                     None
                 })
             }
-            TakerKind::Flow {
-                clip_min,
-                clip_max,
-                bias_mode,
-                ..
-            } => {
-                let p_buy = match bias_mode {
-                    1 => state.buy_bias,
-                    -1 => 1.0 - state.buy_bias,
-                    _ => 0.5,
+            TakerKind::FomoMomentum { clip_min, clip_max, .. } => {
+                // Overreacts 2.5x to short-term return -> creates overshoots & candlesticks!
+                belief_fair = state.fair * (1.0 + 2.5 * state.ret_bps * 1e-4).clamp(0.85, 1.15);
+                let p_buy = if state.ret_bps > 4.0 {
+                    0.82
+                } else if state.ret_bps < -4.0 {
+                    0.18
+                } else {
+                    state.buy_bias
                 };
                 let is_buy = rng.next_f64() < p_buy;
                 let u = rng.next_f64();
                 let clip = clip_min + (clip_max - clip_min) * (u * u);
-                let tag = match (bias_mode, is_buy) {
-                    (1, true) => "mom-buy",
-                    (1, false) => "mom-sell",
-                    (-1, true) => "rev-buy",
-                    (-1, false) => "rev-sell",
-                    (_, true) => "flow-buy",
-                    (_, false) => "flow-sell",
+                Some((is_buy, clip, if is_buy { "fomo-buy" } else { "fomo-sell" }))
+            }
+            TakerKind::Contrarian { clip_min, clip_max, .. } => {
+                let dev = (state.fair - state.ma_slow) / state.ma_slow.max(1e-9);
+                belief_fair = state.ma_slow;
+                let p_buy = if dev < -0.012 {
+                    0.85
+                } else if dev > 0.012 {
+                    0.15
+                } else {
+                    1.0 - state.buy_bias
                 };
-                Some((is_buy, clip, tag))
+                let is_buy = rng.next_f64() < p_buy;
+                let clip = rng.next_range(clip_min, clip_max);
+                Some((is_buy, clip, if is_buy { "contra-buy" } else { "contra-sell" }))
+            }
+            TakerKind::StaleRetail { clip_min, clip_max, lag_secs, .. } => {
+                let steps_back = ((lag_secs / 3).max(2) as usize).min(price_hist.len().saturating_sub(1));
+                let idx = price_hist.len().saturating_sub(1 + steps_back);
+                belief_fair = price_hist.get(idx).copied().unwrap_or(state.lagged_mid_30s);
+                let diff = (belief_fair - state.fair) / state.fair.max(1e-9);
+                let p_buy = (0.5 + diff * 18.0).clamp(0.15, 0.85);
+                let is_buy = rng.next_f64() < p_buy;
+                let clip = rng.next_range(clip_min, clip_max);
+                Some((is_buy, clip, if is_buy { "stale-buy" } else { "stale-sell" }))
+            }
+            TakerKind::BiasedBelief { clip_min, clip_max, max_bias_pct, .. } => {
+                // Slow Ornstein-Uhlenbeck wrong private valuation bounded by ±max_bias_pct.
+                let shock = (rng.next_f64() * 2.0 - 1.0) * 0.018;
+                ou_bias = (ou_bias * 0.94 + shock).clamp(-max_bias_pct, max_bias_pct);
+                belief_fair = state.fair * (1.0 + ou_bias);
+                let p_buy = (0.5 + ou_bias * 6.0).clamp(0.1, 0.9);
+                let is_buy = rng.next_f64() < p_buy;
+                let clip = rng.next_range(clip_min, clip_max);
+                Some((is_buy, clip, if is_buy { "bias-buy" } else { "bias-sell" }))
+            }
+            TakerKind::Whale { clip_min, clip_max, .. } => {
+                let is_buy = rng.next_f64() < state.buy_bias;
+                let clip = rng.next_range(clip_min, clip_max);
+                belief_fair = state.fair * if is_buy { 1.03 } else { 0.97 };
+                Some((is_buy, clip, if is_buy { "whale-buy" } else { "whale-sell" }))
             }
         };
 
         if let Some((is_buy, clip, reason)) = action {
-            if let Err(e) = execute_real_swap(
+            match execute_real_swap(
                 &client,
                 &cfg,
                 base_id,
@@ -3219,12 +3686,37 @@ async fn run_taker_task(
             )
             .await
             {
-                eprintln!("[live-bots][{}] {} swap err: {e}", cfg.label, taker.name);
+                Ok(Some((height, notional_usd))) => {
+                    zoo.scoreboard.record_trade(species, notional_usd, ticks_used);
+                    zoo.telemetry.log(serde_json::json!({
+                        "event": "swap",
+                        "ts_ms": now_ms(),
+                        "height": height,
+                        "pair": cfg.label,
+                        "agent": taker.name,
+                        "species": species,
+                        "mid": state.fair,
+                        "belief_fair": belief_fair,
+                        "best_bid": book_bb,
+                        "best_ask": book_ba,
+                        "vol_ewma_bps": state.vol_ewma_bps,
+                        "inv_weight": inv_w,
+                        "ticks_used": ticks_used,
+                        "side": if is_buy { "buy" } else { "sell" },
+                        "notional_usd": (notional_usd * 100.0).round() / 100.0,
+                        "equity_usd": (eq_usd * 100.0).round() / 100.0,
+                        "reason": reason,
+                    }));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[live-bots][{}] {} swap err: {e}", cfg.label, taker.name);
+                }
             }
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(sleep_ms.max(800))) => {}
+            _ = tokio::time::sleep(Duration::from_millis(sleep_ms.max(1000))) => {}
             _ = shutdown.changed() => break,
         }
     }
@@ -3245,11 +3737,16 @@ async fn requote_maker_once(
     live_bid: f64,
     live_ask: f64,
     live_mid: f64,
+    lagged_mid: f64,
+    ofi: f64,
     regime_tag: String,
     nonce_store: NonceStore,
+    zoo: ZooShared,
     mut ag: BinanceMmAgent,
 ) -> BinanceMmAgent {
     let addr = ag.primary_addr();
+    let species = ag.species.slug();
+    let market_id = format!("{}-{}", cfg.base_symbol, cfg.quote_symbol);
     if !ag.active_nonces.is_empty() {
         match client.dex_mm_close_and_refund(&addr, &ag.active_nonces).await {
             Ok((_closed, refunded)) => {
@@ -3292,12 +3789,84 @@ async fn requote_maker_once(
     let base_val = (total_base as f64 / base_unit as f64) * live_mid;
     let quote_val = total_quote as f64 / quote_unit as f64;
     let eq = base_val + quote_val;
+    zoo.scoreboard.record_equity(species, &ag.name, eq);
     let agent_w = if eq > 0.0 { base_val / eq } else { 0.5 };
     let obs = book.build_obs(agent_w, tw);
-    let dec = ag.cmm.step(&obs);
 
-    let half_sp = (0.5 * ag.fee_tier_bps * dec.spread_mult).clamp(6.0, 90.0);
-    let skew = (dec.skew_frac * half_sp * 0.4).clamp(-half_sp * 0.5, half_sp * 0.5);
+    let (quote_center, half_sp, skew, bid_mult, ask_mult, ticks_used) = match ag.species {
+        MakerSpecies::CmmV4 | MakerSpecies::LoopCmm => {
+            let dec = ag.cmm.step(&obs);
+            let hs = (0.5 * ag.fee_tier_bps * dec.spread_mult).clamp(6.0, 95.0);
+            let sk = (dec.skew_frac * hs * 0.4).clamp(-hs * 0.5, hs * 0.5);
+            (
+                live_mid,
+                hs,
+                sk,
+                dec.bid_mult.clamp(0.5, 1.4),
+                dec.ask_mult.clamp(0.5, 1.4),
+                dec.ticks_used,
+            )
+        }
+        MakerSpecies::NeuroSymbolicLoopSym => {
+            let dec = ag.cmm.step(&obs);
+            // Symbolic rule 1: Volatility & OFI regime guard.
+            let vol_guard = 1.0 + ((book.vol_ewma_bps - 25.0).max(0.0) / 80.0).min(1.5);
+            let mut hs = (0.5 * ag.fee_tier_bps * dec.spread_mult * vol_guard).clamp(7.0, 120.0);
+            let mut sk = dec.skew_frac * hs * 0.35 - (ofi * hs * 0.35);
+            let mut bm = dec.bid_mult;
+            let mut am = dec.ask_mult;
+            // Symbolic rule 2: Margin liquidation-magnet awareness.
+            let liq = zoo.liq_rx.borrow().get(&market_id).cloned().unwrap_or_default();
+            if let Some(d_long) = liq.nearest_long_liq_bps {
+                if d_long > 0.0 && d_long < 300.0 {
+                    hs *= 1.18;
+                    sk -= 8.0; // shade bids down against cascade
+                    bm *= 0.78;
+                    am *= 1.15;
+                }
+            }
+            if let Some(d_short) = liq.nearest_short_liq_bps {
+                if d_short > 0.0 && d_short < 300.0 {
+                    hs *= 1.18;
+                    sk += 8.0;
+                    am *= 0.78;
+                    bm *= 1.15;
+                }
+            }
+            // Symbolic rule 3: Hard two-sided uptime invariant (never drop a side!).
+            sk = sk.clamp(-hs * 0.45, hs * 0.45);
+            (
+                live_mid,
+                hs.clamp(7.0, 130.0),
+                sk,
+                bm.clamp(0.65, 1.45),
+                am.clamp(0.65, 1.45),
+                dec.ticks_used,
+            )
+        }
+        MakerSpecies::StaticLagged => {
+            // Naive fixed-spread quoter anchored to a 30s stale mid (gets picked off!).
+            (
+                lagged_mid.max(pair.range_min * 0.5),
+                (ag.fee_tier_bps * 0.85).clamp(8.0, 35.0),
+                0.0,
+                1.0,
+                1.0,
+                0,
+            )
+        }
+    };
+
+    let eff_center_bid = if ag.species == MakerSpecies::StaticLagged {
+        quote_center * 0.9994
+    } else {
+        live_bid
+    };
+    let eff_center_ask = if ag.species == MakerSpecies::StaticLagged {
+        quote_center * 1.0006
+    } else {
+        live_ask
+    };
     let fee_bps = (half_sp * 0.5).round().clamp(5.0, 100.0) as u32;
     let gamma = (10_000.0 - fee_bps as f64) / 10_000.0;
     let step_bps = (0.7 * half_sp).max(8.0);
@@ -3317,11 +3886,11 @@ async fn requote_maker_once(
 
     for i in 0..lvl {
         let dist_bps = half_sp + i as f64 * step_bps;
-        let eff_bid = (live_bid * (1.0 + (skew - dist_bps) * 1e-4))
-            .min(live_mid * (1.0 - min_eff_gap))
+        let eff_bid = (eff_center_bid * (1.0 + (skew - dist_bps) * 1e-4))
+            .min(quote_center * (1.0 - min_eff_gap))
             .max(pair.range_min * 0.25);
-        let eff_ask = (live_ask * (1.0 + (skew + dist_bps) * 1e-4))
-            .max(live_mid * (1.0 + min_eff_gap))
+        let eff_ask = (eff_center_ask * (1.0 + (skew + dist_bps) * 1e-4))
+            .max(quote_center * (1.0 + min_eff_gap))
             .min(pair.range_max * 2.5);
         if eff_bid > best_eff_bid {
             best_eff_bid = eff_bid;
@@ -3336,7 +3905,7 @@ async fn requote_maker_once(
         let p_ask = (raw_p_ask * BINANCE_PRICE_SCALE).round().max(1.0) as u64;
         let q = BINANCE_PRICE_SCALE as u64;
 
-        let bid_q_amt = ((per_lvl_quote as f64 * dec.bid_mult.clamp(0.5, 1.4)).round() as u64)
+        let bid_q_amt = ((per_lvl_quote as f64 * bid_mult).round() as u64)
             .min(deploy_quote.saturating_sub(quote_used));
         if bid_q_amt > 0 {
             let nonce = ag.next_rseed("lm-bid");
@@ -3354,7 +3923,7 @@ async fn requote_maker_once(
             quote_used += bid_q_amt;
         }
 
-        let ask_b_amt = ((per_lvl_base as f64 * dec.ask_mult.clamp(0.5, 1.4)).round() as u64)
+        let ask_b_amt = ((per_lvl_base as f64 * ask_mult).round() as u64)
             .min(deploy_base.saturating_sub(base_used));
         if ask_b_amt > 0 {
             let nonce = ag.next_rseed("lm-ask");
@@ -3466,8 +4035,28 @@ async fn requote_maker_once(
             ag.active_nonces = new_nonces;
             nonce_store.set(&addr, &ag.active_nonces);
             let spread_bps = (best_eff_ask - best_eff_bid) / live_mid * 10_000.0;
+            zoo.scoreboard.record_quote(species, ticks_used);
+            zoo.telemetry.log(serde_json::json!({
+                "event": "quote",
+                "ts_ms": now_ms(),
+                "height": resp.height,
+                "pair": cfg.label,
+                "agent": ag.name,
+                "species": species,
+                "mid": live_mid,
+                "belief_fair": quote_center,
+                "best_bid": best_eff_bid,
+                "best_ask": best_eff_ask,
+                "spread_bps": (spread_bps * 10.0).round() / 10.0,
+                "vol_ewma_bps": book.vol_ewma_bps,
+                "ofi": ofi,
+                "inv_weight": agent_w,
+                "ticks_used": ticks_used,
+                "equity_usd": (eq * 100.0).round() / 100.0,
+                "prove_ms": (prove_ms * 10.0).round() / 10.0,
+            }));
             println!(
-                "[live-bots][{}] {} quote={best_eff_bid:.6}/{best_eff_ask:.6} (fair={live_mid:.6}{regime_tag}) spread={spread_bps:.1}bps fee={fee_bps}bps lps={} prove={prove_ms:.0}ms h={}",
+                "[live-bots][{}] {} ({species}) quote={best_eff_bid:.6}/{best_eff_ask:.6} (fair={live_mid:.6}{regime_tag}) spread={spread_bps:.1}bps ticks={ticks_used} lps={} h={}",
                 cfg.label,
                 ag.name,
                 ag.active_nonces.len(),
@@ -3490,13 +4079,995 @@ async fn requote_maker_once(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn execute_loan_offer_open(
+    client: &PqClient,
+    agent: &mut BinanceMmAgent,
+    is_quote: bool,
+    market_id: &str,
+    lend_symbol: &str,
+    lend_denom: &str,
+    asset_id: AssetId,
+    amount_micro: u64,
+    apr_bps: u32,
+    max_leverage_x: f64,
+    zoo: &ZooShared,
+) -> Result<bool, String> {
+    assert_no_unbacked_taz(lend_denom)?;
+    let addr = agent.primary_addr();
+    let notes_ref = if is_quote {
+        &mut agent.quote_notes
+    } else {
+        &mut agent.base_notes
+    };
+    let total: u64 = notes_ref.iter().map(|(n, _)| n.amount).sum();
+    if total < amount_micro {
+        let topup = amount_micro.saturating_mul(3);
+        let (n, p) = client.devnet_pq_faucet(&addr, lend_denom, topup).await?;
+        notes_ref.push((n, p));
+    }
+
+    let mut order: Vec<usize> = (0..notes_ref.len()).collect();
+    order.sort_by(|&a, &b| notes_ref[b].0.amount.cmp(&notes_ref[a].0.amount));
+    let mut picked = Vec::new();
+    let mut picked_sum = 0u64;
+    for idx in order.into_iter().take(6) {
+        picked_sum = picked_sum.saturating_add(notes_ref[idx].0.amount);
+        picked.push(idx);
+        if picked_sum >= amount_micro {
+            break;
+        }
+    }
+    if picked_sum < amount_micro {
+        return Err(format!("insufficient {lend_symbol} notes for LoanOfferOpen"));
+    }
+    let spends: Vec<SpendPlan> = picked
+        .iter()
+        .map(|&idx| SpendPlan {
+            note: notes_ref[idx].0.clone(),
+            position: notes_ref[idx].1,
+        })
+        .collect();
+    let positions: Vec<u64> = spends.iter().map(|s| s.position).collect();
+
+    let offer_id = agent.next_rseed("loan-offer");
+    let offer_nft_id = loan_offer_nft_asset_id(&offer_id);
+    let offer_nft = PqNote::new(offer_nft_id, 1, agent.next_addr(), agent.next_rseed("loan-nft"));
+    let change_amt = picked_sum - amount_micro;
+    let mut outputs = vec![offer_nft];
+    let change_note = if change_amt > 0 {
+        let chg = PqNote::new(asset_id, change_amt, agent.next_addr(), agent.next_rseed("loan-chg"));
+        outputs.push(chg.clone());
+        Some(chg)
+    } else {
+        None
+    };
+
+    let (anchor, epoch, witnesses) = client.fetch_matching_witnesses_many(&positions).await?;
+    let plan = PqTransactionPlan {
+        epoch,
+        spends,
+        outputs,
+        swaps: vec![],
+        external_flows: vec![ExternalValueFlow::LoanOfferOpen {
+            offer_id,
+            asset_id,
+            amount: amount_micro,
+            apr_bps,
+            max_leverage_bps: (max_leverage_x * 10_000.0).round() as u32,
+            loan_offer_nft_id: offer_nft_id,
+        }],
+    };
+    let sk_clone = agent.spend_key.clone();
+    let (tx, _pm) = tokio::task::spawn_blocking(move || {
+        let prover = PqTxProver::new();
+        prover.prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk_clone)
+    })
+    .await
+    .map_err(|e| format!("loan prove join: {e}"))?
+    .map_err(|e| format!("loan prove: {e:?}"))?;
+
+    let resp = client.submit_tx(&tx).await?;
+    if !resp.ok {
+        return Err(resp.error.unwrap_or_else(|| "loan submit rejected".into()));
+    }
+    let notes_mut = if is_quote {
+        &mut agent.quote_notes
+    } else {
+        &mut agent.base_notes
+    };
+    let mut desc = picked;
+    desc.sort_unstable_by(|a, b| b.cmp(a));
+    for idx in desc {
+        notes_mut.remove(idx);
+    }
+    if let Some(chg) = change_note {
+        notes_mut.push((chg, resp.first_output_pos + 1));
+    }
+
+    let offer_hex = hex::encode(offer_id);
+    let link_body = serde_json::json!({
+        "market_id": market_id,
+        "lender_label": agent.name,
+        "lend_asset": lend_symbol,
+        "amount_micro": amount_micro,
+        "min_apr_bps": apr_bps,
+        "max_leverage_x": max_leverage_x,
+        "term_days": 0,
+        "offer_id_hex": offer_hex,
+    });
+    client.post_margin_offer(&link_body).await?;
+    zoo.telemetry.log(serde_json::json!({
+        "event": "loan_open",
+        "ts_ms": now_ms(),
+        "height": resp.height,
+        "pair": market_id,
+        "agent": agent.name,
+        "species": "lender",
+        "asset": lend_symbol,
+        "notional_usd": (amount_micro as f64 / 1e6 * 100.0).round() / 100.0,
+        "apr_bps": apr_bps,
+        "max_leverage_x": max_leverage_x,
+    }));
+    println!(
+        "[live-bots][margin] {} posted LoanOffer {:.2} {lend_symbol} on {market_id} @ {:.2}% APR (max {:.1}x) h={}",
+        agent.name,
+        amount_micro as f64 / 1e6,
+        apr_bps as f64 / 100.0,
+        max_leverage_x,
+        resp.height
+    );
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_lender_task(
+    client: PqClient,
+    cfg: LiveMarketConfig,
+    base_id: AssetId,
+    quote_id: AssetId,
+    seed: String,
+    fair_rx: tokio::sync::watch::Receiver<FairState>,
+    zoo: ZooShared,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    rng_seed: u64,
+) {
+    let mut rng = Rng64::new(rng_seed);
+    let market_id = format!("{}-{}", cfg.base_symbol, cfg.quote_symbol);
+    let lender_seed = format!("{seed}:{}:lender", cfg.label);
+    let cmm = match CmmInference::from_weights(load_base_weights(None).unwrap()) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut ag = BinanceMmAgent::new(
+        0,
+        &lender_seed,
+        format!("{}-lender", cfg.base_symbol.to_lowercase()),
+        cmm,
+        10.0,
+    );
+    let mut last_challenged_at: BTreeMap<u64, f64> = BTreeMap::new();
+
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(4 + cfg.start_delay_secs)) => {}
+        _ = shutdown.changed() => return,
+    }
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let fair = fair_rx.borrow().fair;
+        if let Ok(snap) = client.get_margin_markets().await {
+            // Check available USDC & base lending depth on this market.
+            let mut usdc_avail = 0u64;
+            let mut base_avail = 0u64;
+            if let Some(offers) = snap.get("offers").and_then(|v| v.as_array()) {
+                for o in offers {
+                    if o.get("market_id").and_then(|v| v.as_str()) != Some(market_id.as_str()) {
+                        continue;
+                    }
+                    let av = o.get("available_micro").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let la = o.get("lend_asset").and_then(|v| v.as_str()).unwrap_or("");
+                    if la.eq_ignore_ascii_case("USDC") {
+                        usdc_avail = usdc_avail.saturating_add(av);
+                    } else if la.eq_ignore_ascii_case(cfg.base_symbol) {
+                        base_avail = base_avail.saturating_add(av);
+                    }
+                }
+            }
+            if usdc_avail < 12_000_000_000 {
+                let apr = rng.next_range_u64(600, 1_450) as u32;
+                let _ = execute_loan_offer_open(
+                    &client,
+                    &mut ag,
+                    true,
+                    &market_id,
+                    "USDC",
+                    cfg.quote_denom,
+                    quote_id,
+                    25_000_000_000,
+                    apr,
+                    3.0,
+                    &zoo,
+                )
+                .await;
+            }
+            if cfg.short_margin_enabled && base_avail < 200_000_000 && fair > 0.05 {
+                let base_micro = ((18_000.0 / fair).clamp(50.0, 25_000.0) * 1_000_000.0).round() as u64;
+                let apr = rng.next_range_u64(700, 1_650) as u32;
+                let _ = execute_loan_offer_open(
+                    &client,
+                    &mut ag,
+                    false,
+                    &market_id,
+                    cfg.base_symbol,
+                    cfg.base_denom,
+                    base_id,
+                    base_micro,
+                    apr,
+                    3.0,
+                    &zoo,
+                )
+                .await;
+            }
+
+            // Actively margin-call open vaults when mark moves >= 1.5% since last check!
+            if let Some(positions) = snap.get("positions").and_then(|v| v.as_array()) {
+                for p in positions {
+                    if p.get("market_id").and_then(|v| v.as_str()) != Some(market_id.as_str()) {
+                        continue;
+                    }
+                    if p.get("status").and_then(|v| v.as_str()) != Some("open") {
+                        continue;
+                    }
+                    if !p.get("active_challenge").map(|v| v.is_null()).unwrap_or(true) {
+                        continue;
+                    }
+                    let Some(pid) = p.get("id").and_then(|v| v.as_u64()) else {
+                        continue;
+                    };
+                    let entry = p
+                        .get("entry_price_micro")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as f64
+                        / 1e6;
+                    let ref_p = last_challenged_at.get(&pid).copied().unwrap_or(entry);
+                    if ref_p > 0.0 && ((fair - ref_p) / ref_p).abs() >= 0.015 {
+                        let body = serde_json::json!({
+                            "position_id": pid,
+                            "challenger_label": ag.name,
+                            "window_blocks": 24,
+                        });
+                        if client.post_margin_challenge(&body).await.is_ok() {
+                            last_challenged_at.insert(pid, fair);
+                            zoo.scoreboard.bump("lender", "challenges", 1);
+                            zoo.telemetry.log(serde_json::json!({
+                                "event": "margin_challenge",
+                                "ts_ms": now_ms(),
+                                "pair": market_id,
+                                "agent": ag.name,
+                                "species": "lender",
+                                "position_id": pid,
+                                "mid": fair,
+                            }));
+                            println!(
+                                "[live-bots][margin] {} challenged vault #{pid} on {market_id} @ ${fair:.4}",
+                                ag.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(rng.next_range_u64(8, 13))) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TrackedMarginPos {
+    onchain_pos_id: Hash32,
+    pos_nft_note: PqNote,
+    pos_nft_pos: u64,
+    margin_micro: u64,
+    engine_pos_id: Option<u64>,
+    is_long: bool,
+    entry_price: f64,
+    leverage_x: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_margin_trader_task(
+    client: PqClient,
+    cfg: LiveMarketConfig,
+    quote_id: AssetId,
+    seed: String,
+    is_fomo_style: bool,
+    fair_rx: tokio::sync::watch::Receiver<FairState>,
+    zoo: ZooShared,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    rng_seed: u64,
+) {
+    let mut rng = Rng64::new(rng_seed);
+    let market_id = format!("{}-{}", cfg.base_symbol, cfg.quote_symbol);
+    let species = if is_fomo_style { "margin-fomo" } else { "margin-rev" };
+    let name = format!("{}-{species}", cfg.base_symbol.to_lowercase());
+    let m_seed = format!("{seed}:{}:{species}", cfg.label);
+    let cmm = match CmmInference::from_weights(load_base_weights(None).unwrap()) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut ag = BinanceMmAgent::new(0, &m_seed, name.clone(), cmm, 10.0);
+    let addr = ag.primary_addr();
+    let mut active_vault: Option<TrackedMarginPos> = None;
+    let mut active_perp_id: Option<(u64, bool, f64, f64)> = None; // (id, is_long, entry, margin_usd)
+    let mut cycle = 0u64;
+
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(10 + cfg.start_delay_secs * 2)) => {}
+        _ = shutdown.changed() => return,
+    }
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        cycle = cycle.wrapping_add(1);
+        let state = fair_rx.borrow().clone();
+
+        // 1. Sync & manage any active on-chain isolated margin vault.
+        if let Ok(snap) = client.get_margin_markets().await {
+            if let Some(ref mut tracked) = active_vault {
+                let mut found_open = false;
+                let mut found_status = String::new();
+                let mut has_challenge = false;
+                let mut engine_id_opt = tracked.engine_pos_id;
+                if let Some(positions) = snap.get("positions").and_then(|v| v.as_array()) {
+                    for p in positions {
+                        let owner_ok = p.get("owner_label").and_then(|v| v.as_str()) == Some(ag.name.as_str());
+                        let mkt_ok = p.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str());
+                        let pid_val = p.get("id").and_then(|v| v.as_u64());
+                        if (engine_id_opt.is_some() && pid_val == engine_id_opt) || (engine_id_opt.is_none() && owner_ok && mkt_ok) {
+                            let st = p.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                            found_status = st.to_string();
+                            engine_id_opt = pid_val;
+                            if st == "open" {
+                                found_open = true;
+                                has_challenge = !p.get("active_challenge").map(|v| v.is_null()).unwrap_or(true);
+                            }
+                            break;
+                        }
+                    }
+                }
+                tracked.engine_pos_id = engine_id_opt;
+
+                if !found_open {
+                    if found_status == "liquidated" {
+                        zoo.scoreboard.bump(species, "liquidations", 1);
+                        zoo.telemetry.log(serde_json::json!({
+                            "event": "liquidation",
+                            "ts_ms": now_ms(),
+                            "pair": market_id,
+                            "agent": ag.name,
+                            "species": species,
+                            "position_id": tracked.engine_pos_id,
+                            "side": if tracked.is_long { "long" } else { "short" },
+                            "leverage_x": tracked.leverage_x,
+                            "mid": state.fair,
+                        }));
+                        println!("[live-bots][margin] {name} vault {:?} LIQUIDATED @ ${:.4}", tracked.engine_pos_id, state.fair);
+                    }
+                    active_vault = None;
+                } else {
+                    // Answer ZK margin-call challenge (margin-fomo skips 18% to stress-test timeout liquidations!)
+                    if has_challenge {
+                        if let Some(eid) = tracked.engine_pos_id {
+                            let skip_it = is_fomo_style && rng.next_f64() < 0.18;
+                            if !skip_it {
+                                let body = serde_json::json!({ "position_id": eid });
+                                match client.post_margin_respond(&body).await {
+                                    Ok(_) => {
+                                        zoo.scoreboard.bump(species, "solvency_proofs", 1);
+                                        zoo.telemetry.log(serde_json::json!({
+                                            "event": "margin_respond",
+                                            "ts_ms": now_ms(),
+                                            "pair": market_id,
+                                            "agent": ag.name,
+                                            "species": species,
+                                            "position_id": eid,
+                                            "mid": state.fair,
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[live-bots][margin] {name} respond #{eid}: {e}");
+                                    }
+                                }
+                            } else {
+                                println!("[live-bots][margin] {name} intentionally ignoring challenge #{eid} (timeout test)");
+                            }
+                        }
+                    }
+
+                    // TP/SL check: margin-fomo holds with NO stop-loss so real crashes liquidate it!
+                    let dir = if tracked.is_long { 1.0 } else { -1.0 };
+                    let move_pct = dir * (state.fair - tracked.entry_price) / tracked.entry_price.max(1e-9);
+                    let lev_pnl_pct = move_pct * tracked.leverage_x;
+                    let should_close = if is_fomo_style {
+                        lev_pnl_pct >= 0.12
+                    } else {
+                        lev_pnl_pct >= 0.06 || lev_pnl_pct <= -0.15
+                    };
+                    if should_close {
+                        if let Some(eid) = tracked.engine_pos_id {
+                            let close_pos_id = tracked.onchain_pos_id;
+                            let nft_id = margin_position_nft_asset_id(&close_pos_id);
+                            let payout_note = PqNote::new(
+                                quote_id,
+                                tracked.margin_micro,
+                                ag.next_addr(),
+                                ag.next_rseed("m-close-out"),
+                            );
+                            if let Ok((anchor, epoch, witnesses)) =
+                                client.fetch_matching_witnesses_many(&[tracked.pos_nft_pos]).await
+                            {
+                                let plan = PqTransactionPlan {
+                                    epoch,
+                                    spends: vec![SpendPlan {
+                                        note: tracked.pos_nft_note.clone(),
+                                        position: tracked.pos_nft_pos,
+                                    }],
+                                    outputs: vec![payout_note.clone()],
+                                    swaps: vec![],
+                                    external_flows: vec![ExternalValueFlow::MarginPositionClose {
+                                        position_id: close_pos_id,
+                                        position_nft_id: nft_id,
+                                        payout_asset_id: quote_id,
+                                        payout_amount: tracked.margin_micro,
+                                    }],
+                                };
+                                let sk_clone = ag.spend_key.clone();
+                                if let Ok(Ok((tx, _))) = tokio::task::spawn_blocking(move || {
+                                    PqTxProver::new().prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk_clone)
+                                })
+                                .await
+                                {
+                                    if let Ok(resp) = client.submit_tx(&tx).await {
+                                        if resp.ok {
+                                            ag.quote_notes.push((payout_note, resp.first_output_pos));
+                                            let _ = client
+                                                .post_margin_close(&serde_json::json!({
+                                                    "position_id": eid,
+                                                    "position_id_hex": hex::encode(close_pos_id),
+                                                }))
+                                                .await;
+                                            zoo.telemetry.log(serde_json::json!({
+                                                "event": "margin_close",
+                                                "ts_ms": now_ms(),
+                                                "height": resp.height,
+                                                "pair": market_id,
+                                                "agent": ag.name,
+                                                "species": species,
+                                                "position_id": eid,
+                                                "pnl_pct": (lev_pnl_pct * 10000.0).round() / 100.0,
+                                                "mid": state.fair,
+                                            }));
+                                            active_vault = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Open a new real on-chain shielded margin vault if idle!
+            if active_vault.is_none() {
+                if let Ok(solv) = client.get_pq_solvency().await {
+                    let quote_asset_hex = hex::encode(quote_id);
+                    let mut matching_offer: Option<(Hash32, u64)> = None;
+                    if let Some(offers) = solv.get("active_loan_offers").and_then(|v| v.as_array()) {
+                        for o in offers {
+                            let asset_ok = o.get("asset_id").and_then(|v| v.as_str()) == Some(quote_asset_hex.as_str());
+                            let avail = o.get("available").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if asset_ok && avail >= 500_000_000 {
+                                if let Some(oh) = o.get("offer_id_hex").and_then(|v| v.as_str()) {
+                                    if let Ok(oid) = hex32(oh) {
+                                        matching_offer = Some((oid, avail));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((offer_id, avail)) = matching_offer {
+                        let margin_usd = rng.next_range(120.0, 420.0);
+                        let margin_micro = (margin_usd * 1_000_000.0).round() as u64;
+                        let lev = if is_fomo_style {
+                            rng.next_range(2.6, 3.0)
+                        } else {
+                            rng.next_range(2.0, 2.8)
+                        };
+                        let borrow_micro = ((margin_micro as f64) * (lev - 1.0)).round() as u64;
+                        let is_long = if cfg.short_margin_enabled {
+                            if is_fomo_style {
+                                state.ret_bps >= 0.0 || rng.next_f64() < 0.6
+                            } else {
+                                state.fair <= state.ma_slow
+                            }
+                        } else {
+                            true
+                        };
+                        if borrow_micro <= avail && margin_micro > 0 {
+                            if ag.total_quote() < margin_micro {
+                                if let Ok((n, p)) = client
+                                    .devnet_pq_faucet(&addr, cfg.quote_denom, 5_000_000_000)
+                                    .await
+                                {
+                                    ag.quote_notes.push((n, p));
+                                }
+                            }
+                            let mut order: Vec<usize> = (0..ag.quote_notes.len()).collect();
+                            order.sort_by(|&a, &b| ag.quote_notes[b].0.amount.cmp(&ag.quote_notes[a].0.amount));
+                            let mut picked = Vec::new();
+                            let mut psum = 0u64;
+                            for idx in order.into_iter().take(6) {
+                                psum = psum.saturating_add(ag.quote_notes[idx].0.amount);
+                                picked.push(idx);
+                                if psum >= margin_micro {
+                                    break;
+                                }
+                            }
+                            if psum >= margin_micro {
+                                let spends: Vec<SpendPlan> = picked
+                                    .iter()
+                                    .map(|&idx| SpendPlan {
+                                        note: ag.quote_notes[idx].0.clone(),
+                                        position: ag.quote_notes[idx].1,
+                                    })
+                                    .collect();
+                                let positions: Vec<u64> = spends.iter().map(|s| s.position).collect();
+                                let onchain_pos_id = agent_rseed(&mut ag, "m-pos-id");
+                                let nft_id = margin_position_nft_asset_id(&onchain_pos_id);
+                                let pos_nft = PqNote::new(nft_id, 1, ag.next_addr(), ag.next_rseed("m-pos-nft"));
+                                let mut outputs = vec![pos_nft.clone()];
+                                let chg_amt = psum - margin_micro;
+                                let chg_note = if chg_amt > 0 {
+                                    let c = PqNote::new(quote_id, chg_amt, ag.next_addr(), ag.next_rseed("m-pos-chg"));
+                                    outputs.push(c.clone());
+                                    Some(c)
+                                } else {
+                                    None
+                                };
+                                if let Ok((anchor, epoch, witnesses)) =
+                                    client.fetch_matching_witnesses_many(&positions).await
+                                {
+                                    let plan = PqTransactionPlan {
+                                        epoch,
+                                        spends,
+                                        outputs,
+                                        swaps: vec![],
+                                        external_flows: vec![ExternalValueFlow::MarginPositionOpen {
+                                            position_id: onchain_pos_id,
+                                            offer_id,
+                                            collateral_asset_id: quote_id,
+                                            collateral_amount: margin_micro,
+                                            borrow_asset_id: quote_id,
+                                            borrow_amount: borrow_micro,
+                                            position_nft_id: nft_id,
+                                        }],
+                                    };
+                                    let sk_clone = ag.spend_key.clone();
+                                    if let Ok(Ok((tx, _))) = tokio::task::spawn_blocking(move || {
+                                        PqTxProver::new().prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk_clone)
+                                    })
+                                    .await
+                                    {
+                                        if let Ok(resp) = client.submit_tx(&tx).await {
+                                            if resp.ok {
+                                                let mut desc = picked;
+                                                desc.sort_unstable_by(|a, b| b.cmp(a));
+                                                for idx in desc {
+                                                    ag.quote_notes.remove(idx);
+                                                }
+                                                if let Some(c) = chg_note {
+                                                    ag.quote_notes.push((c, resp.first_output_pos + 1));
+                                                }
+                                                let link_body = serde_json::json!({
+                                                    "market_id": market_id,
+                                                    "is_long": is_long,
+                                                    "margin_micro": margin_micro,
+                                                    "leverage_x": lev,
+                                                    "max_apr_bps": 2_500,
+                                                    "owner_label": ag.name,
+                                                    "position_id_hex": hex::encode(onchain_pos_id),
+                                                });
+                                                if let Ok(msnap) = client.post_margin_open(&link_body).await {
+                                                    let eid = msnap
+                                                        .get("positions")
+                                                        .and_then(|v| v.as_array())
+                                                        .and_then(|arr| {
+                                                            arr.iter().find(|p| {
+                                                                p.get("owner_label").and_then(|v| v.as_str()) == Some(ag.name.as_str())
+                                                                    && p.get("market_id").and_then(|v| v.as_str()) == Some(market_id.as_str())
+                                                                    && p.get("status").and_then(|v| v.as_str()) == Some("open")
+                                                            })
+                                                        })
+                                                        .and_then(|p| p.get("id").and_then(|v| v.as_u64()));
+                                                    active_vault = Some(TrackedMarginPos {
+                                                        onchain_pos_id,
+                                                        pos_nft_note: pos_nft,
+                                                        pos_nft_pos: resp.first_output_pos,
+                                                        margin_micro,
+                                                        engine_pos_id: eid,
+                                                        is_long,
+                                                        entry_price: state.fair,
+                                                        leverage_x: lev,
+                                                    });
+                                                    zoo.scoreboard.bump(species, "margin_opens", 1);
+                                                    zoo.telemetry.log(serde_json::json!({
+                                                        "event": "margin_open",
+                                                        "ts_ms": now_ms(),
+                                                        "height": resp.height,
+                                                        "pair": market_id,
+                                                        "agent": ag.name,
+                                                        "species": species,
+                                                        "position_id": eid,
+                                                        "side": if is_long { "long" } else { "short" },
+                                                        "notional_usd": (margin_usd * lev * 100.0).round() / 100.0,
+                                                        "leverage_x": (lev * 100.0).round() / 100.0,
+                                                        "mid": state.fair,
+                                                    }));
+                                                    println!(
+                                                        "[live-bots][margin] {name} OPEN {:.2}x {} #{:?} on {market_id} (${margin_usd:.0} margin) h={}",
+                                                        lev,
+                                                        if is_long { "LONG" } else { "SHORT" },
+                                                        eid,
+                                                        resp.height
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Also run high-frequency shielded Perps (5x-10x) for rapid anonymous-bucket liquidations!
+        if cycle % 2 == 0 {
+            if let Some((pid, is_long, entry, _m_usd)) = active_perp_id {
+                let dir = if is_long { 1.0 } else { -1.0 };
+                let move_pct = dir * (state.fair - entry) / entry.max(1e-9);
+                if move_pct >= 0.03 {
+                    let _ = client.post_perps_close(&serde_json::json!({ "position_id": pid })).await;
+                    active_perp_id = None;
+                } else if let Ok(ps) = client.get_perps_markets().await {
+                    let still_open = ps
+                        .get("positions")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter().any(|p| {
+                                p.get("id").and_then(|v| v.as_u64()) == Some(pid)
+                                    && p.get("status").and_then(|v| v.as_str()) == Some("open")
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !still_open {
+                        active_perp_id = None;
+                    }
+                }
+            } else {
+                let lev = rng.next_range(5.0, 8.0);
+                let is_long = rng.next_f64() < 0.5;
+                let margin_usd = rng.next_range(40.0, 140.0);
+                let body = serde_json::json!({
+                    "market_id": market_id,
+                    "is_long": is_long,
+                    "margin_micro": (margin_usd * 1_000_000.0).round() as u64,
+                    "leverage_x": lev,
+                });
+                if let Ok(ps) = client.post_perps_open(&body).await {
+                    if let Some(pid) = ps
+                        .get("positions")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|p| p.get("id").and_then(|v| v.as_u64()))
+                    {
+                        active_perp_id = Some((pid, is_long, state.fair, margin_usd));
+                        zoo.scoreboard.bump(species, "perp_opens", 1);
+                        zoo.telemetry.log(serde_json::json!({
+                            "event": "perp_open",
+                            "ts_ms": now_ms(),
+                            "pair": market_id,
+                            "agent": ag.name,
+                            "species": species,
+                            "position_id": pid,
+                            "side": if is_long { "long" } else { "short" },
+                            "leverage_x": (lev * 100.0).round() / 100.0,
+                            "notional_usd": (margin_usd * lev * 100.0).round() / 100.0,
+                            "mid": state.fair,
+                        }));
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(rng.next_range_u64(6, 11))) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+}
+
+fn agent_rseed(ag: &mut BinanceMmAgent, tag: &str) -> Hash32 {
+    ag.next_rseed(tag)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_liquidator_and_scoreboard_task(
+    client: PqClient,
+    liq_tx: tokio::sync::watch::Sender<BTreeMap<String, LiqPairIntel>>,
+    zoo: ZooShared,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut last_board = Instant::now();
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        if let Ok(snap) = client.get_margin_markets().await {
+            let mut mark_map: BTreeMap<String, f64> = BTreeMap::new();
+            let mut intel_map: BTreeMap<String, LiqPairIntel> = BTreeMap::new();
+            if let Some(mkts) = snap.get("markets").and_then(|v| v.as_array()) {
+                for m in mkts {
+                    if let Some(mid) = m.get("market_id").and_then(|v| v.as_str()) {
+                        let px = m.get("mark_price_micro").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / 1e6;
+                        mark_map.insert(mid.to_string(), px);
+                        let e = intel_map.entry(mid.to_string()).or_default();
+                        e.liquidations_count = m.get("liquidations_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    }
+                }
+            }
+            let mut should_sweep = false;
+            if let Some(positions) = snap.get("positions").and_then(|v| v.as_array()) {
+                for p in positions {
+                    if p.get("status").and_then(|v| v.as_str()) != Some("open") {
+                        continue;
+                    }
+                    let Some(mid) = p.get("market_id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let mark = mark_map.get(mid).copied().unwrap_or(0.0);
+                    let liq = p.get("liq_price_micro").and_then(|v| v.as_u64()).unwrap_or(0) as f64 / 1e6;
+                    let is_long = p.get("is_long").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let has_ch = !p.get("active_challenge").map(|v| v.is_null()).unwrap_or(true);
+                    let e = intel_map.entry(mid.to_string()).or_default();
+                    e.open_positions += 1;
+                    if has_ch {
+                        e.active_challenges += 1;
+                        should_sweep = true;
+                    }
+                    if mark > 0.0 && liq > 0.0 {
+                        let dist_bps = if is_long {
+                            (mark - liq) / mark * 10_000.0
+                        } else {
+                            (liq - mark) / mark * 10_000.0
+                        };
+                        if dist_bps <= 150.0 {
+                            should_sweep = true;
+                        }
+                        if is_long {
+                            e.nearest_long_liq_bps = Some(
+                                e.nearest_long_liq_bps.map_or(dist_bps, |cur| cur.min(dist_bps)),
+                            );
+                        } else {
+                            e.nearest_short_liq_bps = Some(
+                                e.nearest_short_liq_bps.map_or(dist_bps, |cur| cur.min(dist_bps)),
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = liq_tx.send(intel_map);
+            if should_sweep {
+                if let Ok(sw) = client.post_margin_sweep(None).await {
+                    if let Some(arr) = sw.get("liquidated").and_then(|v| v.as_array()) {
+                        if !arr.is_empty() {
+                            zoo.scoreboard.bump("liquidator", "liquidations", arr.len() as u64);
+                            for l in arr {
+                                zoo.telemetry.log(serde_json::json!({
+                                    "event": "sweep_liquidation",
+                                    "ts_ms": now_ms(),
+                                    "pair": l.get("market_id"),
+                                    "agent": "zoo-liquidator",
+                                    "species": "liquidator",
+                                    "position_id": l.get("id"),
+                                    "pnl_usd": l.get("realized_pnl_micro").and_then(|v| v.as_i64()).unwrap_or(0) as f64 / 1e6,
+                                }));
+                            }
+                            println!("[live-bots][liquidator] SWEPT {} underwater/expired vault(s)!", arr.len());
+                        }
+                    }
+                }
+            }
+        }
+
+        if last_board.elapsed().as_secs() >= 60 {
+            last_board = Instant::now();
+            let rows = zoo.scoreboard.snapshot_rows();
+            println!("[live-bots][scoreboard] ===== 60s LIVE SPECIES LEADERBOARD =====");
+            for r in &rows {
+                println!(
+                    "  {:<14} agents={:<2} quotes={:<4} trades={:<4} vol=${:<10.0} margin={} ch={} zk_ok={} liq={} perp={} ticks={:.2} pnl=${:+.0}",
+                    r["species"].as_str().unwrap_or(""),
+                    r["agents"].as_u64().unwrap_or(0),
+                    r["quotes"].as_u64().unwrap_or(0),
+                    r["trades"].as_u64().unwrap_or(0),
+                    r["volume_usd"].as_f64().unwrap_or(0.0),
+                    r["margin_opens"].as_u64().unwrap_or(0),
+                    r["challenges"].as_u64().unwrap_or(0),
+                    r["solvency_proofs"].as_u64().unwrap_or(0),
+                    r["liquidations"].as_u64().unwrap_or(0),
+                    r["perp_opens"].as_u64().unwrap_or(0),
+                    r["avg_ticks"].as_f64().unwrap_or(0.0),
+                    r["pnl_usd"].as_f64().unwrap_or(0.0),
+                );
+            }
+            zoo.telemetry.log(serde_json::json!({
+                "event": "scoreboard",
+                "ts_ms": now_ms(),
+                "rows": rows,
+            }));
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+}
+
+async fn run_l2_parity_arb_task(
+    client: PqClient,
+    seed: String,
+    nonce_store: NonceStore,
+    zoo: ZooShared,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let pairs: &[(&str, &str)] = &[
+        ("ETH.base-sep", "ETH.sep"),
+        ("ETH.arb-sep", "ETH.sep"),
+    ];
+    let cmm = match CmmInference::from_weights(load_base_weights(None).unwrap()) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut ag = BinanceMmAgent::new(0, &format!("{seed}:eth-l2-arb"), "eth-l2-arb".to_string(), cmm, 10.0);
+    let addr = ag.primary_addr();
+    let quote_id = asset_id_from_denom("ETH.sep");
+    let mut active_nonces: Vec<Hash32> = Vec::new();
+
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(7)) => {}
+        _ = shutdown.changed() => return,
+    }
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        if !active_nonces.is_empty() {
+            if client.dex_mm_close_and_refund(&addr, &active_nonces).await.is_ok() {
+                active_nonces.clear();
+                nonce_store.remove(&addr);
+            }
+        }
+        let seed_amt = 120_000_000u64;
+        let Ok((eth_note, eth_pos)) = client.devnet_pq_faucet(&addr, "ETH.sep", seed_amt * 2).await else {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        };
+        let mut spends = vec![SpendPlan { note: eth_note, position: eth_pos }];
+        let mut positions = vec![eth_pos];
+        let mut flows = Vec::new();
+        let mut new_nonces = Vec::new();
+        let q = BINANCE_PRICE_SCALE as u64;
+        let p_bid = (0.9985 * BINANCE_PRICE_SCALE).round() as u64;
+        let p_ask = (1.0015 * BINANCE_PRICE_SCALE).round() as u64;
+        let mut ok_all = true;
+
+        for &(l2_denom, _) in pairs {
+            let Ok((l2_note, l2_pos)) = client.devnet_pq_faucet(&addr, l2_denom, seed_amt).await else {
+                ok_all = false;
+                break;
+            };
+            let base_id = asset_id_from_denom(l2_denom);
+            spends.push(SpendPlan { note: l2_note, position: l2_pos });
+            positions.push(l2_pos);
+            let nb = ag.next_rseed("l2-bid");
+            let na = ag.next_rseed("l2-ask");
+            new_nonces.push(nb);
+            new_nonces.push(na);
+            flows.push(ExternalValueFlow::DexPositionOpen {
+                asset_1: base_id,
+                asset_2: quote_id,
+                r1: 0,
+                r2: seed_amt,
+                p: p_bid,
+                q,
+                fee_bps: 10,
+                nonce: nb,
+            });
+            flows.push(ExternalValueFlow::DexPositionOpen {
+                asset_1: base_id,
+                asset_2: quote_id,
+                r1: seed_amt,
+                r2: 0,
+                p: p_ask,
+                q,
+                fee_bps: 10,
+                nonce: na,
+            });
+        }
+
+        if ok_all {
+            if let Ok((anchor, epoch, witnesses)) = client.fetch_matching_witnesses_many(&positions).await {
+                let plan = PqTransactionPlan {
+                    epoch,
+                    spends,
+                    outputs: vec![],
+                    swaps: vec![],
+                    external_flows: flows,
+                };
+                let sk_clone = ag.spend_key.clone();
+                if let Ok(Ok((tx, _))) = tokio::task::spawn_blocking(move || {
+                    PqTxProver::new().prove_tx_with_witnesses(&plan, anchor, &witnesses, &sk_clone)
+                })
+                .await
+                {
+                    if let Ok(resp) = client.submit_tx(&tx).await {
+                        if resp.ok {
+                            active_nonces = new_nonces;
+                            nonce_store.set(&addr, &active_nonces);
+                            zoo.scoreboard.record_quote("eth-l2-arb", 0);
+                            println!(
+                                "[live-bots][eth-l2-arb] quoted two-sided 0.9985/1.0015 on ETH.base-sep/ETH.sep & ETH.arb-sep/ETH.sep h={}",
+                                resp.height
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(45)) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+    if !active_nonces.is_empty() {
+        let _ = client.dex_mm_close_and_refund(&addr, &active_nonces).await;
+        nonce_store.remove(&addr);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_live_market_loop(
     cfg: LiveMarketConfig,
     rpc: String,
     veil_url: String,
     seed: String,
     base_w: PortableCmmWeights,
+    loop_w: PortableCmmWeights,
+    loop_sym_w: PortableCmmWeights,
     nonce_store: NonceStore,
+    zoo: ZooShared,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     assert_no_unbacked_taz(cfg.base_denom)?;
@@ -3560,6 +5131,8 @@ async fn run_live_market_loop(
     let mut live_bid = live_mid * 0.999;
     let mut live_ask = live_mid * 1.001;
     let mut last_vault_probe_at = Instant::now();
+    let mut mid_hist: VecDeque<f64> = VecDeque::with_capacity(64);
+    mid_hist.push_back(live_mid);
 
     let pair = PairSpec {
         base_denom: cfg.base_denom.to_string(),
@@ -3572,14 +5145,21 @@ async fn run_live_market_loop(
     book.best_bid = live_bid;
     book.best_ask = live_ask;
 
-    // Create & fund competing CMM makers.
+    // Create & fund 4 distinct maker species (CmmV4, LoopCmm, NeuroSymbolicLoopSym, StaticLagged).
     let mut makers = Vec::with_capacity(cfg.maker_fees_bps.len());
     for (i, &fee_tier) in cfg.maker_fees_bps.iter().enumerate() {
-        let sigma = if i == 0 { 0.0 } else { 0.045 * i as f32 };
-        let cmm = CmmInference::from_weights(mutate_weights(&base_w, i, sigma))?;
-        let name = format!("{}-cmm-{i}", cfg.base_symbol.to_lowercase());
+        let species = cfg.maker_species.get(i).copied().unwrap_or(MakerSpecies::CmmV4);
+        let weights = match species {
+            MakerSpecies::CmmV4 | MakerSpecies::StaticLagged => {
+                mutate_weights(&base_w, i, if i == 0 { 0.0 } else { 0.025 })
+            }
+            MakerSpecies::LoopCmm => loop_w.clone(),
+            MakerSpecies::NeuroSymbolicLoopSym => loop_sym_w.clone(),
+        };
+        let cmm = CmmInference::from_weights(weights)?;
+        let name = format!("{}-{}", cfg.base_symbol.to_lowercase(), species.slug());
         let maker_seed = format!("{seed}:{}:maker", cfg.label);
-        let mut ag = BinanceMmAgent::new(i, &maker_seed, name, cmm, fee_tier);
+        let mut ag = BinanceMmAgent::new(i, &maker_seed, name, cmm, fee_tier).with_species(species);
         let addr = ag.primary_addr();
         let (bn, bp) = client.devnet_pq_faucet(&addr, cfg.base_denom, seed_base_units).await?;
         let (qn, qp) = client.devnet_pq_faucet(&addr, cfg.quote_denom, seed_quote_units).await?;
@@ -3588,19 +5168,27 @@ async fn run_live_market_loop(
         makers.push(ag);
     }
 
-    // Broadcast fair value to independent concurrent taker tasks.
     let (fair_tx, fair_rx) = tokio::sync::watch::channel(FairState {
         fair: live_mid,
         bid: live_bid,
         ask: live_ask,
         ret_bps: 0.0,
+        vol_ewma_bps: 20.0,
         buy_bias: 0.5,
+        lagged_mid_30s: live_mid,
+        ma_slow: live_mid,
+        std_slow: live_mid * 0.01,
     });
 
-    // Create, fund, and spawn each competing taker/arb as its own concurrent task.
-    let mut taker_handles = Vec::with_capacity(cfg.taker_names.len());
+    // Spawn 7 divergent-belief & neurosymbolic spot trader species!
+    let mut aux_handles = Vec::with_capacity(cfg.taker_names.len() + 3);
     for (i, &name) in cfg.taker_names.iter().enumerate() {
-        let cmm = CmmInference::from_weights(mutate_weights(&base_w, i + 10, 0.08))?;
+        let kind = cfg.taker_kinds[i];
+        let tw = match kind {
+            TakerKind::NeuroSymbolicAlpha { .. } => loop_w.clone(),
+            _ => mutate_weights(&base_w, i + 10, 0.08),
+        };
+        let cmm = CmmInference::from_weights(tw)?;
         let taker_seed = format!("{seed}:{}:taker", cfg.label);
         let mut ag = BinanceMmAgent::new(i, &taker_seed, name.to_string(), cmm, 10.0);
         let addr = ag.primary_addr();
@@ -3608,7 +5196,7 @@ async fn run_live_market_loop(
         let (qn, qp) = client.devnet_pq_faucet(&addr, cfg.quote_denom, taker_seed_quote_units).await?;
         ag.base_notes.push((bn, bp));
         ag.quote_notes.push((qn, qp));
-        let handle = tokio::spawn(run_taker_task(
+        aux_handles.push(tokio::spawn(run_taker_task(
             client.clone(),
             cfg.clone(),
             veil_url.clone(),
@@ -3617,25 +5205,58 @@ async fn run_live_market_loop(
             base_unit,
             quote_unit,
             ag,
-            cfg.taker_kinds[i],
+            kind,
             fair_rx.clone(),
+            zoo.clone(),
             shutdown.clone(),
             now_ms() ^ ((i as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)) ^ cfg.start_delay_secs,
-        ));
-        taker_handles.push(handle);
+        )));
     }
 
+    // Spawn real on-chain P2P Lender + Margin-Caller task & 2 Leveraged Margin/Perps bots for this pair!
+    aux_handles.push(tokio::spawn(run_lender_task(
+        client.clone(),
+        cfg.clone(),
+        base_id,
+        quote_id,
+        seed.clone(),
+        fair_rx.clone(),
+        zoo.clone(),
+        shutdown.clone(),
+        now_ms() ^ seed_u64 ^ 0x1111,
+    )));
+    aux_handles.push(tokio::spawn(run_margin_trader_task(
+        client.clone(),
+        cfg.clone(),
+        quote_id,
+        seed.clone(),
+        true,
+        fair_rx.clone(),
+        zoo.clone(),
+        shutdown.clone(),
+        now_ms() ^ seed_u64 ^ 0x2222,
+    )));
+    aux_handles.push(tokio::spawn(run_margin_trader_task(
+        client.clone(),
+        cfg.clone(),
+        quote_id,
+        seed.clone(),
+        false,
+        fair_rx.clone(),
+        zoo.clone(),
+        shutdown.clone(),
+        now_ms() ^ seed_u64 ^ 0x3333,
+    )));
+
     println!(
-        "[live-bots][{}] online: makers={} concurrent_takers={} init_mid={live_mid:.6} poll={}s",
+        "[live-bots][{}] zoo online: makers={} spot_traders={} + 1 lender + 2 margin/perp bots init_mid={live_mid:.6}",
         cfg.label,
         makers.len(),
-        taker_handles.len(),
-        cfg.poll_secs
+        cfg.taker_names.len(),
     );
 
     let mut last_quoted_mid: Option<f64> = None;
     let mut last_quote_at: Option<Instant> = None;
-    let mut last_ret_bps = 0.0f64;
     let mut cycle = 0u64;
 
     loop {
@@ -3650,7 +5271,6 @@ async fn run_live_market_loop(
         }
         cycle = cycle.wrapping_add(1);
 
-        // 1. Refresh live EVM vault scarcity multiplier every 60s and step fair value.
         if let Some(ref probe) = cfg.vault_probe {
             if last_vault_probe_at.elapsed().as_secs() >= 60 {
                 last_vault_probe_at = Instant::now();
@@ -3673,25 +5293,41 @@ async fn run_live_market_loop(
         }
 
         let (fair, ret) = scarcity_eng.step();
-        last_ret_bps = ret;
         live_mid = fair;
         live_bid = fair * 0.9992;
         live_ask = fair * 1.0008;
+        mid_hist.push_back(fair);
+        while mid_hist.len() > 60 {
+            mid_hist.pop_front();
+        }
+        let n_h = mid_hist.len().max(1) as f64;
+        let ma_slow = mid_hist.iter().sum::<f64>() / n_h;
+        let var = mid_hist.iter().map(|x| (x - ma_slow) * (x - ma_slow)).sum::<f64>() / n_h;
+        let std_slow = var.sqrt().max(fair * 0.002);
+        let lagged_mid_30s = mid_hist
+            .get(mid_hist.len().saturating_sub(15))
+            .copied()
+            .unwrap_or(fair);
+        let ofi = (ret / 50.0).clamp(-1.0, 1.0);
+
         book.best_bid = live_bid;
         book.best_ask = live_ask;
         book.mid = fair;
-        book.vol_ewma_bps = 0.75 * book.vol_ewma_bps + 0.25 * ret.abs().max(10.0);
+        book.vol_ewma_bps = 0.75 * book.vol_ewma_bps + 0.25 * ret.abs().max(12.0);
 
-        let buy_bias = scarcity_eng.buy_bias(last_ret_bps);
+        let buy_bias = scarcity_eng.buy_bias(ret);
         let _ = fair_tx.send(FairState {
             fair: live_mid,
             bid: live_bid,
             ask: live_ask,
-            ret_bps: last_ret_bps,
+            ret_bps: ret,
+            vol_ewma_bps: book.vol_ewma_bps,
             buy_bias,
+            lagged_mid_30s,
+            ma_slow,
+            std_slow,
         });
 
-        // 2. Re-quote all competing CMM makers concurrently when fair drifted or max_age elapsed.
         let need_reprice = match (last_quoted_mid, last_quote_at) {
             (None, _) | (_, None) => true,
             (Some(prev_mid), Some(at)) => {
@@ -3719,8 +5355,11 @@ async fn run_live_market_loop(
                     live_bid,
                     live_ask,
                     live_mid,
+                    lagged_mid_30s,
+                    ofi,
                     regime_tag.clone(),
                     nonce_store.clone(),
+                    zoo.clone(),
                     ag,
                 )));
             }
@@ -3734,9 +5373,8 @@ async fn run_live_market_loop(
         }
     }
 
-    // Wait for concurrent takers to exit cleanly, then close all open maker LP ladders.
-    println!("[live-bots][{}] shutting down — stopping takers & closing maker ladders", cfg.label);
-    for h in taker_handles {
+    println!("[live-bots][{}] shutting down — stopping zoo & closing maker ladders", cfg.label);
+    for h in aux_handles {
         let _ = tokio::time::timeout(Duration::from_secs(10), h).await;
     }
     for ag in &mut makers {
@@ -3753,17 +5391,44 @@ async fn run_live_market_loop(
     Ok(())
 }
 
+fn zoo_taker_names(prefix: &'static str) -> Vec<&'static str> {
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    vec![
+        leak(format!("{prefix}-ns-alpha")),
+        leak(format!("{prefix}-arb")),
+        leak(format!("{prefix}-fomo")),
+        leak(format!("{prefix}-contra")),
+        leak(format!("{prefix}-stale")),
+        leak(format!("{prefix}-biased")),
+        leak(format!("{prefix}-whale")),
+    ]
+}
+
+fn zoo_taker_kinds(base_ms: u64, min_clip: f64, max_clip: f64) -> Vec<TakerKind> {
+    vec![
+        TakerKind::NeuroSymbolicAlpha { poll_ms: base_ms, clip_min: min_clip * 1.1, clip_max: max_clip * 1.1 },
+        TakerKind::ArbOnly { poll_ms: base_ms + 200, clip_min: min_clip, clip_max: max_clip },
+        TakerKind::FomoMomentum { min_ms: base_ms, max_ms: base_ms * 2 + 800, clip_min: min_clip, clip_max: max_clip * 1.3 },
+        TakerKind::Contrarian { min_ms: base_ms + 300, max_ms: base_ms * 2 + 1200, clip_min: min_clip, clip_max: max_clip },
+        TakerKind::StaleRetail { min_ms: base_ms + 600, max_ms: base_ms * 3, clip_min: min_clip * 0.7, clip_max: max_clip * 0.9, lag_secs: 45 },
+        TakerKind::BiasedBelief { min_ms: base_ms + 500, max_ms: base_ms * 2 + 1500, clip_min: min_clip * 0.8, clip_max: max_clip * 1.1, max_bias_pct: 0.12 },
+        TakerKind::Whale { min_ms: base_ms * 2 + 1200, max_ms: base_ms * 4 + 2500, clip_min: max_clip * 0.5, clip_max: max_clip * 2.4 },
+    ]
+}
+
 async fn run_live_market(
     rpc: &str,
     veil_url: &str,
     state_file: &PathBuf,
+    telemetry_file: &PathBuf,
     seed: &str,
     weights_path: Option<PathBuf>,
 ) -> Result<(), String> {
     let base_w = load_base_weights(weights_path.as_ref())?;
+    let loop_w = load_weights_str("loop-cmm", LOOP_CMM_WEIGHTS_JSON)?;
+    let loop_sym_w = load_weights_str("loop-cmm-sym", LOOP_CMM_SYM_WEIGHTS_JSON)?;
     let nonce_store = NonceStore::load(state_file);
 
-    // Close any stale LP ladders left over from an unclean exit.
     let stale = nonce_store.drain_all_entries();
     if !stale.is_empty() {
         let client = PqClient::new(rpc)?;
@@ -3779,7 +5444,6 @@ async fn run_live_market(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-    // Wait for pd RPC to be ready before funding bots (handles restarts cleanly).
     {
         let client = PqClient::new(rpc)?;
         let mut ok = false;
@@ -3799,6 +5463,26 @@ async fn run_live_market(
         }
     }
 
+    let telemetry = TelemetryLogger::spawn(telemetry_file.clone());
+    let scoreboard = Scoreboard::default();
+    let (liq_tx, liq_rx) = tokio::sync::watch::channel(BTreeMap::new());
+    let zoo = ZooShared {
+        telemetry,
+        scoreboard,
+        liq_rx,
+    };
+    println!(
+        "[live-bots] starting massive neurosymbolic bot zoo (~86 bots) -> telemetry={}",
+        telemetry_file.display()
+    );
+
+    let standard_species = vec![
+        MakerSpecies::CmmV4,
+        MakerSpecies::LoopCmm,
+        MakerSpecies::NeuroSymbolicLoopSym,
+        MakerSpecies::StaticLagged,
+    ];
+
     let configs = vec![
         LiveMarketConfig {
             label: "BNB.test/USDC",
@@ -3809,16 +5493,17 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             base_scarcity_price: 180.0,
-            min_price: 80.0,
-            max_price: 650.0,
+            min_price: 60.0,
+            max_price: 780.0,
             vault_probe: Some(VaultProbeSpec {
                 rpc_url: "https://bsc-testnet-rpc.publicnode.com",
                 vault_address: "0xe22b4d203b36729ab58686bcd648b85ded3e141b",
                 target_balance: 0.25,
                 floor_balance: 0.001,
             }),
-            local_vol_scale: 1.15,
-            maker_fees_bps: vec![8.0, 15.0, 25.0],
+            local_vol_scale: 1.65,
+            maker_fees_bps: vec![8.0, 12.0, 16.0, 14.0],
+            maker_species: standard_species.clone(),
             levels: 5,
             maker_seed_base: 500.0,
             maker_seed_quote: 200_000.0,
@@ -3826,16 +5511,12 @@ async fn run_live_market(
             max_age_secs: 17,
             taker_seed_base: 180.0,
             taker_seed_quote: 70_000.0,
-            taker_names: vec!["bnb-arb", "bnb-momentum", "bnb-meanrev", "bnb-whale"],
-            taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 1800, clip_min: 150.0, clip_max: 1600.0 },
-                TakerKind::Flow { min_ms: 1600, max_ms: 3600, clip_min: 150.0, clip_max: 2200.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2000, max_ms: 4500, clip_min: 150.0, clip_max: 1600.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 3500, max_ms: 8000, clip_min: 600.0, clip_max: 4500.0, bias_mode: 0 },
-            ],
+            taker_names: zoo_taker_names("bnb"),
+            taker_kinds: zoo_taker_kinds(1800, 150.0, 1900.0),
             arb_edge_bps: 12.0,
             poll_secs: 2,
             start_delay_secs: 0,
+            short_margin_enabled: true,
         },
         LiveMarketConfig {
             label: "ETH.sep/USDC",
@@ -3846,16 +5527,17 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             base_scarcity_price: 60.0,
-            min_price: 25.0,
-            max_price: 220.0,
+            min_price: 18.0,
+            max_price: 260.0,
             vault_probe: Some(VaultProbeSpec {
                 rpc_url: "https://ethereum-sepolia-rpc.publicnode.com",
                 vault_address: "0x982494c173b3482821d8b2e845f044704d24fb57",
                 target_balance: 0.50,
                 floor_balance: 0.005,
             }),
-            local_vol_scale: 1.05,
-            maker_fees_bps: vec![8.0, 15.0, 24.0],
+            local_vol_scale: 1.55,
+            maker_fees_bps: vec![8.0, 12.0, 16.0, 14.0],
+            maker_species: standard_species.clone(),
             levels: 5,
             maker_seed_base: 1_800.0,
             maker_seed_quote: 200_000.0,
@@ -3863,16 +5545,12 @@ async fn run_live_market(
             max_age_secs: 19,
             taker_seed_base: 650.0,
             taker_seed_quote: 75_000.0,
-            taker_names: vec!["eth-arb", "eth-momentum", "eth-meanrev", "eth-whale"],
-            taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 1900, clip_min: 200.0, clip_max: 1800.0 },
-                TakerKind::Flow { min_ms: 1700, max_ms: 3800, clip_min: 150.0, clip_max: 2200.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2100, max_ms: 4600, clip_min: 150.0, clip_max: 1600.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 3800, max_ms: 8200, clip_min: 600.0, clip_max: 4200.0, bias_mode: 0 },
-            ],
+            taker_names: zoo_taker_names("eth"),
+            taker_kinds: zoo_taker_kinds(1900, 180.0, 2000.0),
             arb_edge_bps: 12.0,
             poll_secs: 2,
             start_delay_secs: 1,
+            short_margin_enabled: true,
         },
         LiveMarketConfig {
             label: "BTC.test/USDC",
@@ -3883,11 +5561,12 @@ async fn run_live_market(
             base_decimals: 8,
             quote_decimals: 6,
             base_scarcity_price: 35.0,
-            min_price: 14.0,
-            max_price: 110.0,
+            min_price: 10.0,
+            max_price: 135.0,
             vault_probe: None,
-            local_vol_scale: 1.0,
-            maker_fees_bps: vec![8.0, 15.0, 24.0],
+            local_vol_scale: 1.50,
+            maker_fees_bps: vec![8.0, 12.0, 16.0, 14.0],
+            maker_species: standard_species.clone(),
             levels: 5,
             maker_seed_base: 5_000.0,
             maker_seed_quote: 180_000.0,
@@ -3895,16 +5574,12 @@ async fn run_live_market(
             max_age_secs: 21,
             taker_seed_base: 1_800.0,
             taker_seed_quote: 65_000.0,
-            taker_names: vec!["btc-arb", "btc-momentum", "btc-meanrev", "btc-whale"],
-            taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 2100, clip_min: 200.0, clip_max: 2000.0 },
-                TakerKind::Flow { min_ms: 1900, max_ms: 4200, clip_min: 180.0, clip_max: 2400.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2300, max_ms: 5000, clip_min: 150.0, clip_max: 1800.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 4200, max_ms: 9200, clip_min: 600.0, clip_max: 4500.0, bias_mode: 0 },
-            ],
+            taker_names: zoo_taker_names("btc"),
+            taker_kinds: zoo_taker_kinds(2100, 180.0, 2000.0),
             arb_edge_bps: 12.0,
             poll_secs: 2,
             start_delay_secs: 2,
+            short_margin_enabled: false, // 8-dec BTC.test: Long spot margin + Long/Short perps
         },
         LiveMarketConfig {
             label: "INJ.test/USDC",
@@ -3915,16 +5590,17 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             base_scarcity_price: 8.0,
-            min_price: 3.0,
-            max_price: 30.0,
+            min_price: 2.2,
+            max_price: 36.0,
             vault_probe: Some(VaultProbeSpec {
                 rpc_url: "https://injectiveevm-testnet-rpc.polkachu.com",
                 vault_address: "0xe22b4d203b36729ab58686bcd648b85ded3e141b",
                 target_balance: 0.50,
                 floor_balance: 0.001,
             }),
-            local_vol_scale: 1.2,
-            maker_fees_bps: vec![10.0, 20.0],
+            local_vol_scale: 1.75,
+            maker_fees_bps: vec![10.0, 14.0, 18.0, 15.0],
+            maker_species: standard_species.clone(),
             levels: 5,
             maker_seed_base: 10_000.0,
             maker_seed_quote: 150_000.0,
@@ -3932,15 +5608,12 @@ async fn run_live_market(
             max_age_secs: 23,
             taker_seed_base: 3_500.0,
             taker_seed_quote: 55_000.0,
-            taker_names: vec!["inj-arb", "inj-momentum", "inj-flow"],
-            taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 2300, clip_min: 120.0, clip_max: 1200.0 },
-                TakerKind::Flow { min_ms: 2100, max_ms: 4600, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2600, max_ms: 5600, clip_min: 100.0, clip_max: 1000.0, bias_mode: -1 },
-            ],
+            taker_names: zoo_taker_names("inj"),
+            taker_kinds: zoo_taker_kinds(2300, 120.0, 1400.0),
             arb_edge_bps: 14.0,
             poll_secs: 2,
             start_delay_secs: 3,
+            short_margin_enabled: true,
         },
         LiveMarketConfig {
             label: "UM/USDC",
@@ -3951,11 +5624,12 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             base_scarcity_price: 1.00,
-            min_price: 0.40,
-            max_price: 3.00,
+            min_price: 0.30,
+            max_price: 3.60,
             vault_probe: None,
-            local_vol_scale: 1.15,
-            maker_fees_bps: vec![8.0, 15.0, 25.0],
+            local_vol_scale: 1.70,
+            maker_fees_bps: vec![8.0, 12.0, 16.0, 14.0],
+            maker_species: standard_species.clone(),
             levels: 5,
             maker_seed_base: 200_000.0,
             maker_seed_quote: 200_000.0,
@@ -3963,17 +5637,12 @@ async fn run_live_market(
             max_age_secs: 15,
             taker_seed_base: 75_000.0,
             taker_seed_quote: 75_000.0,
-            taker_names: vec!["um-arb", "um-momentum", "um-meanrev", "um-hft", "um-whale"],
-            taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 1600, clip_min: 150.0, clip_max: 1200.0 },
-                TakerKind::Flow { min_ms: 1300, max_ms: 3000, clip_min: 120.0, clip_max: 1500.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 1600, max_ms: 3500, clip_min: 100.0, clip_max: 1200.0, bias_mode: -1 },
-                TakerKind::Flow { min_ms: 1100, max_ms: 2400, clip_min: 60.0, clip_max: 600.0, bias_mode: 0 },
-                TakerKind::Flow { min_ms: 3000, max_ms: 6800, clip_min: 500.0, clip_max: 3500.0, bias_mode: 1 },
-            ],
+            taker_names: zoo_taker_names("um"),
+            taker_kinds: zoo_taker_kinds(1600, 120.0, 1500.0),
             arb_edge_bps: 10.0,
             poll_secs: 2,
             start_delay_secs: 4,
+            short_margin_enabled: true,
         },
         LiveMarketConfig {
             label: "PAS/USDC",
@@ -3984,16 +5653,17 @@ async fn run_live_market(
             base_decimals: 6,
             quote_decimals: 6,
             base_scarcity_price: 0.25,
-            min_price: 0.08,
-            max_price: 1.00,
+            min_price: 0.06,
+            max_price: 1.25,
             vault_probe: Some(VaultProbeSpec {
                 rpc_url: "https://eth-rpc-testnet.polkadot.io/",
                 vault_address: "0x982494c173b3482821d8b2e845f044704d24fb57",
                 target_balance: 2.0,
                 floor_balance: 0.01,
             }),
-            local_vol_scale: 1.25,
-            maker_fees_bps: vec![12.0, 22.0],
+            local_vol_scale: 1.85,
+            maker_fees_bps: vec![12.0, 16.0, 20.0, 16.0],
+            maker_species: standard_species,
             levels: 5,
             maker_seed_base: 250_000.0,
             maker_seed_quote: 125_000.0,
@@ -4001,25 +5671,45 @@ async fn run_live_market(
             max_age_secs: 25,
             taker_seed_base: 90_000.0,
             taker_seed_quote: 45_000.0,
-            taker_names: vec!["pas-arb", "pas-momentum", "pas-flow"],
-            taker_kinds: vec![
-                TakerKind::ArbOnly { poll_ms: 2500, clip_min: 100.0, clip_max: 1000.0 },
-                TakerKind::Flow { min_ms: 2200, max_ms: 5000, clip_min: 100.0, clip_max: 1400.0, bias_mode: 1 },
-                TakerKind::Flow { min_ms: 2800, max_ms: 6000, clip_min: 80.0, clip_max: 900.0, bias_mode: -1 },
-            ],
+            taker_names: zoo_taker_names("pas"),
+            taker_kinds: zoo_taker_kinds(2400, 100.0, 1200.0),
             arb_edge_bps: 15.0,
             poll_secs: 2,
             start_delay_secs: 5,
+            short_margin_enabled: true,
         },
     ];
 
-    let mut handles = Vec::with_capacity(configs.len());
+    let mut handles = Vec::with_capacity(configs.len() + 2);
+    // Global liquidator keeper + 60s live species scoreboard.
+    if let Ok(liq_client) = PqClient::new(rpc) {
+        handles.push(tokio::spawn(run_liquidator_and_scoreboard_task(
+            liq_client,
+            liq_tx,
+            zoo.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
+    // L2 ETH parity arb (ETH.base-sep/ETH.sep & ETH.arb-sep/ETH.sep).
+    if let Ok(l2_client) = PqClient::new(rpc) {
+        handles.push(tokio::spawn(run_l2_parity_arb_task(
+            l2_client,
+            seed.to_string(),
+            nonce_store.clone(),
+            zoo.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
+
     for cfg in configs {
         let rpc_c = rpc.to_string();
         let veil_c = veil_url.to_string();
         let seed_c = seed.to_string();
         let w_c = base_w.clone();
+        let lw_c = loop_w.clone();
+        let lsw_c = loop_sym_w.clone();
         let ns_c = nonce_store.clone();
+        let zoo_c = zoo.clone();
         let mut rx_c = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
             loop {
@@ -4032,7 +5722,10 @@ async fn run_live_market(
                     veil_c.clone(),
                     seed_c.clone(),
                     w_c.clone(),
+                    lw_c.clone(),
+                    lsw_c.clone(),
                     ns_c.clone(),
+                    zoo_c.clone(),
                     rx_c.clone(),
                 )
                 .await

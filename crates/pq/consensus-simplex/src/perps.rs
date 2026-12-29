@@ -269,9 +269,13 @@ impl ShieldedPerpEngine {
             total_prove_ms: 0.0,
             total_verify_ms: 0.0,
         };
-        engine.register_market("UM-USDC", "UM", "USDC", 500_000, 10, None);
-        engine.register_market("TAZ-USDC", "TAZ", "USDC", 40_000_000, 10, None);
-        engine.register_market("BTC.test-USDC", "BTC.test", "USDC", 80_000_000_000, 16, None);
+        engine.register_market("BNB.test-USDC", "BNB.test", "USDC", 400_000_000, 10, None);
+        engine.register_market("ETH.sep-USDC", "ETH.sep", "USDC", 100_000_000, 10, None);
+        engine.register_market("BTC.test-USDC", "BTC.test", "USDC", 30_000_000, 16, None);
+        engine.register_market("INJ.test-USDC", "INJ.test", "USDC", 18_000_000, 8, None);
+        engine.register_market("UM-USDC", "UM", "USDC", 1_000_000, 10, None);
+        engine.register_market("PAS-USDC", "PAS", "USDC", 500_000, 8, None);
+        engine.register_market("TAZ-USDC", "TAZ", "USDC", 25_000_000, 10, None);
         engine
     }
 
@@ -693,6 +697,7 @@ mod tests {
     #[test]
     fn test_ligerito_shielded_isolated_margin_perps_open_close_and_bucket_liquidation() {
         let mut engine = ShieldedPerpEngine::new();
+        engine.update_mark_and_sweep("UM-USDC", 500_000).unwrap();
 
         // 1. Open 5x isolated-margin long on UM-USDC (entry = 0.50 USDC) with real Ligerito HVZK proof
         let (pos, _) = engine

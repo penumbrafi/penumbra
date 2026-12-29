@@ -2806,6 +2806,22 @@ impl PqShieldedPool {
         }
         blake3_hash(b"penumbra2-pool-state-root", &buf)
     }
+
+    /// Consensus-triggered in-block liquidation of an underwater active margin position.
+    /// Releases the lender's borrowed principal back to `available()` without requiring the
+    /// borrower's `MarginPosNFT`, and marks `position_id` in `closed_margin_positions` so the
+    /// borrower's stale NFT can never double-close later.
+    pub fn liquidate_margin_position(
+        &mut self,
+        position_id: &Hash32,
+    ) -> Option<ShieldedMarginPositionRecord> {
+        let rec = self.active_margin_positions.remove(position_id)?;
+        if let Some(offer) = self.active_loan_offers.get_mut(&rec.offer_id) {
+            offer.principal_borrowed = offer.principal_borrowed.saturating_sub(rec.borrow_amount);
+        }
+        self.closed_margin_positions.insert(*position_id);
+        Some(rec)
+    }
 }
 
 #[cfg(kani)]
