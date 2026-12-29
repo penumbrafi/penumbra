@@ -834,6 +834,8 @@ struct PqBridgeState {
     eth_lc: penumbra_consensus_simplex::eth_light_client::EthLightClientStore,
     bsc_lc_path: PathBuf,
     bsc_lc: penumbra_consensus_simplex::bsc_light_client::BscLightClientStore,
+    tempo_lc_path: PathBuf,
+    tempo_lc: penumbra_consensus_simplex::tempo_light_client::TempoLightClientStore,
     base_lc_path: PathBuf,
     base_lc: penumbra_consensus_simplex::l2_light_client::BaseLightClientStore,
     arb_lc_path: PathBuf,
@@ -6724,6 +6726,405 @@ async fn handle_bsc_prove_deposit(
 }
 
 // =============================================================================
+// Tempo Commonware Simplex BLS12-381 MinSig Light Client (`/bridge/tempo/*`)
+// =============================================================================
+
+#[derive(Debug, serde::Deserialize)]
+struct TempoRegisterClaimRequest {
+    recipient_pq_addr: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TempoHeaderRequest {
+    certificate_hex: String,
+    header_rlp_hex: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TempoVaultDepositDto {
+    chain_id: u64,
+    token_hex: String,
+    sender_hex: String,
+    amount_raw: String,
+    #[serde(default = "default_tempo_decimals")]
+    token_decimals: u8,
+    recipient_sha256_hex: String,
+    nonce: u64,
+}
+
+fn default_tempo_decimals() -> u8 {
+    6
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TempoProveDepositRequest {
+    block_number: u64,
+    /// Optional TIP-20 `TransferWithMemo` receipt MPT mode fields:
+    #[serde(default)]
+    tx_index: Option<u64>,
+    #[serde(default)]
+    receipt_proof_hex: Vec<String>,
+    #[serde(default)]
+    token_address: Option<String>,
+    #[serde(default = "default_tempo_decimals")]
+    token_decimals: u8,
+    /// Optional `PenumbraV2BridgeVaultV2` EIP-1186 storage proof mode fields:
+    #[serde(default)]
+    account_proof_hex: Vec<String>,
+    #[serde(default)]
+    storage_proof_hex: Vec<String>,
+    #[serde(default)]
+    deposit: Option<TempoVaultDepositDto>,
+    /// Optional fast-bridge nonce (used when settling a TIP-20 deposit matched to a fast intent).
+    #[serde(default)]
+    nonce: Option<u64>,
+    #[serde(default)]
+    recipient_pq_addr: Option<String>,
+}
+
+async fn handle_tempo_light_client_status(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, StatusCode> {
+    let g = st
+        .bridge
+        .lock()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let lc = &g.tempo_lc;
+    Ok(Json(serde_json::json!({
+        "chain_id": lc.chain_id,
+        "network_identity_hex": lc.network_identity_hex,
+        "from_epoch": lc.from_epoch,
+        "latest_epoch": lc.latest_epoch,
+        "latest_view": lc.latest_view,
+        "finalized_block_number": lc.finalized_block_number,
+        "cached_headers": lc.verified_headers.len(),
+        "total_verified_headers": lc.total_verified_headers,
+        "total_verified_deposits": lc.total_verified_deposits,
+        "verification": "commonware-simplex-bls12381-minsig+keccak-mpt",
+    })))
+}
+
+async fn handle_tempo_register_claim(
+    State(st): State<PqHttpState>,
+    Json(req): Json<TempoRegisterClaimRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let digest_hex = register_hint_in_map(&req.recipient_pq_addr, &mut g.tempo_lc.recipient_hints)?;
+    g.tempo_lc
+        .save(&g.tempo_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "chain_id": penumbra_consensus_simplex::CHAIN_ID_TEMPO_MODERATO,
+        "recipient_sha256_hex": digest_hex,
+    })))
+}
+
+async fn handle_tempo_header(
+    State(st): State<PqHttpState>,
+    Json(req): Json<TempoHeaderRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let cert_bytes = decode_hex_bytes(&req.certificate_hex)?;
+    let header_rlp = decode_hex_bytes(&req.header_rlp_hex)?;
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let hdr = g
+        .tempo_lc
+        .verify_and_store_header(&cert_bytes, &header_rlp)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Tempo finality proof rejected: {e}")))?;
+    g.tempo_lc
+        .save(&g.tempo_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    push_tape(
+        &mut g,
+        "bridge",
+        "pathUSD",
+        "tempo-bls",
+        format!(
+            "Finalized Tempo #{} (epoch={} view={}) via Commonware BLS12-381 MinSig",
+            hdr.block_number, hdr.epoch, hdr.view
+        ),
+        None,
+    );
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "chain_id": g.tempo_lc.chain_id,
+        "block_number": hdr.block_number,
+        "block_hash_hex": hex::encode(hdr.block_hash),
+        "state_root_hex": hex::encode(hdr.state_root),
+        "receipts_root_hex": hex::encode(hdr.receipts_root),
+        "epoch": hdr.epoch,
+        "view": hdr.view,
+        "verified_by": "commonware-simplex-bls12381-minsig",
+    })))
+}
+
+async fn handle_tempo_prove_deposit(
+    State(st): State<PqHttpState>,
+    Json(req): Json<TempoProveDepositRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "direct HTTP light-client minting is disabled in replicated P2P consensus mode; claims must enter via consensus".to_string(),
+        ));
+    }
+    let chain_id = penumbra_consensus_simplex::CHAIN_ID_TEMPO_MODERATO;
+    let spec = penumbra_consensus_simplex::evm_testnet_by_id(chain_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let vault_bytes = penumbra_consensus_simplex::parse_evm_address(&spec.vault_contract)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let verified_header = g
+        .tempo_lc
+        .verified_headers
+        .get(&req.block_number)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Tempo block #{} is not yet verified under Commonware BLS12-381 finality",
+                    req.block_number
+                ),
+            )
+        })?;
+
+    let (replay_key, fast_nonce, token_bytes, amount_raw, token_decimals, recip_sha256, mode_label) =
+        if !req.receipt_proof_hex.is_empty() {
+            let tx_index = req.tx_index.ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "tx_index required for TIP-20 TransferWithMemo receipt proof".to_string(),
+                )
+            })?;
+            let token_hex = req
+                .token_address
+                .as_deref()
+                .unwrap_or(penumbra_consensus_simplex::evm_bridge::TEMPO_PATH_USD_ADDR);
+            let token = penumbra_consensus_simplex::parse_evm_address(token_hex)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let proof_nodes: Vec<Vec<u8>> = req
+                .receipt_proof_hex
+                .iter()
+                .map(|h| decode_hex_bytes(h))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let xfer = penumbra_consensus_simplex::tempo_light_client::verify_tempo_tip20_transfer_receipt_proof(
+                verified_header.receipts_root,
+                tx_index,
+                &proof_nodes,
+                token,
+                vault_bytes,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Tempo TIP-20 receipt proof failed: {e}")))?;
+            (
+                format!("tip20:{}:{tx_index}", req.block_number),
+                req.nonce,
+                xfer.token,
+                xfer.amount_raw,
+                req.token_decimals,
+                xfer.memo,
+                "tempo-commonware-bls12381+tip20-receipt-mpt",
+            )
+        } else if let Some(ref dep_dto) = req.deposit {
+            if dep_dto.chain_id != chain_id {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("deposit.chain_id must be {chain_id}"),
+                ));
+            }
+            let token = penumbra_consensus_simplex::parse_evm_address(&dep_dto.token_hex)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let sender = penumbra_consensus_simplex::parse_evm_address(&dep_dto.sender_hex)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let amount_raw: u128 = dep_dto
+                .amount_raw
+                .trim()
+                .parse()
+                .map_err(|_| (StatusCode::BAD_REQUEST, "invalid deposit.amount_raw".to_string()))?;
+            let recip_sha256 = decode_hex_32(&dep_dto.recipient_sha256_hex)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let account_proof: Vec<Vec<u8>> = req
+                .account_proof_hex
+                .iter()
+                .map(|h| decode_hex_bytes(h))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let storage_proof: Vec<Vec<u8>> = req
+                .storage_proof_hex
+                .iter()
+                .map(|h| decode_hex_bytes(h))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let log = penumbra_consensus_simplex::eth_mpt::VerifiedShieldedDepositLog {
+                chain_id: dep_dto.chain_id,
+                token,
+                sender,
+                amount_raw,
+                token_decimals: dep_dto.token_decimals,
+                recipient_sha256: recip_sha256,
+                nonce: dep_dto.nonce,
+            };
+            penumbra_consensus_simplex::eth_mpt::verify_deposit_storage_proof(
+                verified_header.state_root,
+                vault_bytes,
+                penumbra_consensus_simplex::eth_mpt::VAULT_V2_DEPOSIT_COMMITMENTS_SLOT,
+                &log,
+                &account_proof,
+                &storage_proof,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Tempo EIP-1186 storage proof failed: {e}")))?;
+            (
+                format!("vault:{}", dep_dto.nonce),
+                Some(dep_dto.nonce),
+                token,
+                amount_raw,
+                dep_dto.token_decimals,
+                recip_sha256,
+                "tempo-commonware-bls12381+eip1186-storage-mpt",
+            )
+        } else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "provide either receipt_proof_hex (TIP-20) or account_proof_hex+storage_proof_hex+deposit (vault)".to_string(),
+            ));
+        };
+
+    let recip_hex = hex::encode(recip_sha256);
+    let recipient = match req
+        .recipient_pq_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => s.to_string(),
+        None => g
+            .tempo_lc
+            .recipient_hints
+            .get(&recip_hex)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "recipient_pq_addr required (or pre-register via POST /bridge/tempo/register-claim)"
+                        .to_string(),
+                )
+            })?,
+    };
+
+    let mut hasher = sha2::Sha256::new();
+    sha2::Digest::update(&mut hasher, recipient.as_bytes());
+    let want_recip: [u8; 32] = hasher.finalize().into();
+    if recip_sha256 != want_recip {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "deposit recipient memo hash does not match recipient_pq_addr".to_string(),
+        ));
+    }
+
+    let qmdb_key = format!("ibcv2/tempo-proof-deposits/{chain_id}/{replay_key}").into_bytes();
+    if g.tempo_lc.claimed_deposits.contains(&replay_key) || g.evm_qmdb.get(&qmdb_key).is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("Tempo deposit '{replay_key}' already claimed"),
+        ));
+    }
+
+    let path_usd_bytes =
+        penumbra_consensus_simplex::parse_evm_address(penumbra_consensus_simplex::evm_bridge::TEMPO_PATH_USD_ADDR)
+            .unwrap_or([0u8; 20]);
+    let denom = if token_bytes == path_usd_bytes {
+        "pathUSD".to_string()
+    } else {
+        penumbra_consensus_simplex::evm_bridge::canonical_evm_asset_denom(chain_id, token_bytes)
+    };
+    let amount_micro = penumbra_consensus_simplex::evm_bridge::scale_raw_amount_to_micro(
+        amount_raw,
+        token_decimals,
+    )
+    .ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "deposit amount is 0 or overflows u64 micro units".to_string(),
+        )
+    })?;
+    let denom_str = denom.as_str();
+
+    g.tempo_lc.claimed_deposits.insert(replay_key.clone());
+    g.tempo_lc.total_verified_deposits = g.tempo_lc.total_verified_deposits.saturating_add(1);
+    let _ = g.evm_qmdb.put(
+        qmdb_key,
+        format!("{denom_str}:{amount_micro}:{recipient}").into_bytes(),
+    );
+    let qmdb_root = g
+        .evm_qmdb
+        .commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let cur_height = g.height;
+    let fast_filler = fast_nonce.and_then(|n| {
+        g.fast_bridge.resolve_canonical_settlement(
+            chain_id,
+            n,
+            denom_str,
+            amount_micro,
+            recip_sha256,
+            cur_height,
+        )
+    });
+    let mint_to = fast_filler.as_deref().unwrap_or(&recipient);
+    let (pq_position, pq_note_hex) = mint_shielded_note_if_valid_addr(
+        &mut g,
+        mint_to,
+        denom_str,
+        amount_micro,
+        b"penumbra2-tempo-mpt-deposit-v1",
+        format!("{chain_id}:{replay_key}:{denom_str}").as_bytes(),
+    )?;
+    if let Ok(bytes) = postcard::to_allocvec(&g.pool) {
+        persist_pq_pool_fsync(&g.pq_state_path, &bytes);
+    }
+    g.tempo_lc
+        .save(&g.tempo_lc_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    push_tape(
+        &mut g,
+        "bridge",
+        denom_str,
+        "tempo-bls",
+        format!(
+            "Proven Tempo deposit {replay_key}: {} {denom_str} (block #{})",
+            amount_micro as f64 / 1_000_000.0,
+            req.block_number
+        ),
+        None,
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "chain_id": chain_id,
+        "replay_key": replay_key,
+        "block_number": req.block_number,
+        "asset": denom_str,
+        "amount_micro": amount_micro,
+        "recipient_pq_addr": recipient,
+        "pq_position": pq_position,
+        "pq_note_hex": pq_note_hex,
+        "qmdb_root_hex": hex::encode(qmdb_root),
+        "fast_fill_settled_to": fast_filler,
+        "verified_by": mode_label,
+    })))
+}
+
+// =============================================================================
 // Shared Helper for Light-Client Claim Hints & Deposit Finalization
 // =============================================================================
 
@@ -8203,6 +8604,7 @@ fn is_deposit_canonically_claimed(g: &PqBridgeState, chain_id: u64, nonce: u64) 
     match chain_id {
         11155111 => g.eth_lc.claimed_deposit_nonces.contains(&nonce),
         97 => g.bsc_lc.claimed_deposit_nonces.contains(&nonce),
+        42431 => g.tempo_lc.claimed_deposits.contains(&format!("vault:{nonce}")),
         84532 => g.base_lc.claimed_deposit_nonces.contains(&nonce),
         421614 => g.arb_lc.claimed_deposit_nonces.contains(&nonce),
         1439 => g.inj_lc.claimed_deposit_nonces.contains(&nonce),
@@ -8215,6 +8617,7 @@ fn record_hint_for_chain(g: &mut PqBridgeState, chain_id: u64, recipient_pq_addr
     let map = match chain_id {
         11155111 => &mut g.eth_lc.recipient_hints,
         97 => &mut g.bsc_lc.recipient_hints,
+        42431 => &mut g.tempo_lc.recipient_hints,
         84532 => &mut g.base_lc.recipient_hints,
         421614 => &mut g.arb_lc.recipient_hints,
         1439 => &mut g.inj_lc.recipient_hints,
@@ -8225,6 +8628,7 @@ fn record_hint_for_chain(g: &mut PqBridgeState, chain_id: u64, recipient_pq_addr
     match chain_id {
         11155111 => { let _ = g.eth_lc.save(&g.eth_lc_path); }
         97 => { let _ = g.bsc_lc.save(&g.bsc_lc_path); }
+        42431 => { let _ = g.tempo_lc.save(&g.tempo_lc_path); }
         84532 => { let _ = g.base_lc.save(&g.base_lc_path); }
         421614 => { let _ = g.arb_lc.save(&g.arb_lc_path); }
         1439 => { let _ = g.inj_lc.save(&g.inj_lc_path); }
@@ -14789,6 +15193,10 @@ pub async fn run_simplex_node(
             }
             s
         },
+        tempo_lc_path: data_dir.join("tempo_light_client.json"),
+        tempo_lc: penumbra_consensus_simplex::tempo_light_client::TempoLightClientStore::load_or_init_moderato(
+            &data_dir.join("tempo_light_client.json"),
+        ),
         base_lc_path: data_dir.join("base_light_client.json"),
         base_lc: {
             let mut s = penumbra_consensus_simplex::l2_light_client::BaseLightClientStore::load_or_default(
@@ -17931,6 +18339,10 @@ pub async fn run_simplex_node(
         .route("/bridge/bsc/update", post(handle_bsc_update))
         .route("/bridge/bsc/register-claim", post(handle_bsc_register_claim))
         .route("/bridge/bsc/prove-deposit", post(handle_bsc_prove_deposit))
+        .route("/bridge/tempo/status", get(handle_tempo_light_client_status))
+        .route("/bridge/tempo/register-claim", post(handle_tempo_register_claim))
+        .route("/bridge/tempo/header", post(handle_tempo_header))
+        .route("/bridge/tempo/prove-deposit", post(handle_tempo_prove_deposit))
         .route("/bridge/base/light-client", get(handle_base_light_client_status))
         .route("/bridge/base/update", post(handle_base_update))
         .route("/bridge/base/register-claim", post(handle_base_register_claim))

@@ -25,6 +25,7 @@ pub mod quantum_recovery;
 pub mod registry;
 pub mod replicated;
 pub mod simplex;
+pub mod tempo_light_client;
 pub mod tournament;
 pub mod voc_rollup;
 pub mod watcher;
@@ -53,7 +54,7 @@ pub use evm_bridge::{
     wrapped_um_address_for_chain, wrapped_um_contract_hex_for_chain, EvmBridgeError,
     EvmTestnetSpec, VerifiedEvmReceipt, CHAIN_ID_ARB_SEPOLIA, CHAIN_ID_BASE_SEPOLIA,
     CHAIN_ID_BSC_TESTNET, CHAIN_ID_ETH_SEPOLIA, CHAIN_ID_INJECTIVE_TESTNET,
-    CHAIN_ID_POLKADOT_PASEO,
+    CHAIN_ID_POLKADOT_PASEO, CHAIN_ID_TEMPO_MAINNET, CHAIN_ID_TEMPO_MODERATO,
 };
 pub use launchpad::{
     treasury_asset_spec, BatchFillReceipt, BatchOrder, ChainTapeEvent, CharterMode, CurveTranche,

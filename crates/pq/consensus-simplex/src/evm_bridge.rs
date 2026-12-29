@@ -21,6 +21,10 @@ pub const CHAIN_ID_ETH_SEPOLIA: u64 = 11_155_111;
 pub const CHAIN_ID_BASE_SEPOLIA: u64 = 84_532;
 pub const CHAIN_ID_ARB_SEPOLIA: u64 = 421_614;
 pub const CHAIN_ID_BSC_TESTNET: u64 = 97;
+pub const CHAIN_ID_TEMPO_MODERATO: u64 = 42_431;
+pub const CHAIN_ID_TEMPO_MAINNET: u64 = 4_217;
+pub const TEMPO_PATH_USD_ADDR: &str = "0x20c0000000000000000000000000000000000000";
+pub const TEMPO_OUSD_ADDR: &str = "0x20c000000000000000000000000000006a37da5c996874be";
 
 #[derive(Debug, Error)]
 pub enum EvmBridgeError {
@@ -109,6 +113,7 @@ pub fn canonical_evm_asset_denom(chain_id: u64, token: [u8; 20]) -> String {
             CHAIN_ID_BSC_TESTNET => "BNB.test".to_string(),
             CHAIN_ID_INJECTIVE_TESTNET => "INJ.test".to_string(),
             CHAIN_ID_POLKADOT_PASEO => "PAS".to_string(),
+            CHAIN_ID_TEMPO_MODERATO | CHAIN_ID_TEMPO_MAINNET => "pathUSD".to_string(),
             _ => "ETH.sep".to_string(),
         }
     } else if wrapped_um_address_for_chain(chain_id) == Some(token) {
@@ -210,6 +215,18 @@ pub fn supported_evm_testnets() -> Vec<EvmTestnetSpec> {
             explorer_tx_prefix: "https://testnet.bscscan.com/tx/".to_string(),
             min_confirmations: 3,
         },
+        EvmTestnetSpec {
+            chain_id: CHAIN_ID_TEMPO_MODERATO,
+            slug: "tempo-moderato".to_string(),
+            name: "Tempo Testnet (Moderato)".to_string(),
+            native_symbol: "pathUSD".to_string(),
+            supported_assets: vec!["pathUSD".into(), "OUSD".into(), "USDC".into(), "UM".into()],
+            vault_contract: "0x982494c173b3482821d8b2e845f044704d24fb57".to_string(),
+            wrapped_um_contract: wrapped_um_contract_hex_for_chain(CHAIN_ID_TEMPO_MODERATO),
+            default_rpc_url: "https://rpc.moderato.tempo.xyz".to_string(),
+            explorer_tx_prefix: "https://explore.testnet.tempo.xyz/tx/".to_string(),
+            min_confirmations: 1,
+        },
     ]
 }
 
@@ -251,6 +268,20 @@ pub fn curated_evm_tokens() -> Vec<EvmTokenMetadata> {
             address: "0x337610d27c682e347c9cd60bd4b3b107c9d34ddd".into(),
             symbol: "USDT".into(),
             decimals: 18,
+            verified: true,
+        },
+        EvmTokenMetadata {
+            chain_id: CHAIN_ID_TEMPO_MODERATO,
+            address: TEMPO_PATH_USD_ADDR.into(),
+            symbol: "pathUSD".into(),
+            decimals: 6,
+            verified: true,
+        },
+        EvmTokenMetadata {
+            chain_id: CHAIN_ID_TEMPO_MODERATO,
+            address: TEMPO_OUSD_ADDR.into(),
+            symbol: "OUSD".into(),
+            decimals: 6,
             verified: true,
         },
     ];

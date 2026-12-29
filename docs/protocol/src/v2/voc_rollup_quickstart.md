@@ -144,10 +144,21 @@ accounts, zero API keys, and zero L1 consensus changes:
   `MppServer::verify_session_header` verifies each step in **~1 µs** via
   `O(delta)` hashing (`penumbra_pq_pool::compute::chain_hash`) and settles
   on-chain once when closing the session.
-- **Multi-rail by default:** `parse_www_authenticate` handles comma-separated
-  `Payment` challenges, so a syndicate API (such as `stitches.net`) can offer
-  `method="penumbra"` right alongside `method="stripe"` or `method="tempo"` on
-  the exact same `402` response.
+- **Multi-rail by default (`method="penumbra"` + `method="tempo"`):**
+  `MppServer::issue_multi_rail_charge_header` and `parse_www_authenticate`
+  handle comma-separated `Payment` challenges, letting a syndicate API offer
+  `method="penumbra"` right alongside `method="tempo"` (or `stripe`) on the
+  same `402` response. Unmodified Tempo MPP agents pay TIP-20 `pathUSD`/`USDC`
+  (`TransferWithMemo`) on Tempo while a competing solver fronts shielded funds
+  into Penumbra (~500 ms) — and shielded Penumbra users can pay external
+  `method="tempo"` APIs privately via `PrivateTempoProxyIntent`.
+- **Commonware-native Tempo Finality Light Client (`/bridge/tempo/*`):**
+  Because Tempo runs Commonware Simplex with DKG resharing under a constant
+  96-byte BLS12-381 `MinSig` network identity, `pd` verifies Tempo's **134-byte
+  finality certificates** in two BLS pairings (~1.5 ms, zero Beacon sync
+  committees) and accepts both **native TIP-20 `TransferWithMemo` receipt MPT
+  proofs** and **`PenumbraV2BridgeVaultV2` EIP-1186 storage proofs**, settling
+  `fast_bridge` solvers canonically via `/bridge/tempo/{status,register-claim,header,prove-deposit}`.
 
 ## 7. Inspecting Live Rollups
 
