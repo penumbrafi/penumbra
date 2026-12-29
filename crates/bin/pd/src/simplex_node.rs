@@ -1503,7 +1503,56 @@ fn reconcile_pending_qmdb_batch(
         }
     }
     remove_wal_durable(&wal_path);
+    // Reconcile interrupted devnet `handle_evm_withdraw` JSON persistence after `evm_qmdb` commit.
+    let ew_wal_path = data_dir.join("pending_evm_withdraw.json");
+    if ew_wal_path.exists() {
+        let raw_ew = std::fs::read_to_string(&ew_wal_path)
+            .with_context(|| format!("read {}", ew_wal_path.display()))?;
+        let ew: PendingEvmWithdrawWal = serde_json::from_str(&raw_ew)
+            .with_context(|| format!("corrupt {}", ew_wal_path.display()))?;
+        let qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
+            .map_err(|e| anyhow!("open evm_qmdb for evm_withdraw WAL reconciliation: {e}"))?;
+        if qmdb.get(ew.receipt.qmdb_key.as_bytes()).is_some() {
+            let ts_path = data_dir.join("interop_turnstile.json");
+            let mut ts = penumbra_consensus_simplex::interop_turnstile::InteropTurnstile::load_strict(&ts_path)
+                .map_err(|e| anyhow!("load interop_turnstile for evm_withdraw WAL reconciliation: {e}"))?;
+            if ts.record_outbound_export_idempotent(
+                ew.receipt.sequence,
+                ew.receipt.chain_id,
+                &ew.export_denom,
+                ew.receipt.amount_micro,
+            ) {
+                ts.save(&ts_path)
+                    .map_err(|e| anyhow!("persist interop_turnstile for evm_withdraw WAL: {e}"))?;
+            }
+            let wd_path = data_dir.join("evm_withdrawals.json");
+            let mut withdrawals: Vec<EvmWithdrawReceiptDto> = match std::fs::read_to_string(&wd_path) {
+                Ok(s) => serde_json::from_str(&s)
+                    .map_err(|e| anyhow!("corrupt {} during evm_withdraw WAL reconciliation: {e}", wd_path.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(anyhow!("read {} during evm_withdraw WAL reconciliation: {e}", wd_path.display())),
+            };
+            if !withdrawals.iter().any(|w| w.sequence == ew.receipt.sequence) {
+                withdrawals.push(ew.receipt);
+                if withdrawals.len() > 4096 {
+                    let drain = withdrawals.len() - 4096;
+                    withdrawals.drain(0..drain);
+                }
+                let json_bytes = serde_json::to_vec_pretty(&withdrawals)
+                    .map_err(|e| anyhow!("serialize evm_withdrawals for evm_withdraw WAL: {e}"))?;
+                atomic_write_fsync(&wd_path, &json_bytes)
+                    .map_err(|e| anyhow!("persist evm_withdrawals for evm_withdraw WAL: {e}"))?;
+            }
+        }
+        remove_wal_durable(&ew_wal_path);
+    }
     Ok(())
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PendingEvmWithdrawWal {
+    export_denom: String,
+    receipt: EvmWithdrawReceiptDto,
 }
 
 /// Collect outbound `ibcv2/packets/<chain_id>/<seq>` QMDB operations and pending receipts
@@ -4377,6 +4426,12 @@ async fn handle_evm_deposit(
     Json(req): Json<EvmDepositRequest>,
 ) -> std::result::Result<Json<EvmDepositReceiptDto>, (StatusCode, String)> {
     require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
+    if st.is_replicated_p2p {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "off-consensus EVM deposit endpoint is disabled in replicated P2P mode".to_string(),
+        ));
+    }
     let verify_live = req.verify_live_rpc.unwrap_or(false);
     if !verify_live {
         return Err((
@@ -4726,11 +4781,19 @@ async fn handle_evm_withdraw(
     // Fail-closed burn binding: require a matching, UNCONSUMED Ligerito-verified shielded burn
     // committed into the PQ pool and canonically authorized by `validate_ibcv2_evm_burn_flow`
     // before issuing any QMDB outbound packet/proof.
-    let requested_burn_hex = req
-        .pq_burn_tx_hash
-        .as_deref()
-        .map(|s| s.trim().trim_start_matches("0x").to_lowercase())
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let requested_burn_hex = match req.pq_burn_tx_hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let clean = raw.trim_start_matches("0x").to_lowercase();
+            if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "pq_burn_tx_hash must be a valid 32-byte hex string".to_string(),
+                ));
+            }
+            Some(clean)
+        }
+        None => None,
+    };
 
     let mut matched_burn: Option<(String, u64, String)> = None;
     for pkt in g.pool.pending_ibcv2_packets.iter().rev() {
@@ -4777,6 +4840,42 @@ async fn handle_evm_withdraw(
     let qmdb_key_str = format!("ibcv2/packets/{}/{}", spec.chain_id, seq);
     let pkt_payload = format!("{}:{}:{}:{}", spec.chain_id, asset, req.amount_micro, clean_addr);
     let consumed_key = format!("ibcv2/consumed_burns/{burn_hash_hex}/{burn_pkt_seq}");
+    let wrapped_um_contract = if asset == "UM" {
+        spec.wrapped_um_contract.clone()
+    } else {
+        None
+    };
+    let ew_wal_path = g
+        .evm_withdrawals_path
+        .parent()
+        .map(|p| p.join("pending_evm_withdraw.json"));
+    let mut receipt = EvmWithdrawReceiptDto {
+        sequence: seq,
+        chain_id: spec.chain_id,
+        chain_name: spec.name.clone(),
+        asset: asset.clone(),
+        amount_micro: req.amount_micro,
+        recipient_evm_addr: clean_addr.clone(),
+        wrapped_um_contract,
+        pq_burn_tx_hash: Some(burn_hash_hex),
+        burn_verified: true,
+        penumbra_height: g.height,
+        qmdb_key: qmdb_key_str.clone(),
+        qmdb_root: String::new(),
+        mmr_proof_hex: String::new(),
+        mmr_verified: false,
+        timestamp_ms: now_unix_ms(),
+    };
+    if let Some(ref wp) = ew_wal_path {
+        let wal = PendingEvmWithdrawWal {
+            export_denom: canon_export_denom.clone(),
+            receipt: receipt.clone(),
+        };
+        let wal_bytes = serde_json::to_vec(&wal)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("serialize evm_withdraw WAL: {e}")))?;
+        atomic_write_fsync_mode(wp, &wal_bytes, true)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("persist evm_withdraw WAL: {e}")))?;
+    }
     let qmdb_root = g
         .evm_qmdb
         .commit_batch(&[
@@ -4794,6 +4893,9 @@ async fn handle_evm_withdraw(
             },
         ])
         .map_err(|e| {
+            if let Some(ref wp) = ew_wal_path {
+                remove_wal_durable(wp);
+            }
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("evm_qmdb commit_batch failed: {e}"),
@@ -4804,10 +4906,7 @@ async fn handle_evm_withdraw(
         .evm_qmdb
         .prove_inclusion(qmdb_key_str.as_bytes())
         .ok_or_else(|| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to build QMDB MMR inclusion proof".to_string(),
-            )
+            fatal_exit(&format!("fatal: failed to build QMDB MMR inclusion proof for {qmdb_key_str}"));
         })?;
     let mmr_verified = penumbra_consensus_simplex::verify_qmdb_inclusion(
         &qmdb_root,
@@ -4816,36 +4915,13 @@ async fn handle_evm_withdraw(
         &proof,
     );
     if !mmr_verified {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "QMDB MMR inclusion self-check failed".to_string(),
-        ));
+        fatal_exit(&format!("fatal: QMDB MMR inclusion self-check failed for {qmdb_key_str}"));
     }
     let proof_bytes = postcard::to_allocvec(&proof)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:?}")))?;
-
-    let wrapped_um_contract = if asset == "UM" {
-        spec.wrapped_um_contract.clone()
-    } else {
-        None
-    };
-    let receipt = EvmWithdrawReceiptDto {
-        sequence: seq,
-        chain_id: spec.chain_id,
-        chain_name: spec.name.clone(),
-        asset: asset.clone(),
-        amount_micro: req.amount_micro,
-        recipient_evm_addr: clean_addr,
-        wrapped_um_contract,
-        pq_burn_tx_hash: Some(burn_hash_hex),
-        burn_verified: true,
-        penumbra_height: g.height,
-        qmdb_key: qmdb_key_str,
-        qmdb_root: hex::encode(qmdb_root),
-        mmr_proof_hex: hex::encode(proof_bytes),
-        mmr_verified,
-        timestamp_ms: now_unix_ms(),
-    };
+        .unwrap_or_else(|e| fatal_exit(&format!("fatal: failed to encode QMDB proof for {qmdb_key_str}: {e:?}")));
+    receipt.qmdb_root = hex::encode(qmdb_root);
+    receipt.mmr_proof_hex = hex::encode(proof_bytes);
+    receipt.mmr_verified = mmr_verified;
     g.evm_withdrawals.push(receipt.clone());
     if g.evm_withdrawals.len() > 4096 {
         let drain = g.evm_withdrawals.len() - 4096;
@@ -4868,6 +4944,9 @@ async fn handle_evm_withdraw(
             }
         }
         Err(e) => fatal_exit(&format!("fatal: failed to serialize evm_withdrawals after evm_qmdb commit: {e}")),
+    }
+    if let Some(ref wp) = ew_wal_path {
+        remove_wal_durable(wp);
     }
 
     push_tape(
@@ -6856,7 +6935,7 @@ fn finalize_interop_mint(
         )
         .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
     if let Err(e) = g.interop_turnstile.save(&g.interop_turnstile_path) {
-        tracing::error!(error = %e, "failed to persist interop_turnstile");
+        fatal_exit(&format!("fatal: failed to persist interop_turnstile after finalize_interop_mint: {e}"));
     }
     push_encrypted_note_memo(g, &prep.denom, &prep.note, pos);
     let note_hex = postcard::to_allocvec(&prep.note).ok().map(hex::encode);
@@ -14886,6 +14965,7 @@ fn sync_spot_execs_to_margin_and_perps(
     bg: &mut PqBridgeState,
     execs: &[DexExecutionRecord],
     height: u64,
+    block_time_ms: u64,
 ) -> usize {
     let usdc_hex = REGISTRY
         .parse_denom(NOBLE_USDC_DENOM)
@@ -14958,7 +15038,7 @@ fn sync_spot_execs_to_margin_and_perps(
             .get(market_id)
             .map(|m| m.mark_price_micro)
             .unwrap_or(mark_micro);
-        if let Ok(perp_liqs) = bg.perps.update_mark_and_sweep_at(market_id, twap_micro, now_unix_ms()) {
+        if let Ok(perp_liqs) = bg.perps.update_mark_and_sweep_at(market_id, twap_micro, block_time_ms) {
             if !perp_liqs.is_empty() {
                 push_tape(
                     bg,
@@ -19348,7 +19428,7 @@ pub async fn run_simplex_node(
                                                 continue;
                                             }
                                             let had_bond_tx = min_bond > 0 || bond_pq_tx_bytes.is_some();
-                                            if had_bond_tx {
+                                            let verified_bond_tx_hash = if had_bond_tx {
                                                 let (Some(txb), Some(nb)) = (bond_pq_tx_bytes, bond_note_bytes) else {
                                                     continue;
                                                 };
@@ -19368,10 +19448,16 @@ pub async fn run_simplex_node(
                                                 {
                                                     continue;
                                                 }
-                                                collator.bond_locked_on_l1 = true;
-                                                collator.bond_tx_hash = Some(hex::encode(btx.body.effect_hash()));
-                                            }
-                                            if bg.syndicate_rollups.add_collator(&rid, collator).is_ok()
+                                                Some(hex::encode(btx.body.effect_hash()))
+                                            } else {
+                                                None
+                                            };
+                                            let add_res = if let Some(tx_hash) = verified_bond_tx_hash {
+                                                bg.syndicate_rollups.add_collator_with_bond_lock(&rid, collator, Some(tx_hash), None)
+                                            } else {
+                                                bg.syndicate_rollups.add_collator(&rid, collator)
+                                            };
+                                            if add_res.is_ok()
                                                 && needs_pin
                                                 && had_bond_tx
                                             {
@@ -20929,11 +21015,10 @@ pub async fn run_simplex_node(
                                                     penumbra_pq_pool::TxApplyPolicy::devnet()
                                                 };
                                                 apply_policy.allow_privileged_mints = false;
-                                                collator.bond_locked_on_l1 = true;
-                                                collator.bond_tx_hash = Some(hex::encode(btx.body.effect_hash()));
-                                                collator.bond_position = Some(first_pos.saturating_add(bond_output_index as u64));
+                                                let verified_tx_hash = Some(hex::encode(btx.body.effect_hash()));
+                                                let verified_pos = Some(first_pos.saturating_add(bond_output_index as u64));
                                                 g.syndicate_rollups
-                                                    .add_collator(&rid, collator)
+                                                    .add_collator_with_bond_lock(&rid, collator, verified_tx_hash, verified_pos)
                                                     .map_err(|e| e.to_string())?;
                                                 if let Err(e) = g.pool.apply_tx_preverified_deferred(&btx, apply_policy, bmetrics) {
                                                     if let Some(rec) = g.syndicate_rollups.rollups.get_mut(&rid) {
@@ -22172,7 +22257,7 @@ pub async fn run_simplex_node(
                     });
                     if !new_execs.is_empty() || has_active_margin_work {
                         let onchain_liqs =
-                            sync_spot_execs_to_margin_and_perps(&mut bg, &new_execs, next_height);
+                            sync_spot_execs_to_margin_and_perps(&mut bg, &new_execs, next_height, slot_time_ms);
                         if onchain_liqs > 0 {
                             postcard::to_allocvec(&bg.pool)
                                 .ok()

@@ -449,7 +449,11 @@ impl BscLightClientState {
                 return Err(BscLcError::HeaderLinkMismatch(idx));
             }
             expected_hash = decoded.parent_hash;
-            expected_number = expected_number.saturating_sub(1);
+            if idx + 1 < ancestor_headers_desc.len() {
+                expected_number = expected_number
+                    .checked_sub(1)
+                    .ok_or(BscLcError::HeaderLinkMismatch(idx))?;
+            }
             decoded_all.push(decoded);
         }
         Ok(decoded_all)
@@ -502,7 +506,15 @@ impl BscLightClientState {
         let att = att_hdr
             .attestation
             .ok_or(BscLcError::MissingAttestation(att_hdr.header.block_number))?;
-        if att.data.target_number != att.data.source_number.saturating_add(1) {
+        let expected_target = att
+            .data
+            .source_number
+            .checked_add(1)
+            .ok_or(BscLcError::NonContiguousVote {
+                source_num: att.data.source_number,
+                target_num: att.data.target_number,
+            })?;
+        if att.data.target_number != expected_target {
             return Err(BscLcError::NonContiguousVote {
                 source_num: att.data.source_number,
                 target_num: att.data.target_number,
@@ -611,6 +623,21 @@ impl BscLightClientState {
             } else {
                 None
             };
+
+        // Reject advancing past the epoch boundary into `expected_next_ep` without having
+        // authenticated `next_validators` (either previously cached or recovered from the
+        // contiguous ancestor chain), which would otherwise wedge finality at `handoff_block - 1`.
+        if promoted_next.is_none()
+            && src_epoch == expected_next_ep
+            && src_hdr.header.block_number % self.epoch_length != 0
+            && self.next_validators.is_none()
+            && ancestor_next_validators.is_none()
+        {
+            return Err(BscLcError::EpochSkipped {
+                got: expected_next_ep,
+                current: self.current_epoch,
+            });
+        }
 
         // All fallible checks passed — commit state transition atomically.
         let mut epoch_rotated = false;
@@ -1091,5 +1118,26 @@ mod tests {
         );
         assert_eq!(st.current_epoch, 1);
         assert_eq!(st.finalized_number, 1000);
+    }
+
+    #[test]
+    fn bsc_lc_rejects_epoch_boundary_cross_without_next_validators() {
+        let (sks0, vals0) = make_vals(0, 9);
+        let (ep1000_rlp, ep1000_hash) =
+            build_bsc_header(1000, [0x01; 32], [0xAA; 32], Some(&vals0), None);
+        let mut st = BscLightClientState::bootstrap(&ep1000_rlp, ep1000_hash, 1000)
+            .expect("bootstrap ok");
+
+        // Block 2004 is handoff_block - 1 for 9 validators (handoff = 2005). Crossing epoch 2
+        // with empty ancestors and no cached next_validators must fail so finality cannot wedge.
+        let (b2004_rlp, b2004_hash) = build_bsc_header(2004, [0x50; 32], [0x51; 32], None, None);
+        let att_2004 = sign_att(&sks0, &[0, 1, 2, 3, 4, 5, 6], 2004, b2004_hash, 2005, [0x52; 32]);
+        let (b2005_rlp, _) = build_bsc_header(2005, b2004_hash, [0x53; 32], None, Some(&att_2004));
+        assert!(matches!(
+            st.apply_finality_update(&b2005_rlp, &b2004_rlp, &[]),
+            Err(BscLcError::EpochSkipped { got: 2, current: 1 })
+        ));
+        assert_eq!(st.finalized_number, 1000);
+        assert!(st.next_validators.is_none());
     }
 }

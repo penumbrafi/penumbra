@@ -768,11 +768,6 @@ impl TokenLaunchpad {
             if total_tokens_out == 0 {
                 return Err(LaunchpadError::InsufficientLiquidity);
             }
-            let spent_net_quote = total_net_quote - remaining_quote;
-            let uniform_price = (spent_net_quote / total_tokens_out).max(1) as u64;
-            slot_high = slot_high.max(uniform_price);
-            slot_low = slot_low.min(uniform_price);
-
             // Distribute pro-rata preserving exact equal-buyer symmetry; return any integer-division
             // remainder (< buys.len()) to the last swept tranche so circulating_supply == Σ fills!
             let allocations: Vec<u64> = net_per_buyer
@@ -787,10 +782,16 @@ impl TokenLaunchpad {
                     tr.token_reserve = tr.token_reserve.saturating_add(dust);
                     let refund = (dust as u128)
                         .saturating_mul(tr.price_micro_quote as u128)
-                        .min(u64::MAX as u128) as u64;
+                        .min(tr.quote_reserve as u128) as u64;
                     tr.quote_reserve = tr.quote_reserve.saturating_sub(refund);
+                    remaining_quote = remaining_quote.saturating_add(refund as u128);
                 }
             }
+            let spent_net_quote = total_net_quote.saturating_sub(remaining_quote);
+            let effective_tokens_out = allocated_sum.max(1);
+            let uniform_price = (spent_net_quote / effective_tokens_out).max(1) as u64;
+            slot_high = slot_high.max(uniform_price);
+            slot_low = slot_low.min(uniform_price);
 
             for (((b, &buyer_tokens), &net), &raw_fee) in buys
                 .iter()

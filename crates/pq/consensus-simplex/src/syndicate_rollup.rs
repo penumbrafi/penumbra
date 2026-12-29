@@ -27,6 +27,7 @@ pub const MAX_SYNDICATE_ROLLUPS: usize = 256;
 pub const MAX_RECENT_FINALIZED_BLOCKS: usize = 64;
 pub const MAX_SETTLEMENT_DELTAS_PER_BLOCK: usize = 64;
 pub const MAX_COLLATORS_PER_ROLLUP: usize = 32;
+pub const MAX_COLLATOR_ENTRIES_WITH_TOMBSTONES: usize = 256;
 pub const MAX_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 43_200;
 pub const MAX_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 1_000;
 pub const MAX_MEMO_BYTES: usize = 256;
@@ -1134,6 +1135,17 @@ fn validate_sovereign_governance_rotation(
         .iter()
         .map(|c| (c.collator_id.as_str(), c))
         .collect();
+    if rec.collators.len()
+        + next_cols
+            .iter()
+            .filter(|c| !prev_map.contains_key(c.collator_id.as_str()))
+            .count()
+        > MAX_COLLATOR_ENTRIES_WITH_TOMBSTONES
+    {
+        return Err(SyndicateRollupError::Invalid(
+            "collator history exceeds maximum tombstone capacity",
+        ));
+    }
     let mut seen_wots = std::collections::BTreeSet::new();
     for c in next_cols {
         if rec.slashed_collators.contains_key(&c.collator_id) {
@@ -1684,8 +1696,13 @@ impl SyndicateRollupStore {
             .rollups
             .get_mut(rollup_id.trim())
             .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
-        if rec.collators.len() >= MAX_COLLATORS_PER_ROLLUP {
+        if rec.active_collators().len() >= MAX_COLLATORS_PER_ROLLUP {
             return Err(SyndicateRollupError::Invalid("collator set exceeds maximum size"));
+        }
+        if rec.collators.len() >= MAX_COLLATOR_ENTRIES_WITH_TOMBSTONES {
+            return Err(SyndicateRollupError::Invalid(
+                "collator history exceeds maximum tombstone capacity",
+            ));
         }
         collator.collator_id = validate_clean_field(&collator.collator_id, MAX_STR_FIELD_BYTES, "invalid collator entry")?;
         if has_nul(&collator.pq_payout_addr) || !is_hex32(&collator.wots_root_hex) {
@@ -1741,6 +1758,30 @@ impl SyndicateRollupStore {
         collator.wots_root_hex = collator.wots_root_hex.trim().to_ascii_lowercase();
         collator.pq_payout_addr = collator.pq_payout_addr.trim().to_string();
         rec.collators.push(collator);
+        Ok(rec.clone())
+    }
+
+    /// Add a collator after verifying an L1 share-coin bond lock, preserving the
+    /// caller-verified bond metadata on the stored entry while still clearing any
+    /// untrusted fields passed inside `collator`.
+    pub fn add_collator_with_bond_lock(
+        &mut self,
+        rollup_id: &str,
+        collator: CollatorEntry,
+        bond_tx_hash: Option<String>,
+        bond_position: Option<u64>,
+    ) -> Result<SyndicateRollupRecord, SyndicateRollupError> {
+        let cid = collator.collator_id.trim().to_string();
+        self.add_collator(rollup_id, collator)?;
+        let rec = self
+            .rollups
+            .get_mut(rollup_id.trim())
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
+        if let Some(entry) = rec.collators.iter_mut().find(|c| c.collator_id == cid) {
+            entry.bond_locked_on_l1 = true;
+            entry.bond_tx_hash = bond_tx_hash;
+            entry.bond_position = bond_position;
+        }
         Ok(rec.clone())
     }
 
@@ -4287,5 +4328,89 @@ mod tests {
         store.commit_force_exit("uniq-test", 1, 20).unwrap();
         assert_eq!(store.rollups["uniq-test"].consumed_inbox_seq, 300);
         assert_eq!(store.rollups["uniq-test"].inbox.len(), MAX_RETAINED_CONSUMED_INBOX);
+    }
+
+    #[test]
+    fn add_collator_bond_lock_and_tombstone_capacity() {
+        let (c0, kp0) = mk_collator("col-0", 0x91, 10, 10_000_000);
+        let prog = hex::encode([0x11u8; 32]);
+        let gen = hex::encode([0x00u8; 32]);
+        let mut store = SyndicateRollupStore::default();
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "bond-cap".into(),
+                slug: "bond-cap".into(),
+                share_token_id: "BC".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                min_collator_bond_micro: 5_000_000,
+                treasury_escrow_cap_micro: 100_000_000,
+                treasury_pq_addr: "penumbra2_treasury".into(),
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 0,
+                permissionless_fallback_blocks: 0,
+                initial_collators: vec![c0],
+                l1_height: 1,
+                genesis_state_words: None,
+            })
+            .unwrap();
+
+        // Untrusted add_collator clears bond metadata.
+        let (mut untrusted, _) = mk_collator("col-untrusted", 0x92, 11, 10_000_000);
+        untrusted.bond_locked_on_l1 = true;
+        untrusted.bond_tx_hash = Some("0xforged".into());
+        untrusted.bond_position = Some(99);
+        store.add_collator("bond-cap", untrusted).unwrap();
+        let u = store.rollups["bond-cap"]
+            .collators
+            .iter()
+            .find(|c| c.collator_id == "col-untrusted")
+            .unwrap();
+        assert!(!u.bond_locked_on_l1);
+        assert_eq!(u.bond_tx_hash, None);
+        assert_eq!(u.bond_position, None);
+
+        // Verified add_collator_with_bond_lock preserves exact verified bond metadata.
+        let (verified, _) = mk_collator("col-verified", 0x93, 12, 10_000_000);
+        store
+            .add_collator_with_bond_lock("bond-cap", verified, Some("abc123".into()), Some(42))
+            .unwrap();
+        let v = store.rollups["bond-cap"]
+            .collators
+            .iter()
+            .find(|c| c.collator_id == "col-verified")
+            .unwrap();
+        assert!(v.bond_locked_on_l1);
+        assert_eq!(v.bond_tx_hash.as_deref(), Some("abc123"));
+        assert_eq!(v.bond_position, Some(42));
+
+        // Cycling >32 inactive tombstones must still allow adding active collators up to the
+        // separate tombstone cap, while hitting MAX_COLLATOR_ENTRIES_WITH_TOMBSTONES fails closed.
+        let _ = kp0;
+        let rec = store.rollups.get_mut("bond-cap").unwrap();
+        while rec.collators.len() < 40 {
+            let idx = rec.collators.len() as u8;
+            let (mut tomb, _) = mk_collator(&format!("tomb-{idx}"), idx.wrapping_add(0x40), idx as u32, 0);
+            tomb.active = false;
+            tomb.bond_micro = 0;
+            rec.collators.push(tomb);
+        }
+        let (c_after_32, _) = mk_collator("col-after-32", 0xA5, 200, 10_000_000);
+        store.add_collator("bond-cap", c_after_32).expect("active count < 32 must succeed");
+
+        let rec = store.rollups.get_mut("bond-cap").unwrap();
+        while rec.collators.len() < MAX_COLLATOR_ENTRIES_WITH_TOMBSTONES {
+            let idx = rec.collators.len();
+            let mut root = [0u8; 32];
+            root[0..8].copy_from_slice(&(idx as u64).to_le_bytes());
+            root[31] = 0xEE;
+            let (mut tomb, _) = mk_collator(&format!("tomb-cap-{idx}"), 0x11, 300 + idx as u32, 0);
+            tomb.wots_root_hex = hex::encode(root);
+            tomb.active = false;
+            tomb.bond_micro = 0;
+            rec.collators.push(tomb);
+        }
+        let (c_over, _) = mk_collator("col-over-cap", 0xB7, 999, 10_000_000);
+        assert!(store.add_collator("bond-cap", c_over).is_err());
     }
 }

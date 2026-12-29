@@ -1808,11 +1808,17 @@ impl ZcashHeaderChain {
             ));
         }
         let min_trailing = (self.min_confirmations as usize).saturating_add(1).max(2);
-        if proof.trailing_headers.len() < min_trailing || proof.trailing_headers.len() > 256 {
+        if proof.trailing_headers.len() < min_trailing {
             return Err(ZcashLightClientError::InsufficientTrailingHeaders {
                 required: min_trailing,
                 got: proof.trailing_headers.len(),
             });
+        }
+        if proof.trailing_headers.len() > 256 {
+            return Err(ZcashLightClientError::InvalidZip221Node(format!(
+                "too many trailing headers: {} > 256",
+                proof.trailing_headers.len()
+            )));
         }
         if !is_allowed_zcash_branch_id(&self.network, proof.branch_id) {
             return Err(ZcashLightClientError::InvalidZip221Node(format!(
@@ -1859,8 +1865,13 @@ impl ZcashHeaderChain {
         };
         let trailing_len = proof.trailing_headers.len();
         let trailing_start_height = new_tip_height
-            .saturating_add(1)
-            .saturating_sub(trailing_len as u32);
+            .checked_add(1)
+            .and_then(|v| v.checked_sub(trailing_len as u32))
+            .ok_or_else(|| {
+                ZcashLightClientError::InvalidZip221Node(
+                    "trailing headers exceed tip height".to_string(),
+                )
+            })?;
         let mut seen_hash_to_height: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         if self.checkpoint_height > 0 {
             seen_hash_to_height.insert(self.checkpoint_block_hash, self.checkpoint_height as u64);
@@ -1961,6 +1972,12 @@ impl ZcashHeaderChain {
             if u256_cmp_le(&hw, &max_observed_work) == core::cmp::Ordering::Greater {
                 max_observed_work = hw;
             }
+        }
+        if proof.sampled_leaves.len() > 512 {
+            return Err(ZcashLightClientError::InvalidZip221Node(format!(
+                "too many FlyClient sampled leaves: {} > 512",
+                proof.sampled_leaves.len()
+            )));
         }
         for s in &proof.sampled_leaves {
             let sw = block_work_from_bits(s.header.bits)?;
