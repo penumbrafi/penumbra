@@ -26,7 +26,7 @@
 //!    `8` blinding columns.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ligerito::{
     admit, max_proof_bytes_for_config, proof_to_bytes,
@@ -37,8 +37,8 @@ use ligerito::{
     Transcript, ZkLayout, MAX_GRIND_BITS,
 };
 use ligerito_binary_fields::{BinaryElem128 as F, BinaryElem32 as T, BinaryFieldElement};
-use rand::{CryptoRng, RngCore};
-use rand::rngs::OsRng;
+use rand::rngs::{OsRng, StdRng};
+use rand::{CryptoRng, RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use crate::r1cs::Cs;
@@ -133,7 +133,48 @@ fn echelon() -> &'static Vec<(u128, u128, u32)> {
     })
 }
 
+/// Fast, branchless replacement for `ligerito::pack_zk_poly` when `T = BinaryElem32`.
+/// Avoids `BinaryElem32::from_bits(u64)` (which executes 64 `GF(2^32)` multiplications per
+/// random blinding element) by constructing uniform `GF(2^32)` elements directly via
+/// `T::from(rng.next_u32())`. Layout is bit-identical to `ligerito::pack_zk_poly`.
+fn pack_zk_poly_fast(
+    layout: &ZkLayout,
+    public_data: &[T],
+    private_witness: &[T],
+    rng: &mut impl RngCore,
+) -> Result<Vec<T>, R1csError> {
+    if public_data.len() > layout.public_capacity()
+        || private_witness.len() > layout.private_capacity()
+    {
+        return Err(R1csError::Ligerito("witness exceeds ZK layout capacity".into()));
+    }
+    let mut poly = vec![T::zero(); layout.poly_len()];
+    let data_cols = layout.data_cols();
+    let n0 = layout.n0;
+
+    for row in 0..layout.blinding_rows {
+        let base = row * n0;
+        for c in 0..n0 {
+            poly[base + c] = T::from(rng.next_u32());
+        }
+    }
+    for (i, &val) in public_data.iter().enumerate() {
+        poly[layout.public_index(i)] = val;
+    }
+    for (i, &val) in private_witness.iter().enumerate() {
+        poly[layout.private_index(i)] = val;
+    }
+    for row in layout.blinding_rows..layout.m0 {
+        let base = row * n0 + data_cols;
+        for c in 0..layout.blinding_cols {
+            poly[base + c] = T::from(rng.next_u32());
+        }
+    }
+    Ok(poly)
+}
+
 /// Constant-time (branchless) decomposition `x = Σ_j lift(t_j)·β_j`.
+/// Uses the precomputed 128-row echelon basis (`echelon()`) stored in a flat fixed array.
 pub fn decompose(x: F) -> [u32; 4] {
     let mut v = val(x);
     let mut c = 0u128;
@@ -145,6 +186,14 @@ pub fn decompose(x: F) -> [u32; 4] {
     }
     debug_assert_eq!(v, 0);
     [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32]
+}
+
+/// Branchless multiplication by `X` (`fe(2)`) in `GF(2^128) = GF(2)[X]/(X^128 + X^7 + X^2 + X + 1)`.
+#[inline(always)]
+fn mul_x(a: F) -> F {
+    let v = val(a);
+    let carry = 0u128.wrapping_sub(v >> 127);
+    fe((v << 1) ^ (0x87u128 & carry))
 }
 
 #[inline]
@@ -267,6 +316,7 @@ const NARROW_SHAPES: [(u32, usize, usize, &[(usize, usize)]); 11] = [
     (26, 20, 6, &[(16, 4), (12, 4), (8, 4)]),
 ];
 
+#[cfg(test)]
 fn vcfg_for(log: u32, queries: usize) -> ligerito::VerifierConfig {
     verifier_config_narrow_r8(log, queries)
 }
@@ -294,12 +344,32 @@ fn prover_cfg_for_rate(
     log: u32,
     queries: usize,
     log_inv_rate: u8,
-) -> ligerito::ProverConfig<T, F> {
-    if log_inv_rate == 3 {
-        return prover_config_narrow_r8::<T, F>(log, queries);
+) -> Arc<ligerito::ProverConfig<T, F>> {
+    type CfgKey = (u32, usize, u8);
+    type CfgVal = Arc<ligerito::ProverConfig<T, F>>;
+    const MAX_CFG_CACHE: usize = 64;
+    static CACHE: OnceLock<RwLock<HashMap<CfgKey, CfgVal>>> = OnceLock::new();
+
+    let key = (log, queries, log_inv_rate);
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
+        }
     }
-    let (_, m0_log, k0, dims_ks) = NARROW_SHAPES[(log - 16) as usize];
-    ligerito::prover_config_custom::<T, F>(m0_log, k0, dims_ks, log_inv_rate as usize, queries)
+    let cfg = if log_inv_rate == 3 {
+        prover_config_narrow_r8::<T, F>(log, queries)
+    } else {
+        let (_, m0_log, k0, dims_ks) = NARROW_SHAPES[(log - 16) as usize];
+        ligerito::prover_config_custom::<T, F>(m0_log, k0, dims_ks, log_inv_rate as usize, queries)
+    };
+    let arc = Arc::new(cfg);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() < MAX_CFG_CACHE {
+            guard.insert(key, Arc::clone(&arc));
+        }
+    }
+    arc
 }
 
 /// Number of 4-row `GF(2^128)` blinding groups needed so `num_groups * data_cols >= 2*initial_k + 1`
@@ -659,7 +729,8 @@ pub(crate) fn prove_split_grinded_with_rate(
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
 
-    let mut rng = OsRng;
+    let mut rng = StdRng::from_rng(OsRng)
+        .map_err(|e| R1csError::Ligerito(format!("CSPRNG init: {e}")))?;
 
     // 1. Sample Ligerito `eval_rounds` blinding vectors U_g[0..data_cols] (each as 4 GF(2^32) limbs
     //    stacked vertically across 4 consecutive rows at the same column).
@@ -711,8 +782,7 @@ pub(crate) fn prove_split_grinded_with_rate(
     }
 
     let cfg = prover_cfg_for_rate(log_size, queries, log_inv_rate);
-    let mut poly = ligerito::pack_zk_poly(&layout, &[], &limbs, &mut rng)
-        .map_err(|e| R1csError::Ligerito(format!("{e:?}")))?;
+    let mut poly = pack_zk_poly_fast(&layout, &[], &limbs, &mut rng)?;
     zeroize_slice(&mut limbs, T::zero());
 
     // Row values (Az)_x, (Bz)_x, (Cz)_x plus the 3 virtual blinding rows at M, M+1, M+2.
@@ -755,12 +825,15 @@ pub(crate) fn prove_split_grinded_with_rate(
                 let (a0, a1) = (ta[2 * i], ta[2 * i + 1]);
                 let (b0, b1) = (tb[2 * i], tb[2 * i + 1]);
                 let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
-                for (k, &t) in pts.iter().enumerate() {
-                    let lerp = |u0: F, u1: F| u0.add(&t.mul(&u1.add(&u0)));
-                    let term = lerp(e0, e1)
-                        .mul(&lerp(a0, a1).mul(&lerp(b0, b1)).add(&lerp(c0, c1)));
-                    g[k] = g[k].add(&term);
-                }
+                let (de, da, db, dc) = (e0.add(&e1), a0.add(&a1), b0.add(&b1), c0.add(&c1));
+                let ex = e0.add(&mul_x(de));
+                let ax = a0.add(&mul_x(da));
+                let bx = b0.add(&mul_x(db));
+                let cx = c0.add(&mul_x(dc));
+                g[0] = g[0].add(&e0.mul(&a0.mul(&b0).add(&c0)));
+                g[1] = g[1].add(&e1.mul(&a1.mul(&b1).add(&c1)));
+                g[2] = g[2].add(&ex.mul(&ax.mul(&bx).add(&cx)));
+                g[3] = g[3].add(&ex.add(&de).mul(&ax.add(&da).mul(&bx.add(&db)).add(&cx.add(&dc))));
             }
             // Add ρ · R_j(t) = ρ · (P_j(t) + (1 + t) · S_j)
             for (k, &t) in pts.iter().enumerate() {
@@ -776,16 +849,18 @@ pub(crate) fn prove_split_grinded_with_rate(
                 .add(&rj)
                 .mul(&s_mask)
                 .add(&eval_mask_poly(mask_coeffs[j], rj));
-            let fold = |t: &mut Vec<F>| {
-                let n: Vec<F> = (0..half)
-                    .map(|i| t[2 * i].add(&rj.mul(&t[2 * i + 1].add(&t[2 * i]))))
-                    .collect();
-                *t = n;
-            };
-            fold(&mut te);
-            fold(&mut ta);
-            fold(&mut tb);
-            fold(&mut tc);
+            #[inline(always)]
+            fn fold_in_place(t: &mut Vec<F>, half: usize, rj: F) {
+                for i in 0..half {
+                    let u0 = t[2 * i];
+                    t[i] = u0.add(&rj.mul(&t[2 * i + 1].add(&u0)));
+                }
+                t.truncate(half);
+            }
+            fold_in_place(&mut te, half, rj);
+            fold_in_place(&mut ta, half, rj);
+            fold_in_place(&mut tb, half, rj);
+            fold_in_place(&mut tc, half, rj);
         }
         let finals = [ta[0], tb[0], tc[0]];
         zeroize_slice(&mut ta, F::zero());
@@ -1027,7 +1102,8 @@ pub(crate) fn prove_with_cfg(
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
 
-    let mut rng = OsRng;
+    let mut rng = StdRng::from_rng(OsRng)
+        .map_err(|e| R1csError::Ligerito(format!("CSPRNG init: {e}")))?;
     let mut eval_u: Vec<F> = Vec::with_capacity(n_groups * dc);
     let mut limbs: Vec<T> = Vec::with_capacity(needed);
     for _ in 0..n_groups {
@@ -1540,6 +1616,21 @@ mod tests {
             (0.45..=0.55).contains(&frac),
             "HVZK masked transcript bit density should be ~0.50, got {frac:.4}"
         );
+    }
+
+    #[test]
+    fn mul_x_matches_field_mul() {
+        for v in [
+            0u128,
+            1,
+            2,
+            0x8000_0000_0000_0000_0000_0000_0000_0000,
+            0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        ] {
+            let a = fe(v);
+            assert_eq!(mul_x(a), fe(2).mul(&a));
+        }
     }
 
     #[test]
