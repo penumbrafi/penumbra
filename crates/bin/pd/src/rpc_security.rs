@@ -58,12 +58,21 @@ pub fn require_privileged_caller(
                 .map(str::trim)
         });
 
-    if let (Some(expected), Some(got)) = (admin_token.filter(|s| !s.is_empty()), candidate) {
-        let exp_digest = penumbra_pq_pool::blake3_hash(b"penumbra2-admin-token-v1", expected.as_bytes());
-        let got_digest = penumbra_pq_pool::blake3_hash(b"penumbra2-admin-token-v1", got.as_bytes());
-        if bool::from(exp_digest.ct_eq(&got_digest)) {
-            return Ok(());
+    if let Some(expected) = admin_token.filter(|s| !s.is_empty()) {
+        if let Some(got) = candidate {
+            let exp_digest =
+                penumbra_pq_pool::blake3_hash(b"penumbra2-admin-token-v1", expected.as_bytes());
+            let got_digest =
+                penumbra_pq_pool::blake3_hash(b"penumbra2-admin-token-v1", got.as_bytes());
+            if bool::from(exp_digest.ct_eq(&got_digest)) {
+                return Ok(());
+            }
         }
+        // Fail closed when PENUMBRA_ADMIN_TOKEN is configured: never fall back to loopback bypass.
+        return Err((
+            StatusCode::FORBIDDEN,
+            "privileged endpoint requires valid admin token".to_string(),
+        ));
     }
 
     let has_proxy_header = headers.contains_key("x-forwarded-for")
@@ -74,7 +83,12 @@ pub fn require_privileged_caller(
         || headers.contains_key("x-forwarded-host")
         || headers.contains_key("x-forwarded-proto")
         || headers.contains_key("true-client-ip");
-    if peer.ip().is_loopback() && !has_proxy_header {
+    let is_cross_origin_browser = headers.contains_key(header::ORIGIN)
+        || headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
+    if peer.ip().is_loopback() && !has_proxy_header && !is_cross_origin_browser {
         return Ok(());
     }
 
@@ -134,8 +148,17 @@ mod tests {
         let remote: SocketAddr = "203.0.113.9:41234".parse().expect("remote");
         let empty = HeaderMap::new();
 
-        assert!(require_privileged_caller(lo4, &empty, Some("secret")).is_ok());
+        // When admin_token is configured, missing/wrong token MUST fail closed even on loopback.
+        assert!(require_privileged_caller(lo4, &empty, Some("secret")).is_err());
+        assert!(require_privileged_caller(lo4, &empty, None).is_ok());
         assert!(require_privileged_caller(lo6, &empty, None).is_ok());
+        // Cross-origin browser simple POSTs MUST fail closed on tokenless loopback.
+        let mut xorigin = HeaderMap::new();
+        xorigin.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(require_privileged_caller(lo4, &xorigin, None).is_err());
+        let mut xsite = HeaderMap::new();
+        xsite.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(require_privileged_caller(lo4, &xsite, None).is_err());
 
         assert!(require_privileged_caller(remote, &empty, Some("secret")).is_err());
         assert!(require_privileged_caller(remote, &empty, None).is_err());

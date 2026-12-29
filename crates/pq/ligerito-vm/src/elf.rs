@@ -347,22 +347,23 @@ impl Program {
     }
 
     /// Load a standard little-endian RV32I ELF32 binary's executable `PT_LOAD` segment.
-    /// Rejects non-executable `PT_LOAD` segments so `.rodata`/`.data`/`.bss` are never silently dropped.
+    /// Rejects non-executable `PT_LOAD` segments before materializing RAM so `.rodata`/`.data`/`.bss`
+    /// are never silently dropped or allocated.
     /// Use [`Program::from_elf_with_ram`] when the binary carries initialized data segments.
     pub fn from_elf(elf_bytes: &[u8]) -> Result<Self, VmError> {
-        let (prog, ram) = Self::from_elf_with_ram(elf_bytes)?;
-        if !ram.is_empty() {
-            return Err(VmError::InvalidProgram(
-                "ELF contains non-executable PT_LOAD data segment; use Program::from_elf_with_ram"
-                    .into(),
-            ));
-        }
+        let (prog, _) = Self::from_elf_inner(elf_bytes, false)?;
         Ok(prog)
     }
 
     /// Load a standard little-endian RV32I `ET_EXEC` ELF32 binary's executable `PT_LOAD` segment
     /// plus any non-executable `PT_LOAD` data segments (4-byte aligned, zero-filling `.bss`).
     pub fn from_elf_with_ram(elf_bytes: &[u8]) -> Result<(Self, Vec<(u32, u32)>), VmError> {
+        Self::from_elf_inner(elf_bytes, true)
+    }
+
+    fn from_elf_inner(elf_bytes: &[u8], allow_ram: bool) -> Result<(Self, Vec<(u32, u32)>), VmError> {
+        const MAX_DATA_SEGMENTS: usize = 16;
+        const MAX_TOTAL_DATA_MEMSZ: usize = 2 * 1024 * 1024;
         if elf_bytes.len() < 52 {
             return Err(VmError::InvalidProgram("ELF32 header shorter than 52 bytes".into()));
         }
@@ -402,6 +403,7 @@ impl Program {
 
         let mut exec_seg: Option<(u32, usize, usize, usize)> = None;
         let mut data_segs: Vec<(u32, usize, usize, usize)> = Vec::new();
+        let mut total_dmemsz: usize = 0;
         for i in 0..e_phnum {
             let off = e_phoff
                 .checked_add(i.checked_mul(e_phentsize).ok_or_else(|| {
@@ -426,6 +428,25 @@ impl Program {
                     }
                     exec_seg = Some((p_vaddr, p_offset, p_filesz, p_memsz));
                 } else if p_memsz > 0 {
+                    if !allow_ram {
+                        return Err(VmError::InvalidProgram(
+                            "ELF contains non-executable PT_LOAD data segment; use Program::from_elf_with_ram"
+                                .into(),
+                        ));
+                    }
+                    if data_segs.len() >= MAX_DATA_SEGMENTS {
+                        return Err(VmError::InvalidProgram(
+                            "ELF exceeds maximum non-executable PT_LOAD segment count".into(),
+                        ));
+                    }
+                    total_dmemsz = total_dmemsz
+                        .checked_add(p_memsz)
+                        .filter(|&tot| tot <= MAX_TOTAL_DATA_MEMSZ)
+                        .ok_or_else(|| {
+                            VmError::InvalidProgram(
+                                "ELF total data/BSS size exceeds 2 MiB loader limit".into(),
+                            )
+                        })?;
                     data_segs.push((p_vaddr, p_offset, p_filesz, p_memsz));
                 }
             }
@@ -789,5 +810,42 @@ mod tests {
         let proof = prove_vm(&prog, &stmt, &[25], ZkMode::Hvzk, AdmissionPolicy::Release128, 12)
             .unwrap();
         assert!(verify_vm(&prog, &stmt, &proof, AdmissionPolicy::Release128).unwrap());
+    }
+
+    #[test]
+    fn rejects_excessive_bss_data_segments_without_allocating_ram() {
+        let phnum: u16 = 32;
+        let phoff: usize = 52;
+        let text_off: usize = phoff + (phnum as usize) * 32;
+        let mut elf = vec![0u8; text_off + 4];
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS32;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+        elf[24..28].copy_from_slice(&0u32.to_le_bytes()); // e_entry
+        elf[28..32].copy_from_slice(&(phoff as u32).to_le_bytes());
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+        elf[44..46].copy_from_slice(&phnum.to_le_bytes());
+        // PH0: 4-byte exec segment (NOP)
+        let mut put_ph = |idx: usize, vaddr: u32, off: u32, filesz: u32, memsz: u32, flags: u32| {
+            let p = phoff + idx * 32;
+            elf[p..p + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            elf[p + 4..p + 8].copy_from_slice(&off.to_le_bytes());
+            elf[p + 8..p + 12].copy_from_slice(&vaddr.to_le_bytes());
+            elf[p + 12..p + 16].copy_from_slice(&vaddr.to_le_bytes());
+            elf[p + 16..p + 20].copy_from_slice(&filesz.to_le_bytes());
+            elf[p + 20..p + 24].copy_from_slice(&memsz.to_le_bytes());
+            elf[p + 24..p + 28].copy_from_slice(&flags.to_le_bytes());
+        };
+        put_ph(0, 0, text_off as u32, 4, 4, PF_X);
+        // PH1..PH31: 31 BSS-only 1 MiB segments (31 MiB total)
+        for i in 1..(phnum as usize) {
+            put_ph(i, 0x10_0000u32 * (i as u32), 0, 0, 1024 * 1024, 0x6);
+        }
+        elf[text_off..text_off + 4].copy_from_slice(&0x0000_0013u32.to_le_bytes());
+        assert!(Program::from_elf(&elf).is_err());
+        assert!(Program::from_elf_with_ram(&elf).is_err());
     }
 }

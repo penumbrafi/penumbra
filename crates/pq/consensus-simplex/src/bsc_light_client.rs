@@ -521,7 +521,19 @@ impl BscLightClientState {
 
         // Validate quorum, optional epoch rotation, AND full ancestor header chain BEFORE
         // mutating `self` so any rejected update leaves state bit-for-bit unchanged.
-        let (participants, total_validators, promoted_next) =
+        // Once past the Parlia handoff block of `next_epoch`, require `next_validators`.
+        let past_next_handoff = self.next_validators.as_ref().is_some_and(|(next_ep, _)| {
+            let handoff_block = next_ep
+                .saturating_mul(self.epoch_length)
+                .saturating_add((self.current_validators.len() as u64) / 2 + 1);
+            att.data.source_number >= handoff_block
+        });
+        let (participants, total_validators, promoted_next) = if past_next_handoff {
+            let (next_ep, ref next_vals) = self.next_validators.as_ref().expect("checked");
+            let n = verify_bsc_bls_attestation(next_vals, &att)?;
+            let total = next_vals.len();
+            (n, total, Some((*next_ep, next_vals.clone())))
+        } else {
             match verify_bsc_bls_attestation(&self.current_validators, &att) {
                 Ok(n) => (n, self.current_validators.len(), None),
                 Err(cur_err) => {
@@ -537,7 +549,8 @@ impl BscLightClientState {
                         return Err(cur_err);
                     }
                 }
-            };
+            }
+        };
 
         let decoded_ancestors = if !ancestor_headers_desc.is_empty() {
             Self::decode_desc_chain(src_hdr.header.parent_hash, ancestor_headers_desc)?

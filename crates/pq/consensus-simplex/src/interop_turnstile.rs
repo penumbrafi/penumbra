@@ -206,9 +206,12 @@ pub struct InteropTurnstile {
     /// Tracks real `upenumbra` exported to each chain so returning `wUM` can never over-mint.
     pub exported_um_by_chain: BTreeMap<u64, u128>,
     pub paused_chains: BTreeSet<u64>,
-    /// Outbound packet sequence numbers already recorded (makes crash/WAL replay idempotent).
+    /// Outbound packet sequence numbers already recorded (compacted with `recorded_outbound_hwm`).
     #[serde(default)]
     pub recorded_outbound_seqs: BTreeSet<u64>,
+    /// Contiguous high-water mark for recorded outbound sequences.
+    #[serde(default)]
+    pub recorded_outbound_hwm: u64,
 }
 
 impl InteropTurnstile {
@@ -420,6 +423,7 @@ impl InteropTurnstile {
     }
 
     /// Idempotent outbound export recorder keyed by global packet sequence number.
+    /// Compacts contiguous sequences into `recorded_outbound_hwm` to prevent unbounded JSON growth.
     /// Returns `true` if newly applied, or `false` if `seq` was already recorded.
     pub fn record_outbound_export_idempotent(
         &mut self,
@@ -428,9 +432,21 @@ impl InteropTurnstile {
         denom: &str,
         amount_micro: u64,
     ) -> bool {
+        if seq > 0 && seq <= self.recorded_outbound_hwm {
+            return false;
+        }
         if !self.recorded_outbound_seqs.insert(seq) {
             return false;
         }
+        // Advance contiguous high-water mark to keep `recorded_outbound_seqs` O(1).
+        while self
+            .recorded_outbound_seqs
+            .remove(&self.recorded_outbound_hwm.saturating_add(1))
+        {
+            self.recorded_outbound_hwm = self.recorded_outbound_hwm.saturating_add(1);
+        }
+        // Also compact if legacy entries below hwm exist.
+        self.recorded_outbound_seqs.retain(|&s| s > self.recorded_outbound_hwm);
         self.record_outbound_export(chain_id, denom, amount_micro);
         true
     }

@@ -792,20 +792,20 @@ impl TokenLaunchpad {
                 }
             }
 
-            let curve_exhausted = token.tranches.iter().all(|t| t.token_reserve == 0);
             for (((b, &buyer_tokens), &net), &raw_fee) in buys
                 .iter()
                 .zip(allocations.iter())
                 .zip(net_per_buyer.iter())
                 .zip(fees.iter())
             {
-                // Only scale fee down when the curve actually ran out of liquidity (partial fill)!
-                let filled_ratio_fee = if curve_exhausted && spent_net_quote < total_net_quote {
+                // Scale fee and filled quote proportionally whenever unspent quote remains
+                // (curve exhaustion OR indivisible tranche boundary).
+                let filled_ratio_fee = if spent_net_quote < total_net_quote && total_net_quote > 0 {
                     ((raw_fee as u128) * spent_net_quote / total_net_quote) as u64
                 } else {
                     raw_fee
                 };
-                let filled_quote = if curve_exhausted && spent_net_quote < total_net_quote {
+                let filled_quote = if spent_net_quote < total_net_quote && total_net_quote > 0 {
                     ((net as u128) * spent_net_quote / total_net_quote) as u64 + filled_ratio_fee
                 } else {
                     b.amount_in
@@ -1178,7 +1178,8 @@ impl TokenLaunchpad {
                 p.action.clone(),
             )
         };
-        if executed || votes_for < quorum || votes_for <= votes_against {
+        let live_quorum = quorum.max((token.circulating_supply / 5).max(100));
+        if executed || votes_for < live_quorum || votes_for <= votes_against {
             return Err(LaunchpadError::ProposalNotExecutable(proposal_id));
         }
 
@@ -1896,9 +1897,13 @@ mod tests {
         );
         assert_eq!(fills[0].amount_out, fills[1].amount_out);
 
-        // 1% fee from both buys (200,000 micro-TAZ) automatically flowed into the keyless treasury!
+        // Proportional ~1% fee from both buys (199,998 micro-TAZ after indivisible tranche dust) flowed into the keyless treasury!
         let t_state = &lp.tokens[&tok.token_id];
-        assert_eq!(t_state.treasury_quote_balance, 200_000);
+        assert_eq!(t_state.treasury_quote_balance, 199_998);
+        assert_eq!(
+            t_state.treasury_quote_balance,
+            fills[0].fee_to_treasury + fills[1].fee_to_treasury
+        );
 
         // Shielded holder governance: propose BuybackAndBurn using 100,000 micro-TAZ from keyless treasury
         let prop = lp
@@ -1922,7 +1927,7 @@ mod tests {
         let exec = lp.execute_proposal(&tok.token_id, prop.id).unwrap();
         assert!(exec.executed);
         assert!(lp.tokens[&tok.token_id].burned_supply > 0);
-        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, 100_064);
+        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, 100_062);
     }
 
     #[test]

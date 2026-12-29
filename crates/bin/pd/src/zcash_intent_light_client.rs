@@ -1651,6 +1651,11 @@ impl ZcashHeaderChain {
         self.tip_last_block_work = work;
         self.last_flyclient_root = None;
         if let Some(mc) = min_confirmations {
+            if mc == 0 {
+                return Err(ZcashLightClientError::InvalidZip221Node(
+                    "min_confirmations must be >= 1".to_string(),
+                ));
+            }
             self.min_confirmations = mc;
         }
         self.verified_orchard_anchors.clear();
@@ -1802,7 +1807,7 @@ impl ZcashHeaderChain {
                     .to_string(),
             ));
         }
-        let min_trailing = (self.min_confirmations as usize).saturating_add(1);
+        let min_trailing = (self.min_confirmations as usize).saturating_add(1).max(2);
         if proof.trailing_headers.len() < min_trailing {
             return Err(ZcashLightClientError::InsufficientTrailingHeaders {
                 required: min_trailing,
@@ -1906,7 +1911,13 @@ impl ZcashHeaderChain {
             })?;
         let tip_hash = trailing_hashes[trailing_hashes.len() - 1];
         // Bind MMR root's tip metadata to the header immediately preceding the tip block.
-        let prev_tip_hdr = &proof.trailing_headers[proof.trailing_headers.len() - 2];
+        let prev_idx = proof.trailing_headers.len().checked_sub(2).ok_or(
+            ZcashLightClientError::InsufficientTrailingHeaders {
+                required: 2,
+                got: proof.trailing_headers.len(),
+            },
+        )?;
+        let prev_tip_hdr = &proof.trailing_headers[prev_idx];
         if proof.mmr_root_node.end_target != prev_tip_hdr.bits
             || proof.mmr_root_node.end_time != prev_tip_hdr.time
         {

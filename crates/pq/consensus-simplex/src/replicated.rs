@@ -1328,7 +1328,15 @@ pub async fn spawn_replicated_simplex_driver(
         epoch_index = view / views_per_epoch;
         restarted_from_disk = true;
     } else if cfg.initial_height > 0 {
-        if let Some(blk) = block_archive.get(&cfg.initial_height) {
+        let archived_at_init = block_archive.get(&cfg.initial_height).cloned().or_else(|| {
+            blocks_dir.as_ref().and_then(|bdir| {
+                let p = bdir.join(format!("{:012}.postcard", cfg.initial_height));
+                std::fs::read(p)
+                    .ok()
+                    .and_then(|raw| postcard::from_bytes::<ArchivedReplicatedBlock>(&raw).ok())
+            })
+        });
+        if let Some(blk) = archived_at_init {
             height = blk.header.height;
             view = blk.header.view.saturating_add(1);
             last_header_digest = blk.header.digest();
@@ -1950,11 +1958,16 @@ impl ReplicatedSimplexActor {
         }
         if let Some(ref bdir) = self.blocks_dir {
             let p = bdir.join(format!("{h:012}.postcard"));
-            if let Ok(bytes) = postcard::to_allocvec(&blk) {
-                let _ = write_atomic_fsync(&p, &bytes);
+            match postcard::to_allocvec(&blk) {
+                Ok(bytes) => match write_atomic_fsync(&p, &bytes) {
+                    Ok(()) => self.last_persisted_block = Some((h, digest)),
+                    Err(e) => tracing::warn!(height = h, error = %e, "failed to persist archived block; will retry"),
+                },
+                Err(e) => tracing::warn!(height = h, error = ?e, "failed to encode archived block"),
             }
+        } else {
+            self.last_persisted_block = Some((h, digest));
         }
-        self.last_persisted_block = Some((h, digest));
         self.block_archive.insert(h, blk.clone());
         while self.block_archive.len() > MAX_INMEM_ARCHIVE_BLOCKS {
             if let Some(&oldest) = self.block_archive.keys().next() {
@@ -2485,11 +2498,13 @@ impl ReplicatedSimplexActor {
 
         // 2. Store bounded verified nullify quorum certs (used after synced blocks catch up).
         for (v, cert) in nullify_certs.into_iter().take(128) {
-            if v >= self.view && self.verify_nullify_cert(v, &cert) {
-                for (idx, _) in &cert {
-                    self.record_peer_verified_view(*idx, v);
+            if v >= self.view {
+                if let Some(valid_signers) = self.verify_nullify_cert_signers(v, &cert) {
+                    for idx in valid_signers {
+                        self.record_peer_verified_view(idx, v);
+                    }
+                    self.nullify_certs.entry(v).or_insert(cert);
                 }
-                self.nullify_certs.entry(v).or_insert(cert);
             }
         }
 
@@ -2521,9 +2536,9 @@ impl ReplicatedSimplexActor {
         }
     }
 
-    fn verify_nullify_cert(&self, view: u64, cert: &[(usize, Vec<u8>)]) -> bool {
+    fn verify_nullify_cert_signers(&self, view: u64, cert: &[(usize, Vec<u8>)]) -> Option<Vec<usize>> {
         if cert.len() > self.peers.len() {
-            return false;
+            return None;
         }
         let mut valid_signers = HashSet::new();
         for (idx, vbytes) in cert {
@@ -2540,7 +2555,16 @@ impl ReplicatedSimplexActor {
                 valid_signers.insert(*idx);
             }
         }
-        self.sum_voting_power_u128(valid_signers) >= self.quorum_power_u128()
+        let power = self.sum_voting_power_u128(valid_signers.clone());
+        if power >= self.quorum_power_u128() {
+            Some(valid_signers.into_iter().collect())
+        } else {
+            None
+        }
+    }
+
+    fn verify_nullify_cert(&self, view: u64, cert: &[(usize, Vec<u8>)]) -> bool {
+        self.verify_nullify_cert_signers(view, cert).is_some()
     }
 
     fn verify_archived_block(&self, blk: &ArchivedReplicatedBlock) -> Option<(Hash32, ZodaShard)> {

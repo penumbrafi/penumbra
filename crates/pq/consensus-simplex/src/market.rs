@@ -1837,6 +1837,12 @@ impl EncryptedMarketplace {
                 order.status.as_str().to_string(),
             ));
         }
+        if now_ms >= order.inspection_deadline_ms {
+            return Err(MarketError::InvalidOrderState(
+                order_id.to_string(),
+                "inspection window expired".to_string(),
+            ));
+        }
 
         let price_um = swap_to_um_micro(order.price_micro, &order.quote_asset);
         let filing_bond = (price_um.saturating_mul(BUYER_FILING_BOND_BPS) / 10_000)
@@ -1958,24 +1964,25 @@ impl EncryptedMarketplace {
                 }
             })
             .collect();
-        if eligible.is_empty() {
-            eligible = self
-                .jurors
-                .values()
-                .filter_map(|j| {
-                    let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
-                    let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
-                    if j.active
-                        && max_seats > 0
-                        && !j.handle.eq_ignore_ascii_case(buyer_label)
-                        && !j.handle.eq_ignore_ascii_case(seller_label)
-                    {
-                        Some((j.juror_id.clone(), j.handle.clone(), avail, max_seats))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+        let sc_total_seats: usize = eligible.iter().map(|(_, _, _, ms)| *ms).sum();
+        if sc_total_seats < target_seats {
+            let existing: std::collections::BTreeSet<String> =
+                eligible.iter().map(|(id, _, _, _)| id.clone()).collect();
+            let extra = self.jurors.values().filter_map(|j| {
+                let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
+                let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
+                if j.active
+                    && max_seats > 0
+                    && !existing.contains(&j.juror_id)
+                    && !j.handle.eq_ignore_ascii_case(buyer_label)
+                    && !j.handle.eq_ignore_ascii_case(seller_label)
+                {
+                    Some((j.juror_id.clone(), j.handle.clone(), avail, max_seats))
+                } else {
+                    None
+                }
+            });
+            eligible.extend(extra);
         }
         if eligible.is_empty() {
             return Err(MarketError::NoEligibleJurors(target_sc.to_string()));
@@ -2202,6 +2209,13 @@ impl EncryptedMarketplace {
                 )
             })?;
             let round_num = round_state.round;
+            let all_committed = round_state.seats.iter().all(|s| s.commit_hash.is_some());
+            if !all_committed && now_ms < round_state.deadline_ms {
+                return Err(MarketError::InvalidOrderState(
+                    order_id.to_string(),
+                    "commit phase still open until all drawn jurors commit".to_string(),
+                ));
+            }
             let seat = round_state
                 .seats
                 .iter_mut()
@@ -2480,6 +2494,12 @@ impl EncryptedMarketplace {
                 .appeal
                 .as_mut()
                 .ok_or_else(|| MarketError::MaxRoundReached(order_id.to_string()))?;
+            if now_ms >= appeal.deadline_ms {
+                return Err(MarketError::InvalidOrderState(
+                    order_id.to_string(),
+                    "appeal window expired".to_string(),
+                ));
+            }
             if side_norm == "winner" {
                 appeal.winner_funded_um_micro =
                     appeal.winner_funded_um_micro.saturating_add(amount_um_micro);
@@ -2608,6 +2628,8 @@ impl EncryptedMarketplace {
                     ruling = match ruling {
                         CourtRuling::RefundBuyer => CourtRuling::ReleaseSeller,
                         CourtRuling::ReleaseSeller => CourtRuling::RefundBuyer,
+                        CourtRuling::PartialBuyer75 => CourtRuling::PartialSeller75,
+                        CourtRuling::PartialSeller75 => CourtRuling::PartialBuyer75,
                         other => other,
                     };
                     flipped = true;
@@ -2961,12 +2983,16 @@ mod tests {
         assert!(!r1_seats.is_empty());
         assert_eq!(r1.dispute.as_ref().expect("dispute").rounds[0].fee_um_micro, 5_000_000);
 
-        // Commit-reveal voting: all jurors vote RefundBuyer (1)
+        // Commit-reveal voting: two-phase (all jurors commit BEFORE any juror reveals).
+        let mut r1_salts = Vec::with_capacity(r1_seats.len());
         for (i, seat) in r1_seats.iter().enumerate() {
             let salt = format!("salt-{i}");
             let commit = compute_juror_vote_commit(&oid, 1, &seat.juror_id, 1, &salt);
             mkt.juror_commit_vote(&oid, &seat.juror_id, commit)
                 .expect("commit");
+            r1_salts.push(salt);
+        }
+        for (seat, salt) in r1_seats.iter().zip(r1_salts.into_iter()) {
             mkt.juror_reveal_vote(
                 &oid,
                 &seat.juror_id,
@@ -2997,11 +3023,15 @@ mod tests {
             .expect("fund winner");
         assert_eq!(r2.status, MarketOrderStatus::InCourtR2);
         let r2_seats = r2.dispute.as_ref().expect("d").rounds[1].seats.clone();
+        let mut r2_salts = Vec::with_capacity(r2_seats.len());
         for (i, seat) in r2_seats.iter().enumerate() {
             let salt = format!("r2-salt-{i}");
             let commit = compute_juror_vote_commit(&oid, 2, &seat.juror_id, 1, &salt);
             mkt.juror_commit_vote(&oid, &seat.juror_id, commit)
                 .expect("commit r2");
+            r2_salts.push(salt);
+        }
+        for (seat, salt) in r2_seats.iter().zip(r2_salts.into_iter()) {
             mkt.juror_reveal_vote(&oid, &seat.juror_id, 1, salt, "Upheld".to_string(), t0 + 7_000)
                 .expect("reveal r2");
         }

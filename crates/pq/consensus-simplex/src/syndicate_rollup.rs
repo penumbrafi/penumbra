@@ -1183,6 +1183,11 @@ fn validate_sovereign_governance_rotation(
                     "governance rotation cannot redirect an existing collator's pq_payout_addr",
                 ));
             }
+            if cand_wots != prev.wots_root_hex.trim().to_ascii_lowercase() {
+                return Err(SyndicateRollupError::Invalid(
+                    "governance rotation cannot replace an existing collator's wots_root_hex in-place",
+                ));
+            }
         } else if rec.min_collator_bond_micro > 0 {
             return Err(SyndicateRollupError::Invalid(
                 "new bonded collators must join via AddCollator with an L1 bond lock",
@@ -2304,24 +2309,6 @@ impl SyndicateRollupStore {
         }
         let keep_from = rec.consumed_inbox_seq.saturating_sub(MAX_RETAINED_CONSUMED_INBOX as u64);
         rec.inbox.retain(|e| e.seq > keep_from);
-        // Even if an earlier deposit remains un-exited, cap retained force-exited tombstones
-        // so recyclable deposit+ForceExit loops cannot exhaust `rec.inbox.len()`.
-        let mut excess_exited = rec
-            .inbox
-            .iter()
-            .filter(|e| e.force_exited)
-            .count()
-            .saturating_sub(MAX_RETAINED_CONSUMED_INBOX);
-        if excess_exited > 0 {
-            rec.inbox.retain(|e| {
-                if excess_exited > 0 && e.force_exited {
-                    excess_exited -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
         Ok(out_entry)
     }
 
@@ -4235,7 +4222,12 @@ mod tests {
         let rec = &store.rollups["uniq-test"];
         assert!(validate_sovereign_governance_rotation(rec, &[c_alias]).is_err());
 
-        // Deposit seq 1 stays un-exited while seq 2..=300 force-exit -> tombstones stay bounded at 256.
+        // Self-rotation of an active collator's wots_root_hex MUST be rejected (prevents slashing evasion).
+        let mut c1_rekey = store.rollups["uniq-test"].collators[0].clone();
+        c1_rekey.wots_root_hex = hex::encode([0x99u8; 32]);
+        assert!(validate_sovereign_governance_rotation(&store.rollups["uniq-test"], &[c1_rekey]).is_err());
+
+        // Deposit seq 1 stays un-exited while seq 2..=300 force-exit -> NO sequence gap!
         store
             .deposit_inbox_with_ek("uniq-test", "a".into(), "UM".into(), MIN_ROLLUP_DEPOSIT_MICRO, "".into(), "d1".into(), 10, None)
             .unwrap();
@@ -4245,13 +4237,12 @@ mod tests {
                 .unwrap();
             store.commit_force_exit("uniq-test", e.seq, 20).unwrap();
         }
-        let exited_count = store.rollups["uniq-test"]
-            .inbox
-            .iter()
-            .filter(|e| e.force_exited)
-            .count();
-        assert!(exited_count <= MAX_RETAINED_CONSUMED_INBOX);
-        // And seq 1 is still preserved un-exited!
+        assert_eq!(store.rollups["uniq-test"].consumed_inbox_seq, 0);
+        assert_eq!(store.rollups["uniq-test"].inbox.len(), 300);
         assert!(store.rollups["uniq-test"].inbox.iter().any(|e| e.seq == 1 && !e.force_exited));
+        // Once seq 1 force-exits, consumed_inbox_seq advances contiguously to 300 and prunes!
+        store.commit_force_exit("uniq-test", 1, 20).unwrap();
+        assert_eq!(store.rollups["uniq-test"].consumed_inbox_seq, 300);
+        assert_eq!(store.rollups["uniq-test"].inbox.len(), MAX_RETAINED_CONSUMED_INBOX);
     }
 }

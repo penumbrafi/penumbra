@@ -1354,6 +1354,23 @@ fn build_ordered_qmdb_batch_ops(
     ops
 }
 
+fn remove_wal_durable(wp: &std::path::Path) {
+    match std::fs::remove_file(wp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::error!(path = %wp.display(), error = %e, "failed to remove pending_qmdb_batch WAL");
+        }
+    }
+    if let Some(parent) = wp.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            if let Err(e) = dir.sync_all() {
+                tracing::warn!(dir = %parent.display(), error = %e, "failed to fsync WAL parent dir after unlink");
+            }
+        }
+    }
+}
+
 fn reconcile_pending_qmdb_batch(
     data_dir: &std::path::Path,
     current_height: u64,
@@ -1370,20 +1387,53 @@ fn reconcile_pending_qmdb_batch(
     if current_height > 0 && wal.height == current_height {
         let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
             .map_err(|e| anyhow!("open evm_qmdb for WAL reconciliation: {e}"))?;
-        let batch_ops = build_ordered_qmdb_batch_ops(&wal.ibcv2_ops, last_app_hash, &wal.post_jmt_ops);
-        let needs_qmdb_replay = batch_ops.iter().any(|op| match op {
-            penumbra_consensus_simplex::QmdbOp::Put { key, value } => {
-                qmdb.get(key) != Some(value.as_slice())
+        let cur_next_seq: u64 = qmdb
+            .get(b"ibcv2/meta/next_seq")
+            .and_then(|v| v.try_into().ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0);
+        let raw_batch_ops =
+            build_ordered_qmdb_batch_ops(&wal.ibcv2_ops, last_app_hash, &wal.post_jmt_ops);
+        let mut safe_batch_ops = Vec::with_capacity(raw_batch_ops.len());
+        let mut needs_qmdb_replay = false;
+        for op in raw_batch_ops {
+            match &op {
+                penumbra_consensus_simplex::QmdbOp::Put { key, value }
+                    if key.as_slice() == b"ibcv2/meta/next_seq" =>
+                {
+                    let wal_seq: u64 = value
+                        .as_slice()
+                        .try_into()
+                        .ok()
+                        .map(u64::from_be_bytes)
+                        .unwrap_or(0);
+                    // Never rewind `ibcv2/meta/next_seq` backwards on stale WAL replay.
+                    if wal_seq > cur_next_seq {
+                        needs_qmdb_replay = true;
+                        safe_batch_ops.push(op);
+                    }
+                }
+                penumbra_consensus_simplex::QmdbOp::Put { key, value } => {
+                    if qmdb.get(key) != Some(value.as_slice()) {
+                        needs_qmdb_replay = true;
+                    }
+                    safe_batch_ops.push(op);
+                }
+                penumbra_consensus_simplex::QmdbOp::Delete { key } => {
+                    if qmdb.get(key).is_some() {
+                        needs_qmdb_replay = true;
+                    }
+                    safe_batch_ops.push(op);
+                }
             }
-            penumbra_consensus_simplex::QmdbOp::Delete { key } => qmdb.get(key).is_some(),
-        });
+        }
         let qmdb_root = if needs_qmdb_replay {
             let root = qmdb
-                .commit_batch(&batch_ops)
+                .commit_batch(&safe_batch_ops)
                 .map_err(|e| anyhow!("reconcile evm_qmdb WAL at height {current_height}: {e}"))?;
             tracing::warn!(
                 height = current_height,
-                ops = batch_ops.len(),
+                ops = safe_batch_ops.len(),
                 "reconciled pending_qmdb_batch WAL into evm_qmdb after interrupted commit"
             );
             root
@@ -1462,7 +1512,7 @@ fn reconcile_pending_qmdb_batch(
             }
         }
     }
-    let _ = std::fs::remove_file(&wal_path);
+    remove_wal_durable(&wal_path);
     Ok(())
 }
 
@@ -1555,9 +1605,9 @@ fn apply_committed_consensus_ibcv2_packets(
     qmdb_root: [u8; 32],
     new_next_seq: u64,
     pending: Vec<PendingIbcV2PacketCommit>,
-) {
+) -> bool {
     if pending.is_empty() {
-        return;
+        return true;
     }
     g.evm_next_seq = new_next_seq;
     for item in pending {
@@ -1598,18 +1648,28 @@ fn apply_committed_consensus_ibcv2_packets(
             timestamp_ms: now_unix_ms(),
         });
     }
+    let mut all_persisted = true;
     if let Err(e) = g.interop_turnstile.save(&g.interop_turnstile_path) {
         tracing::error!(error = %e, "failed to persist interop_turnstile");
+        all_persisted = false;
     }
     if g.evm_withdrawals.len() > 4096 {
         let drain = g.evm_withdrawals.len() - 4096;
         g.evm_withdrawals.drain(0..drain);
     }
-    if let Ok(json_bytes) = serde_json::to_vec_pretty(&g.evm_withdrawals) {
-        if let Err(e) = atomic_write_fsync(&g.evm_withdrawals_path, &json_bytes) {
-            tracing::error!(error = %e, "failed to persist evm_withdrawals");
+    match serde_json::to_vec_pretty(&g.evm_withdrawals) {
+        Ok(json_bytes) => {
+            if let Err(e) = atomic_write_fsync(&g.evm_withdrawals_path, &json_bytes) {
+                tracing::error!(error = %e, "failed to persist evm_withdrawals");
+                all_persisted = false;
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "failed to serialize evm_withdrawals");
+            all_persisted = false;
         }
     }
+    all_persisted
 }
 
 fn persist_simplex_epoch_state(
@@ -3676,6 +3736,12 @@ async fn handle_escrow_deposit(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.block_commit_in_flight {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "block commit in progress; retry escrow deposit".to_string(),
+        ));
+    }
     if req.amount == 0 {
         return Err((StatusCode::BAD_REQUEST, "amount must be > 0".to_string()));
     }
@@ -3785,6 +3851,12 @@ async fn handle_escrow_withdraw(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    if g.block_commit_in_flight {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "block commit in progress; retry escrow deposit".to_string(),
+        ));
+    }
     if req.amount == 0 {
         return Err((StatusCode::BAD_REQUEST, "amount must be > 0".to_string()));
     }
@@ -6694,6 +6766,18 @@ fn prepare_interop_mint(
     req: &InteropMintRequest<'_>,
 ) -> std::result::Result<PreparedInteropMint, (StatusCode, String)> {
     use penumbra_consensus_simplex::interop_turnstile::InteropTurnstileError;
+    if g.block_commit_in_flight {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "block commit in progress; retry deposit".to_string(),
+        ));
+    }
+    if g.pool.state_tree.len() >= penumbra_pq_pool::tree::MAX_TREE_LEAVES {
+        return Err((
+            StatusCode::INSUFFICIENT_STORAGE,
+            "PQ pool state tree is full".to_string(),
+        ));
+    }
     let pq_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(req.recipient.trim())
         .ok_or_else(|| {
             (
@@ -12068,7 +12152,7 @@ async fn handle_syndicate_rollups_list(
                 "consumed_inbox_seq": rec.consumed_inbox_seq,
                 "next_inbox_seq": rec.next_inbox_seq,
                 "inbox_count": rec.inbox.len(),
-                "active_inbox_count": rec.next_inbox_seq.saturating_sub(rec.consumed_inbox_seq),
+                "pending_inbox_seqs": rec.next_inbox_seq.saturating_sub(rec.consumed_inbox_seq),
                 "collator_count": rec.collators.len(),
                 "active_collator_count": rec.collators.iter().filter(|c| c.active && !c.slashed).count(),
                 "finalized_blocks_count": rec.finalized_blocks.len(),
@@ -15664,18 +15748,6 @@ async fn handle_margin_sweep(
         ));
     }
     require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
-    if st.admin_token.is_none()
-        && (headers.contains_key(axum::http::header::ORIGIN)
-            || headers
-                .get("sec-fetch-site")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.eq_ignore_ascii_case("cross-site")))
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "cross-origin simple POST blocked on tokenless devnet margin sweep".to_string(),
-        ));
-    }
     let target_market = req.and_then(|j| j.0.market_id).filter(|s| !s.trim().is_empty());
     let mut g = st
         .bridge
@@ -22265,14 +22337,18 @@ pub async fn run_simplex_node(
                     let rot_kv = snap_rot_kv.clone();
                     match bg.evm_qmdb.commit_batch(&batch_ops) {
                         Ok(root) => {
-                            apply_committed_consensus_ibcv2_packets(
+                            let receipts_ok = apply_committed_consensus_ibcv2_packets(
                                 &mut bg,
                                 root,
                                 snap_new_next_seq,
                                 snap_pending_ibcv2.clone(),
                             );
-                            if let Some(ref wp) = pending_qmdb_wal_path {
-                                let _ = std::fs::remove_file(wp);
+                            if receipts_ok {
+                                if let Some(ref wp) = pending_qmdb_wal_path {
+                                    remove_wal_durable(wp);
+                                }
+                            } else {
+                                tracing::error!(height = current_height, "retaining pending_qmdb_batch WAL because receipt persistence failed");
                             }
                             if let Some(ep) = bg.evm_qmdb.prove_inclusion(&exec_key) {
                                 archived_dto.executed_rollup_tx_hashes = Some(executed_rollup_tx_hashes.clone());
@@ -22391,14 +22467,18 @@ pub async fn run_simplex_node(
                             );
                             match bg.evm_qmdb.commit_batch(&batch_ops) {
                                 Ok(root) => {
-                                    apply_committed_consensus_ibcv2_packets(
+                                    let receipts_ok = apply_committed_consensus_ibcv2_packets(
                                         &mut bg,
                                         root,
                                         snap_new_next_seq,
                                         snap_pending_ibcv2.clone(),
                                     );
-                                    if let Some(ref wp) = pending_qmdb_wal_path {
-                                        let _ = std::fs::remove_file(wp);
+                                    if receipts_ok {
+                                        if let Some(ref wp) = pending_qmdb_wal_path {
+                                            remove_wal_durable(wp);
+                                        }
+                                    } else {
+                                        tracing::error!(height = current_height, "retaining pending_qmdb_batch WAL because receipt persistence failed");
                                     }
                                     let ep = bg.evm_qmdb.prove_inclusion(&exec_key_pre);
                                     if block_had_rollup_tx {
@@ -22919,6 +22999,12 @@ pub async fn run_simplex_node(
                     let mut g = scanner_bridge
                         .lock()
                         .map_err(|_| "bridge lock poisoned".to_string())?;
+                    if g.block_commit_in_flight {
+                        return Err("block commit in progress; retry next tick".to_string());
+                    }
+                    if g.pool.state_tree.len() >= penumbra_pq_pool::tree::MAX_TREE_LEAVES {
+                        return Err("PQ pool state tree is full".to_string());
+                    }
                     let chain_tag = "zcash-orchard".to_string();
                     let replay_key = (chain_tag.clone(), nf_hex.clone());
                     let qmdb_key = format!("escrow/deposits/{chain_tag}/{nf_hex}").into_bytes();
@@ -23830,6 +23916,27 @@ mod pacer_tests {
         )
         .unwrap();
         assert_eq!(ts2.exported_um_by_chain.get(&11155111).copied(), Some(5000));
+
+        // Even if a stale WAL survives after `ibcv2/meta/next_seq` advances past `wal.new_next_seq`,
+        // reconciliation must NEVER rewind `ibcv2/meta/next_seq` backwards!
+        {
+            let mut qmdb_adv = penumbra_consensus_simplex::QmdbStore::open(tmp_wal.join("evm_qmdb")).unwrap();
+            qmdb_adv
+                .commit_batch(&[penumbra_consensus_simplex::QmdbOp::Put {
+                    key: b"ibcv2/meta/next_seq".to_vec(),
+                    value: 3u64.to_be_bytes().to_vec(),
+                }])
+                .unwrap();
+        }
+        atomic_write_fsync_mode(&tmp_wal.join("pending_qmdb_batch.postcard"), &wal_bytes, true).unwrap();
+        reconcile_pending_qmdb_batch(&tmp_wal, 5, &app_hash).unwrap();
+        let qmdb_chk = penumbra_consensus_simplex::QmdbStore::open(tmp_wal.join("evm_qmdb")).unwrap();
+        let seq_after: u64 = qmdb_chk
+            .get(b"ibcv2/meta/next_seq")
+            .and_then(|v| v.try_into().ok())
+            .map(u64::from_be_bytes)
+            .unwrap();
+        assert_eq!(seq_after, 3, "stale WAL must never rewind ibcv2/meta/next_seq");
 
         let _ = std::fs::remove_dir_all(&tmp_norm);
         let _ = std::fs::remove_dir_all(&tmp_wal);
