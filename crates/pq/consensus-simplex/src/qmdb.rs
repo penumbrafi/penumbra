@@ -429,6 +429,24 @@ impl QmdbStore {
                 if raw[offset..].iter().all(|&b| b == 0) {
                     break;
                 }
+                // Out-of-order torn tail header (<= 16 MiB remaining): zeroed single-op header
+                // or partial batch header with zeroed len+checksum followed by non-zero payload.
+                if raw.len() - offset <= 16 * 1024 * 1024 {
+                    if offset + 36 <= raw.len() && raw[offset..offset + 36].iter().all(|&b| b == 0) {
+                        break;
+                    }
+                    if offset + 40 <= raw.len()
+                        && u32::from_le_bytes([
+                            raw[offset],
+                            raw[offset + 1],
+                            raw[offset + 2],
+                            raw[offset + 3],
+                        ]) == QMDB_BATCH_MAGIC
+                        && raw[offset + 4..offset + 40].iter().all(|&b| b == 0)
+                    {
+                        break;
+                    }
+                }
                 if offset + 36 > raw.len() {
                     // Truncated tail record from an interrupted write; truncate cleanly.
                     break;
@@ -1082,6 +1100,31 @@ mod tests {
             "zero-filled torn tail must truncate cleanly without bricking"
         );
         assert_eq!(db_zero_recovered.log_bytes(), len_after_replay);
+        drop(db_zero_recovered);
+
+        // Out-of-order torn single-op header: 36 zero bytes followed by non-zero payload bytes.
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(&[0u8; 36]).unwrap();
+            f.write_all(b"reordered-payload").unwrap();
+            f.sync_data().unwrap();
+        }
+        let db_oo_single = QmdbStore::open(&tmp).expect("reopen ooo single-op tail");
+        assert_eq!(db_oo_single.root(), clean_root2);
+        assert_eq!(db_oo_single.log_bytes(), len_after_replay);
+        drop(db_oo_single);
+
+        // Out-of-order torn batch header: QMDB_BATCH_MAGIC + 36 zero bytes + non-zero payload bytes.
+        {
+            let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+            f.write_all(&QMDB_BATCH_MAGIC.to_le_bytes()).unwrap();
+            f.write_all(&[0u8; 36]).unwrap();
+            f.write_all(b"reordered-batch").unwrap();
+            f.sync_data().unwrap();
+        }
+        let db_oo_batch = QmdbStore::open(&tmp).expect("reopen ooo batch tail");
+        assert_eq!(db_oo_batch.root(), clean_root2);
+        assert_eq!(db_oo_batch.log_bytes(), len_after_replay);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

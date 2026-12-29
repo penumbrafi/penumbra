@@ -712,6 +712,13 @@ impl TokenLaunchpad {
             .get(token_id)
             .ok_or_else(|| LaunchpadError::TokenNotFound(token_id.to_string()))?
             .clone();
+        if working.charter_mode == CharterMode::PermanentCapital
+            && working.voc_charter.as_ref().map(|v| v.subscription_open) == Some(true)
+        {
+            return Err(LaunchpadError::InvalidParams(
+                "secondary batch trading is locked while permanent-capital IPO is open".into(),
+            ));
+        }
         let token = &mut working;
 
         let prev_spot = token.spot_price_micro;
@@ -1001,6 +1008,20 @@ impl TokenLaunchpad {
                 "cannot add market-maker LP while permanent-capital IPO is open".into(),
             ));
         }
+        if token_reserve > 0 {
+            let highest_bid = token
+                .tranches
+                .iter()
+                .filter(|t| t.quote_reserve > 0)
+                .map(|t| t.price_micro_quote)
+                .max()
+                .unwrap_or(0);
+            if price_micro_quote < highest_bid {
+                return Err(LaunchpadError::InvalidParams(
+                    "market-maker ask crosses existing bid price".into(),
+                ));
+            }
+        }
         let next_idx = token
             .tranches
             .iter()
@@ -1024,12 +1045,21 @@ impl TokenLaunchpad {
         token.tranches.push(pos.clone());
         // Keep unified DEX orderbook sorted by ascending price so batch swaps always sweep best price first!
         token.tranches.sort_by_key(|t| (t.price_micro_quote, t.index));
+        // Anchor spot price to burned-curve depth whenever available (or sufficiently deep asks)
+        // so a tiny 1-token MM ask at price 1 cannot crash spot_price_micro for derivatives.
+        let min_spot_depth = (token.total_supply / 100).max(1);
         token.spot_price_micro = token
             .tranches
             .iter()
-            .find(|t| t.token_reserve > 0)
+            .find(|t| t.is_burned_curve && t.token_reserve > 0)
+            .or_else(|| {
+                token
+                    .tranches
+                    .iter()
+                    .find(|t| t.token_reserve >= min_spot_depth)
+            })
             .map(|t| t.price_micro_quote)
-            .unwrap_or(token.end_price_micro);
+            .unwrap_or(token.spot_price_micro);
         token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
         Ok(pos)
     }
@@ -2107,15 +2137,44 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Atomic mixed buy+sell slot rollback: 2 equal buyers buy 1 token total -> each gets floor(0.5)=0
-        // tokens (dust refunded, circulating_supply stays 0), then sell leg fails -> buy fees/volume/fills MUST roll back!
-        let before_circ = lp.tokens[&tok.token_id].circulating_supply;
-        let before_treas = lp.tokens[&tok.token_id].treasury_quote_balance;
-        let before_vol = lp.tokens[&tok.token_id].volume_quote;
-        let before_fills = lp.tokens[&tok.token_id].recent_fills.len();
+        // 0. Secondary batch trading MUST be blocked while permanent-capital IPO is open.
         assert!(matches!(
             lp.execute_uniform_slot_batch_at(
                 &tok.token_id,
+                &[BatchOrder { trader: "alice".into(), is_buy: true, amount_in: 600 }],
+                1,
+                1_700_000_005,
+            ),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+
+        // 1. Atomic mixed buy+sell slot rollback on a live BondingCurve token:
+        let bc_tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "RollbackCurve".into(),
+                    symbol: "RBC".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 1_000_000,
+                    start_price_micro: 1_000,
+                    end_price_micro: 10_000,
+                    curve: CurveType::Linear,
+                    num_positions: 10,
+                    fee_bps: 100,
+                    charter_mode: CharterMode::BondingCurve,
+                    subscription_target_quote: None,
+                    permanent_treasury_bps: None,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let before_circ = lp.tokens[&bc_tok.token_id].circulating_supply;
+        let before_treas = lp.tokens[&bc_tok.token_id].treasury_quote_balance;
+        let before_vol = lp.tokens[&bc_tok.token_id].volume_quote;
+        let before_fills = lp.tokens[&bc_tok.token_id].recent_fills.len();
+        assert!(matches!(
+            lp.execute_uniform_slot_batch_at(
+                &bc_tok.token_id,
                 &[
                     BatchOrder { trader: "alice".into(), is_buy: true, amount_in: 600 },
                     BatchOrder { trader: "carol".into(), is_buy: true, amount_in: 600 },
@@ -2126,10 +2185,15 @@ mod tests {
             ),
             Err(LaunchpadError::InsufficientLiquidity)
         ));
-        assert_eq!(lp.tokens[&tok.token_id].circulating_supply, before_circ);
-        assert_eq!(lp.tokens[&tok.token_id].treasury_quote_balance, before_treas);
-        assert_eq!(lp.tokens[&tok.token_id].volume_quote, before_vol);
-        assert_eq!(lp.tokens[&tok.token_id].recent_fills.len(), before_fills);
+        assert_eq!(lp.tokens[&bc_tok.token_id].circulating_supply, before_circ);
+        assert_eq!(lp.tokens[&bc_tok.token_id].treasury_quote_balance, before_treas);
+        assert_eq!(lp.tokens[&bc_tok.token_id].volume_quote, before_vol);
+        assert_eq!(lp.tokens[&bc_tok.token_id].recent_fills.len(), before_fills);
+
+        // 1b. A 1-token MM ask at price 1 must NOT crash spot_price_micro!
+        let prev_spot = lp.tokens[&bc_tok.token_id].spot_price_micro;
+        lp.add_market_maker_lp(&bc_tok.token_id, "mm".into(), 1, 1, 0).unwrap();
+        assert_eq!(lp.tokens[&bc_tok.token_id].spot_price_micro, prev_spot);
 
         // 2. Fund treasury via IPO subscription, then verify dust & zero allocations are rejected
         lp.subscribe_voc_ipo(&tok.token_id, "seed".into(), 1_000_000, 1).unwrap();

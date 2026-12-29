@@ -735,13 +735,48 @@ pub struct PersistedReplicatedHwm {
     /// Persisted stake-weighted voting powers so restarts preserve exact quorum weights.
     #[serde(default)]
     pub voting_powers: Vec<u64>,
+    /// Every `view` for which this leader has already broadcast a `Propose` message.
+    #[serde(default)]
+    pub proposed_views: BTreeMap<u64, bool>,
 }
 
 impl PersistedReplicatedHwm {
-    /// Decode current `PersistedReplicatedHwm`, V2 (without `voting_powers`), or legacy V1 layout.
+    /// Decode current `PersistedReplicatedHwm` (V4), V3 (without `proposed_views`), V2, or V1.
     pub fn from_postcard_compat(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        if let Ok(v3) = postcard::from_bytes::<Self>(bytes) {
-            return Ok(v3);
+        if let Ok(v4) = postcard::from_bytes::<Self>(bytes) {
+            return Ok(v4);
+        }
+        #[derive(Deserialize)]
+        struct PersistedReplicatedHwmV3 {
+            last_committed_height: u64,
+            last_committed_view: u64,
+            last_header_digest: Hash32,
+            last_slot_time_ms: u64,
+            nullified_slots: u64,
+            epoch_index: u64,
+            signed_notarizes: BTreeMap<u64, Hash32>,
+            signed_finalizes: BTreeMap<u64, Hash32>,
+            signed_nullifies: BTreeMap<u64, bool>,
+            epoch_registrations: BTreeMap<u64, BTreeMap<usize, SerializableValidatorId>>,
+            pruned_below_view: u64,
+            voting_powers: Vec<u64>,
+        }
+        if let Ok(v3) = postcard::from_bytes::<PersistedReplicatedHwmV3>(bytes) {
+            return Ok(Self {
+                last_committed_height: v3.last_committed_height,
+                last_committed_view: v3.last_committed_view,
+                last_header_digest: v3.last_header_digest,
+                last_slot_time_ms: v3.last_slot_time_ms,
+                nullified_slots: v3.nullified_slots,
+                epoch_index: v3.epoch_index,
+                signed_notarizes: v3.signed_notarizes,
+                signed_finalizes: v3.signed_finalizes,
+                signed_nullifies: v3.signed_nullifies,
+                epoch_registrations: v3.epoch_registrations,
+                pruned_below_view: v3.pruned_below_view,
+                voting_powers: v3.voting_powers,
+                proposed_views: BTreeMap::new(),
+            });
         }
         #[derive(Deserialize)]
         struct PersistedReplicatedHwmV2 {
@@ -771,6 +806,7 @@ impl PersistedReplicatedHwm {
                 epoch_registrations: v2.epoch_registrations,
                 pruned_below_view: v2.pruned_below_view,
                 voting_powers: Vec::new(),
+                proposed_views: BTreeMap::new(),
             });
         }
         #[derive(Deserialize)]
@@ -800,6 +836,7 @@ impl PersistedReplicatedHwm {
             epoch_registrations: v1.epoch_registrations,
             pruned_below_view: 0,
             voting_powers: Vec::new(),
+            proposed_views: BTreeMap::new(),
         })
     }
 
@@ -1587,6 +1624,12 @@ pub async fn spawn_replicated_simplex_driver(
         }
     }
 
+    let mut restored_proposed_views = BTreeMap::new();
+    for &v in hwm.proposed_views.keys() {
+        if v >= view {
+            restored_proposed_views.insert(v, true);
+        }
+    }
     let mut actor = ReplicatedSimplexActor {
         my_index: cfg.validator_index,
         my_seed,
@@ -1650,7 +1693,7 @@ pub async fn spawn_replicated_simplex_driver(
         notarized_views: restored_notarized_views,
         finalized_views: restored_finalized_views,
         nullified_views: restored_nullified_views,
-        proposed_views: BTreeMap::new(),
+        proposed_views: restored_proposed_views,
         block_archive,
         shared_archive: shared_archive.clone(),
         sync_queue: VecDeque::new(),
@@ -2036,8 +2079,17 @@ impl ReplicatedSimplexActor {
                     self.persist_archived_block(pending.archived);
                     self.maybe_rollover_epoch();
                     self.hwm.epoch_index = self.epoch_index;
-                    let _ = self.persist_hwm_fsync();
-                    self.prune_old_views(pending.view);
+                    if let Err(e) = self.persist_hwm_fsync() {
+                        tracing::error!(
+                            validator = self.my_index,
+                            height = self.height,
+                            view = pending.view,
+                            error = %e,
+                            "persist_hwm_fsync failed after block commit; skipping view pruning to preserve anti-equivocation history"
+                        );
+                    } else {
+                        self.prune_old_views(pending.view);
+                    }
                     if self.observed_nullify_power(self.view) > self.total_voting_power_u128() / 3
                         && !self.finalized_views.contains_key(&self.view)
                         && !self.nullified_views.contains_key(&self.view)
@@ -3303,7 +3355,7 @@ impl ReplicatedSimplexActor {
 
     fn lead_proposal(&mut self, slot_open: u64) {
         let view = self.view;
-        if self.proposed_views.contains_key(&view) {
+        if view < self.hwm.pruned_below_view || self.proposed_views.contains_key(&view) {
             return;
         }
         let next_h = self.height + 1;
@@ -3395,6 +3447,18 @@ impl ReplicatedSimplexActor {
             tx_count: (v1_txs.len() + pq_txs.len()) as u32,
         };
         self.proposed_views.insert(view, true);
+        self.hwm.proposed_views.insert(view, true);
+        if let Err(e) = self.persist_hwm_fsync() {
+            self.proposed_views.remove(&view);
+            self.hwm.proposed_views.remove(&view);
+            tracing::error!(
+                validator = self.my_index,
+                view,
+                error = %e,
+                "failed to persist proposed_views to HWM before broadcast; aborting Propose"
+            );
+            return;
+        }
 
         for i in 0..self.peers.len() {
             if i == self.my_index {
@@ -3836,16 +3900,38 @@ impl ReplicatedSimplexActor {
                     }
                 }
             }
-            self.nullified_slots += 1;
+            let prev_nullified = self.hwm.nullified_slots;
+            let prev_epoch = self.hwm.epoch_index;
+            let next_nullified = self.nullified_slots + 1;
+            self.hwm.nullified_slots = next_nullified;
+            if let Err(e) = self.persist_hwm_fsync() {
+                self.hwm.nullified_slots = prev_nullified;
+                self.hwm.epoch_index = prev_epoch;
+                tracing::error!(
+                    validator = self.my_index,
+                    nullified_view = view,
+                    error = %e,
+                    "failed to persist nullify HWM; refusing to advance or prune views"
+                );
+                return;
+            }
+            self.nullified_slots = next_nullified;
             self.nullified_counter
                 .store(self.nullified_slots, Ordering::Relaxed);
-            self.hwm.nullified_slots = self.nullified_slots;
             self.view = view + 1;
             self.view_entered_at_ms = now_unix_ms();
             self.maybe_rollover_epoch();
             self.hwm.epoch_index = self.epoch_index;
-            let _ = self.persist_hwm_fsync();
-            self.prune_old_views(view);
+            if let Err(e) = self.persist_hwm_fsync() {
+                tracing::error!(
+                    validator = self.my_index,
+                    nullified_view = view,
+                    error = %e,
+                    "failed to persist epoch_index after nullify advance; skipping view pruning"
+                );
+            } else {
+                self.prune_old_views(view);
+            }
             tracing::warn!(
                 validator = self.my_index,
                 nullified_view = view,
@@ -4097,6 +4183,7 @@ impl ReplicatedSimplexActor {
         self.finalized_views.retain(|&v, _| v > committed_view);
         self.nullified_views.retain(|&v, _| v > committed_view);
         self.proposed_views.retain(|&v, _| v > committed_view);
+        self.hwm.proposed_views.retain(|&v, _| v > committed_view);
     }
 }
 

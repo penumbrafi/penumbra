@@ -1552,6 +1552,16 @@ pub struct FlyClientSampledLeaf {
     pub auth_data_root: Option<[u8; 32]>,
 }
 
+/// ZIP-221 inclusion proof and ZIP-244 `auth_data_root` for an inner trailing header
+/// (`trailing_headers[1..len-1]`) binding its `block_commitments` to the exact prefix MMR root
+/// preceding that header inside `mmr_root_node`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlyClientTrailingCommitment {
+    pub auth_data_root: [u8; 32],
+    pub leaf: Zip221NodeV2,
+    pub path: Vec<Zip221NodeProofStep>,
+}
+
 /// Non-interactive ZIP-221 FlyClient `O(log N)` fast-sync proof anchoring a new tip
 /// and a finalized Orchard note-commitment tree root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1561,6 +1571,9 @@ pub struct FlyClientProof {
     pub trailing_headers: Vec<ZcashBlockHeader>,
     /// ZIP-244 `auth_data_root` of `trailing_headers.last()` (`tip_height`).
     pub tip_auth_data_root: [u8; 32],
+    /// Prefix MMR commitment bindings for every inner trailing header `trailing_headers[1..len-1]`.
+    #[serde(default)]
+    pub trailing_commitments: Vec<FlyClientTrailingCommitment>,
     /// Full ZIP-221 V2 MMR root node covering `[epoch_start ..= tip_height - 1]`.
     pub mmr_root_node: Zip221NodeV2,
     /// Finalized leaf (`height <= tip_height - min_confirmations`) whose `end_orchard_root`
@@ -2015,15 +2028,87 @@ impl ZcashHeaderChain {
                 max_observed_work = sw;
             }
         }
-        let max_block_work = u256_shl_sat_le(&max_observed_work, 1);
+        let max_block_work = u256_shl_sat_le(&max_observed_work, 2);
         check_node_work_span_bound(&proof.mmr_root_node, &max_block_work, "mmr_root_node")?;
+
+        // 2b. Cryptographically bind every inner trailing header `trailing_headers[1..len-1]`
+        // to its exact prefix MMR root inside `mmr_root_node` so `finalized_leaf`'s Orchard/Ironwood
+        // roots cannot be swapped behind an honest suffix or unverified tip header.
+        let inner_trailing_count = proof.trailing_headers.len().saturating_sub(2);
+        if self.verify_pow || !proof.trailing_commitments.is_empty() {
+            if proof.trailing_commitments.len() != inner_trailing_count {
+                return Err(ZcashLightClientError::BlockCommitmentsMismatch);
+            }
+            for (k, tc) in proof.trailing_commitments.iter().enumerate() {
+                let t_idx = k + 1;
+                let h = (trailing_start_height as u64)
+                    .checked_add(t_idx as u64)
+                    .ok_or_else(|| {
+                        ZcashLightClientError::InvalidZip221Node(
+                            "trailing commitment height overflow".to_string(),
+                        )
+                    })?;
+                let hdr = &proof.trailing_headers[t_idx];
+                let expected_work = block_work_from_bits(hdr.bits)?;
+                if tc.leaf.consensus_branch_id != proof.branch_id
+                    || tc.leaf.start_height != h
+                    || tc.leaf.end_height != h
+                    || tc.leaf.subtree_commitment != trailing_hashes[t_idx]
+                    || tc.leaf.start_time != hdr.time
+                    || tc.leaf.end_time != hdr.time
+                    || tc.leaf.start_target != hdr.bits
+                    || tc.leaf.end_target != hdr.bits
+                    || tc.leaf.subtree_total_work != expected_work
+                {
+                    return Err(ZcashLightClientError::FlyClientLeafMismatch(format!(
+                        "trailing commitment {k}: leaf metadata mismatch at height {h}"
+                    )));
+                }
+                for step in &tc.path {
+                    check_node_work_span_bound(
+                        &step.sibling,
+                        &max_block_work,
+                        "trailing commitment sibling",
+                    )?;
+                }
+                verify_zip221_node_inclusion_with_work_offset(
+                    &proof.mmr_root_node,
+                    &tc.leaf,
+                    &tc.path,
+                )?;
+                let pr = compute_prefix_mmr_root_from_path(&tc.path)?.ok_or_else(|| {
+                    ZcashLightClientError::FlyClientLeafMismatch(format!(
+                        "trailing commitment {k}: missing prefix MMR siblings at height {h}"
+                    ))
+                })?;
+                if pr.end_height.checked_add(1) != Some(h) {
+                    return Err(ZcashLightClientError::FlyClientLeafMismatch(format!(
+                        "trailing commitment {k}: prefix end_height {} does not precede {h}",
+                        pr.end_height
+                    )));
+                }
+                if !verify_nu5_block_commitments(
+                    &hdr.block_commitments,
+                    &pr.hash(),
+                    &tc.auth_data_root,
+                ) {
+                    return Err(ZcashLightClientError::BlockCommitmentsMismatch);
+                }
+            }
+        }
 
         // 3. Verify checkpoint continuity when anchored at checkpoint_height > 0.
         if self.checkpoint_height > 0 {
+            if proof.mmr_root_node.start_height != self.checkpoint_height as u64 {
+                return Err(ZcashLightClientError::CheckpointMismatch);
+            }
             let (cp_leaf, cp_path) = proof
                 .checkpoint_proof
                 .as_ref()
                 .ok_or(ZcashLightClientError::MissingCheckpointProof)?;
+            if cp_path.iter().any(|s| !s.sibling_on_right) {
+                return Err(ZcashLightClientError::CheckpointMismatch);
+            }
             let cp_bits_work = block_work_from_bits(cp_leaf.end_target)?;
             if cp_leaf.consensus_branch_id != proof.branch_id
                 || cp_leaf.start_height != self.checkpoint_height as u64
@@ -2044,7 +2129,9 @@ impl ZcashHeaderChain {
 
         // 4. Check Fiat-Shamir work-weighted samples (scale required sample count with
         // `effective_delta_log2` so soundness never degrades below baseline at `FLYCLIENT_DELTA_LOG2`).
-        let base_samples = if self.flyclient_samples == 0 {
+        let base_samples = if self.verify_pow {
+            self.flyclient_samples.max(DEFAULT_FLYCLIENT_SAMPLES)
+        } else if self.flyclient_samples == 0 {
             DEFAULT_FLYCLIENT_SAMPLES
         } else {
             self.flyclient_samples
@@ -2065,8 +2152,6 @@ impl ZcashHeaderChain {
         }
         let seed = compute_flyclient_seed(&tip_hash, &proof.mmr_root_node, &trailing_hashes);
         let max_confirmed_height = new_tip_height.saturating_sub(self.min_confirmations) as u64;
-        let mut extra_confirmed_anchors: Vec<(u32, [u8; 32])> = Vec::new();
-        let mut extra_confirmed_ironwood_anchors: Vec<(u32, [u8; 32])> = Vec::new();
 
         for (idx, sample) in proof.sampled_leaves.iter().enumerate() {
             let leaf = &sample.leaf;
@@ -2172,14 +2257,6 @@ impl ZcashHeaderChain {
                     sample_idx: idx,
                 });
             }
-            if leaf.end_height <= max_confirmed_height {
-                if let Ok(h) = u32::try_from(leaf.end_height) {
-                    extra_confirmed_anchors.push((h, leaf.end_orchard_root));
-                    if let Some(ref iw) = leaf.ironwood {
-                        extra_confirmed_ironwood_anchors.push((h, iw.end_ironwood_root));
-                    }
-                }
-            }
         }
 
         // 5. Verify the requested finalized leaf and enforce confirmation depth.
@@ -2240,8 +2317,8 @@ impl ZcashHeaderChain {
                 .collect();
             sample_works.sort_by(|a, b| u256_cmp_le(a, b));
             let ref_work = sample_works[sample_works.len() / 2];
-            let min_allowed_work = u256_shr_le(&ref_work, 1); // >= ref_work / 2
-            let mut prev_hdr_work: Option<[u8; 32]> = Some(ref_work);
+            let min_allowed_work = u256_shr_le(&ref_work, 2); // >= ref_work / 4
+            let mut prev_hdr_work: Option<[u8; 32]> = None;
             for hdr in &proof.trailing_headers {
                 let w = block_work_from_bits(hdr.bits)?;
                 if u256_cmp_le(&w, &min_allowed_work) == core::cmp::Ordering::Less {
@@ -2277,13 +2354,8 @@ impl ZcashHeaderChain {
             .as_ref()
             .map(|iw| iw.end_ironwood_root);
 
-        // 6. Commit verified state transition atomically.
-        for (h, anc) in extra_confirmed_anchors {
-            self.record_verified_anchor(h, anc);
-        }
-        for (h, anc) in extra_confirmed_ironwood_anchors {
-            self.record_verified_ironwood_anchor(h, anc);
-        }
+        // 6. Commit verified state transition atomically (only import `finalized_leaf`,
+        // whose Orchard/Ironwood roots are guaranteed committed by verified successor headers).
         self.record_verified_anchor(finalized_height, finalized_anchor);
         if let Some(iw_anc) = finalized_ironwood_anchor {
             self.record_verified_ironwood_anchor(finalized_height, iw_anc);
@@ -2533,6 +2605,9 @@ impl ZcashIntentEscrow {
                 .map_err(|e| ZcashLightClientError::Io(e.to_string()))?;
             let mut parsed: Self = serde_json::from_str(&raw)
                 .map_err(|e| ZcashLightClientError::Io(format!("corrupt escrow JSON: {e}")))?;
+            // Enforce upgraded sample-count floor for pre-existing persisted state files.
+            parsed.header_chain.flyclient_samples =
+                parsed.header_chain.flyclient_samples.max(DEFAULT_FLYCLIENT_SAMPLES);
             parsed.path = Some(path_buf);
             return Ok(parsed);
         }
@@ -3555,6 +3630,7 @@ mod tests {
             branch_id,
             trailing_headers,
             tip_auth_data_root,
+            trailing_commitments: Vec::new(),
             mmr_root_node: mmr_root.clone(),
             finalized_leaf: fin_leaf,
             finalized_path: fin_path,
@@ -4115,6 +4191,7 @@ mod tests {
             branch_id,
             trailing_headers,
             tip_auth_data_root,
+            trailing_commitments: Vec::new(),
             mmr_root_node: mmr_root,
             finalized_leaf: fin_leaf,
             finalized_path: fin_path,
@@ -4365,6 +4442,7 @@ mod tests {
             branch_id,
             trailing_headers: trailing_headers.clone(),
             tip_auth_data_root,
+            trailing_commitments: Vec::new(),
             mmr_root_node: mmr_root.clone(),
             finalized_leaf: fin_leaf.clone(),
             finalized_path: fin_path.clone(),
@@ -4476,6 +4554,7 @@ mod tests {
             branch_id,
             trailing_headers: u_trailing,
             tip_auth_data_root,
+            trailing_commitments: Vec::new(),
             mmr_root_node: u_root,
             finalized_leaf: bad_ufin,
             finalized_path: ufin_p,
@@ -4563,5 +4642,135 @@ mod tests {
             "honest suffix block must NOT verify against tampered prefix MMR"
         );
         assert_ne!(honest_l11.subtree_commitment, tampered_root.subtree_commitment);
+
+        // Verify trailing_commitments rejects forged finalized_leaf.end_orchard_root behind honest
+        // trailing_headers[1], rejects pre-checkpoint start_height padding, and accepts honest binding.
+        let mut fc_headers = p_headers.clone();
+        let tip_h_idx = 11usize;
+        let tip_pr = prefix_mmr.root().unwrap();
+        // Pop leaf 11 from an MMR of 0..=10 to construct a tip header at index 11.
+        let mmr_11 = Zip221MmrBuilder::from_leaves(prefix_mmr.leaves()[..11].to_vec()).unwrap();
+        let root_11 = mmr_11.root().unwrap();
+        fc_headers[tip_h_idx].block_commitments =
+            compute_nu5_block_commitments(&root_11.hash(), &p_auths[tip_h_idx]);
+        let trail_start_idx = 4usize; // trailing = [4..=11] (8 headers, 6 inner: 5..=10)
+        let trailing_headers = fc_headers[trail_start_idx..=tip_h_idx].to_vec();
+        let mut trailing_commitments = Vec::new();
+        for idx in (trail_start_idx + 1)..tip_h_idx {
+            let (l, p) = mmr_11.prove_leaf(idx).unwrap();
+            trailing_commitments.push(FlyClientTrailingCommitment {
+                auth_data_root: p_auths[idx],
+                leaf: l,
+                path: p,
+            });
+        }
+        let (fin_l, fin_p) = mmr_11.prove_leaf(trail_start_idx).unwrap();
+        let (cp_l, cp_p) = mmr_11.prove_leaf(0).unwrap();
+        let mut tc_chain = ZcashHeaderChain::from_checkpoint(
+            "test",
+            start_height,
+            fc_headers[0].block_hash().unwrap(),
+            [0x22; 32],
+            6,
+        );
+        tc_chain.verify_pow = false;
+        tc_chain.flyclient_samples = 4;
+        let tc_tip_hash = fc_headers[tip_h_idx].block_hash().unwrap();
+        let tc_trailing_hashes: Vec<[u8; 32]> =
+            trailing_headers.iter().map(|h| h.block_hash().unwrap()).collect();
+        let tc_seed = compute_flyclient_seed(&tc_tip_hash, &root_11, &tc_trailing_hashes);
+        let mut tc_samples = Vec::new();
+        for si in 0..4usize {
+            let tw = flyclient_sample_target_work(
+                &tc_seed,
+                si,
+                &root_11.subtree_total_work,
+                FLYCLIENT_DELTA_LOG2,
+            );
+            let li = mmr_11.find_leaf_for_work(&tw).unwrap();
+            let (l, p) = mmr_11.prove_leaf(li).unwrap();
+            tc_samples.push(FlyClientSampledLeaf {
+                header: fc_headers[li].clone(),
+                leaf: l,
+                path: p,
+                auth_data_root: if li > 0 { Some(p_auths[li]) } else { None },
+            });
+        }
+        let valid_tc_proof = FlyClientProof {
+            branch_id,
+            trailing_headers,
+            tip_auth_data_root: p_auths[tip_h_idx],
+            trailing_commitments,
+            mmr_root_node: root_11.clone(),
+            finalized_leaf: fin_l,
+            finalized_path: fin_p,
+            checkpoint_proof: Some((cp_l, cp_p)),
+            sampled_leaves: tc_samples,
+        };
+        // Pre-checkpoint start_height padding must be rejected with CheckpointMismatch.
+        let mut mid_cp_chain = ZcashHeaderChain::from_checkpoint(
+            "test",
+            start_height + 1,
+            fc_headers[1].block_hash().unwrap(),
+            [0x22; 32],
+            6,
+        );
+        mid_cp_chain.verify_pow = false;
+        mid_cp_chain.flyclient_samples = 4;
+        assert!(matches!(
+            mid_cp_chain.submit_flyclient_proof(&valid_tc_proof),
+            Err(ZcashLightClientError::CheckpointMismatch)
+        ));
+        // Forging leaf 4's end_orchard_root behind honest trailing_headers[1] must fail BlockCommitmentsMismatch.
+        let mut forged_leaves = mmr_11.leaves().to_vec();
+        forged_leaves[trail_start_idx].end_orchard_root = [0x99; 32];
+        let forged_mmr = Zip221MmrBuilder::from_leaves(forged_leaves).unwrap();
+        let forged_root = forged_mmr.root().unwrap();
+        let mut forged_tc_proof = valid_tc_proof.clone();
+        forged_tc_proof.trailing_headers[7].block_commitments =
+            compute_nu5_block_commitments(&forged_root.hash(), &p_auths[tip_h_idx]);
+        forged_tc_proof.mmr_root_node = forged_root.clone();
+        let (fl, fp) = forged_mmr.prove_leaf(trail_start_idx).unwrap();
+        forged_tc_proof.finalized_leaf = fl;
+        forged_tc_proof.finalized_path = fp;
+        let (fcp_l, fcp_p) = forged_mmr.prove_leaf(0).unwrap();
+        forged_tc_proof.checkpoint_proof = Some((fcp_l, fcp_p));
+        for (k, tc) in forged_tc_proof.trailing_commitments.iter_mut().enumerate() {
+            let (l, p) = forged_mmr.prove_leaf(trail_start_idx + 1 + k).unwrap();
+            tc.leaf = l;
+            tc.path = p;
+        }
+        let forged_tip_hash = forged_tc_proof.trailing_headers[7].block_hash().unwrap();
+        let forged_th: Vec<[u8; 32]> = forged_tc_proof
+            .trailing_headers
+            .iter()
+            .map(|h| h.block_hash().unwrap())
+            .collect();
+        let fseed = compute_flyclient_seed(&forged_tip_hash, &forged_root, &forged_th);
+        forged_tc_proof.sampled_leaves = (0..4usize)
+            .map(|si| {
+                let tw = flyclient_sample_target_work(
+                    &fseed,
+                    si,
+                    &forged_root.subtree_total_work,
+                    FLYCLIENT_DELTA_LOG2,
+                );
+                let li = forged_mmr.find_leaf_for_work(&tw).unwrap();
+                let (l, p) = forged_mmr.prove_leaf(li).unwrap();
+                FlyClientSampledLeaf {
+                    header: fc_headers[li].clone(),
+                    leaf: l,
+                    path: p,
+                    auth_data_root: if li > 0 { Some(p_auths[li]) } else { None },
+                }
+            })
+            .collect();
+        assert!(matches!(
+            tc_chain.submit_flyclient_proof(&forged_tc_proof),
+            Err(ZcashLightClientError::BlockCommitmentsMismatch)
+        ));
+        // Honest proof with valid trailing_commitments succeeds!
+        assert!(tc_chain.submit_flyclient_proof(&valid_tc_proof).is_ok());
+        let _ = tip_pr;
     }
 }

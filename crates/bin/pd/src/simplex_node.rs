@@ -10638,7 +10638,8 @@ async fn handle_zcash_header_submit(
 
 async fn handle_zcash_flyclient_submit(
     State(st): State<PqHttpState>,
-    Json(req): Json<ZcashFlyClientSubmitRequest>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
     if !st.flyclient_limiter.allow() {
         return Err((
@@ -10646,13 +10647,34 @@ async fn handle_zcash_flyclient_submit(
             "rate limit exceeded for flyclient proof submission".to_string(),
         ));
     }
+    let is_binary = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim_start().to_ascii_lowercase().starts_with("application/octet-stream"))
+        .unwrap_or(false);
+    let proof: crate::zcash_intent_light_client::FlyClientProof = if is_binary {
+        postcard::from_bytes(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid postcard FlyClientProof: {e}"),
+            )
+        })?
+    } else {
+        let req: ZcashFlyClientSubmitRequest = serde_json::from_slice(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON ZcashFlyClientSubmitRequest: {e}"),
+            )
+        })?;
+        req.proof
+    };
     let mut g = st
         .zcash_intents
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let (tip_height, tip_block_hash, finalized_orchard_anchor) = g
         .header_chain
-        .submit_flyclient_proof(&req.proof)
+        .submit_flyclient_proof(&proof)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     g.save_atomic()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -11867,7 +11889,7 @@ async fn handle_dex_intent_fill(
         ),
         None,
     );
-    filled.escrow_note_hex.clear();
+    filled.redact_for_public();
     Ok(Json(serde_json::json!({
         "ok": true,
         "intent": filled,
@@ -11937,8 +11959,7 @@ async fn handle_dex_intent_cancel(
         .complete_cancel(&req.intent_id, expired)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = g.dex_intents.save(&g.dex_intents_path);
-    done.escrow_note_hex.clear();
-    done.release_note_hex = None;
+    done.redact_for_public();
     let exposed_refund_note = if is_priv || !expired {
         Some(refund_note_hex)
     } else {
@@ -12044,8 +12065,7 @@ async fn handle_dex_intent_retry_release(
         .complete_retry_release(&req.intent_id, release_tx_hash.clone())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let _ = g.dex_intents.save(&g.dex_intents_path);
-    done.escrow_note_hex.clear();
-    done.release_note_hex = None;
+    done.redact_for_public();
     let exposed_note = if is_priv { Some(out_note_hex) } else { None };
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -23691,13 +23711,16 @@ pub async fn run_simplex_node(
         .lock()
         .map(|g| g.empty_block_interval_ms)
         .unwrap_or(0);
-    let flyclient_router = Router::new()
+    let zcash_flyclient_router = Router::new()
         .route("/bridge/zcash/flyclient", post(handle_zcash_flyclient_submit))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
+    let flyclient_router = Router::new()
         .route("/syndicates/rollups/submit-block", post(handle_syndicate_rollup_submit_block))
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024));
     let mut pq_router = public_router
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .merge(flyclient_router)
+        .merge(zcash_flyclient_router)
         .layer(cors_layer.clone());
     #[cfg(feature = "devnet-experimental")]
     if let Some(exp_r) = exp_mutations_router {

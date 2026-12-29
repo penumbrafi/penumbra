@@ -1725,6 +1725,10 @@ impl SimplexP2pActor {
 
                 self.prune_old_views();
                 self.refresh_snapshot();
+                if let Some((hdr, blobs, sh)) = self.buffered_proposals.remove(&self.view) {
+                    let leader = (hdr.view as usize) % self.peers.len();
+                    self.handle_propose(Some(leader), hdr, blobs, sh);
+                }
 
                 tracing::info!(
                     validator = self.my_index,

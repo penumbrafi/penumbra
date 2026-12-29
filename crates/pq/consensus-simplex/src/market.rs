@@ -1947,14 +1947,45 @@ impl EncryptedMarketplace {
         now_ms: u64,
     ) -> Result<Vec<DrawnJurorSeat>, MarketError> {
         let target_sc = if round >= 3 { "general" } else { subcourt_id };
+        // Exclude conflicted guilds (listing guild + any guild containing buyer or seller)
+        // AND all members/handles belonging to those guilds (even if registered as independent jurors).
+        let mut conflicted_guilds: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        if let Some(eg) = excluded_guild_id {
+            conflicted_guilds.insert(eg);
+        }
+        for g in self.guilds.values() {
+            let matches_party = g.syndicate_symbol.eq_ignore_ascii_case(buyer_label)
+                || g.syndicate_symbol.eq_ignore_ascii_case(seller_label)
+                || g.members.iter().any(|m| {
+                    m.eq_ignore_ascii_case(buyer_label) || m.eq_ignore_ascii_case(seller_label)
+                });
+            if matches_party {
+                conflicted_guilds.insert(g.guild_id.as_str());
+            }
+        }
+        let mut conflicted_handles: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for gid in &conflicted_guilds {
+            if let Some(g) = self.guilds.get(*gid) {
+                conflicted_handles.insert(g.syndicate_symbol.to_ascii_lowercase());
+                for m in &g.members {
+                    conflicted_handles.insert(m.to_ascii_lowercase());
+                }
+            }
+        }
         let mut eligible: Vec<(String, String, u64, usize)> = self
             .jurors
             .values()
             .filter_map(|j| {
                 let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
                 let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
-                let guild_conflict = excluded_guild_id.is_some()
-                    && j.guild_id.as_deref() == excluded_guild_id;
+                let guild_conflict = j
+                    .guild_id
+                    .as_deref()
+                    .map(|gid| conflicted_guilds.contains(gid))
+                    .unwrap_or(false)
+                    || conflicted_handles.contains(&j.handle.to_ascii_lowercase());
                 if j.active
                     && !guild_conflict
                     && max_seats > 0
@@ -1975,8 +2006,12 @@ impl EncryptedMarketplace {
             let extra = self.jurors.values().filter_map(|j| {
                 let avail = j.staked_um_micro.saturating_sub(j.locked_um_micro);
                 let max_seats = (avail / JUROR_SEAT_LOCK_UM) as usize;
-                let guild_conflict = excluded_guild_id.is_some()
-                    && j.guild_id.as_deref() == excluded_guild_id;
+                let guild_conflict = j
+                    .guild_id
+                    .as_deref()
+                    .map(|gid| conflicted_guilds.contains(gid))
+                    .unwrap_or(false)
+                    || conflicted_handles.contains(&j.handle.to_ascii_lowercase());
                 if j.active
                     && !guild_conflict
                     && max_seats > 0
@@ -3284,5 +3319,77 @@ mod tests {
             .draw_jurors("ord-g", "general", 1, 3, "buyer", "seller-member", Some("guild-a"), 100)
             .unwrap();
         assert!(seats.iter().all(|s| s.juror_id != "guild-desk"));
+
+        // Register Guild B containing the buyer and an independent juror co-member (`guild_id: None`).
+        mkt.guilds.insert(
+            "guild-b".to_string(),
+            SyndicateGuild {
+                guild_id: "guild-b".to_string(),
+                guild_name: "Buyer Guild".to_string(),
+                syndicate_token_id: None,
+                syndicate_symbol: "BGLD".to_string(),
+                description: "test".to_string(),
+                service_categories: vec![],
+                subcourts: vec!["general".to_string()],
+                members: vec!["buyer".to_string(), "fellow-indep".to_string()],
+                vendor_bond_um_micro: 0,
+                juror_stake_um_micro: 10 * JUROR_SEAT_LOCK_UM,
+                juror_id: Some("guild-b-desk".to_string()),
+                completed_trades: 0,
+                disputed_trades: 0,
+                rating_sum: 0,
+                rating_count: 0,
+                avg_rating: None,
+                storefront_revenue_um_micro: 0,
+                float_yield_earned_um_micro: 0,
+                juror_fees_earned_um_micro: 0,
+                juror_cases_voted: 0,
+                juror_cases_coherent: 0,
+                collective_reputation_score: 80,
+                created_at_ms: 0,
+            },
+        );
+        mkt.jurors.insert(
+            "guild-b-desk".to_string(),
+            JurorProfile {
+                juror_id: "guild-b-desk".to_string(),
+                handle: "guild-bgld-desk".to_string(),
+                subcourts: vec!["general".to_string()],
+                staked_um_micro: 10 * JUROR_SEAT_LOCK_UM,
+                locked_um_micro: 0,
+                cases_voted: 0,
+                cases_coherent: 0,
+                cases_slashed: 0,
+                fees_earned_um_micro: 0,
+                slashed_um_micro: 0,
+                is_validator_desk: false,
+                guild_id: Some("guild-b".to_string()),
+                active: true,
+                registered_at_ms: 0,
+            },
+        );
+        mkt.jurors.insert(
+            "fellow-indep".to_string(),
+            JurorProfile {
+                juror_id: "fellow-indep".to_string(),
+                handle: "fellow-indep".to_string(),
+                subcourts: vec!["general".to_string()],
+                staked_um_micro: 10 * JUROR_SEAT_LOCK_UM,
+                locked_um_micro: 0,
+                cases_voted: 0,
+                cases_coherent: 0,
+                cases_slashed: 0,
+                fees_earned_um_micro: 0,
+                slashed_um_micro: 0,
+                is_validator_desk: false,
+                guild_id: None,
+                active: true,
+                registered_at_ms: 0,
+            },
+        );
+        let seats2 = mkt
+            .draw_jurors("ord-g2", "general", 1, 3, "buyer", "seller-member", None, 101)
+            .unwrap();
+        assert!(seats2.iter().all(|s| s.juror_id != "guild-b-desk" && s.juror_id != "fellow-indep"));
     }
 }

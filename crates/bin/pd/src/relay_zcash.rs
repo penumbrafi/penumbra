@@ -21,8 +21,8 @@ use crate::zcash_intent_light_client::{
     auth_data_root_zip244, block_work_from_bits, compact_bits_to_target, compute_flyclient_seed,
     compute_nu5_block_commitments, flyclient_sample_target_work, hash_meets_target,
     u256_checked_add_le, u256_cmp_le, u256_shr_le, verify_equihash_200_9, FlyClientProof,
-    FlyClientSampledLeaf, ZcashBlockHeader, Zip221MmrBuilder, Zip221NodeV2,
-    DEFAULT_FLYCLIENT_SAMPLES, FLYCLIENT_DELTA_LOG2, NU5_TESTNET_BRANCH_ID,
+    FlyClientSampledLeaf, FlyClientTrailingCommitment, ZcashBlockHeader, Zip221MmrBuilder,
+    Zip221NodeV2, DEFAULT_FLYCLIENT_SAMPLES, FLYCLIENT_DELTA_LOG2, NU5_TESTNET_BRANCH_ID,
 };
 
 #[derive(Clone, Debug)]
@@ -842,10 +842,31 @@ async fn run_one_flyclient_pass(
         .prove_leaf(fin_idx)
         .map_err(|e| anyhow!("prove finalized leaf {fin_idx}: {e}"))?;
 
+    // Build prefix MMR commitment bindings for every inner trailing header `(trail_start + 1)..target_tip`.
+    let mut trailing_commitments =
+        Vec::with_capacity(target_tip.saturating_sub(trail_start + 1) as usize);
+    for h in (trail_start + 1)..target_tip {
+        let adr = if let Some((_, Some(cached_adr))) = hdr_cache.get(&h) {
+            *cached_adr
+        } else {
+            fetch_block_auth_data_root(client, &opts.zcash_rpc, h).await?
+        };
+        let t_leaf_idx = (h - meta.epoch_start) as usize;
+        let (leaf, path) = mmr
+            .prove_leaf(t_leaf_idx)
+            .map_err(|e| anyhow!("prove trailing leaf {t_leaf_idx}: {e}"))?;
+        trailing_commitments.push(FlyClientTrailingCommitment {
+            auth_data_root: adr,
+            leaf,
+            path,
+        });
+    }
+
     let proof = FlyClientProof {
         branch_id: meta.branch_id,
         trailing_headers,
         tip_auth_data_root,
+        trailing_commitments,
         mmr_root_node: mmr_root,
         finalized_leaf: fin_leaf,
         finalized_path: fin_path,
@@ -854,9 +875,12 @@ async fn run_one_flyclient_pass(
     };
 
     let submit_url = format!("{pd_base}/bridge/zcash/flyclient");
+    let proof_bytes =
+        postcard::to_allocvec(&proof).map_err(|e| anyhow!("encode FlyClientProof postcard: {e}"))?;
     let resp = client
         .post(&submit_url)
-        .json(&json!({ "proof": proof }))
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(proof_bytes)
         .send()
         .await
         .with_context(|| format!("POST {submit_url}"))?;
@@ -874,7 +898,7 @@ async fn run_one_flyclient_pass(
             "epoch_start": meta.epoch_start,
             "tip_height": target_tip,
             "finalized_height": fin_height,
-            "samples": flyclient_samples,
+            "samples": required_samples,
             "unique_sampled_headers": hdr_cache.len(),
             "mmr_root_hash": hex::encode(mmr_root_hash),
             "pd_response": body,

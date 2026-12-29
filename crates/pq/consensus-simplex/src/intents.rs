@@ -72,6 +72,18 @@ pub struct DexIntent {
     pub improvement_bps: Option<u64>,
 }
 
+impl DexIntent {
+    /// Strip sensitive notes, persistent ML-KEM encapsulation keys, and cancel auth commitments
+    /// before returning an intent on any public HTTP or snapshot response.
+    pub fn redact_for_public(&mut self) {
+        self.escrow_note_hex.clear();
+        self.release_note_hex = None;
+        self.maker_memo_ek_hex = None;
+        self.solver_memo_ek_hex = None;
+        self.cancel_auth_hash_hex = None;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SolverLeaderboardRow {
     pub solver_label: String,
@@ -767,38 +779,22 @@ impl DexIntentStore {
             match intent.status {
                 DexIntentStatus::Open if current_height <= intent.expiry_height => {
                     let mut redacted = intent.clone();
-                    redacted.escrow_note_hex.clear();
-                    redacted.release_note_hex = None;
-                    redacted.maker_memo_ek_hex = None;
-                    redacted.solver_memo_ek_hex = None;
-                    redacted.cancel_auth_hash_hex = None;
+                    redacted.redact_for_public();
                     open_intents.push(redacted);
                 }
                 DexIntentStatus::PendingRelease => {
                     let mut redacted = intent.clone();
-                    redacted.escrow_note_hex.clear();
-                    redacted.release_note_hex = None;
-                    redacted.maker_memo_ek_hex = None;
-                    redacted.solver_memo_ek_hex = None;
-                    redacted.cancel_auth_hash_hex = None;
+                    redacted.redact_for_public();
                     pending_releases.push(redacted);
                 }
                 DexIntentStatus::Expired => {
                     let mut redacted = intent.clone();
-                    redacted.escrow_note_hex.clear();
-                    redacted.release_note_hex = None;
-                    redacted.maker_memo_ek_hex = None;
-                    redacted.solver_memo_ek_hex = None;
-                    redacted.cancel_auth_hash_hex = None;
+                    redacted.redact_for_public();
                     expired_unrefunded.push(redacted);
                 }
                 DexIntentStatus::Filled => {
                     let mut redacted = intent.clone();
-                    redacted.escrow_note_hex.clear();
-                    redacted.release_note_hex = None;
-                    redacted.maker_memo_ek_hex = None;
-                    redacted.solver_memo_ek_hex = None;
-                    redacted.cancel_auth_hash_hex = None;
+                    redacted.redact_for_public();
                     recent_fills.push(redacted);
                     let label = intent
                         .solver_label

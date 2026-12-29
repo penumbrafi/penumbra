@@ -508,35 +508,39 @@ impl LendingMarginEngine {
             m.block_anchor_height = height;
             m.block_anchor_price_micro = m.mark_price_micro.max(1);
         }
+        let ref_mark = m.block_anchor_price_micro.max(1) as u128;
+        let low_cap = (ref_mark.saturating_mul(85) / 100).max(1);
+        let high_cap = ref_mark.saturating_mul(115) / 100;
+        let w_incoming = (price_micro as u128)
+            .clamp(low_cap, high_cap)
+            .min(u64::MAX as u128) as u64;
         let vol = quote_vol_micro.max(1);
         m.spot_price_micro = price_micro;
         if m.price_window.len() >= 20 {
             let total_vol: u128 = m.price_window.iter().map(|&(_, v)| v as u128).sum();
             let avg_vol = total_vol / (m.price_window.len() as u128);
             if (vol as u128) < avg_vol / 100 {
-                // Fold tiny prints into the latest slot instead of evicting legitimate high-volume prints.
-                if let Some((last_px, last_v)) = m.price_window.back_mut() {
-                    let prev_v = *last_v as u128;
-                    let add_v = vol as u128;
-                    let merged_v = prev_v.saturating_add(add_v).min(u64::MAX as u128);
-                    let num = (*last_px as u128)
-                        .saturating_mul(prev_v)
-                        .saturating_add((price_micro as u128).saturating_mul(add_v));
-                    *last_px = (num / prev_v.saturating_add(add_v).max(1)).max(1) as u64;
-                    *last_v = merged_v as u64;
+                // Debit front slot volume 1:1 with incoming sub-1% print instead of merging
+                // into the back slot (prevents un-winsorized blend amplification and avg_vol ratchet).
+                let evict_front = if let Some(front) = m.price_window.front_mut() {
+                    front.1 = front.1.saturating_sub(vol);
+                    front.1 == 0
+                } else {
+                    false
+                };
+                if evict_front {
+                    m.price_window.pop_front();
+                    m.price_window.push_back((w_incoming, vol));
                 }
             } else {
-                m.price_window.push_back((price_micro, vol));
+                m.price_window.push_back((w_incoming, vol));
                 while m.price_window.len() > 20 {
                     m.price_window.pop_front();
                 }
             }
         } else {
-            m.price_window.push_back((price_micro, vol));
+            m.price_window.push_back((w_incoming, vol));
         }
-        let ref_mark = m.block_anchor_price_micro.max(1) as u128;
-        let low_cap = ref_mark.saturating_mul(85) / 100;
-        let high_cap = ref_mark.saturating_mul(115) / 100;
 
         let mut weighted_sum: u128 = 0;
         let mut band_lo = u64::MAX;
@@ -2656,5 +2660,27 @@ mod tests {
         }
         let mark = eng.markets["UM-USDC"].mark_price_micro;
         assert!(mark < 1_050_000, "tiny prints must not evict organic TWAP volume: got {mark}");
+
+        // Exact sub-1% amplification check: a $99 wash print at $100 must NOT move the TWAP more
+        // than a $101 print at $100, nor inflate avg_vol, nor store un-winsorized prices.
+        let mut eng_small = LendingMarginEngine::new();
+        let mut eng_big = LendingMarginEngine::new();
+        for i in 0..20 {
+            eng_small.update_spot_execution_at_height("UM-USDC", 1_000_000, 10_000_000_000, 10 + i);
+            eng_big.update_spot_execution_at_height("UM-USDC", 1_000_000, 10_000_000_000, 10 + i);
+        }
+        eng_small.update_spot_execution_at_height("UM-USDC", 100_000_000, 99_000_000, 40);
+        eng_big.update_spot_execution_at_height("UM-USDC", 100_000_000, 101_000_000, 40);
+        assert!(
+            eng_small.markets["UM-USDC"].mark_price_micro
+                <= eng_big.markets["UM-USDC"].mark_price_micro,
+            "sub-1% print ({}) must never move TWAP more than larger print ({})",
+            eng_small.markets["UM-USDC"].mark_price_micro,
+            eng_big.markets["UM-USDC"].mark_price_micro
+        );
+        assert!(eng_small.markets["UM-USDC"]
+            .price_window
+            .iter()
+            .all(|&(px, _)| px <= 1_150_000));
     }
 }
