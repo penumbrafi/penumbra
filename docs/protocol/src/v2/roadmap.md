@@ -191,6 +191,50 @@ flowchart LR
   `prove_tx_hot_unsigned` + `sign_spend_auth_cold` flow, and PIR / oblivious
   scanning over ZODA shards to replace classical `decaf377` S-FMD.
 
+#### 2.1.7 Arbitrary-Ring Proving over Ligerito (BitZ Research Track)
+
+Evaluate **BitZ** (*BitZ: Proofs and Commitments in Arbitrary Rings Through
+Binary Fields*, Remco Bloemen, Albert Garreta, Marcin Kostrzewa, Shreyas
+Londhe, Lev Soukhanov, and John Wu;
+[IACR ePrint 2026/2141](https://eprint.iacr.org/2026/2141); PoC
+[`albert-garreta/BitZ-PoC`](https://github.com/albert-garreta/BitZ-PoC), WIP
+production [`worldfnd/BitZ`](https://github.com/worldfnd/BitZ)) as a `v2.1+`
+front-end for non-binary algebraic statements.
+
+BitZ commits to bit-decomposed witnesses over $\mathbb{F}_{2^{128}}$, proves
+linear claims over arbitrary finitely generated rings ($\mathbb{Z}$,
+prime/extension fields, $\mathbb{Z}/2^{32}\mathbb{Z}$, and cyclotomic
+lattice rings) with free bit-width range checks via a low-entropy batched GKR
+grand product in the exponent of $\mathbb{F}_{2^{128}}^*$ plus
+ring-switching, and closes over a binary-field PCS — explicitly supporting
+**Ligerito** over $\mathbb{F}_{2^{128}}$. This lets Penumbra verify foreign
+arithmetic over its existing binary-field PCS backend without adding a second
+prime-field PCS or trusted setup.
+
+- **Bridge & light-client aggregation:** Succinct Ligerito-backed validity
+  proofs for external `BLS12-381` (Ethereum Beacon / Tempo Commonware `MinSig`),
+  `secp256k1`/`P-256` ECDSA, and `SHA-256` Merkle/MPT verification
+  (`SHA-256 + ECDSA` reported at `~17 ms` prove / `~3.5 ms` verify / `65 KB`
+  proof at 100-bit security on CPU, 10 threads, rate `1/8`).
+- **Syndicate Rollup execution proofs:** `32`/`64`-bit integer arithmetic and
+  hybrid `SHA-256 + mod 2^32` execution proofs for sovereign Syndicate Rollups
+  (`jar` / PolkaVM) settling to Penumbra L1 (`~9M` 32-bit integer muls/s
+  reported on CPU, 10 threads, proof `< 200 KB`).
+- **Post-quantum lattice verification:** Cyclotomic-ring proofs for `ML-DSA`
+  signature aggregation or verifiable `ML-KEM` encryption verified under the
+  same Ligerito verifier.
+- **Future private auth (`v2.2+`, gated on HVZK):** Passkey (`P-256`) wallet
+  authorization or `zkEmail` (`RSA-2048`) recovery once BitZ adds
+  zero-knowledge blinding.
+
+**Explicit `v2.0` boundary:** Core shielded transactions (`tx_circuit.rs`)
+remain strictly on native $\mathbb{F}_{2^{128}}$ + Vision-4 + Ligerito HVZK.
+BitZ does not yet include zero-knowledge blinding (restricting near-term use
+to public validity proofs), retains $O(\sqrt{\ell})$ non-Ligerito proof and
+verifier components (polylogarithmic reduction remains open work), and
+`worldfnd/BitZ` is unaudited WIP. Any adoption is gated on independent audit
+and — for private witness statements — formal HVZK blinding.
+
 ---
 
 ## Penumbra `v2.2+` — Long-Term Horizon
@@ -217,6 +261,7 @@ flowchart LR
 | **Commitment Tree** | `PqStateTree` depth `32` (`4.29B` leaves) | Rolling per-epoch subtrees / QMDB accumulation | Recursively aggregated trees |
 | **Nullifier State** | Linear `spent_canonical_nullifiers` | Disk-backed NOMT + Tachyon `O(1 epoch)` path | Full `O(1 epoch)` bounded state |
 | **Proof Aggregation** | Per-tx Ligerito HVZK (`~99.5 KB`) | Single block-level Ligerito proof (`~200–250 KB`) | Recursive genesis-to-tip chain proofs |
+| **Foreign-Ring Proving** | Native $\mathbb{F}_{2^{128}}$ only (direct L1 bridge verification) | BitZ-over-Ligerito research track (public validity proofs: bridges, Syndicate Rollups, lattices) | Audited BitZ (+ optional HVZK blinding for Passkeys/zkEmail) |
 | **Throughput Caps** | Default `64 tx / 8 MiB` (`32 TPS`), env-overridable (`105+ TPS` measured) | Governance-bounded on-chain caps + unified DEX circuit | Dynamically tuned for `100+` validators |
 | **IBC Light Clients** | `07-tendermint` (external KMS) + compiled-in `xx-bnbchain` | + `08-wasm` PQ Simplex client & live EVM IBC v2 | Full PQ IBC across all counterparties |
 | **Legacy `penumbra-1`** | Feature-frozen, rolling turnstile active | Feature-frozen, drain-only | Eventual governance-scheduled sunset |
