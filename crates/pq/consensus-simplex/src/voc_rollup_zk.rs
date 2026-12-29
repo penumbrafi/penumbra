@@ -357,13 +357,15 @@ pub fn build_rollup_vm_statement(
 
     let delta_lo = total_delta_micro as u32;
     let delta_hi = (total_delta_micro >> 32) as u32;
+    let has_gov_update = ctx.next_program_id_hex.is_some() || ctx.next_collators.is_some();
     if expected_final_regs[0] != 0
         || expected_final_regs[10] != 1
         || expected_final_regs[11] != delta_lo
         || expected_final_regs[12] != delta_hi
+        || expected_final_regs[13] != u32::from(has_gov_update)
     {
         return Err(
-            "VM final register ABI check failed (require x0=0, x10=1, x11=delta_lo, x12=delta_hi)"
+            "VM final register ABI check failed (require x0=0, x10=1, x11=delta_lo, x12=delta_hi, x13=gov_consent)"
                 .to_string(),
         );
     }
@@ -692,14 +694,15 @@ mod tests {
             Instr::Lw { rd: 6, rs1: 3, offset: 0 }, // batch[0]
             Instr::Lw { rd: 7, rs1: 1, offset: HDR_OFF_DELTA_LO },
             Instr::Lw { rd: 8, rs1: 1, offset: HDR_OFF_DELTA_HI },
-            Instr::Bne { rs1: 6, rs2: 7, offset: 28 }, // -> fail (0x2c)
-            Instr::Bne { rs1: 8, rs2: 0, offset: 24 }, // -> fail (0x2c)
+            Instr::Bne { rs1: 6, rs2: 7, offset: 32 }, // -> fail (0x30)
+            Instr::Bne { rs1: 8, rs2: 0, offset: 28 }, // -> fail (0x30)
             Instr::Add { rd: 9, rs1: 5, rs2: 6 },
             Instr::Sw { rs1: 2, rs2: 9, offset: 0 },
             Instr::Addi { rd: 10, rs1: 0, imm: 1 },
             Instr::Add { rd: 11, rs1: 7, rs2: 0 },
             Instr::Add { rd: 12, rs1: 8, rs2: 0 },
-            Instr::Halt, // 0x2c
+            Instr::Add { rd: 13, rs1: 0, rs2: 0 }, // no governance consent
+            Instr::Halt, // 0x30
         ])
         .unwrap()
     }
@@ -801,5 +804,11 @@ mod tests {
         let mid = corrupted.len() / 2;
         corrupted[mid] ^= 0xFF;
         assert!(verify_rollup_zk_proof(&ctx, &corrupted, AdmissionPolicy::Release128).is_err());
+
+        // 7. Governance hijack attempt (smuggling next_program_id_hex without x13 == 1) MUST be rejected.
+        let evil_prog = hex::encode([0x77u8; 32]);
+        let mut hijack_ctx = ctx.clone();
+        hijack_ctx.next_program_id_hex = Some(&evil_prog);
+        assert!(verify_rollup_zk_proof(&hijack_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
     }
 }

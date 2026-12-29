@@ -890,6 +890,50 @@ pub fn pq_derive_spend_nullifier(
     Ok(hex::encode(sk.derive_nullifier(epoch, &note.commitment())))
 }
 
+/// Derive only the top 12-bit bucket prefix (`0..4096`) of a note's canonical spend nullifier so
+/// Veil never sends the full `spend_nf` over the wire when requesting IMT non-membership witnesses.
+#[wasm_bindgen]
+pub fn pq_derive_nf_prefix12(seed_hex: &str, note_json: &str) -> Result<u16, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, note) = decode_note_dto(note_json)?;
+    let nf = sk.derive_nullifier(0, &note.commitment());
+    Ok(penumbra_pq_pool::tree::nf_prefix12(&nf))
+}
+
+/// Locally select and verify the matching `NullifierNonMembershipWitness` from a bucket returned
+/// by `POST /gov/vote-witness-bucket` or `POST /lqt/vote-witness-bucket` without revealing `spend_nf`.
+#[wasm_bindgen]
+pub fn pq_select_nm_witness_from_bucket(
+    seed_hex: &str,
+    note_json: &str,
+    snapshot_nf_root_hex: &str,
+    bucket_json: &str,
+) -> Result<String, JsValue> {
+    let seed = hex_decode_32(seed_hex.trim()).map_err(err_js)?;
+    let root = hex_decode_32(snapshot_nf_root_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed(seed);
+    let (_dto, note) = decode_note_dto(note_json)?;
+    let spend_nf = sk.derive_nullifier(0, &note.commitment());
+    let bucket: Vec<String> = serde_json::from_str(bucket_json)
+        .map_err(|e| err_js(format!("invalid bucket JSON: {e}")))?;
+    for w_hex in bucket {
+        let Ok(raw) = hex::decode(w_hex.trim()) else {
+            continue;
+        };
+        let Ok(w) = postcard::from_bytes::<penumbra_pq_pool::tree::NullifierNonMembershipWitness>(&raw)
+        else {
+            continue;
+        };
+        if w.verify(&spend_nf, &root) {
+            return Ok(w_hex);
+        }
+    }
+    Err(err_js(
+        "Note was already spent before this proposal/epoch snapshot",
+    ))
+}
+
 /// Prove a zero-knowledge non-spending `GovernanceDelegatorVote` bound to a real consensus snapshot
 /// anchor and `IndexedNullifierTree` non-membership witness fetched from `GET /gov/vote-witness`.
 #[wasm_bindgen]

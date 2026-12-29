@@ -5403,33 +5403,81 @@ struct PersistedGovVoteSnapshot {
     ordered_nfs: Vec<[u8; 32]>,
 }
 
-fn load_gov_vote_snapshots(path: &std::path::Path) -> BTreeMap<u64, PersistedGovVoteSnapshot> {
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PersistedScopeSnapshotV2 {
+    leaf_count: u64,
+    edge_hashes: Vec<[u8; 32]>,
+    nf_count: usize,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedGovVoteSnapshotsV2 {
+    /// Shared ordered nullifier log (deduplicated across all proposal/LQT snapshots).
+    shared_ordered_nfs: Vec<[u8; 32]>,
+    scopes: BTreeMap<u64, PersistedScopeSnapshotV2>,
+}
+
+fn load_gov_vote_snapshots(path: &std::path::Path) -> PersistedGovVoteSnapshotsV2 {
     let Ok(bytes) = std::fs::read(path) else {
-        return BTreeMap::new();
+        return PersistedGovVoteSnapshotsV2::default();
     };
-    postcard::from_bytes(&bytes).unwrap_or_default()
+    if let Ok(v2) = postcard::from_bytes::<PersistedGovVoteSnapshotsV2>(&bytes) {
+        return v2;
+    }
+    // Backwards-compatible migration from legacy per-scope duplicated format.
+    if let Ok(legacy) = postcard::from_bytes::<BTreeMap<u64, PersistedGovVoteSnapshot>>(&bytes) {
+        let mut shared: Vec<[u8; 32]> = Vec::new();
+        let mut scopes = BTreeMap::new();
+        for (scope, snap) in legacy {
+            let nf_count = snap.ordered_nfs.len();
+            if nf_count > shared.len() {
+                shared = snap.ordered_nfs;
+            }
+            scopes.insert(
+                scope,
+                PersistedScopeSnapshotV2 {
+                    leaf_count: snap.leaf_count,
+                    edge_hashes: snap.edge_hashes,
+                    nf_count,
+                },
+            );
+        }
+        return PersistedGovVoteSnapshotsV2 {
+            shared_ordered_nfs: shared,
+            scopes,
+        };
+    }
+    PersistedGovVoteSnapshotsV2::default()
 }
 
 fn save_gov_vote_snapshots(g: &PqBridgeState) {
-    let mut map: BTreeMap<u64, PersistedGovVoteSnapshot> = BTreeMap::new();
+    let mut shared_ordered_nfs: Vec<[u8; 32]> = Vec::new();
+    let mut scopes: BTreeMap<u64, PersistedScopeSnapshotV2> = BTreeMap::new();
     for (&scope, (leaf_count, edge_hashes)) in &g.pool.gov_registry.snapshot_tree_meta {
-        let ordered_nfs = g
-            .pool
-            .gov_registry
-            .snapshot_nf_trees
-            .get(&scope)
-            .map(|t| t.ordered_nullifiers())
-            .unwrap_or_default();
-        map.insert(
+        let nf_count = if let Some(t) = g.pool.gov_registry.snapshot_nf_trees.get(&scope) {
+            let ord = t.ordered_nullifiers();
+            let n = ord.len();
+            if n > shared_ordered_nfs.len() {
+                shared_ordered_nfs = ord;
+            }
+            n
+        } else {
+            0
+        };
+        scopes.insert(
             scope,
-            PersistedGovVoteSnapshot {
+            PersistedScopeSnapshotV2 {
                 leaf_count: *leaf_count,
                 edge_hashes: edge_hashes.clone(),
-                ordered_nfs,
+                nf_count,
             },
         );
     }
-    if let Ok(bytes) = postcard::to_allocvec(&map) {
+    let payload = PersistedGovVoteSnapshotsV2 {
+        shared_ordered_nfs,
+        scopes,
+    };
+    if let Ok(bytes) = postcard::to_allocvec(&payload) {
         let tmp = g.gov_vote_snapshots_path.with_extension("postcard.tmp");
         if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(tmp, &g.gov_vote_snapshots_path);
@@ -5439,7 +5487,8 @@ fn save_gov_vote_snapshots(g: &PqBridgeState) {
 
 fn rehydrate_and_ensure_gov_vote_snapshots(g: &mut PqBridgeState, mainnet_mode: bool) {
     let persisted = load_gov_vote_snapshots(&g.gov_vote_snapshots_path);
-    for (scope, snap) in persisted {
+    let mut imt_cache: BTreeMap<usize, penumbra_pq_pool::IndexedNullifierTree> = BTreeMap::new();
+    for (scope, snap) in persisted.scopes {
         let expected_nf_root = g
             .pool
             .gov_registry
@@ -5455,14 +5504,22 @@ fn rehydrate_and_ensure_gov_vote_snapshots(g: &mut PqBridgeState, mainnet_mode: 
                     .map(|(_, nr, _)| *nr)
             });
         if let Some(exp_nf) = expected_nf_root {
-            let imt =
-                penumbra_pq_pool::IndexedNullifierTree::from_ordered_nullifiers(&snap.ordered_nfs);
-            if imt.root() == exp_nf {
-                g.pool.gov_registry.snapshot_nf_trees.insert(scope, imt);
-                g.pool
-                    .gov_registry
-                    .snapshot_tree_meta
-                    .insert(scope, (snap.leaf_count, snap.edge_hashes));
+            if snap.nf_count <= persisted.shared_ordered_nfs.len() {
+                let imt = imt_cache
+                    .entry(snap.nf_count)
+                    .or_insert_with(|| {
+                        penumbra_pq_pool::IndexedNullifierTree::from_ordered_nullifiers(
+                            &persisted.shared_ordered_nfs[..snap.nf_count],
+                        )
+                    })
+                    .clone();
+                if imt.root() == exp_nf {
+                    g.pool.gov_registry.snapshot_nf_trees.insert(scope, imt);
+                    g.pool
+                        .gov_registry
+                        .snapshot_tree_meta
+                        .insert(scope, (snap.leaf_count, snap.edge_hashes));
+                }
             }
         }
     }
@@ -5585,21 +5642,22 @@ fn build_gov_payload(g: &PqBridgeState) -> serde_json::Value {
 }
 
 #[derive(serde::Deserialize)]
-struct GovVoteWitnessQuery {
+struct GovVoteWitnessBucketRequest {
     proposal_id: u64,
     position: u64,
-    spend_nf: String,
+    nf_prefix12: u16,
 }
 
-async fn handle_gov_vote_witness(
+async fn handle_gov_vote_witness_bucket(
     State(st): State<PqHttpState>,
-    axum::extract::Query(q): axum::extract::Query<GovVoteWitnessQuery>,
+    Json(q): Json<GovVoteWitnessBucketRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let nf_vec = hex::decode(q.spend_nf.trim())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid spend_nf hex".to_string()))?;
-    let spend_nf: [u8; 32] = nf_vec
-        .try_into()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "spend_nf must be 32 bytes".to_string()))?;
+    if q.nf_prefix12 >= 4096 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "nf_prefix12 must be in 0..4096".to_string(),
+        ));
+    }
     let g = st
         .bridge
         .lock()
@@ -5634,32 +5692,32 @@ async fn handle_gov_vote_witness(
                 ),
             )
         })?;
-    let nm = g
+    let bucket = g
         .pool
-        .snapshot_nf_witness(q.proposal_id, &spend_nf)
+        .snapshot_nf_bucket_12bit(q.proposal_id, q.nf_prefix12)
         .ok_or_else(|| {
             (
-                StatusCode::CONFLICT,
-                format!(
-                    "Note was already spent before proposal #{} snapshot",
-                    q.proposal_id
-                ),
+                StatusCode::NOT_FOUND,
+                format!("snapshot IMT missing for proposal #{}", q.proposal_id),
             )
         })?;
     let path_hex = hex::encode(
         postcard::to_allocvec(&path)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode path: {e:?}")))?,
     );
-    let nm_witness_hex = hex::encode(
-        postcard::to_allocvec(&nm)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode nm: {e:?}")))?,
-    );
+    let mut nm_bucket_hex = Vec::with_capacity(bucket.len());
+    for w in &bucket {
+        nm_bucket_hex.push(hex::encode(
+            postcard::to_allocvec(w)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode nm: {e:?}")))?,
+        ));
+    }
     Ok(Json(serde_json::json!({
         "proposal_id": q.proposal_id,
         "snapshot_anchor": hex::encode(prop.snapshot_anchor),
         "snapshot_nf_root": hex::encode(prop.snapshot_nf_root),
         "path_hex": path_hex,
-        "nm_witness_hex": nm_witness_hex,
+        "nm_bucket_hex": nm_bucket_hex,
         "start_height": prop.start_height,
         "end_height": prop.end_height,
         "epoch": g.pool.nullifiers.current_epoch,
@@ -5668,21 +5726,22 @@ async fn handle_gov_vote_witness(
 }
 
 #[derive(serde::Deserialize)]
-struct LqtVoteWitnessQuery {
+struct LqtVoteWitnessBucketRequest {
     epoch: u64,
     position: u64,
-    spend_nf: String,
+    nf_prefix12: u16,
 }
 
-async fn handle_lqt_vote_witness(
+async fn handle_lqt_vote_witness_bucket(
     State(st): State<PqHttpState>,
-    axum::extract::Query(q): axum::extract::Query<LqtVoteWitnessQuery>,
+    Json(q): Json<LqtVoteWitnessBucketRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let nf_vec = hex::decode(q.spend_nf.trim())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid spend_nf hex".to_string()))?;
-    let spend_nf: [u8; 32] = nf_vec
-        .try_into()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "spend_nf must be 32 bytes".to_string()))?;
+    if q.nf_prefix12 >= 4096 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "nf_prefix12 must be in 0..4096".to_string(),
+        ));
+    }
     let mut g = st
         .bridge
         .lock()
@@ -5725,32 +5784,32 @@ async fn handle_lqt_vote_witness(
                 ),
             )
         })?;
-    let nm = g
+    let bucket = g
         .pool
-        .snapshot_nf_witness(scope, &spend_nf)
+        .snapshot_nf_bucket_12bit(scope, q.nf_prefix12)
         .ok_or_else(|| {
             (
-                StatusCode::CONFLICT,
-                format!(
-                    "Note was already spent before LQT epoch #{} snapshot",
-                    q.epoch
-                ),
+                StatusCode::NOT_FOUND,
+                format!("snapshot IMT missing for LQT epoch #{}", q.epoch),
             )
         })?;
     let path_hex = hex::encode(
         postcard::to_allocvec(&path)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode path: {e:?}")))?,
     );
-    let nm_witness_hex = hex::encode(
-        postcard::to_allocvec(&nm)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode nm: {e:?}")))?,
-    );
+    let mut nm_bucket_hex = Vec::with_capacity(bucket.len());
+    for w in &bucket {
+        nm_bucket_hex.push(hex::encode(
+            postcard::to_allocvec(w)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encode nm: {e:?}")))?,
+        ));
+    }
     Ok(Json(serde_json::json!({
         "epoch_index": q.epoch,
         "snapshot_anchor": hex::encode(snapshot_anchor),
         "snapshot_nf_root": hex::encode(snapshot_nf_root),
         "path_hex": path_hex,
-        "nm_witness_hex": nm_witness_hex,
+        "nm_bucket_hex": nm_bucket_hex,
         "start_height": start_height,
         "epoch": g.pool.nullifiers.current_epoch,
         "height": g.height,
@@ -10780,11 +10839,8 @@ async fn handle_voc_rollup_submit_block(
                     format!("zk_proof_b64 exceeds max allowed size ({MAX_ROLLUP_ZK_PROOF_BYTES} B raw)"),
                 ));
             }
-            let raw_proof = base64::engine::general_purpose::STANDARD
-                .decode(trimmed)
-                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zk_proof_b64: {e}")))?;
-
+            // Pre-auth DoS gate (T2): authenticate Aura slot leader, height, roots, program_id,
+            // and 528 B PQ-WOTS+C signature (~50 us) BEFORE decoding 1 MiB or running spawn_blocking!
             let snap = {
                 let mut g = st
                     .bridge
@@ -10802,6 +10858,72 @@ async fn handle_voc_rollup_submit_block(
                             format!("rollup '{}' not found", req.rollup_id),
                         )
                     })?;
+                if req.rollup_height != rec.rollup_height + 1 {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "height mismatch: expected {}, got {}",
+                            rec.rollup_height + 1,
+                            req.rollup_height
+                        ),
+                    ));
+                }
+                if req.prev_state_root_hex.trim().to_ascii_lowercase() != rec.state_root_hex {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "prev_state_root mismatch".to_string(),
+                    ));
+                }
+                if req.program_id_hex.trim().to_ascii_lowercase() != rec.program_id_hex {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "program_id mismatch".to_string(),
+                    ));
+                }
+                let col = rec
+                    .collators
+                    .iter()
+                    .find(|c| c.collator_id == req.collator_id && c.active && !c.slashed)
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("unknown or inactive collator '{}'", req.collator_id),
+                        )
+                    })?;
+                let (primary, fallback) = rec.expected_collators(req.l1_height);
+                let allowed = primary.as_deref() == Some(req.collator_id.as_str())
+                    || fallback.as_deref() == Some(req.collator_id.as_str());
+                if !allowed {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("collator '{}' is not authorized Aura leader at L1 height {}", req.collator_id, req.l1_height),
+                    ));
+                }
+                let hh = penumbra_consensus_simplex::voc_rollup::compute_rollup_header_hash(
+                    &req.rollup_id,
+                    req.rollup_height,
+                    req.l1_height,
+                    &req.prev_state_root_hex,
+                    &req.new_state_root_hex,
+                    &req.da_blob_hash_hex,
+                    &req.program_id_hex,
+                    &req.collator_id,
+                    &req.settlement_deltas,
+                    req.next_program_id_hex.as_deref(),
+                    req.next_collators.as_deref(),
+                );
+                if !penumbra_consensus_simplex::voc_rollup::verify_collator_sig(
+                    col.entity_id,
+                    col.wots_epoch,
+                    &col.wots_root_hex,
+                    &hh,
+                    &req.sig,
+                ) {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        "invalid collator PQ WOTS+C signature".to_string(),
+                    ));
+                }
                 (
                     rec.program_id_hex.clone(),
                     rec.state_root_hex.clone(),
@@ -10809,6 +10931,11 @@ async fn handle_voc_rollup_submit_block(
                     rec.remaining_cap_micro(),
                 )
             };
+
+            let raw_proof = base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zk_proof_b64: {e}")))?;
 
             let exp_prog = snap.0.clone();
             let exp_prev = snap.1.clone();
@@ -19071,8 +19198,8 @@ pub async fn run_simplex_node(
         .route("/syndicates/rollups/upgrade-program", post(handle_voc_rollup_upgrade_program))
         .route("/gov/tallies", get(handle_gov_tallies))
         .route("/gov/proposals", get(handle_gov_proposals))
-        .route("/gov/vote-witness", get(handle_gov_vote_witness))
-        .route("/lqt/vote-witness", get(handle_lqt_vote_witness))
+        .route("/gov/vote-witness-bucket", post(handle_gov_vote_witness_bucket))
+        .route("/lqt/vote-witness-bucket", post(handle_lqt_vote_witness_bucket))
         .route("/stake/delegations", get(handle_stake_delegations))
         .route("/auctions", get(handle_active_auctions))
         .route("/ibc/v1/status", get(handle_ibc_v1_status))

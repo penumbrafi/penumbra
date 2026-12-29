@@ -20,9 +20,9 @@ use penumbra_consensus_simplex::voc_rollup::{
     SettlementDelta,
 };
 use penumbra_consensus_simplex::voc_rollup_zk::{
-    prove_rollup_zk_block, simulate_rollup_vm, zk_da_blob_hash_hex, zk_state_root_hex,
-    RollupZkVerifyContext, HDR_OFF_CAP_HI, HDR_OFF_CAP_LO, HDR_OFF_DELTAS_LEN, HDR_OFF_DELTA_HI,
-    HDR_OFF_DELTA_LO, HDR_OFF_DENOM_HASH, HDR_OFF_RECIP_HASH,
+    prove_rollup_zk_block, simulate_rollup_vm, zk_da_blob_hash_hex, zk_governance_hash_words,
+    zk_state_root_hex, RollupZkVerifyContext, HDR_OFF_CAP_HI, HDR_OFF_CAP_LO, HDR_OFF_DELTAS_LEN,
+    HDR_OFF_DELTA_HI, HDR_OFF_DELTA_LO, HDR_OFF_DENOM_HASH, HDR_OFF_GOV_HASH, HDR_OFF_RECIP_HASH,
 };
 
 /// Default execution budget (power-of-two cycles) for the built-in Syndicate ZK programs.
@@ -177,17 +177,25 @@ pub fn embroidery_rsi_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.bltu(13, 7, "fail");
     a.label("cap_ok");
 
-    // 128-bit recipient lock: primary_recipient_hash[0..4] == state[4..8].
-    for i in 0..4i32 {
+    // Full 256-bit recipient lock: primary_recipient_hash[0..8] == state[4..12].
+    for i in 0..8i32 {
         a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_RECIP_HASH + i * 4 });
         a.emit(Instr::Lw { rd: 14, rs1: 2, offset: 0x10 + i * 4 });
         a.bne(13, 14, "fail");
     }
 
-    // 128-bit settlement denom lock (e.g., USDC): primary_denom_hash[0..4] == denom_hash[0..4].
-    for i in 0..4 {
+    // Full 256-bit settlement denom lock (e.g., USDC): primary_denom_hash[0..8] == denom_hash[0..8].
+    for i in 0..8 {
         a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DENOM_HASH + (i as i32) * 4 });
         a.emit(Instr::Lui { rd: 14, imm: denom_hash[i] as i32 });
+        a.bne(13, 14, "fail");
+    }
+
+    // Full 256-bit governance lock: reject ANY unapproved next_program_id / next_collators!
+    let empty_gov = zk_governance_hash_words(None, None);
+    for i in 0..8 {
+        a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_GOV_HASH + (i as i32) * 4 });
+        a.emit(Instr::Lui { rd: 14, imm: empty_gov[i] as i32 });
         a.bne(13, 14, "fail");
     }
 
@@ -217,10 +225,11 @@ pub fn embroidery_rsi_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.emit(Instr::Sw { rs1: 2, rs2: 6, offset: 12 });
     a.label("no_promo");
 
-    // Accept ABI: x10 = 1, x11 = royalty, x12 = 0.
+    // Accept ABI: x10 = 1, x11 = royalty, x12 = 0, x13 = 0 (no gov transition).
     a.emit(Instr::Addi { rd: 10, rs1: 0, imm: 1 });
     a.emit(Instr::Add { rd: 11, rs1: 7, rs2: 0 });
     a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
     a.emit(Instr::Halt);
 
     a.label("fail");
@@ -267,13 +276,13 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.bltu(13, 6, "fail");
     a.label("cap_ok");
 
-    // 128-bit host recipient lock & denom lock.
-    for i in 0..4i32 {
+    // Full 256-bit host recipient lock & denom lock.
+    for i in 0..8i32 {
         a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_RECIP_HASH + i * 4 });
         a.emit(Instr::Lw { rd: 14, rs1: 2, offset: 0x10 + i * 4 });
         a.bne(13, 14, "fail");
     }
-    for i in 0..4 {
+    for i in 0..8 {
         a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_DENOM_HASH + (i as i32) * 4 });
         a.emit(Instr::Lui { rd: 14, imm: denom_hash[i] as i32 });
         a.bne(13, 14, "fail");
@@ -293,6 +302,13 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.emit(Instr::Add { rd: 9, rs1: 0, rs2: 0 }); // x9 = payout = 0
 
     a.label("update_state");
+    // Full 256-bit governance lock on BOTH SLA pass and slash paths.
+    let empty_gov = zk_governance_hash_words(None, None);
+    for i in 0..8 {
+        a.emit(Instr::Lw { rd: 13, rs1: 1, offset: HDR_OFF_GOV_HASH + (i as i32) * 4 });
+        a.emit(Instr::Lui { rd: 14, imm: empty_gov[i] as i32 });
+        a.bne(13, 14, "fail");
+    }
     // state[0] += 1 (settled_sessions)
     a.emit(Instr::Lw { rd: 13, rs1: 2, offset: 0 });
     a.emit(Instr::Addi { rd: 13, rs1: 13, imm: 1 });
@@ -313,6 +329,7 @@ pub fn compute_market_zk_program(denom_hash: [u32; 8]) -> Result<Program, String
     a.emit(Instr::Addi { rd: 10, rs1: 0, imm: 1 });
     a.emit(Instr::Add { rd: 11, rs1: 9, rs2: 0 });
     a.emit(Instr::Add { rd: 12, rs1: 0, rs2: 0 });
+    a.emit(Instr::Add { rd: 13, rs1: 0, rs2: 0 });
     a.emit(Instr::Halt);
 
     a.label("fail");
@@ -486,7 +503,9 @@ mod tests {
         assert!(prog.instrs.len() <= DEFAULT_SYNDICATE_VM_CYCLES);
 
         let prev_state = vec![
-            0, 0, 0, 8_400, author_h[0], author_h[1], author_h[2], author_h[3],
+            0, 0, 0, 8_400,
+            author_h[0], author_h[1], author_h[2], author_h[3],
+            author_h[4], author_h[5], author_h[6], author_h[7],
         ];
         // $10.00 order ($2.00 royalty) + candidate score 8650 (+250 bps >= +100 bps -> promoted!)
         let batch = vec![10_000_000u32, 8_650u32];
@@ -569,7 +588,7 @@ mod tests {
         assert_eq!(bad_regs[10], 0);
 
         // Forged recipient address MUST be rejected by guest program.
-        let mut bad_recip = deltas;
+        let mut bad_recip = deltas.clone();
         bad_recip[0].recipient_pq_addr = "penumbra21attacker".to_string();
         let (_, bad_r_regs) = simulate_rollup_vm(
             &prog,
@@ -585,6 +604,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad_r_regs[10], 0);
+
+        // Governance hijack attempt (smuggling next_program_id_hex) MUST be rejected by BOTH guest and L1!
+        let evil_prog = hex::encode([0x77u8; 32]);
+        let (_, bad_gov_regs) = simulate_rollup_vm(
+            &prog,
+            DEFAULT_SYNDICATE_VM_CYCLES,
+            1,
+            500_000_000,
+            &deltas,
+            Some(&evil_prog),
+            None,
+            &prev_state,
+            &batch,
+            &[2_000_000],
+        )
+        .unwrap();
+        assert_eq!(bad_gov_regs[10], 0);
+        let mut hijack_ctx = ctx.clone();
+        hijack_ctx.next_program_id_hex = Some(&evil_prog);
+        assert!(verify_rollup_zk_proof(&hijack_ctx, &proof_bytes, AdmissionPolicy::Release128).is_err());
     }
 
     #[test]
@@ -596,7 +635,9 @@ mod tests {
         assert!(prog.instrs.len() <= DEFAULT_SYNDICATE_VM_CYCLES);
 
         let prev_state = vec![
-            0, 0, 0, 15_000, host_h[0], host_h[1], host_h[2], host_h[3],
+            0, 0, 0, 15_000,
+            host_h[0], host_h[1], host_h[2], host_h[3],
+            host_h[4], host_h[5], host_h[6], host_h[7],
         ];
         // 1. Honest SLA pass (drift 12_000 <= 15_000) -> pays gross_payout = 4_500_000.
         let batch_ok = vec![100_000u32, 4_500_000u32, 12_000u32];

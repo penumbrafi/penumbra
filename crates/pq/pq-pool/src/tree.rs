@@ -631,6 +631,14 @@ impl U256Key {
     }
 }
 
+/// Top 12 bits (`0..4096`) of a nullifier in canonical `U256Key` order, used for
+/// bucketed non-membership witness fetches that never send the full `spend_nf` to an RPC.
+#[inline]
+pub fn nf_prefix12(nf: &Nullifier) -> u16 {
+    let hi = u128::from_le_bytes(nf[16..].try_into().expect("16 bytes"));
+    (hi >> 116) as u16
+}
+
 /// Canonical unsigned 256-bit comparison matching `Digest = [lo, hi]` inside `tx_circuit`.
 pub fn digest_u256_cmp(a: &Hash32, b: &Hash32) -> std::cmp::Ordering {
     U256Key::from_bytes(a).cmp(&U256Key::from_bytes(b))
@@ -778,6 +786,45 @@ impl IndexedNullifierTree {
         })
     }
 
+    /// Return every interval witness whose `[low_val, next_val)` range can cover a nullifier
+    /// with the given 12-bit top prefix (`0..4096`), so clients select the exact witness locally
+    /// without ever sending their `spend_nf` to the RPC server.
+    pub fn non_membership_bucket_12bit(&self, prefix12: u16) -> Vec<NullifierNonMembershipWitness> {
+        if prefix12 >= 4096 {
+            return Vec::new();
+        }
+        let start_key = U256Key((prefix12 as u128) << 116, 0);
+        let end_key = if prefix12 == 0x0FFF {
+            U256Key(u128::MAX, u128::MAX)
+        } else {
+            U256Key(((prefix12 as u128) + 1) << 116, 0)
+        };
+        let mut out = Vec::new();
+        let to_witness = |&low_key: &U256Key, &(low_pos, next_val): &(u64, Hash32)| {
+            let mut low_val = [0u8; 32];
+            low_val[..16].copy_from_slice(&low_key.1.to_le_bytes());
+            low_val[16..].copy_from_slice(&low_key.0.to_le_bytes());
+            let path = self.tree.witness(low_pos)?;
+            Some(NullifierNonMembershipWitness {
+                low_val,
+                next_val,
+                position: path.position,
+                siblings: path.siblings,
+            })
+        };
+        if let Some((k, v)) = self.entries.range(..start_key).next_back() {
+            if let Some(w) = to_witness(k, v) {
+                out.push(w);
+            }
+        }
+        for (k, v) in self.entries.range(start_key..end_key) {
+            if let Some(w) = to_witness(k, v) {
+                out.push(w);
+            }
+        }
+        out
+    }
+
     /// Rebuild an indexed tree deterministically from a spent-nullifier set using bit-exact
     /// bulk bottom-up parallel hashing (matching sequential `insert()` order & root exactly).
     pub fn from_spent_set(set: &BTreeSet<Nullifier>) -> Self {
@@ -918,7 +965,7 @@ impl IndexedNullifierTree {
             .collect();
         let n_leaves = sorted.len();
         let mut entries: BTreeMap<U256Key, (u64, Hash32)> = BTreeMap::new();
-        let mut leaves = vec![[0u8; 32]; n_leaves];
+        let mut leaf_specs: Vec<(usize, Hash32, Hash32)> = Vec::with_capacity(n_leaves);
         for i in 0..n_leaves {
             let (key, pos, val) = sorted[i];
             let next_val = if i + 1 < n_leaves {
@@ -927,7 +974,61 @@ impl IndexedNullifierTree {
                 max_val
             };
             entries.insert(key, (pos, next_val));
-            leaves[pos as usize] = imt_leaf_hash(&val, &next_val);
+            leaf_specs.push((pos as usize, val, next_val));
+        }
+        let hashed_leaves: Vec<(usize, Hash32)> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if leaf_specs.len() >= 64 {
+                    let n_workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(leaf_specs.len() / 16)
+                        .max(1);
+                    if n_workers > 1 {
+                        let chunk_size = (leaf_specs.len() + n_workers - 1) / n_workers;
+                        let mut out = Vec::with_capacity(leaf_specs.len());
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = leaf_specs
+                                .chunks(chunk_size)
+                                .map(|chunk| {
+                                    s.spawn(move || {
+                                        chunk
+                                            .iter()
+                                            .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            for h in handles {
+                                out.extend(h.join().expect("IMT leaf hash worker panicked"));
+                            }
+                        });
+                        out
+                    } else {
+                        leaf_specs
+                            .iter()
+                            .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                            .collect()
+                    }
+                } else {
+                    leaf_specs
+                        .iter()
+                        .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                        .collect()
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                leaf_specs
+                    .iter()
+                    .map(|&(pos, v, nv)| (pos, imt_leaf_hash(&v, &nv)))
+                    .collect()
+            }
+        };
+        let mut leaves = vec![[0u8; 32]; n_leaves];
+        for (pos, h) in hashed_leaves {
+            leaves[pos] = h;
         }
         let mut tree = PqStateTree::new();
         let _ = tree.try_insert_batch(&leaves);
@@ -1053,5 +1154,41 @@ mod non_membership_tests {
         let rebuilt = IndexedNullifierTree::from_ordered_nullifiers(&ordered);
         assert_eq!(rebuilt.root(), imt.root());
         assert_eq!(rebuilt.entries, imt.entries);
+    }
+
+    #[test]
+    fn test_non_membership_bucket_12bit_exhaustive_and_excludes_spent() {
+        let mut imt = IndexedNullifierTree::new();
+        let mut spent = Vec::new();
+        for i in 1u64..=500 {
+            let nf = blake3_hash(b"bucket-spent", &i.to_le_bytes());
+            assert!(imt.insert(nf));
+            spent.push(nf);
+        }
+        let root = imt.root();
+
+        // Every unspent probe (including exact bucket edge boundaries) finds a valid witness.
+        let mut probes: Vec<Nullifier> = (1000u64..1050)
+            .map(|i| blake3_hash(b"bucket-probe", &i.to_le_bytes()))
+            .collect();
+        let mut edge_lo = [0u8; 32];
+        edge_lo[16..].copy_from_slice(&(42u128 << 116).to_le_bytes());
+        let mut edge_hi = [0u8; 32];
+        edge_hi[16..].copy_from_slice(&(((43u128 << 116) - 1)).to_le_bytes());
+        probes.push(edge_lo);
+        probes.push(edge_hi);
+
+        for probe in &probes {
+            let bucket = imt.non_membership_bucket_12bit(nf_prefix12(probe));
+            assert!(
+                bucket.iter().any(|w| w.verify(probe, &root)),
+                "bucket missing valid witness for unspent probe"
+            );
+        }
+        // No spent nullifier can ever verify against any witness in its bucket!
+        for nf in spent.iter().take(50) {
+            let bucket = imt.non_membership_bucket_12bit(nf_prefix12(nf));
+            assert!(bucket.iter().all(|w| !w.verify(nf, &root)));
+        }
     }
 }

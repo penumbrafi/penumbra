@@ -772,6 +772,19 @@ impl PqShieldedPool {
             .and_then(|t| t.non_membership_witness(spend_nf))
     }
 
+    /// Obtain all IMT interval witnesses covering `prefix12` at `scope` (for privacy-preserving
+    /// bucketed non-membership selection without sending `spend_nf` to the RPC server).
+    pub fn snapshot_nf_bucket_12bit(
+        &self,
+        scope: u64,
+        prefix12: u16,
+    ) -> Option<Vec<crate::tree::NullifierNonMembershipWitness>> {
+        self.gov_registry
+            .snapshot_nf_trees
+            .get(&scope)
+            .map(|t| t.non_membership_bucket_12bit(prefix12))
+    }
+
     /// Obtain the historical note commitment Merkle path at `position` as of `scope`'s snapshot.
     pub fn snapshot_note_witness(
         &self,

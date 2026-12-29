@@ -288,14 +288,16 @@ async fn run_zk_demo(rpc: &str) {
         .timeout(Duration::from_secs(30))
         .build()
         .expect("http client");
-    let rollup_id = "embroidery-rsi-zk";
+    let rollup_id = "embroidery-rsi-zk-v2";
     let usdc_hash = zk_denom_hash_words("USDC");
     let prog = embroidery_rsi_zk_program(usdc_hash).expect("build embroidery RV32I program");
     let prog_hex = hex::encode(prog.program_digest());
     let author_addr = PqSpendKey::from_seed([0x31u8; 32]).address(0).to_penumbra2_string();
     let author_h = zk_recipient_hash_words(&author_addr);
     let genesis_state = vec![
-        0, 0, 0, 8_400, author_h[0], author_h[1], author_h[2], author_h[3],
+        0, 0, 0, 8_400,
+        author_h[0], author_h[1], author_h[2], author_h[3],
+        author_h[4], author_h[5], author_h[6], author_h[7],
     ];
     let genesis_root = zk_state_root_hex(&genesis_state);
 
