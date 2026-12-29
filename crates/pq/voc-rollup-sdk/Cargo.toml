@@ -1,0 +1,18 @@
+[package]
+name = "penumbra-voc-rollup-sdk"
+version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reusable SDK for building Polkadot-style multi-sequencer sovereign VOC rollups that settle on Penumbra v2."
+
+[dependencies]
+hex = { workspace = true }
+penumbra-consensus-simplex = { workspace = true }
+penumbra-pq-pool = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

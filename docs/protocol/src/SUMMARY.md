@@ -7,6 +7,7 @@
   - [Migration & Rolling Turnstile](./v2/migration_turnstile.md)
   - [Permanent Capital & Token Factory](./v2/token_factory.md)
   - [Minimal Kernel & VOC Rollups](./v2/minimal_kernel_rollups.md)
+  - [VOC Rollup Quickstart (SDK)](./v2/voc_rollup_quickstart.md)
   - [Protocol Roadmap (v2.0 → v2.1+)](./v2/roadmap.md)
 - [Consensus, Transport & Custody (v2)](./consensus_v2.md)
   - [Simplex BFT & ZODA DA](./consensus_v2/simplex_bft.md)
