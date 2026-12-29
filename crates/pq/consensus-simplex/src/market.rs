@@ -2222,6 +2222,13 @@ impl EncryptedMarketplace {
                 )
             })?;
             let round_num = round_state.round;
+            const REVEAL_GRACE_MS: u64 = 12 * 3600 * 1000;
+            if now_ms >= round_state.deadline_ms.saturating_add(REVEAL_GRACE_MS) {
+                return Err(MarketError::InvalidOrderState(
+                    order_id.to_string(),
+                    "reveal grace window expired".to_string(),
+                ));
+            }
             let all_committed = round_state.seats.iter().all(|s| s.commit_hash.is_some());
             if !all_committed && now_ms < round_state.deadline_ms {
                 return Err(MarketError::InvalidOrderState(
@@ -2382,12 +2389,19 @@ impl EncryptedMarketplace {
             round_state.tallied_at_ms = Some(now_ms);
             dispute.total_court_fee_um_micro =
                 dispute.total_court_fee_um_micro.saturating_add(fee_um);
-            dispute.total_juror_payout_um_micro = dispute
-                .total_juror_payout_um_micro
-                .saturating_add(total_reward_pool);
-            dispute.total_fee_burned_um_micro = dispute
-                .total_fee_burned_um_micro
-                .saturating_add(burned_base.saturating_add(slash_burned));
+            if coherent_weight > 0 {
+                dispute.total_juror_payout_um_micro = dispute
+                    .total_juror_payout_um_micro
+                    .saturating_add(total_reward_pool);
+                dispute.total_fee_burned_um_micro = dispute
+                    .total_fee_burned_um_micro
+                    .saturating_add(burned_base.saturating_add(slash_burned));
+            } else {
+                // Zero-reveal round: burn the entire unallocated reward pool instead of phantom payout.
+                dispute.total_fee_burned_um_micro = dispute
+                    .total_fee_burned_um_micro
+                    .saturating_add(burned_base.saturating_add(slash_burned).saturating_add(total_reward_pool));
+            }
 
             let rn = round_state.round;
             if rn < 3 {

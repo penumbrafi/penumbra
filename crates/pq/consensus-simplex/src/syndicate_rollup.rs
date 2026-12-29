@@ -1246,7 +1246,7 @@ fn apply_sovereign_governance_outputs(
                 });
             }
         }
-        rec.collators = next_cols
+        let mut updated_cols: Vec<CollatorEntry> = next_cols
             .iter()
             .cloned()
             .map(|mut c| {
@@ -1274,6 +1274,18 @@ fn apply_sovereign_governance_outputs(
                 c
             })
             .collect();
+        // Retain dropped collators as `active = false` tombstones so their `wots_root_hex`
+        // and `used_wots_slots` can never be wiped or reused after `claim_unbond`.
+        for (old_id, mut old_col) in prev_map {
+            if !next_ids.contains(old_id.as_str()) {
+                old_col.active = false;
+                old_col.bond_micro = 0;
+                old_col.bond_locked_on_l1 = false;
+                old_col.clear_private_bond_fields();
+                updated_cols.push(old_col);
+            }
+        }
+        rec.collators = updated_cols;
     }
 }
 
@@ -1721,6 +1733,7 @@ impl SyndicateRollupStore {
                 min: rec.min_collator_bond_micro,
             });
         }
+        collator.clear_private_bond_fields();
         collator.active = true;
         collator.slashed = false;
         collator.blocks_authored = 0;
@@ -3069,12 +3082,21 @@ mod tests {
         );
         assert!(store.submit_block(ok_gov).unwrap().finalized);
         assert_eq!(store.rollups["sov-rsi"].program_id_hex, prog_v2);
-        let ids: Vec<&str> = store.rollups["sov-rsi"]
+        let active_ids: Vec<&str> = store.rollups["sov-rsi"]
             .collators
             .iter()
+            .filter(|c| c.active)
             .map(|c| c.collator_id.as_str())
             .collect();
-        assert_eq!(ids, vec!["col-1", "col-2"]);
+        assert_eq!(active_ids, vec!["col-1", "col-2"]);
+        let col0_tombstone = store.rollups["sov-rsi"]
+            .collators
+            .iter()
+            .find(|c| c.collator_id == "col-0")
+            .expect("dropped collator retained as tombstone");
+        assert!(!col0_tombstone.active);
+        assert_eq!(col0_tombstone.bond_micro, 0);
+        assert!(!col0_tombstone.bond_locked_on_l1);
     }
 
     #[test]

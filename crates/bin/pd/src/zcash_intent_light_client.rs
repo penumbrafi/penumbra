@@ -1808,7 +1808,7 @@ impl ZcashHeaderChain {
             ));
         }
         let min_trailing = (self.min_confirmations as usize).saturating_add(1).max(2);
-        if proof.trailing_headers.len() < min_trailing {
+        if proof.trailing_headers.len() < min_trailing || proof.trailing_headers.len() > 256 {
             return Err(ZcashLightClientError::InsufficientTrailingHeaders {
                 required: min_trailing,
                 got: proof.trailing_headers.len(),
@@ -1997,16 +1997,20 @@ impl ZcashHeaderChain {
 
         // 4. Check Fiat-Shamir work-weighted samples (scale required sample count with
         // `effective_delta_log2` so soundness never degrades below baseline at `FLYCLIENT_DELTA_LOG2`).
+        let base_samples = if self.flyclient_samples == 0 {
+            DEFAULT_FLYCLIENT_SAMPLES
+        } else {
+            self.flyclient_samples
+        };
         let required_samples = if effective_delta_log2 > FLYCLIENT_DELTA_LOG2 {
             let base_rate = -(1.0 - 1.0 / (FLYCLIENT_DELTA_LOG2 as f64)).log2();
             let eff_rate = -(1.0 - 1.0 / (effective_delta_log2 as f64)).log2();
-            (((self.flyclient_samples.max(1) as f64) * (base_rate / eff_rate)).ceil() as usize)
-                .max(self.flyclient_samples)
-                .max(1)
+            (((base_samples as f64) * (base_rate / eff_rate)).ceil() as usize)
+                .max(base_samples)
         } else {
-            self.flyclient_samples.max(1)
+            base_samples
         };
-        if proof.sampled_leaves.len() < required_samples {
+        if proof.sampled_leaves.len() != required_samples {
             return Err(ZcashLightClientError::InsufficientFlyClientSamples {
                 required: required_samples,
                 got: proof.sampled_leaves.len(),

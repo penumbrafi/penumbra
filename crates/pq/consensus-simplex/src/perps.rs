@@ -53,6 +53,9 @@ pub struct PerpMarket {
     pub funding_rate_bps_8h: i32,
     /// Cumulative funding accumulator scaled by 1e6 per unit notional.
     pub cumulative_funding_micro: i64,
+    /// Last timestamp (unix ms) at which time-scaled funding accrued.
+    #[serde(default)]
+    pub last_funding_ms: u64,
     pub insurance_fund_micro: u64,
     pub total_volume_micro: u64,
     pub open_positions: usize,
@@ -265,6 +268,7 @@ impl ShieldedPerpEngine {
                 total_short_oi_micro: 0,
                 funding_rate_bps_8h: 1,
                 cumulative_funding_micro: 0,
+                last_funding_ms: 0,
                 insurance_fund_micro: 50_000_000, // 50 USDC initial safety buffer
                 total_volume_micro: 0,
                 open_positions: 0,
@@ -346,8 +350,13 @@ impl ShieldedPerpEngine {
                 "net margin does not exceed maintenance margin".into(),
             ));
         }
-        let size_base_micro = ((notional as u128).saturating_mul(MICRO as u128) / (entry as u128))
-            .min(u64::MAX as u128) as u64;
+        let size_base_u128 = (notional as u128).saturating_mul(MICRO as u128) / (entry as u128);
+        if size_base_u128 == 0 || size_base_u128 > (u64::MAX as u128) {
+            return Err(PerpError::InvalidParams(
+                "size_base_micro is zero or overflows u64".into(),
+            ));
+        }
+        let size_base_micro = size_base_u128 as u64;
         let liq_bucket = compute_liq_bucket(is_long, entry, notional, net_margin);
 
         let mut blinding = [0u8; 32];
@@ -533,7 +542,16 @@ impl ShieldedPerpEngine {
         } else {
             (pos.entry_price_micro as i128) - (mark as i128)
         };
-        let price_pnl: i128 = (pos.size_base_micro as i128) * delta_p / MICRO;
+        let price_pnl: i128 = (pos.size_base_micro as i128)
+            .checked_mul(delta_p)
+            .map(|v| v / MICRO)
+            .unwrap_or_else(|| {
+                if delta_p >= 0 {
+                    i128::MAX / 2
+                } else {
+                    i128::MIN / 2
+                }
+            });
         let funding_delta = (cum_funding as i128) - (pos.entry_funding_micro as i128);
         let funding_owed: i128 = if pos.is_long {
             (pos.notional_micro as i128) * funding_delta / MICRO
@@ -615,11 +633,29 @@ impl ShieldedPerpEngine {
     }
 
     /// Update mark price from DEX batch clearing & sweep anonymous liquidation buckets (zero stop-hunting!).
+    /// Accrues one full 8h funding interval (used by unit tests & explicit epoch cranks).
     pub fn update_mark_and_sweep(
         &mut self,
         market_id: &str,
         new_mark_price_micro: u64,
     ) -> Result<Vec<u64>, PerpError> {
+        let now_ms = self
+            .markets
+            .get(market_id)
+            .map(|m| m.last_funding_ms.saturating_add(8 * 3600 * 1000))
+            .unwrap_or(8 * 3600 * 1000);
+        self.update_mark_and_sweep_at(market_id, new_mark_price_micro, now_ms)
+    }
+
+    /// Update mark price and accrue funding strictly proportional to elapsed time since
+    /// `last_funding_ms` (relative to an 8h epoch) so rapid swaps cannot drain funding.
+    pub fn update_mark_and_sweep_at(
+        &mut self,
+        market_id: &str,
+        new_mark_price_micro: u64,
+        now_ms: u64,
+    ) -> Result<Vec<u64>, PerpError> {
+        const EIGHT_HOURS_MS: u128 = 8 * 3600 * 1000;
         let mark = new_mark_price_micro.max(1);
         let mkt = self
             .markets
@@ -627,10 +663,22 @@ impl ShieldedPerpEngine {
             .ok_or_else(|| PerpError::MarketNotFound(market_id.to_string()))?;
         mkt.mark_price_micro = mark;
         mkt.index_price_micro = mark;
-        // Accrue 1 tick of funding (scale bps [1e-4] -> micro [1e-6] via * 100).
-        mkt.cumulative_funding_micro = mkt
-            .cumulative_funding_micro
-            .saturating_add((mkt.funding_rate_bps_8h as i64).saturating_mul(100));
+        if mkt.last_funding_ms == 0 {
+            // Initialize baseline timestamp without charging a phantom 8h epoch on first mark.
+            if now_ms > 0 {
+                mkt.last_funding_ms = now_ms;
+            }
+        } else if now_ms > mkt.last_funding_ms {
+            let elapsed_ms = (now_ms - mkt.last_funding_ms) as u128;
+            let epoch_micro = (mkt.funding_rate_bps_8h as i128) * 100;
+            let accrued = (epoch_micro * (elapsed_ms as i128)) / (EIGHT_HOURS_MS as i128);
+            if accrued != 0 {
+                mkt.cumulative_funding_micro = mkt
+                    .cumulative_funding_micro
+                    .saturating_add(accrued.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+                mkt.last_funding_ms = now_ms;
+            }
+        }
 
         let mut liquidated_ids = Vec::new();
         for pos in &mut self.positions {
@@ -647,7 +695,16 @@ impl ShieldedPerpEngine {
             } else {
                 (pos.entry_price_micro as i128) - (mark as i128)
             };
-            let price_pnl: i128 = (pos.size_base_micro as i128) * delta_p / MICRO;
+            let price_pnl: i128 = (pos.size_base_micro as i128)
+            .checked_mul(delta_p)
+            .map(|v| v / MICRO)
+            .unwrap_or_else(|| {
+                if delta_p >= 0 {
+                    i128::MAX / 2
+                } else {
+                    i128::MIN / 2
+                }
+            });
             let funding_delta = (mkt.cumulative_funding_micro as i128) - (pos.entry_funding_micro as i128);
             let funding_owed: i128 = if pos.is_long {
                 (pos.notional_micro as i128) * funding_delta / MICRO
@@ -818,8 +875,9 @@ mod tests {
         let (pos, _) = engine
             .open_position("FUND-USDC", true, 10_000_000, 9.5, 1)
             .expect("open long");
-        // Keep mark flat while forcing heavy positive funding accrual against longs.
+        // Keep mark flat while forcing heavy positive funding accrual across 8h ticks.
         let mut liquidated = false;
+        engine.markets.get_mut("FUND-USDC").unwrap().last_funding_ms = 1_000;
         for _ in 0..10 {
             engine.markets.get_mut("FUND-USDC").unwrap().funding_rate_bps_8h = 500;
             let liqs = engine.update_mark_and_sweep("FUND-USDC", 1_000_000).unwrap();

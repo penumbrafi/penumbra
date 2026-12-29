@@ -434,16 +434,22 @@ impl BscLightClientState {
 
     fn decode_desc_chain(
         mut expected_hash: [u8; 32],
+        start_block_number: u64,
         ancestor_headers_desc: &[Vec<u8>],
     ) -> Result<Vec<DecodedExecutionHeader>, BscLcError> {
         if ancestor_headers_desc.len() > MAX_BSC_HEADER_LINK_DEPTH {
             return Err(BscLcError::HeaderChainTooDeep(ancestor_headers_desc.len()));
         }
+        let mut expected_number = start_block_number;
         let mut decoded_all = Vec::with_capacity(ancestor_headers_desc.len());
         for (idx, raw) in ancestor_headers_desc.iter().enumerate() {
             let decoded = verify_and_decode_execution_header(raw, expected_hash)
                 .map_err(|_| BscLcError::HeaderLinkMismatch(idx))?;
+            if decoded.block_number != expected_number {
+                return Err(BscLcError::HeaderLinkMismatch(idx));
+            }
             expected_hash = decoded.parent_hash;
+            expected_number = expected_number.saturating_sub(1);
             decoded_all.push(decoded);
         }
         Ok(decoded_all)
@@ -452,9 +458,11 @@ impl BscLightClientState {
     fn cache_desc_chain(
         &mut self,
         expected_hash: [u8; 32],
+        start_block_number: u64,
         ancestor_headers_desc: &[Vec<u8>],
     ) -> Result<(), BscLcError> {
-        let decoded_all = Self::decode_desc_chain(expected_hash, ancestor_headers_desc)?;
+        let decoded_all =
+            Self::decode_desc_chain(expected_hash, start_block_number, ancestor_headers_desc)?;
         for decoded in decoded_all {
             self.verified_headers.insert(decoded.block_number, decoded);
         }
@@ -476,7 +484,10 @@ impl BscLightClientState {
             .get(&anchor_block_number)
             .ok_or(BscLcError::UnknownAnchorBlock(anchor_block_number))?;
         let expected_hash = anchor.parent_hash;
-        self.cache_desc_chain(expected_hash, ancestor_headers_desc)
+        let start_num = anchor_block_number
+            .checked_sub(1)
+            .ok_or(BscLcError::HeaderLinkMismatch(0))?;
+        self.cache_desc_chain(expected_hash, start_num, ancestor_headers_desc)
     }
 
     /// Verify a BEP-126 finality update carried inside `attestation_header_rlp` attesting
@@ -519,22 +530,71 @@ impl BscLightClientState {
             });
         }
 
-        // Decode authenticated descending ancestor chain BEFORE BLS verification so an
-        // epoch-boundary block arriving in `ancestor_headers_desc` can supply `next_validators`
-        // without wedging the light client when the exact boundary was skipped.
+        // Validate BLS quorum strictly against ALREADY-TRUSTED validator sets
+        // (`self.current_validators` before handoff, or previously authenticated
+        // `self.next_validators`). NEVER verify BLS attestations against unauthenticated
+        // caller-supplied `ancestor_headers_desc`.
+        let expected_next_ep = self.current_epoch.saturating_add(1);
+        let handoff_block = expected_next_ep
+            .saturating_mul(self.epoch_length)
+            .saturating_add((self.current_validators.len() as u64) / 2 + 1);
+        let past_next_handoff = att.data.source_number >= handoff_block;
+        let trusted_next = self
+            .next_validators
+            .as_ref()
+            .filter(|(ep, _)| *ep == expected_next_ep);
+
+        let (participants, total_validators, promoted_next) = if past_next_handoff {
+            let (next_ep, ref next_vals) = trusted_next.ok_or(BscLcError::EpochSkipped {
+                got: expected_next_ep,
+                current: self.current_epoch,
+            })?;
+            let n = verify_bsc_bls_attestation(next_vals, &att)?;
+            let total = next_vals.len();
+            (n, total, Some((*next_ep, next_vals.clone())))
+        } else {
+            match verify_bsc_bls_attestation(&self.current_validators, &att) {
+                Ok(n) => (n, self.current_validators.len(), None),
+                Err(cur_err) => {
+                    if let Some((next_ep, ref next_vals)) = trusted_next {
+                        if att.data.target_number / self.epoch_length >= *next_ep {
+                            let n = verify_bsc_bls_attestation(next_vals, &att)?;
+                            let total = next_vals.len();
+                            (n, total, Some((*next_ep, next_vals.clone())))
+                        } else {
+                            return Err(cur_err);
+                        }
+                    } else {
+                        return Err(cur_err);
+                    }
+                }
+            }
+        };
+
+        // Decode contiguous descending ancestor chain AFTER BLS verification succeeds.
         let decoded_ancestors = if !ancestor_headers_desc.is_empty() {
-            Self::decode_desc_chain(src_hdr.header.parent_hash, ancestor_headers_desc)?
+            let start_num = src_hdr
+                .header
+                .block_number
+                .checked_sub(1)
+                .ok_or(BscLcError::HeaderLinkMismatch(0))?;
+            Self::decode_desc_chain(src_hdr.header.parent_hash, start_num, ancestor_headers_desc)?
         } else {
             Vec::new()
         };
+
+        // Only recover `next_validators` from `ancestor_headers_desc` when `self.current_validators`
+        // authenticated `att` (`promoted_next.is_none()`) and the epoch boundary is strictly `current_epoch + 1`.
         let ancestor_next_validators: Option<(u64, Vec<BscValidator>)> =
-            if src_hdr.header.block_number % self.epoch_length != 0 && !ancestor_headers_desc.is_empty()
+            if promoted_next.is_none()
+                && src_hdr.header.block_number % self.epoch_length != 0
+                && !ancestor_headers_desc.is_empty()
             {
                 let mut best: Option<(u64, Vec<BscValidator>)> = None;
                 for (raw, decoded) in ancestor_headers_desc.iter().zip(decoded_ancestors.iter()) {
                     if decoded.block_number % self.epoch_length == 0 {
                         let ep = decoded.block_number / self.epoch_length;
-                        if ep > self.current_epoch {
+                        if ep == expected_next_ep {
                             if let Ok(parsed) = parse_bsc_header(raw, self.epoch_length) {
                                 if let Some(vals) = parsed.epoch_validators {
                                     if !vals.is_empty()
@@ -551,47 +611,6 @@ impl BscLightClientState {
             } else {
                 None
             };
-
-        // Always enforce the Parlia handoff deadline against `self.current_epoch + 1`
-        // regardless of whether `self.next_validators` was already populated so a retired
-        // validator set cannot keep signing past handoff or permanently wedge the client.
-        let expected_next_ep = self.current_epoch.saturating_add(1);
-        let handoff_block = expected_next_ep
-            .saturating_mul(self.epoch_length)
-            .saturating_add((self.current_validators.len() as u64) / 2 + 1);
-        let past_next_handoff = att.data.source_number >= handoff_block;
-        let candidate_next = self
-            .next_validators
-            .as_ref()
-            .filter(|(ep, _)| *ep > self.current_epoch)
-            .or_else(|| ancestor_next_validators.as_ref());
-
-        let (participants, total_validators, promoted_next) = if past_next_handoff {
-            let (next_ep, ref next_vals) = candidate_next.ok_or(BscLcError::EpochSkipped {
-                got: expected_next_ep,
-                current: self.current_epoch,
-            })?;
-            let n = verify_bsc_bls_attestation(next_vals, &att)?;
-            let total = next_vals.len();
-            (n, total, Some((*next_ep, next_vals.clone())))
-        } else {
-            match verify_bsc_bls_attestation(&self.current_validators, &att) {
-                Ok(n) => (n, self.current_validators.len(), None),
-                Err(cur_err) => {
-                    if let Some((next_ep, ref next_vals)) = candidate_next {
-                        if att.data.target_number / self.epoch_length >= *next_ep {
-                            let n = verify_bsc_bls_attestation(next_vals, &att)?;
-                            let total = next_vals.len();
-                            (n, total, Some((*next_ep, next_vals.clone())))
-                        } else {
-                            return Err(cur_err);
-                        }
-                    } else {
-                        return Err(cur_err);
-                    }
-                }
-            }
-        };
 
         // All fallible checks passed — commit state transition atomically.
         let mut epoch_rotated = false;
@@ -1029,5 +1048,48 @@ mod tests {
             .expect("rotation to recovered epoch 2 succeeds");
         assert!(adv2.epoch_rotated);
         assert_eq!(st.current_epoch, 2);
+    }
+
+    #[test]
+    fn bsc_lc_rejects_unauthenticated_ancestor_validator_takeover() {
+        let (_sks0, vals0) = make_vals(0, 9);
+        let (evil_sks, evil_vals) = make_vals(200, 1);
+        let (ep1000_rlp, ep1000_hash) =
+            build_bsc_header(1000, [0x01; 32], [0xAA; 32], Some(&vals0), None);
+        let mut st = BscLightClientState::bootstrap(&ep1000_rlp, ep1000_hash, 1000)
+            .expect("bootstrap ok");
+
+        // Attacker crafts fake epoch 2000 embedding evil_vals + descendant signed by evil_vals.
+        let (b2000_rlp, b2000_hash) =
+            build_bsc_header(2000, [0x20; 32], [0x21; 32], Some(&evil_vals), None);
+        let (b2001_rlp, b2001_hash) = build_bsc_header(2001, b2000_hash, [0x22; 32], None, None);
+        let evil_att_pre = sign_att(&evil_sks, &[0], 2001, b2001_hash, 2002, [0x23; 32]);
+        let (b2002_rlp, _) = build_bsc_header(2002, b2001_hash, [0x24; 32], None, Some(&evil_att_pre));
+        assert!(
+            st.apply_finality_update(&b2002_rlp, &b2001_rlp, &[b2000_rlp.clone()])
+                .is_err(),
+            "pre-handoff fake ancestor validator takeover MUST be rejected"
+        );
+        assert_eq!(st.current_epoch, 1);
+        assert!(st.next_validators.is_none());
+
+        // Past handoff (2005 >= 2000 + 9/2 + 1 = 2005) with fabricated ancestor chain MUST also fail.
+        let mut anc = vec![b2000_rlp];
+        let mut prev_h = b2000_hash;
+        for num in 2001u64..=2004 {
+            let (raw, h) = build_bsc_header(num, prev_h, [0x44; 32], None, None);
+            anc.push(raw);
+            prev_h = h;
+        }
+        anc.reverse();
+        let (b2005_rlp, b2005_hash) = build_bsc_header(2005, prev_h, [0x99; 32], None, None);
+        let evil_att_post = sign_att(&evil_sks, &[0], 2005, b2005_hash, 2006, [0x98; 32]);
+        let (b2006_rlp, _) = build_bsc_header(2006, b2005_hash, [0x97; 32], None, Some(&evil_att_post));
+        assert!(
+            st.apply_finality_update(&b2006_rlp, &b2005_rlp, &anc).is_err(),
+            "post-handoff fake ancestor validator takeover MUST be rejected"
+        );
+        assert_eq!(st.current_epoch, 1);
+        assert_eq!(st.finalized_number, 1000);
     }
 }

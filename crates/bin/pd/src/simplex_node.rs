@@ -1354,6 +1354,11 @@ fn build_ordered_qmdb_batch_ops(
     ops
 }
 
+fn fatal_exit(msg: &str) -> ! {
+    tracing::error!("{msg}");
+    std::process::exit(1);
+}
+
 fn remove_wal_durable(wp: &std::path::Path) {
     match std::fs::remove_file(wp) {
         Ok(()) => {}
@@ -3842,7 +3847,7 @@ async fn handle_escrow_withdraw(
     if g.block_commit_in_flight {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "block commit in progress; retry escrow deposit".to_string(),
+            "block commit in progress; retry escrow withdraw".to_string(),
         ));
     }
     if req.amount == 0 {
@@ -4676,10 +4681,10 @@ async fn handle_evm_withdraw(
     State(st): State<PqHttpState>,
     Json(req): Json<EvmWithdrawRequest>,
 ) -> std::result::Result<Json<EvmWithdrawReceiptDto>, (StatusCode, String)> {
-    if st.mainnet_mode || st.external_custody_only {
+    if st.mainnet_mode || st.external_custody_only || st.is_replicated_p2p {
         return Err((
             StatusCode::FORBIDDEN,
-            "unverified devnet EVM withdrawal endpoint is disabled in mainnet / external-custody mode"
+            "unverified devnet EVM withdrawal endpoint is disabled in mainnet / external-custody / replicated mode"
                 .to_string(),
         ));
     }
@@ -4854,12 +4859,15 @@ async fn handle_evm_withdraw(
         req.amount_micro,
     );
     if let Err(e) = g.interop_turnstile.save(&g.interop_turnstile_path) {
-        tracing::error!(error = %e, "failed to persist interop_turnstile");
+        fatal_exit(&format!("fatal: failed to persist interop_turnstile after evm_qmdb commit: {e}"));
     }
-    if let Ok(json_bytes) = serde_json::to_vec_pretty(&g.evm_withdrawals) {
-        if let Err(e) = atomic_write_fsync(&g.evm_withdrawals_path, &json_bytes) {
-            tracing::error!(error = %e, "failed to persist evm_withdrawals");
+    match serde_json::to_vec_pretty(&g.evm_withdrawals) {
+        Ok(json_bytes) => {
+            if let Err(e) = atomic_write_fsync(&g.evm_withdrawals_path, &json_bytes) {
+                fatal_exit(&format!("fatal: failed to persist evm_withdrawals after evm_qmdb commit: {e}"));
+            }
         }
+        Err(e) => fatal_exit(&format!("fatal: failed to serialize evm_withdrawals after evm_qmdb commit: {e}")),
     }
 
     push_tape(
@@ -13737,7 +13745,9 @@ async fn handle_launch_trade(
     }
     // Keep any matching Syndicate Perp market mark price & anonymous liquidation buckets synced with spot!
     let perp_mkt_id = format!("{}-{}", token.symbol, token.quote_asset);
-    let _ = g.perps.update_mark_and_sweep(&perp_mkt_id, token.spot_price_micro);
+    let _ = g
+        .perps
+        .update_mark_and_sweep_at(&perp_mkt_id, token.spot_price_micro, now_unix_ms());
     if let Some(last) = fills.last() {
         let side = if last.is_buy { "buy" } else { "sell" };
         let summary = if last.is_buy {
@@ -14754,7 +14764,7 @@ async fn handle_perps_mark(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let liqs = g
         .perps
-        .update_mark_and_sweep(&req.market_id, req.mark_price_micro)
+        .update_mark_and_sweep_at(&req.market_id, req.mark_price_micro, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if !liqs.is_empty() {
         push_tape(
@@ -14948,7 +14958,7 @@ fn sync_spot_execs_to_margin_and_perps(
             .get(market_id)
             .map(|m| m.mark_price_micro)
             .unwrap_or(mark_micro);
-        if let Ok(perp_liqs) = bg.perps.update_mark_and_sweep(market_id, twap_micro) {
+        if let Ok(perp_liqs) = bg.perps.update_mark_and_sweep_at(market_id, twap_micro, now_unix_ms()) {
             if !perp_liqs.is_empty() {
                 push_tape(
                     bg,
@@ -22053,18 +22063,18 @@ pub async fn run_simplex_node(
             // cannot mutate `evm_next_seq` / `evm_qmdb` against our WAL snapshot.
             let _block_commit_guard = BlockCommitInFlightGuard::acquire(driver_bridge.clone())
                 .unwrap_or_else(|_| {
-                    panic!("fatal: driver_bridge lock poisoned before WAL snapshot at height {next_height}")
+                    fatal_exit(&format!("fatal: driver_bridge lock poisoned before WAL snapshot at height {next_height}"))
                 });
             let mut pre_exec_hashes = executed_rollup_tx_hashes.clone();
             pre_exec_hashes.sort();
             pre_exec_hashes.dedup();
             let exec_key_pre = format!("consensus/rollup_exec/{next_height:012}").into_bytes();
             let exec_val_pre = postcard::to_allocvec(&pre_exec_hashes).unwrap_or_else(|e| {
-                panic!("fatal: failed to encode rollup_exec pre-image at height {next_height}: {e:?}")
+                fatal_exit(&format!("fatal: failed to encode rollup_exec pre-image at height {next_height}: {e:?}"))
             });
             let (pending_qmdb_wal_path, snap_ibcv2_ops, snap_new_next_seq, snap_pending_ibcv2, snap_post_jmt_ops, snap_rot_kv) = {
                 let bg = driver_bridge.lock().unwrap_or_else(|_| {
-                    panic!("fatal: driver_bridge lock poisoned while snapshotting WAL at height {next_height}")
+                    fatal_exit(&format!("fatal: driver_bridge lock poisoned while snapshotting WAL at height {next_height}"))
                 });
                 let wal_path = bg.evm_withdrawals_path.parent().map(|p| p.join("pending_qmdb_batch.postcard"));
                 let (ibcv2_ops, new_next_seq, pending_ibcv2) =
@@ -22128,11 +22138,10 @@ pub async fn run_simplex_node(
                     new_next_seq: snap_new_next_seq,
                 })
                 .unwrap_or_else(|e| {
-                    panic!("fatal: failed to encode pending_qmdb_batch WAL at height {next_height}: {e:?}")
+                    fatal_exit(&format!("fatal: failed to encode pending_qmdb_batch WAL at height {next_height}: {e:?}"))
                 });
                 if let Err(e) = atomic_write_fsync_mode(wal_path, &wal_bytes, true) {
-                    tracing::error!(height = next_height, error = %e, "FATAL: failed to persist pending_qmdb_batch WAL before app.commit");
-                    panic!("fatal: failed to persist pending_qmdb_batch WAL at height {next_height}: {e}");
+                    fatal_exit(&format!("fatal: failed to persist pending_qmdb_batch WAL at height {next_height}: {e}"));
                 }
             }
             let snapshot_ms = t_snapshot.elapsed().as_secs_f64() * 1000.0;
@@ -22342,8 +22351,7 @@ pub async fn run_simplex_node(
                                     remove_wal_durable(wp);
                                 }
                             } else {
-                                tracing::error!(height = current_height, "FATAL: receipt persistence failed after evm_qmdb commit; halting so startup WAL reconciles before H+1");
-                                panic!("fatal: receipt persistence failed at height {current_height}; pending_qmdb_batch WAL preserved for recovery");
+                                fatal_exit(&format!("fatal: receipt persistence failed at height {current_height}; pending_qmdb_batch WAL preserved for recovery"));
                             }
                             if let Some(ep) = bg.evm_qmdb.prove_inclusion(&exec_key) {
                                 archived_dto.executed_rollup_tx_hashes = Some(executed_rollup_tx_hashes.clone());
@@ -22375,8 +22383,7 @@ pub async fn run_simplex_node(
                 let (qmdb_app_root, pending_rot_kv) = match commit_res {
                     Ok(v) => v,
                     Err(e) => {
-                        tracing::error!(height = current_height, error = %e, "FATAL: evm_qmdb commit_batch failed; exiting for clean crash recovery");
-                        panic!("fatal: evm_qmdb commit_batch failed at height {current_height}: {e}");
+                        fatal_exit(&format!("fatal: evm_qmdb commit_batch failed at height {current_height}: {e}"));
                     }
                 };
                 // If block H-1 committed an epoch-rotation KV into evm_qmdb, its root is NOW
@@ -22473,8 +22480,7 @@ pub async fn run_simplex_node(
                                             remove_wal_durable(wp);
                                         }
                                     } else {
-                                        tracing::error!(height = current_height, "FATAL: receipt persistence failed after evm_qmdb commit; halting so startup WAL reconciles before H+1");
-                                        panic!("fatal: receipt persistence failed at height {current_height}; pending_qmdb_batch WAL preserved for recovery");
+                                        fatal_exit(&format!("fatal: receipt persistence failed at height {current_height}; pending_qmdb_batch WAL preserved for recovery"));
                                     }
                                     let ep = bg.evm_qmdb.prove_inclusion(&exec_key_pre);
                                     if block_had_rollup_tx {
@@ -22493,14 +22499,12 @@ pub async fn run_simplex_node(
                                     (root, ep)
                                 }
                                 Err(e) => {
-                                    tracing::error!(height = current_height, error = %e, "FATAL: evm_qmdb commit_batch failed in single-host block driver");
-                                    panic!("fatal: evm_qmdb commit_batch failed at height {current_height}: {e}");
+                                    fatal_exit(&format!("fatal: evm_qmdb commit_batch failed at height {current_height}: {e}"));
                                 }
                             }
                         }
                         Err(_) => {
-                            tracing::error!(height = current_height, "FATAL: driver_bridge lock poisoned before evm_qmdb commit");
-                            panic!("fatal: driver_bridge lock poisoned at height {current_height}");
+                            fatal_exit(&format!("fatal: driver_bridge lock poisoned at height {current_height}"));
                         }
                     };
                     if block_had_rollup_tx {

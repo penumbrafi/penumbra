@@ -1961,7 +1961,27 @@ impl ReplicatedSimplexActor {
             let p = bdir.join(format!("{h:012}.postcard"));
             match postcard::to_allocvec(&blk) {
                 Ok(bytes) => match write_atomic_fsync(&p, &bytes) {
-                    Ok(()) => self.last_persisted_block = Some((h, digest)),
+                    Ok(()) => {
+                        self.last_persisted_block = Some((h, digest));
+                        // Prune on-disk block archive beyond 2x MAX_INMEM_ARCHIVE_BLOCKS to bound disk.
+                        let keep_after = h.saturating_sub((MAX_INMEM_ARCHIVE_BLOCKS * 2) as u64);
+                        if h % 64 == 0 && keep_after > 0 {
+                            if let Ok(entries) = std::fs::read_dir(bdir) {
+                                for ent in entries.flatten() {
+                                    let path = ent.path();
+                                    if path.extension().and_then(|s| s.to_str()) == Some("postcard") {
+                                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                            if let Ok(eh) = stem.parse::<u64>() {
+                                                if eh < keep_after {
+                                                    let _ = std::fs::remove_file(path);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Err(e) => tracing::warn!(height = h, error = %e, "failed to persist archived block; will retry"),
                 },
                 Err(e) => tracing::warn!(height = h, error = ?e, "failed to encode archived block"),
