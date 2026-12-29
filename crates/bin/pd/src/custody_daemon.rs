@@ -189,8 +189,43 @@ fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bo
     bool::from(supplied_h.as_bytes().ct_eq(expected_h.as_bytes()))
 }
 
+const MAX_CUSTODY_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+async fn read_bounded_custody_json<T: serde::de::DeserializeOwned>(
+    mut resp: reqwest::Response,
+) -> Option<T> {
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_CUSTODY_HTTP_RESPONSE_BYTES as u64 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > MAX_CUSTODY_HTTP_RESPONSE_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
 fn load_or_create_share_seed(path: &Path) -> Result<[u8; 32]> {
     if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path)
+                .with_context(|| format!("stat custody share file {}", path.display()))?
+                .permissions()
+                .mode();
+            if (mode & 0o077) != 0 {
+                return Err(anyhow!(
+                    "custody share file {} has insecure permissions {:04o}; expected 0600",
+                    path.display(),
+                    mode & 0o777
+                ));
+            }
+        }
         let raw = Zeroizing::new(
             std::fs::read_to_string(path)
                 .with_context(|| format!("read custody share file {}", path.display()))?,
@@ -238,7 +273,7 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("custody.json");
     let tmp = path.with_file_name(format!("{file_name}.tmp"));
-    {
+    let write_res: Result<()> = (|| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -253,11 +288,16 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
             .with_context(|| format!("write temp file {}", tmp.display()))?;
         f.sync_all()
             .with_context(|| format!("fsync temp file {}", tmp.display()))?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("atomically replace {}", path.display()))?;
+        fsync_parent_dir(path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("atomically replace {}", path.display()))?;
-    fsync_parent_dir(path)?;
-    Ok(())
+    write_res
 }
 
 // -----------------------------------------------------------------------------
@@ -1600,7 +1640,7 @@ async fn handle_coordinator_info(
             if !resp.status().is_success() {
                 return None;
             }
-            let dto = resp.json::<SignerInfoDto>().await.ok()?;
+            let dto: SignerInfoDto = read_bounded_custody_json(resp).await?;
             if dto.custody_epoch != expected_epoch
                 || dto.backend != expected_backend
                 || dto.network != expected_network
@@ -1722,7 +1762,7 @@ async fn handle_coordinator_deposit_address(
             if !resp.status().is_success() {
                 return None;
             }
-            let dto = resp.json::<SignerDeriveResp>().await.ok()?;
+            let dto: SignerDeriveResp = read_bounded_custody_json(resp).await?;
             if dto.custody_epoch != expected_epoch {
                 return None;
             }
@@ -1912,7 +1952,7 @@ async fn handle_coordinator_sign_withdrawal(
                 if !resp.status().is_success() {
                     return None;
                 }
-                let dto = resp.json::<FrostRound1Resp>().await.ok()?;
+                let dto: FrostRound1Resp = read_bounded_custody_json(resp).await?;
                 if dto.custody_epoch != expected_epoch || dto.digest_hex != expected_digest_hex {
                     return None;
                 }
@@ -1995,7 +2035,7 @@ async fn handle_coordinator_sign_withdrawal(
                 if !resp.status().is_success() {
                     return None;
                 }
-                let dto = resp.json::<FrostRound2Resp>().await.ok()?;
+                let dto: FrostRound2Resp = read_bounded_custody_json(resp).await?;
                 if dto.custody_epoch != expected_epoch
                     || dto.digest_hex != expected_digest_hex
                     || dto.signer_index != expected_idx
@@ -2105,7 +2145,7 @@ async fn handle_coordinator_sign_withdrawal(
             if !resp.status().is_success() {
                 return None;
             }
-            let dto = resp.json::<SignerPartialSigResp>().await.ok()?;
+            let dto: SignerPartialSigResp = read_bounded_custody_json(resp).await?;
             if dto.custody_epoch != expected_epoch || dto.digest_hex != expected_digest_hex {
                 return None;
             }

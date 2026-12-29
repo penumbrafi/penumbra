@@ -476,9 +476,9 @@ impl Program {
                     "JALR in executable segment linked at non-zero p_vaddr or with entry trampoline is unsupported".into(),
                 ));
             }
-            if opcode == 0x6f && need_trampoline && ((word >> 7) & 0x1f) != 0 {
+            if opcode == 0x6f && (p_vaddr != 0 || need_trampoline) && ((word >> 7) & 0x1f) != 0 {
                 return Err(VmError::InvalidProgram(
-                    "JAL with rd != x0 is unsupported when an entry trampoline shifts VM PCs".into(),
+                    "JAL with rd != x0 is unsupported when linked at non-zero p_vaddr or with an entry trampoline".into(),
                 ));
             }
             let linked_vaddr = p_vaddr.wrapping_add((i as u32).wrapping_mul(4));

@@ -803,6 +803,7 @@ struct PqBridgeState {
     encrypted_notes_path: PathBuf,
     da_pins_dir: PathBuf,
     da_stored_bytes: u64,
+    da_uploads_in_flight: std::collections::HashSet<Hash32>,
     consensus_faults: Vec<ConsensusFaultEvidence>,
     ibc_relayed_msgs: u64,
     encrypted_notes: Vec<PqEncryptedNoteEntry>,
@@ -1326,6 +1327,7 @@ fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usi
         let clean_addr = format!("0x{}", hex::encode(pkt.recipient_evm_addr));
         let qmdb_key_str = format!("ibcv2/packets/{}/{}", spec.chain_id, seq);
         let pkt_payload = format!("{}:{}:{}:{}", spec.chain_id, asset, pkt.amount, clean_addr);
+        let prev_next_seq_bytes = g.evm_qmdb.get(b"ibcv2/meta/next_seq").map(|v| v.to_vec());
         // Write packet entry BEFORE consumed_key so partial failure never permanently drops a burn.
         if g.evm_qmdb
             .put(qmdb_key_str.as_bytes().to_vec(), pkt_payload.as_bytes().to_vec())
@@ -1335,18 +1337,32 @@ fn emit_consensus_ibcv2_packets(g: &mut PqBridgeState, block_height: u64) -> usi
         }
         if g.evm_qmdb
             .put(
-                consumed_key.into_bytes(),
+                consumed_key.as_bytes().to_vec(),
                 format!("{}:{}", spec.chain_id, seq).into_bytes(),
             )
             .is_err()
         {
+            let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
             continue;
         }
-        g.evm_next_seq = next_seq;
         let _ = g
             .evm_qmdb
             .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec());
-        let qmdb_root = g.evm_qmdb.commit().unwrap_or_else(|_| g.evm_qmdb.root());
+        let qmdb_root = match g.evm_qmdb.commit() {
+            Ok(root) => {
+                g.evm_next_seq = next_seq;
+                root
+            }
+            Err(e) => {
+                tracing::error!(burn = %burn_hash_hex, error = %e, "evm_qmdb commit failed during outbound packet emission");
+                let _ = g.evm_qmdb.delete(consumed_key.as_bytes());
+                let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
+                if let Some(prev) = prev_next_seq_bytes {
+                    let _ = g.evm_qmdb.put(b"ibcv2/meta/next_seq".to_vec(), prev);
+                }
+                continue;
+            }
+        };
         let proof_opt = g.evm_qmdb.prove_inclusion(qmdb_key_str.as_bytes());
         let (mmr_proof_hex, mmr_verified) = match proof_opt {
             Some(ref p) => {
@@ -1942,6 +1958,21 @@ fn load_v1_validators(data_dir: &std::path::Path, n: usize, create: bool) -> Res
     let mut out = Vec::new();
     for i in 0..n {
         let path = dir.join(format!("validator-{i}.seed"));
+        #[cfg(unix)]
+        if path.exists() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .with_context(|| format!("stat {}", path.display()))?
+                .permissions()
+                .mode();
+            if (mode & 0o077) != 0 {
+                anyhow::bail!(
+                    "validator seed file {} has insecure permissions {:04o}; expected 0600",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
         let phrase: SeedPhrase = std::fs::read_to_string(&path)
             .with_context(|| format!("read {}", path.display()))?
             .trim()
@@ -3253,17 +3284,16 @@ async fn handle_escrow_info(
             }
             if let Ok(resp) = req.send().await {
                 if resp.status().is_success() {
-                    if let Ok(dto) = resp
-                        .json::<crate::custody_daemon::CoordinatorInfoDto>()
-                        .await
-                    {
-                        info.zcash_network = format!(
-                            "external-threshold-custody ({}, {}/{} signers, t={})",
-                            dto.backend, dto.online_signers, dto.total_signers, dto.threshold
-                        );
-                        info.zcash_unified_address = dto.unified_address;
-                        info.zcash_scanner_connected = dto.quorum_ready;
-                        connected = true;
+                    if let Ok(raw) = read_bounded_response_bytes(resp, 2 * 1024 * 1024).await {
+                        if let Ok(dto) = serde_json::from_slice::<crate::custody_daemon::CoordinatorInfoDto>(&raw) {
+                            info.zcash_network = format!(
+                                "external-threshold-custody ({}, {}/{} signers, t={})",
+                                dto.backend, dto.online_signers, dto.total_signers, dto.threshold
+                            );
+                            info.zcash_unified_address = dto.unified_address;
+                            info.zcash_scanner_connected = dto.quorum_ready;
+                            connected = true;
+                        }
                     }
                 }
             }
@@ -4422,7 +4452,7 @@ async fn handle_evm_withdraw(
         .map(|s| s.trim().trim_start_matches("0x").to_lowercase())
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
 
-    let mut matched_burn_hash: Option<String> = None;
+    let mut matched_burn: Option<(String, u64)> = None;
     for pkt in g.pool.pending_ibcv2_packets.iter().rev() {
         if pkt.evm_chain_id != spec.chain_id
             || pkt.amount != req.amount_micro
@@ -4437,14 +4467,14 @@ async fn handle_evm_withdraw(
                 continue;
             }
         }
-        let consumed_key = format!("ibcv2/consumed_burns/{h_hex}");
+        let consumed_key = format!("ibcv2/consumed_burns/{h_hex}/{}", pkt.sequence);
         if g.evm_qmdb.get(consumed_key.as_bytes()).is_some() {
             continue;
         }
-        matched_burn_hash = Some(h_hex);
+        matched_burn = Some((h_hex, pkt.sequence));
         break;
     }
-    let burn_hash_hex = matched_burn_hash.ok_or_else(|| {
+    let (burn_hash_hex, burn_pkt_seq) = matched_burn.ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "no matching unconsumed shielded burn found in PQ pool; submit a verified withdraw tx first"
@@ -4454,28 +4484,32 @@ async fn handle_evm_withdraw(
 
     let seq = g.evm_next_seq.max(1);
     let next_seq = seq.saturating_add(1);
-    g.evm_next_seq = next_seq;
-
-    let consumed_key = format!("ibcv2/consumed_burns/{burn_hash_hex}");
-    g.evm_qmdb
-        .put(consumed_key.into_bytes(), format!("{}:{}", spec.chain_id, seq).into_bytes())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    g.evm_qmdb
-        .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let qmdb_key_str = format!("ibcv2/packets/{}/{}", spec.chain_id, seq);
     let pkt_payload = format!("{}:{}:{}:{}", spec.chain_id, asset, req.amount_micro, clean_addr);
     g.evm_qmdb
         .put(qmdb_key_str.as_bytes().to_vec(), pkt_payload.as_bytes().to_vec())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let qmdb_root = g
-        .evm_qmdb
-        .commit()
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "evm_qmdb commit failed after committed deposit mint");
-            g.evm_qmdb.root()
-        });
+    let consumed_key = format!("ibcv2/consumed_burns/{burn_hash_hex}/{burn_pkt_seq}");
+    g.evm_qmdb
+        .put(consumed_key.as_bytes().to_vec(), format!("{}:{}", spec.chain_id, seq).into_bytes())
+        .map_err(|e| {
+            let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        })?;
+    g.evm_qmdb
+        .put(b"ibcv2/meta/next_seq".to_vec(), next_seq.to_be_bytes().to_vec())
+        .map_err(|e| {
+            let _ = g.evm_qmdb.delete(consumed_key.as_bytes());
+            let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        })?;
+    let qmdb_root = g.evm_qmdb.commit().map_err(|e| {
+        let _ = g.evm_qmdb.delete(consumed_key.as_bytes());
+        let _ = g.evm_qmdb.delete(qmdb_key_str.as_bytes());
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("evm_qmdb commit failed: {e}"))
+    })?;
+    g.evm_next_seq = next_seq;
     let proof = g
         .evm_qmdb
         .prove_inclusion(qmdb_key_str.as_bytes())
@@ -8187,6 +8221,17 @@ async fn handle_base_update(
             "rate limit exceeded".to_string(),
         ));
     }
+    if st.mainnet_mode
+        && matches!(
+            req.update.source,
+            penumbra_consensus_simplex::l2_light_client::BaseAnchorSource::DisputeGameFactory { .. }
+        )
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "mainnet Base updates require AnchorStateRegistry anchor source".to_string(),
+        ));
+    }
     let mut g = st
         .bridge
         .lock()
@@ -10366,6 +10411,23 @@ async fn handle_fast_bridge_fill(
 // ---------------------------------------------------------------------------
 
 fn load_or_create_dex_intent_escrow_seed(path: &std::path::Path) -> Result<[u8; 32], anyhow::Error> {
+    if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path)
+                .with_context(|| format!("stat {}", path.display()))?
+                .permissions()
+                .mode();
+            if (mode & 0o077) != 0 {
+                anyhow::bail!(
+                    "dex_intent_escrow.key {} has insecure permissions {:04o}; expected 0600",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
+    }
     if let Ok(bytes) = std::fs::read(path) {
         if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
             return Ok(arr);
@@ -10564,11 +10626,14 @@ async fn release_keyed_escrow_note_to(
         })?;
         (anchor, epoch, path, g.pool.min_security_profile)
     };
+    let mut out_rseed = [0u8; 32];
+    let _ = rseed_tag;
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut out_rseed);
     let out_note = PqNote::new(
         escrow_note.asset_id,
         escrow_note.amount,
         recipient_addr,
-        blake3_hash(b"penumbra2-dex-intent-release-rseed", rseed_tag),
+        out_rseed,
     );
     let out_note_hex = hex::encode(
         postcard::to_allocvec(&out_note)
@@ -10671,9 +10736,9 @@ async fn handle_dex_intent_submit(
         ));
     }
 
-    // Pre-validate intent metadata, capacity, and duplicate id BEFORE locking escrow on-chain.
-    {
-        let g = st
+    // Atomically reserve capacity and fixed (intent_id, expiry_height) BEFORE locking escrow on-chain.
+    let (reserved_id, reserved_expiry_height) = {
+        let mut g = st
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
@@ -10692,11 +10757,19 @@ async fn handle_dex_intent_submit(
             cancel_auth_hash_hex: req.cancel_auth_hash_hex.clone(),
         };
         g.dex_intents
-            .precheck_register_intent(&pre)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    }
+            .reserve_register_intent(&pre)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+    };
 
-    let (resp, tx_hash) = submit_preverified_pq_tx(&st, tx_bytes, req.encrypted_memos).await?;
+    let (resp, tx_hash) = match submit_preverified_pq_tx(&st, tx_bytes, req.encrypted_memos).await {
+        Ok(v) => v,
+        Err(e) => {
+            if let Ok(mut g) = st.bridge.lock() {
+                g.dex_intents.release_register_reservation(&reserved_id);
+            }
+            return Err(e);
+        }
+    };
     let escrow_pos = resp
         .first_output_pos
         .saturating_add(req.escrow_output_index as u64);
@@ -10707,20 +10780,24 @@ async fn handle_dex_intent_submit(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let intent = g
         .dex_intents
-        .register_intent(penumbra_consensus_simplex::intents::RegisterDexIntentInput {
-            maker_pq_addr: req.maker_pq_addr,
-            input_denom: req.input_denom,
-            output_denom: req.output_denom,
-            input_amount: req.input_amount,
-            min_output_amount: req.min_output_amount,
-            current_height: resp.height,
-            ttl_blocks: req.ttl_blocks,
-            nonce_hex: req.nonce_hex,
-            escrow_note_hex: req.escrow_note_hex,
-            escrow_position: escrow_pos,
-            escrow_tx_hash: tx_hash,
-            cancel_auth_hash_hex: req.cancel_auth_hash_hex,
-        })
+        .register_intent_reserved(
+            &reserved_id,
+            reserved_expiry_height,
+            penumbra_consensus_simplex::intents::RegisterDexIntentInput {
+                maker_pq_addr: req.maker_pq_addr,
+                input_denom: req.input_denom,
+                output_denom: req.output_denom,
+                input_amount: req.input_amount,
+                min_output_amount: req.min_output_amount,
+                current_height: resp.height,
+                ttl_blocks: req.ttl_blocks,
+                nonce_hex: req.nonce_hex,
+                escrow_note_hex: req.escrow_note_hex,
+                escrow_position: escrow_pos,
+                escrow_tx_hash: tx_hash,
+                cancel_auth_hash_hex: req.cancel_auth_hash_hex,
+            },
+        )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = g.dex_intents.save(&g.dex_intents_path);
     push_tape(
@@ -10957,6 +11034,80 @@ async fn handle_dex_intent_cancel(
         "refund_note_hex": exposed_refund_note,
         "refund_position": refund_position,
         "refund_tx_hash": refund_tx_hash,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct DexIntentRetryReleaseRequest {
+    intent_id: String,
+}
+
+async fn handle_dex_intent_retry_release(
+    State(st): State<PqHttpState>,
+    Json(req): Json<DexIntentRetryReleaseRequest>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for dex intent retry release".to_string(),
+        ));
+    }
+    let reserved = {
+        let mut g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.dex_intents
+            .begin_retry_release(&req.intent_id)
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
+    };
+    let solver_addr = reserved
+        .filled_by
+        .as_deref()
+        .ok_or_else(|| {
+            if let Ok(mut g) = st.bridge.lock() {
+                g.dex_intents.release_reservation(&req.intent_id);
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "pending_release intent missing filled_by".to_string(),
+            )
+        })?
+        .to_string();
+    let (_out_note_hex, solver_payout_position, release_tx_hash, release_height) =
+        match release_escrow_note_to(
+            &st,
+            &reserved.escrow_note_hex,
+            reserved.escrow_position,
+            &solver_addr,
+            b"retry-release",
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if let Ok(mut g) = st.bridge.lock() {
+                    g.dex_intents.release_reservation(&req.intent_id);
+                }
+                return Err(e);
+            }
+        };
+    let mut g = st
+        .bridge
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let mut done = g
+        .dex_intents
+        .complete_retry_release(&req.intent_id, release_tx_hash.clone())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = g.dex_intents.save(&g.dex_intents_path);
+    done.escrow_note_hex.clear();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "intent": done,
+        "solver_payout_position": solver_payout_position,
+        "release_tx_hash": release_tx_hash,
+        "release_height": release_height,
     })))
 }
 
@@ -12437,8 +12588,14 @@ async fn handle_launch_finalize(
 
 async fn handle_launch_derivative_open(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LaunchOpenDerivativeRequest>,
 ) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((StatusCode::FORBIDDEN, "experimental endpoint disabled in consensus mode".to_string()));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -12484,8 +12641,14 @@ async fn handle_launch_derivative_open(
 
 async fn handle_launch_derivative_settle(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LaunchSettleDerivativeRequest>,
 ) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((StatusCode::FORBIDDEN, "experimental endpoint disabled in consensus mode".to_string()));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -12519,8 +12682,14 @@ async fn handle_launch_derivative_settle(
 
 async fn handle_launch_attach_legal(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LaunchAttachLegalRequest>,
 ) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((StatusCode::FORBIDDEN, "experimental endpoint disabled in consensus mode".to_string()));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -12556,8 +12725,14 @@ async fn handle_launch_attach_legal(
 
 async fn handle_launch_treasury_allocate(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LaunchTreasuryAllocateRequest>,
 ) -> std::result::Result<Json<LaunchedToken>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((StatusCode::FORBIDDEN, "experimental endpoint disabled in consensus mode".to_string()));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -12586,8 +12761,14 @@ async fn handle_launch_treasury_allocate(
 
 async fn handle_launch_trade(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LaunchTradeRequest>,
 ) -> std::result::Result<Json<LaunchTradeResponse>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((StatusCode::FORBIDDEN, "experimental endpoint disabled in consensus mode".to_string()));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -13557,8 +13738,14 @@ async fn handle_perps_open(
 
 async fn handle_perps_margin(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PerpAddMarginRequest>,
 ) -> std::result::Result<Json<PerpSnapshot>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((StatusCode::FORBIDDEN, "experimental endpoint disabled in consensus mode".to_string()));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -13585,8 +13772,14 @@ async fn handle_perps_margin(
 
 async fn handle_perps_close(
     State(st): State<PqHttpState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PerpCloseRequest>,
 ) -> std::result::Result<Json<PerpSnapshot>, (StatusCode, String)> {
+    if st.mainnet_mode || st.is_replicated_p2p {
+        return Err((StatusCode::FORBIDDEN, "experimental endpoint disabled in consensus mode".to_string()));
+    }
+    require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
     let mut g = st
         .bridge
         .lock()
@@ -14192,8 +14385,17 @@ async fn handle_margin_open(
     // leave a half-linked position and burn onchain_pos_id.
     if let Some(enc_terms) = req.encrypted_terms_hex.as_deref() {
         let trimmed = enc_terms.trim();
-        if !trimmed.is_empty() && hex::decode(trimmed).is_err() {
-            return Err((StatusCode::BAD_REQUEST, "invalid encrypted_terms_hex".to_string()));
+        if !trimmed.is_empty() {
+            let bytes = hex::decode(trimmed)
+                .map_err(|_| (StatusCode::BAD_REQUEST, "invalid encrypted_terms_hex".to_string()))?;
+            if bytes.len() > 8_192
+                || !bytes.starts_with(&penumbra_pq_pool::memo::MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC)
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "encrypted_terms_hex must be <= 8192 bytes and start with P2K2 magic".to_string(),
+                ));
+            }
         }
     }
 
@@ -14335,7 +14537,6 @@ async fn handle_margin_challenge(
         return Err((StatusCode::FORBIDDEN, "experimental margin challenge disabled in consensus mode".to_string()));
     }
     require_privileged_caller(peer, &headers, st.admin_token.as_deref())?;
-    let is_priv = true;
     let mut g = st
         .bridge
         .lock()
@@ -14344,33 +14545,6 @@ async fn handle_margin_challenge(
     let challenger = req
         .challenger_label
         .unwrap_or_else(|| "lender".to_string());
-    let is_override_label = matches!(
-        challenger.trim().to_ascii_lowercase().as_str(),
-        "keeper" | "protocol"
-    );
-    if is_override_label && !is_priv {
-        let breached = g
-            .margin
-            .positions
-            .iter()
-            .find(|p| p.id == req.position_id)
-            .and_then(|p| {
-                let mark = g.margin.markets.get(&p.market_id)?.mark_price_micro;
-                let bucket = p.coarse_liq_bucket_micro;
-                Some(if p.is_long {
-                    mark <= bucket
-                } else {
-                    mark >= bucket
-                })
-            })
-            .unwrap_or(false);
-        if !breached {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "unauthenticated keeper/protocol challenge denied on healthy position".to_string(),
-            ));
-        }
-    }
     let window = req.window_blocks.unwrap_or(20);
     let pos = g
         .margin
@@ -15178,6 +15352,12 @@ async fn handle_da_blob_upload(
     State(st): State<PqHttpState>,
     Json(req): Json<DaBlobUploadRequest>,
 ) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !st.public_mutation_limiter.allow() {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded for DA blob upload".into(),
+        ));
+    }
     let raw_hash = hex::decode(req.blob_hash.trim())
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid blob_hash hex".into()))?;
     let blob_hash: [u8; 32] = raw_hash
@@ -15186,11 +15366,23 @@ async fn handle_da_blob_upload(
         .map_err(|_| (StatusCode::BAD_REQUEST, "blob_hash must be 32 bytes".into()))?;
     let hash_hex = hex::encode(blob_hash);
 
+    struct DaUploadGuard {
+        bridge: Arc<Mutex<PqBridgeState>>,
+        hash: Hash32,
+    }
+    impl Drop for DaUploadGuard {
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.bridge.lock() {
+                g.da_uploads_in_flight.remove(&self.hash);
+            }
+        }
+    }
+
     // Gate BEFORE hex-decoding or ZODA-encoding: must have an active on-chain pin,
-    // must NOT already be uploaded (prevents infinite re-upload CPU/disk DoS), and
+    // must NOT already be uploaded or in flight (prevents concurrent quota/CPU races), and
     // hex length must fit within the paid bucket.
     let (max_bytes, zoda_cfg, da_dir) = {
-        let g = st
+        let mut g = st
             .bridge
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".into()))?;
@@ -15207,7 +15399,20 @@ async fn handle_da_blob_upload(
                 "blob already stored and ZODA-encoded for this pin".into(),
             ));
         }
-        (rec.bucket.max_bytes(), g.zoda_cfg, g.da_pins_dir.clone())
+        let max_b = rec.bucket.max_bytes();
+        let cfg = g.zoda_cfg;
+        let dir = g.da_pins_dir.clone();
+        if !g.da_uploads_in_flight.insert(blob_hash) {
+            return Err((
+                StatusCode::CONFLICT,
+                "upload already in flight for this blob_hash".into(),
+            ));
+        }
+        (max_b, cfg, dir)
+    };
+    let _upload_guard = DaUploadGuard {
+        bridge: st.bridge.clone(),
+        hash: blob_hash,
     };
 
     let payload_hex = req.payload_hex.trim();
@@ -15789,13 +15994,14 @@ pub async fn run_simplex_node(
                         }
                     }
                     if let Ok(resp) = req.send().await {
-                        if let Ok(info) = resp
-                            .json::<crate::custody_daemon::CoordinatorInfoDto>()
-                            .await
-                        {
-                            watch_ufvk = info
-                                .orchard_ufvk
-                                .filter(|u| !u.trim().is_empty());
+                        if resp.status().is_success() {
+                            if let Ok(raw) = read_bounded_response_bytes(resp, 2 * 1024 * 1024).await {
+                                if let Ok(info) = serde_json::from_slice::<crate::custody_daemon::CoordinatorInfoDto>(&raw) {
+                                    watch_ufvk = info
+                                        .orchard_ufvk
+                                        .filter(|u| !u.trim().is_empty());
+                                }
+                            }
                         }
                     }
                 }
@@ -17080,6 +17286,7 @@ pub async fn run_simplex_node(
         encrypted_notes_path: encrypted_notes_path.clone(),
         da_pins_dir: da_pins_dir.clone(),
         da_stored_bytes: initial_da_stored_bytes,
+        da_uploads_in_flight: std::collections::HashSet::new(),
         consensus_faults: Vec::new(),
         ibc_relayed_msgs: 0,
         encrypted_notes: restored_encrypted_notes,
@@ -17334,7 +17541,12 @@ pub async fn run_simplex_node(
                 let url = format!("{base}/network/bootstrap");
                 match http.get(&url).send().await {
                     Ok(r) if r.status().is_success() => {
-                        match r.json::<crate::simplex_join::NetworkBootstrapInfo>().await {
+                        match read_bounded_response_bytes(r, 2 * 1024 * 1024)
+                            .await
+                            .and_then(|raw| {
+                                serde_json::from_slice::<crate::simplex_join::NetworkBootstrapInfo>(&raw)
+                                    .map_err(|e| e.to_string())
+                            }) {
                             Ok(info) => {
                                 if info.chain_id != driver_chain_id {
                                     tracing::error!(
@@ -17432,7 +17644,12 @@ pub async fn run_simplex_node(
                 let url = format!("{base}/consensus/blocks?from={next_height}&limit=32");
                 let resp = match http.get(&url).send().await {
                     Ok(r) if r.status().is_success() => {
-                        match r.json::<crate::simplex_join::ConsensusBlocksResponse>().await {
+                        match read_bounded_response_bytes(r, 8 * 1024 * 1024)
+                            .await
+                            .and_then(|raw| {
+                                serde_json::from_slice::<crate::simplex_join::ConsensusBlocksResponse>(&raw)
+                                    .map_err(|e| e.to_string())
+                            }) {
                             Ok(b) => b,
                             Err(e) => {
                                 tracing::warn!(error = %e, "observer failed to decode /consensus/blocks");
@@ -17506,7 +17723,12 @@ pub async fn run_simplex_node(
                     );
                     match http.get(&jump_url).send().await {
                         Ok(r) if r.status().is_success() => {
-                            match r.json::<crate::simplex_join::ConsensusBlocksResponse>().await {
+                            match read_bounded_response_bytes(r, 8 * 1024 * 1024)
+                                .await
+                                .and_then(|raw| {
+                                    serde_json::from_slice::<crate::simplex_join::ConsensusBlocksResponse>(&raw)
+                                        .map_err(|e| e.to_string())
+                                }) {
                                 Ok(b) => b.blocks,
                                 Err(_) => continue,
                             }
@@ -17694,60 +17916,22 @@ pub async fn run_simplex_node(
                     };
                     let _ = verify_ids;
 
-                    // Full state replay only when syncing continuously from genesis with no PQ txs;
-                    // tip-follow mode records QC-verified headers & hashes without corrupting local JMT.
-                    let post_app_hash = if !tip_anchored && h == current_height + 1 && pq_txs.is_empty() {
-                        if let Ok(begin_req) = make_begin_block(
-                            &driver_chain_id,
-                            h,
-                            blk.slot_time_ms,
-                            blk.header.app_state_root,
-                            &v1_commit_votes,
-                        ) {
-                            let _ = app.begin_block(&begin_req).await;
-                            for tx_bytes in &v1_txs {
-                                let _ = app.deliver_tx_bytes(tx_bytes).await;
-                            }
-                            let _ = app.end_block(&request::EndBlock { height: h as i64 }).await;
-                            let root = app.commit(driver_storage.clone()).await;
-                            let expected_post = hex::decode(blk.post_app_hash_hex.trim())
-                                .ok()
-                                .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok());
-                            if let Some(exp) = expected_post {
-                                if root.0 != exp {
-                                    tracing::warn!(
-                                        height = h,
-                                        got = %hex::encode(root.0),
-                                        expected = %blk.post_app_hash_hex,
-                                        "observer JMT replay diverged from QC post_app_hash; switching to tip-follow"
-                                    );
-                                    tip_anchored = true;
-                                    last_app_hash = exp;
-                                } else {
-                                    last_app_hash = root.0;
-                                }
-                            } else {
-                                last_app_hash = root.0;
-                            }
-                            current_height = h;
-                            last_app_hash
-                        } else {
-                            blk.header.app_state_root
-                        }
-                    } else {
-                        tip_anchored = true;
-                        current_height = h;
-                        if let Ok(raw) = hex::decode(blk.post_app_hash_hex.trim()) {
-                            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
-                                last_app_hash = arr;
-                            } else {
-                                last_app_hash = blk.header.app_state_root;
-                            }
-                        } else {
-                            last_app_hash = blk.header.app_state_root;
-                        }
-                        last_app_hash
+                    // Observer mode follows QC-verified headers & hashes without running an
+                    // incomplete local JMT replay that lacks `commit_pq_pool_state_root`.
+                    let Ok(post_app_hash) = hex::decode(blk.post_app_hash_hex.trim())
+                        .ok()
+                        .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+                        .ok_or(())
+                    else {
+                        tracing::error!(
+                            height = h,
+                            "observer REJECTED block (missing or invalid 32-byte post_app_hash_hex)"
+                        );
+                        break;
                     };
+                    tip_anchored = true;
+                    current_height = h;
+                    last_app_hash = post_app_hash;
 
                     last_hdr_digest = digest;
                     verified_count = verified_count.saturating_add(1);
@@ -17789,7 +17973,6 @@ pub async fn run_simplex_node(
                                     continue;
                                 }
                                 let Some(raw_p) = zk_proof_bytes else { continue };
-                                obs_zk_count += 1;
                                 let rid = input.rollup_id.trim().to_string();
                                 let rh = input.rollup_height;
                                 let snap = driver_bridge.lock().ok().and_then(|bg| {
@@ -17822,6 +18005,7 @@ pub async fn run_simplex_node(
                                 let Some((cid, exp_prog, exp_prev, rem_cap, prev_seq, entries)) = snap else {
                                     continue;
                                 };
+                                obs_zk_count += 1;
                                 let new_root = input.new_state_root_hex.clone();
                                 let da_hash = input.da_blob_hash_hex.clone();
                                 let deltas = input.settlement_deltas.clone();
@@ -17869,6 +18053,13 @@ pub async fn run_simplex_node(
                                 if let Ok(mut bg) = driver_bridge.lock() {
                                     match other {
                                         RollupConsensusTx::RegisterRollup(mut input) => {
+                                            if penumbra_pq_pool::PqAddress::from_penumbra2_string(
+                                                input.treasury_pq_addr.trim(),
+                                            )
+                                            .is_none()
+                                            {
+                                                continue;
+                                            }
                                             input.l1_height = h;
                                             let (pd, pa) = resolve_syndicate_bond_asset(&bg.launchpad, &input.share_token_id);
                                             if let Ok(rec) = bg.syndicate_rollups.register_rollup(input) {
@@ -17945,11 +18136,14 @@ pub async fn run_simplex_node(
                                         RollupConsensusTx::AddCollator { rollup_id, mut collator, bond_pq_tx_bytes, bond_note_bytes, bond_output_index } => {
                                             collator.clear_private_bond_fields();
                                             let rid = rollup_id.trim().to_string();
-                                            let Some((bond_asset_id, min_bond)) = bg
+                                            let Some((bond_denom, bond_asset_id, min_bond, needs_pin)) = bg
                                                 .syndicate_rollups
                                                 .rollups
                                                 .get(&rid)
-                                                .map(|r| (resolve_rollup_bond_asset(&bg.launchpad, r).1, r.min_collator_bond_micro))
+                                                .map(|r| {
+                                                    let (bd, aid) = resolve_rollup_bond_asset(&bg.launchpad, r);
+                                                    (bd, aid, r.min_collator_bond_micro, r.bond_denom.is_none())
+                                                })
                                             else {
                                                 continue;
                                             };
@@ -17979,7 +18173,12 @@ pub async fn run_simplex_node(
                                                 collator.bond_locked_on_l1 = true;
                                                 collator.bond_tx_hash = Some(hex::encode(btx.body.effect_hash()));
                                             }
-                                            let _ = bg.syndicate_rollups.add_collator(&rid, collator);
+                                            if bg.syndicate_rollups.add_collator(&rid, collator).is_ok() && needs_pin {
+                                                if let Some(r) = bg.syndicate_rollups.rollups.get_mut(&rid) {
+                                                    r.bond_denom = Some(bond_denom);
+                                                    r.bond_asset_id_hex = Some(hex::encode(bond_asset_id));
+                                                }
+                                            }
                                         }
                                         RollupConsensusTx::RequestUnbond { rollup_id, collator_id, sig } => {
                                             let cid = bg.chain_id.clone();
@@ -18575,6 +18774,7 @@ pub async fn run_simplex_node(
             let mut included_tx_blobs: Vec<Vec<u8>> = Vec::new();
             let mut included_v1_txs: Vec<Vec<u8>> = Vec::new();
             let mut included_pq_txs: Vec<Vec<u8>> = Vec::new();
+            let mut rejected_v1_keys: Vec<Hash32> = Vec::new();
 
             // 1. Execute standard Penumbra transactions against real App
             for (tx_bytes, reply) in v1_batch {
@@ -18593,6 +18793,9 @@ pub async fn run_simplex_node(
                         // transaction") does not say which check refused it
                         let msg = format!("{e:#}");
                         tracing::warn!(error = %msg, "penumbra-1 transaction rejected");
+                        rejected_v1_keys.push(
+                            penumbra_consensus_simplex::replicated::tx_dedup_key(1, &tx_bytes),
+                        );
                         if let Some(r) = reply {
                             let _ = r.send(Err(msg));
                         }
@@ -19093,6 +19296,9 @@ pub async fn run_simplex_node(
                                                     .iter()
                                                     .find(|c| c.collator_id == input.collator_id && c.active && !c.slashed);
                                                 let Some(col) = col_opt else {
+                                                    rejected_pq_keys.push(
+                                                        penumbra_consensus_simplex::replicated::tx_dedup_key(2, &pq_tx_bytes),
+                                                    );
                                                     pq_results.push((pq_reply, Err(format!("unknown or inactive collator '{}'", input.collator_id))));
                                                     continue;
                                                 };
@@ -19477,12 +19683,18 @@ pub async fn run_simplex_node(
                                                     &g.chain_id,
                                                     &rid,
                                                 );
-                                                let (_, bond_asset_id) = g
+                                                let (bond_denom, bond_asset_id, needs_pin) = g
                                                     .syndicate_rollups
                                                     .rollups
                                                     .get(&rid)
-                                                    .map(|r| resolve_rollup_bond_asset(&g.launchpad, r))
-                                                    .unwrap_or_else(|| resolve_syndicate_bond_asset(&g.launchpad, &min_bond.0));
+                                                    .map(|r| {
+                                                        let (bd, aid) = resolve_rollup_bond_asset(&g.launchpad, r);
+                                                        (bd, aid, r.bond_denom.is_none())
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        let (bd, aid) = resolve_syndicate_bond_asset(&g.launchpad, &min_bond.0);
+                                                        (bd, aid, false)
+                                                    });
                                                 if bond_note.address != bond_vault
                                                     || bond_note.asset_id != bond_asset_id
                                                     || bond_note.amount != collator.bond_micro
@@ -19514,6 +19726,12 @@ pub async fn run_simplex_node(
                                                         rec.collators.pop();
                                                     }
                                                     return Err(e.to_string());
+                                                }
+                                                if needs_pin {
+                                                    if let Some(rec) = g.syndicate_rollups.rollups.get_mut(&rid) {
+                                                        rec.bond_denom = Some(bond_denom);
+                                                        rec.bond_asset_id_hex = Some(hex::encode(bond_asset_id));
+                                                    }
                                                 }
                                                 g.pool.flush_deferred_state_tree(batch_tree_start);
                                                 batch_tree_start = g.pool.state_tree.len();
@@ -20530,6 +20748,7 @@ pub async fn run_simplex_node(
                     epoch_rolled = true;
                 }
                 let pq_root = bg.pool.state_commitment();
+                let mut pending_pq_root: Option<Hash32> = None;
                 let pq_mutated = !pq_results.is_empty()
                     || drained_ibc_mints > 0
                     || settled_swap_notes > 0
@@ -20539,7 +20758,7 @@ pub async fn run_simplex_node(
                     match postcard::to_allocvec(&bg.pool) {
                         Ok(b) => {
                             pq_state_snapshot = Some(b);
-                            last_committed_pq_root = Some(pq_root);
+                            pending_pq_root = Some(pq_root);
                         }
                         Err(e) => {
                             tracing::error!(height = next_height, error = ?e, "failed to serialize pq_pool snapshot; keeping previous committed root marker");
@@ -20552,12 +20771,13 @@ pub async fn run_simplex_node(
                     }
                 }
                 let mut syndicate_rollups_snapshot: Option<Vec<u8>> = None;
+                let mut pending_rollups_root: Option<Hash32> = None;
                 let rollups_root = bg.syndicate_rollups.commitment();
                 if last_committed_rollups_root != Some(rollups_root) || next_height == 1 {
                     match serde_json::to_vec(&bg.syndicate_rollups) {
                         Ok(b) => {
                             syndicate_rollups_snapshot = Some(b);
-                            last_committed_rollups_root = Some(rollups_root);
+                            pending_rollups_root = Some(rollups_root);
                         }
                         Err(e) => {
                             tracing::error!(height = next_height, error = %e, "failed to serialize syndicate_rollups snapshot; keeping previous committed root marker");
@@ -20566,7 +20786,7 @@ pub async fn run_simplex_node(
                 }
                 let pq_notes = bg.pool.state_tree.len();
                 let pq_ep = bg.pool.nullifiers.current_epoch;
-                if let Err(e) = app.commit_pq_pool_state_root(
+                match app.commit_pq_pool_state_root(
                     pq_root,
                     pq_notes,
                     pq_ep,
@@ -20577,7 +20797,17 @@ pub async fn run_simplex_node(
                     Some(rollups_root),
                     syndicate_rollups_snapshot,
                 ) {
-                    tracing::warn!(?e, "failed to commit pq_pool state into Cnidarium JMT");
+                    Ok(()) => {
+                        if let Some(r) = pending_pq_root {
+                            last_committed_pq_root = Some(r);
+                        }
+                        if let Some(r) = pending_rollups_root {
+                            last_committed_rollups_root = Some(r);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(?e, "failed to commit pq_pool state into Cnidarium JMT");
+                    }
                 }
             }
             let snapshot_ms = t_snapshot.elapsed().as_secs_f64() * 1000.0;
@@ -20834,9 +21064,12 @@ pub async fn run_simplex_node(
                 let active_entries = build_validator_public_entries(&p2p_active_identities, &[], &[]);
                 last_header_digest = p2p_header_digest;
                 let _ = commit_ack.send(qmdb_app_root);
-                if !rejected_pq_keys.is_empty() {
+                if !rejected_v1_keys.is_empty() || !rejected_pq_keys.is_empty() {
                     if let Some((ref h, _)) = replicated_driver {
-                        h.evict_rejected_txs(Vec::new(), std::mem::take(&mut rejected_pq_keys));
+                        h.evict_rejected_txs(
+                            std::mem::take(&mut rejected_v1_keys),
+                            std::mem::take(&mut rejected_pq_keys),
+                        );
                     }
                 }
                 (
@@ -21605,6 +21838,7 @@ pub async fn run_simplex_node(
         .route("/dex/intents/submit", post(handle_dex_intent_submit))
         .route("/dex/intents/fill", post(handle_dex_intent_fill))
         .route("/dex/intents/cancel", post(handle_dex_intent_cancel))
+        .route("/dex/intents/retry-release", post(handle_dex_intent_retry_release))
         .route("/syndicates/rollups", get(handle_syndicate_rollups_list))
         .route("/syndicates/rollups/:id", get(handle_syndicate_rollup_get))
         .route("/syndicates/rollups/:id/da/:height", get(handle_syndicate_rollup_da_get))

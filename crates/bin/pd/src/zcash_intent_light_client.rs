@@ -494,10 +494,24 @@ pub fn compute_nu5_block_commitments(
 fn is_allowed_zcash_branch_id(network: &str, branch_id: u32) -> bool {
     const NU6_BRANCH_ID: u32 = 0xc8e7_1055;
     const NU6_1_BRANCH_ID: u32 = 0x4dec_4df0;
-    match network {
-        "main" | "mainnet" => matches!(branch_id, NU5_MAINNET_BRANCH_ID | NU6_BRANCH_ID | NU6_1_BRANCH_ID),
-        _ => matches!(branch_id, NU5_TESTNET_BRANCH_ID | NU6_BRANCH_ID | NU6_1_BRANCH_ID),
+    if network.eq_ignore_ascii_case("main") || network.eq_ignore_ascii_case("mainnet") {
+        matches!(branch_id, NU5_MAINNET_BRANCH_ID | NU6_BRANCH_ID | NU6_1_BRANCH_ID)
+    } else {
+        matches!(branch_id, NU5_TESTNET_BRANCH_ID | NU6_BRANCH_ID | NU6_1_BRANCH_ID)
     }
+}
+
+/// Minimum plausible single-block PoW work for FlyClient defenses against low-work
+/// header duplication or difficulty collapse on mainnet/testnet.
+fn network_min_block_work(network: &str) -> Result<[u8; 32], ZcashLightClientError> {
+    let min_bits = if network.eq_ignore_ascii_case("main")
+        || network.eq_ignore_ascii_case("mainnet")
+    {
+        0x1c0f_ffffu32
+    } else {
+        0x1f07_ffffu32
+    };
+    block_work_from_bits(min_bits)
 }
 
 fn u256_shr_le(a: &[u8; 32], shift: u32) -> [u8; 32] {
@@ -651,6 +665,8 @@ pub struct ZcashHeaderChain {
     pub tip_block_hash: [u8; 32],
     #[serde(default)]
     pub tip_total_work: [u8; 32],
+    #[serde(default)]
+    pub tip_last_block_work: [u8; 32],
     pub min_confirmations: u32,
     #[serde(default = "default_flyclient_samples")]
     pub flyclient_samples: usize,
@@ -1497,6 +1513,7 @@ impl ZcashHeaderChain {
             tip_height: checkpoint_height,
             tip_block_hash: checkpoint_block_hash,
             tip_total_work: [0u8; 32],
+            tip_last_block_work: [0u8; 32],
             min_confirmations,
             flyclient_samples: DEFAULT_FLYCLIENT_SAMPLES,
             last_flyclient_root: None,
@@ -1557,6 +1574,7 @@ impl ZcashHeaderChain {
         self.tip_height = height;
         self.tip_block_hash = block_hash;
         self.tip_total_work = work;
+        self.tip_last_block_work = work;
         self.last_flyclient_root = None;
         if let Some(mc) = min_confirmations {
             self.min_confirmations = mc;
@@ -1634,14 +1652,23 @@ impl ZcashHeaderChain {
             )));
         }
         let ironwood_root = node.ironwood.map(|iw| iw.end_ironwood_root);
-        if let Ok(work) = block_work_from_bits(header.bits) {
-            if let Ok(next_work) = u256_checked_add_le(&self.tip_total_work, &work) {
-                self.tip_total_work = next_work;
+        let cur_work = block_work_from_bits(header.bits)?;
+        if self.verify_pow && self.tip_last_block_work != [0u8; 32] {
+            let max_drop_floor = u256_shr_le(&self.tip_last_block_work, 1);
+            if u256_cmp_le(&cur_work, &max_drop_floor) == core::cmp::Ordering::Less {
+                return Err(ZcashLightClientError::PowTargetNotMet);
             }
         }
-        self.record_verified_anchor(height, nu5_proof.orchard_anchor);
+        if let Ok(next_work) = u256_checked_add_le(&self.tip_total_work, &cur_work) {
+            self.tip_total_work = next_work;
+        }
+        self.tip_last_block_work = cur_work;
+        // ZIP-221 leaf `node` commits to block `height - 1` (`expected_leaf_height`),
+        // matching FlyClient leaf height semantics.
+        let anchor_height = u32::try_from(expected_leaf_height).unwrap_or(height);
+        self.record_verified_anchor(anchor_height, nu5_proof.orchard_anchor);
         if let Some(iw_root) = ironwood_root {
-            self.record_verified_ironwood_anchor(height, iw_root);
+            self.record_verified_ironwood_anchor(anchor_height, iw_root);
         }
         self.tip_height = height;
         self.tip_block_hash = block_hash;
@@ -1706,15 +1733,35 @@ impl ZcashHeaderChain {
             return Err(ZcashLightClientError::InsufficientTotalWork);
         }
 
-        // 1. Validate all trailing headers (linkage, version, and PoW when verify_pow = true).
-        let mut trailing_hashes = Vec::with_capacity(proof.trailing_headers.len());
+        // 1. Validate all trailing headers (linkage, version, uniqueness, and PoW when verify_pow = true).
+        let min_net_work = if self.verify_pow {
+            Some(network_min_block_work(&self.network)?)
+        } else {
+            None
+        };
+        let trailing_len = proof.trailing_headers.len();
+        let trailing_start_height = new_tip_height
+            .saturating_add(1)
+            .saturating_sub(trailing_len as u32);
+        let mut seen_hash_to_height: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        if self.checkpoint_height > 0 {
+            seen_hash_to_height.insert(self.checkpoint_block_hash, self.checkpoint_height as u64);
+        }
+        let mut trailing_hashes = Vec::with_capacity(trailing_len);
+        let mut trailing_work = [0u8; 32];
         for (i, hdr) in proof.trailing_headers.iter().enumerate() {
             if hdr.version < 4 {
                 return Err(ZcashLightClientError::InvalidHeaderVersion(hdr.version));
             }
             let h = hdr.block_hash()?;
+            let w = block_work_from_bits(hdr.bits)?;
             if self.verify_pow {
                 let target = check_zcash_pow_limit(&self.network, hdr.bits)?;
+                if let Some(ref min_w) = min_net_work {
+                    if u256_cmp_le(&w, min_w) == core::cmp::Ordering::Less {
+                        return Err(ZcashLightClientError::PowTargetNotMet);
+                    }
+                }
                 let prefix = hdr.header_140_bytes();
                 verify_equihash_200_9(&prefix, &hdr.solution)?;
                 if !hash_meets_target(&h, &target) {
@@ -1723,6 +1770,17 @@ impl ZcashHeaderChain {
             }
             if i > 0 && hdr.prev_block_hash != trailing_hashes[i - 1] {
                 return Err(ZcashLightClientError::PrevHashMismatch);
+            }
+            let hdr_height = trailing_start_height.saturating_add(i as u32) as u64;
+            if let Some(prev_h) = seen_hash_to_height.insert(h, hdr_height) {
+                if prev_h != hdr_height {
+                    return Err(ZcashLightClientError::FlyClientLeafMismatch(
+                        "duplicate block_hash across distinct trailing heights".to_string(),
+                    ));
+                }
+            }
+            if i + 1 < trailing_len {
+                trailing_work = u256_checked_add_le(&trailing_work, &w)?;
             }
             trailing_hashes.push(h);
         }
@@ -1742,6 +1800,23 @@ impl ZcashHeaderChain {
             return Err(ZcashLightClientError::FlyClientLeafMismatch(
                 "mmr_root_node end_target/end_time does not match tip parent header".to_string(),
             ));
+        }
+
+        // Require the unsampled FlyClient tail (`total_work >> effective_delta_log2`) to be
+        // fully covered by `trailing_work` so no unverified high-work suffix blind spot exists.
+        let mut effective_delta_log2 = FLYCLIENT_DELTA_LOG2;
+        while u256_cmp_le(
+            &u256_shr_le(&proof.mmr_root_node.subtree_total_work, effective_delta_log2),
+            &trailing_work,
+        ) == core::cmp::Ordering::Greater
+        {
+            if effective_delta_log2 >= 24 {
+                return Err(ZcashLightClientError::InsufficientTrailingHeaders {
+                    required: trailing_len.saturating_add(1),
+                    got: trailing_len,
+                });
+            }
+            effective_delta_log2 += 1;
         }
 
         // 2. Bind tip header's ZIP-244 hashBlockCommitments to mmr_root_node.hash().
@@ -1785,15 +1860,27 @@ impl ZcashHeaderChain {
         for (idx, sample) in proof.sampled_leaves.iter().enumerate() {
             let leaf = &sample.leaf;
             let hdr = &sample.header;
-            if leaf.consensus_branch_id != proof.branch_id || leaf.start_height != leaf.end_height {
+            if leaf.consensus_branch_id != proof.branch_id
+                || leaf.start_height != leaf.end_height
+                || leaf.start_height < proof.mmr_root_node.start_height
+                || leaf.end_height > proof.mmr_root_node.end_height
+            {
                 return Err(ZcashLightClientError::FlyClientLeafMismatch(format!(
-                    "sample {idx}: invalid branch_id or non-leaf height range"
+                    "sample {idx}: invalid branch_id, non-leaf, or out-of-range height"
                 )));
             }
             if hdr.version < 4 {
                 return Err(ZcashLightClientError::InvalidHeaderVersion(hdr.version));
             }
             let hdr_hash = hdr.block_hash()?;
+            if let Some(prev_h) = seen_hash_to_height.insert(hdr_hash, leaf.start_height) {
+                if prev_h != leaf.start_height {
+                    return Err(ZcashLightClientError::FlyClientLeafMismatch(format!(
+                        "sample {idx}: duplicate block_hash claimed at height {} (already seen at {prev_h})",
+                        leaf.start_height
+                    )));
+                }
+            }
             let expected_work = block_work_from_bits(hdr.bits)?;
             if leaf.subtree_commitment != hdr_hash
                 || leaf.start_time != hdr.time
@@ -1808,6 +1895,11 @@ impl ZcashHeaderChain {
             }
             if self.verify_pow {
                 let target = check_zcash_pow_limit(&self.network, hdr.bits)?;
+                if let Some(ref min_w) = min_net_work {
+                    if u256_cmp_le(&expected_work, min_w) == core::cmp::Ordering::Less {
+                        return Err(ZcashLightClientError::PowTargetNotMet);
+                    }
+                }
                 let prefix = hdr.header_140_bytes();
                 verify_equihash_200_9(&prefix, &hdr.solution)?;
                 if !hash_meets_target(&hdr_hash, &target) {
@@ -1824,7 +1916,7 @@ impl ZcashHeaderChain {
                 &seed,
                 idx,
                 &proof.mmr_root_node.subtree_total_work,
-                FLYCLIENT_DELTA_LOG2,
+                effective_delta_log2,
             );
             if u256_cmp_le(&target_work, &left_work) == core::cmp::Ordering::Less
                 || u256_cmp_le(&target_work, &right_work) != core::cmp::Ordering::Less
@@ -1857,6 +1949,27 @@ impl ZcashHeaderChain {
                 max_allowed: max_confirmed_height,
             });
         }
+        // Bind finalized_leaf to a PoW-verified header in trailing_headers whenever it falls
+        // within the trailing window, and require it to be inside that window when verify_pow=true.
+        if proof.finalized_leaf.end_height >= trailing_start_height as u64
+            && proof.finalized_leaf.end_height < new_tip_height as u64
+        {
+            let t_idx = (proof.finalized_leaf.end_height - trailing_start_height as u64) as usize;
+            let th = &proof.trailing_headers[t_idx];
+            if trailing_hashes[t_idx] != proof.finalized_leaf.subtree_commitment
+                || th.time != proof.finalized_leaf.end_time
+                || th.bits != proof.finalized_leaf.end_target
+            {
+                return Err(ZcashLightClientError::FlyClientLeafMismatch(
+                    "finalized_leaf does not match PoW-verified trailing header".to_string(),
+                ));
+            }
+        } else if self.verify_pow {
+            return Err(ZcashLightClientError::FlyClientLeafMismatch(
+                "finalized_leaf must be backed by a PoW-verified header in trailing_headers"
+                    .to_string(),
+            ));
+        }
         // Defend against low-work trailing-tail anchor forgery: enforce that trailing headers
         // and the requested finalized leaf maintain work consistent with the work-weighted samples.
         let fin_work = block_work_from_bits(proof.finalized_leaf.end_target)?;
@@ -1868,6 +1981,11 @@ impl ZcashHeaderChain {
             ));
         }
         if self.verify_pow {
+            if let Some(ref min_w) = min_net_work {
+                if u256_cmp_le(&fin_work, min_w) == core::cmp::Ordering::Less {
+                    return Err(ZcashLightClientError::PowTargetNotMet);
+                }
+            }
             let mut sample_works: Vec<[u8; 32]> = proof
                 .sampled_leaves
                 .iter()
@@ -1923,6 +2041,9 @@ impl ZcashHeaderChain {
         self.tip_height = new_tip_height;
         self.tip_block_hash = tip_hash;
         self.tip_total_work = proof.mmr_root_node.subtree_total_work;
+        if let Ok(tw) = block_work_from_bits(tip_hdr.bits) {
+            self.tip_last_block_work = tw;
+        }
         self.last_flyclient_root = Some(mmr_root_hash);
         Ok((new_tip_height, tip_hash, finalized_anchor))
     }
@@ -2592,8 +2713,10 @@ mod tests {
             Err(ZcashLightClientError::HeightNotFinalized(101))
         );
 
-        // Advance to height 106 (5 confirmations -> still unconfirmed).
-        for h in 102..=106 {
+        // Advance to height 106 (5 confirmations for block 101 -> still unconfirmed).
+        // Per NU5/ZIP-221 semantics, block 102's header commits block 101's Orchard anchor.
+        advance_synthetic_header(&mut escrow.header_chain, 102, anchor_alice);
+        for h in 103..=106 {
             advance_synthetic_header(&mut escrow.header_chain, h, [h as u8; 32]);
         }
         assert_eq!(
@@ -2680,8 +2803,10 @@ mod tests {
         .unwrap();
         let cmx2 = ExtractedNoteCommitment::from(note2.commitment());
         let (anchor_bob, path_bob) = build_single_leaf_orchard_merkle_proof(cmx2, 12);
-        advance_synthetic_header(&mut escrow.header_chain, 108, anchor_bob);
-        for h in 109..=114 {
+        // Per NU5/ZIP-221 semantics, block 109's header commits block 108's Orchard anchor.
+        advance_synthetic_header(&mut escrow.header_chain, 108, [108u8; 32]);
+        advance_synthetic_header(&mut escrow.header_chain, 109, anchor_bob);
+        for h in 110..=114 {
             advance_synthetic_header(&mut escrow.header_chain, h, [h as u8; 32]);
         }
 
@@ -3392,7 +3517,10 @@ mod tests {
 
         let mut base_chain = ZcashHeaderChain::from_checkpoint("test", 100, [0xaa; 32], [0u8; 32], 6);
         base_chain.verify_pow = false;
-        advance_synthetic_header(&mut base_chain, 101, anc0);
+        advance_synthetic_header(&mut base_chain, 101, [0u8; 32]);
+        // Per NU5/ZIP-221 semantics, block 102 commits block 101's anchor (anc0)
+        // and block 103 commits block 102's anchor (anc1).
+        advance_synthetic_header(&mut base_chain, 102, anc0);
         // Compute anchor for p1 at height 102.
         let mut rho_b2 = [0x42u8; 32];
         rho_b2[31] = 0x03;
@@ -3408,7 +3536,7 @@ mod tests {
         .unwrap();
         let (anc1, _) =
             build_single_leaf_orchard_merkle_proof(ExtractedNoteCommitment::from(note2.commitment()), 2);
-        advance_synthetic_header(&mut base_chain, 102, anc1);
+        advance_synthetic_header(&mut base_chain, 103, anc1);
 
         let mut base_escrow = ZcashIntentEscrow::new(base_chain, None);
         let i0 = base_escrow
@@ -3814,5 +3942,248 @@ mod tests {
         legacy_json.as_object_mut().unwrap().remove("pool");
         let parsed: ZcashIntent = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(parsed.pool, ZcashShieldedPool::Orchard);
+    }
+
+    #[test]
+    fn flyclient_rejects_duplicate_leaf_hashes_and_mismatched_finalized_leaf() {
+        let branch_id = NU5_TESTNET_BRANCH_ID;
+        let start_height = 1000u32;
+        let tip_height = 1020u32;
+        let leaf_count = (tip_height - start_height) as usize;
+
+        // Build headers where index 14 (trailing_start_height) duplicates checkpoint header[0],
+        // keeping trailing_headers[1..] validly prev_block_hash-linked.
+        let mut headers: Vec<ZcashBlockHeader> = Vec::with_capacity(leaf_count);
+        let mut leaves = Vec::with_capacity(leaf_count);
+        let mut prev_hash = [0x12u8; 32];
+        for h in start_height..tip_height {
+            let hdr = if h == start_height + 14 {
+                headers[0].clone()
+            } else {
+                ZcashBlockHeader {
+                    version: 5,
+                    prev_block_hash: prev_hash,
+                    merkle_root: [0x22; 32],
+                    block_commitments: [0x33; 32],
+                    time: 1_720_000_000 + h * 75,
+                    bits: 0x1d00_ffff,
+                    nonce: [(h & 0xff) as u8; 32],
+                    solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+                }
+            };
+            let h_hash = hdr.block_hash().unwrap();
+            prev_hash = h_hash;
+            let leaf = Zip221NodeV2::leaf_from_block_meta_v3(
+                branch_id,
+                h as u64,
+                h_hash,
+                hdr.time,
+                hdr.bits,
+                [0x55; 32],
+                [0x66; 32],
+                0,
+                0,
+                None,
+            )
+            .unwrap();
+            headers.push(hdr);
+            leaves.push(leaf);
+        }
+
+        let mmr = Zip221MmrBuilder::from_leaves(leaves.clone()).unwrap();
+        let mmr_root = mmr.root().unwrap();
+        let mmr_root_hash = mmr_root.hash();
+        let tip_auth_data_root = [0x91u8; 32];
+
+        let mut trailing_headers = Vec::new();
+        for h in (tip_height - 6)..tip_height {
+            trailing_headers.push(headers[(h - start_height) as usize].clone());
+        }
+        trailing_headers.push(ZcashBlockHeader {
+            version: 5,
+            prev_block_hash: headers[leaf_count - 1].block_hash().unwrap(),
+            merkle_root: [0x99; 32],
+            block_commitments: compute_nu5_block_commitments(&mmr_root_hash, &tip_auth_data_root),
+            time: 1_720_000_000 + tip_height * 75,
+            bits: 0x1d00_ffff,
+            nonce: [0x99; 32],
+            solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+        });
+        let trailing_hashes: Vec<[u8; 32]> = trailing_headers
+            .iter()
+            .map(|h| h.block_hash().unwrap())
+            .collect();
+        let tip_hash = *trailing_hashes.last().unwrap();
+        let seed = compute_flyclient_seed(&tip_hash, &mmr_root, &trailing_hashes);
+
+        let mut work_starts = Vec::with_capacity(leaf_count);
+        let mut work_ends = Vec::with_capacity(leaf_count);
+        let mut running = [0u8; 32];
+        for l in &leaves {
+            work_starts.push(running);
+            running = u256_checked_add_le(&running, &l.subtree_total_work).unwrap();
+            work_ends.push(running);
+        }
+
+        // Force sampling of enough points to hit the duplicated pair.
+        let (cp_leaf, cp_path) = mmr.prove_leaf(0).unwrap();
+        let (fin_leaf, fin_path) = mmr.prove_leaf(leaf_count - 2).unwrap(); // height 1018 (inside trailing window)
+
+        let mut sampled_leaves = Vec::new();
+        for idx in 0..64 {
+            let target = flyclient_sample_target_work(
+                &seed,
+                idx,
+                &mmr_root.subtree_total_work,
+                FLYCLIENT_DELTA_LOG2,
+            );
+            let leaf_idx = (0..leaf_count)
+                .find(|&li| {
+                    u256_cmp_le(&target, &work_starts[li]) != core::cmp::Ordering::Less
+                        && u256_cmp_le(&target, &work_ends[li]) == core::cmp::Ordering::Less
+                })
+                .unwrap();
+            let (leaf, path) = mmr.prove_leaf(leaf_idx).unwrap();
+            sampled_leaves.push(FlyClientSampledLeaf {
+                header: headers[leaf_idx].clone(),
+                leaf,
+                path,
+            });
+        }
+        let mut chain = ZcashHeaderChain::from_checkpoint(
+            "test",
+            start_height,
+            headers[0].block_hash().unwrap(),
+            [0u8; 32],
+            6,
+        );
+        chain.verify_pow = false;
+        chain.flyclient_samples = 64;
+
+        // Duplicate header at distinct leaf heights (4 vs 5) must be rejected.
+        let dup_proof = FlyClientProof {
+            branch_id,
+            trailing_headers: trailing_headers.clone(),
+            tip_auth_data_root,
+            mmr_root_node: mmr_root.clone(),
+            finalized_leaf: fin_leaf.clone(),
+            finalized_path: fin_path.clone(),
+            checkpoint_proof: Some((cp_leaf.clone(), cp_path.clone())),
+            sampled_leaves: sampled_leaves.clone(),
+        };
+        assert!(matches!(
+            chain.submit_flyclient_proof(&dup_proof),
+            Err(ZcashLightClientError::FlyClientLeafMismatch(_))
+        ));
+
+        // Unique headers with tampered finalized_leaf metadata inside trailing window must be rejected.
+        let mut uniq_headers = Vec::with_capacity(leaf_count);
+        let mut uniq_leaves = Vec::with_capacity(leaf_count);
+        let mut ph = [0x42u8; 32];
+        for h in start_height..tip_height {
+            let hdr = ZcashBlockHeader {
+                version: 5,
+                prev_block_hash: ph,
+                merkle_root: [0x22; 32],
+                block_commitments: [0x33; 32],
+                time: 1_720_000_000 + h * 75,
+                bits: 0x1d00_ffff,
+                nonce: [(h & 0xff) as u8; 32],
+                solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+            };
+            let hh = hdr.block_hash().unwrap();
+            ph = hh;
+            uniq_leaves.push(
+                Zip221NodeV2::leaf_from_block_meta_v3(
+                    branch_id,
+                    h as u64,
+                    hh,
+                    hdr.time,
+                    hdr.bits,
+                    [0x55; 32],
+                    [0x66; 32],
+                    0,
+                    0,
+                    None,
+                )
+                .unwrap(),
+            );
+            uniq_headers.push(hdr);
+        }
+        let u_mmr = Zip221MmrBuilder::from_leaves(uniq_leaves.clone()).unwrap();
+        let u_root = u_mmr.root().unwrap();
+        let u_root_hash = u_root.hash();
+        let mut u_trailing = Vec::new();
+        for h in (tip_height - 6)..tip_height {
+            u_trailing.push(uniq_headers[(h - start_height) as usize].clone());
+        }
+        u_trailing.push(ZcashBlockHeader {
+            version: 5,
+            prev_block_hash: uniq_headers[leaf_count - 1].block_hash().unwrap(),
+            merkle_root: [0x99; 32],
+            block_commitments: compute_nu5_block_commitments(&u_root_hash, &tip_auth_data_root),
+            time: 1_720_000_000 + tip_height * 75,
+            bits: 0x1d00_ffff,
+            nonce: [0x99; 32],
+            solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+        });
+        let u_th: Vec<[u8; 32]> = u_trailing.iter().map(|h| h.block_hash().unwrap()).collect();
+        let u_seed = compute_flyclient_seed(u_th.last().unwrap(), &u_root, &u_th);
+        let mut u_ws = Vec::with_capacity(leaf_count);
+        let mut u_we = Vec::with_capacity(leaf_count);
+        let mut ur = [0u8; 32];
+        for l in &uniq_leaves {
+            u_ws.push(ur);
+            ur = u256_checked_add_le(&ur, &l.subtree_total_work).unwrap();
+            u_we.push(ur);
+        }
+        let mut u_samples = Vec::new();
+        for idx in 0..8 {
+            let target = flyclient_sample_target_work(
+                &u_seed,
+                idx,
+                &u_root.subtree_total_work,
+                FLYCLIENT_DELTA_LOG2,
+            );
+            let li = (0..leaf_count)
+                .find(|&li| {
+                    u256_cmp_le(&target, &u_ws[li]) != core::cmp::Ordering::Less
+                        && u256_cmp_le(&target, &u_we[li]) == core::cmp::Ordering::Less
+                })
+                .unwrap();
+            let (l, p) = u_mmr.prove_leaf(li).unwrap();
+            u_samples.push(FlyClientSampledLeaf {
+                header: uniq_headers[li].clone(),
+                leaf: l,
+                path: p,
+            });
+        }
+        let (ucp, ucp_p) = u_mmr.prove_leaf(0).unwrap();
+        let (ufin, ufin_p) = u_mmr.prove_leaf(leaf_count - 6).unwrap(); // height 1014 (trailing_start_height)
+        let mut bad_ufin = ufin;
+        bad_ufin.end_time += 1;
+        let mut u_chain = ZcashHeaderChain::from_checkpoint(
+            "test",
+            start_height,
+            uniq_headers[0].block_hash().unwrap(),
+            [0u8; 32],
+            6,
+        );
+        u_chain.verify_pow = false;
+        u_chain.flyclient_samples = 8;
+        let bad_fin_proof = FlyClientProof {
+            branch_id,
+            trailing_headers: u_trailing,
+            tip_auth_data_root,
+            mmr_root_node: u_root,
+            finalized_leaf: bad_ufin,
+            finalized_path: ufin_p,
+            checkpoint_proof: Some((ucp, ucp_p)),
+            sampled_leaves: u_samples,
+        };
+        assert!(matches!(
+            u_chain.submit_flyclient_proof(&bad_fin_proof),
+            Err(ZcashLightClientError::FlyClientLeafMismatch(_))
+        ));
     }
 }

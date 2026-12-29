@@ -285,6 +285,7 @@ impl FastBridgeStore {
             if !same_deposit
                 && existing.status == IntentStatus::Open
                 && inp.now_unix >= existing.expiry_unix
+                && !self.in_flight.contains(&key)
             {
                 // Fall through and replace expired squatted Open intent.
             } else {

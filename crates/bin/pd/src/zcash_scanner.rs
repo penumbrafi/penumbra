@@ -448,11 +448,15 @@ impl ZcashVaultRuntime {
         };
         let json = serde_json::to_string_pretty(&persisted)
             .map_err(|e| format!("serialize zcash vault: {e}"))?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+        let write_res = (|| -> Result<(), String> {
             use std::io::Write as _;
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
@@ -465,15 +469,20 @@ impl ZcashVaultRuntime {
                 .map_err(|e| format!("write {}: {e}", tmp.display()))?;
             file.sync_all()
                 .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("rename {}: {e}", self.path.display()))?;
-        if let Some(parent) = self.path.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
+            drop(file);
+            std::fs::rename(&tmp, &self.path)
+                .map_err(|e| format!("rename {}: {e}", self.path.display()))?;
+            if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
             }
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        Ok(())
+        write_res
     }
 
     /// Derive & register a unique diversified Zcash Orchard Unified Address for `recipient_pq_addr`.
@@ -499,7 +508,7 @@ impl ZcashVaultRuntime {
         }
         if self.routes.get(&raw).map(|s| s.as_str()) != Some(clean) {
             self.routes.insert(raw, clean.to_string());
-            let _ = self.save();
+            self.save()?;
         }
         let is_testnet = self.network != NetworkType::Main;
         let user_notes: Vec<ZcashMintedNoteRecord> = self

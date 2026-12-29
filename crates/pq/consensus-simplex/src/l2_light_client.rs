@@ -287,7 +287,11 @@ pub fn verify_base_l2_update(
             let mut addr = [0u8; 20];
             addr.copy_from_slice(&word[12..32]);
 
-            // Verify game_proxy slot 0 holds status == 2 (DEFENDER_WINS) in its lowest byte.
+            // OP Stack FaultDisputeGame slot 0 packs right-to-left:
+            //   bytes 24..32: createdAt (uint64)
+            //   bytes 16..24: resolvedAt (uint64)
+            //   byte  15:     status (uint8, 2 = DEFENDER_WINS)
+            //   bytes 0..15:  must be zero
             let status_raw = verify_account_storage_proof(
                 l1_state_root,
                 addr,
@@ -297,8 +301,14 @@ pub fn verify_base_l2_update(
             )?
             .ok_or(L2LcError::GameNotDefenderWins(0))?;
             let status_word = decode_eip1186_storage_word(&status_raw)?;
-            let status = status_word[31];
-            if status != 2 {
+            let status = status_word[15];
+            let created_at = u64::from_be_bytes(status_word[24..32].try_into().unwrap());
+            let resolved_at = u64::from_be_bytes(status_word[16..24].try_into().unwrap());
+            if status_word[0..15] != [0u8; 15]
+                || status != 2
+                || created_at == 0
+                || resolved_at < created_at
+            {
                 return Err(L2LcError::GameNotDefenderWins(status));
             }
             addr
@@ -584,18 +594,29 @@ impl BaseLightClientStore {
     pub fn save(&self, path: &Path) -> Result<(), L2LcError> {
         use std::io::Write as _;
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| L2LcError::Io(e.to_string()))?;
         }
         let json = serde_json::to_vec_pretty(self).map_err(|e| L2LcError::Io(e.to_string()))?;
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| L2LcError::Io(e.to_string()))?;
-        f.write_all(&json).map_err(|e| L2LcError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| L2LcError::Io(e.to_string()))?;
-        drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| L2LcError::Io(e.to_string()))?;
-        Ok(())
+        let res = (|| -> Result<(), L2LcError> {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| L2LcError::Io(e.to_string()))?;
+            f.write_all(&json).map_err(|e| L2LcError::Io(e.to_string()))?;
+            f.sync_all().map_err(|e| L2LcError::Io(e.to_string()))?;
+            drop(f);
+            std::fs::rename(&tmp, path).map_err(|e| L2LcError::Io(e.to_string()))?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn record_header(&mut self, hdr: VerifiedBaseHeader) {
@@ -725,18 +746,29 @@ impl ArbLightClientStore {
     pub fn save(&self, path: &Path) -> Result<(), L2LcError> {
         use std::io::Write as _;
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| L2LcError::Io(e.to_string()))?;
         }
         let json = serde_json::to_vec_pretty(self).map_err(|e| L2LcError::Io(e.to_string()))?;
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| L2LcError::Io(e.to_string()))?;
-        f.write_all(&json).map_err(|e| L2LcError::Io(e.to_string()))?;
-        f.sync_all().map_err(|e| L2LcError::Io(e.to_string()))?;
-        drop(f);
-        std::fs::rename(&tmp, path).map_err(|e| L2LcError::Io(e.to_string()))?;
-        Ok(())
+        let res = (|| -> Result<(), L2LcError> {
+            let mut f = std::fs::File::create(&tmp).map_err(|e| L2LcError::Io(e.to_string()))?;
+            f.write_all(&json).map_err(|e| L2LcError::Io(e.to_string()))?;
+            f.sync_all().map_err(|e| L2LcError::Io(e.to_string()))?;
+            drop(f);
+            std::fs::rename(&tmp, path).map_err(|e| L2LcError::Io(e.to_string()))?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn record_header(&mut self, hdr: VerifiedArbHeader) {
@@ -836,10 +868,17 @@ mod tests {
         let game_code_hash = keccak256(&game_code);
         let game_proxy = [0xAB; 20];
 
-        // Build game proxy storage trie with slot 0 = status 2 (DEFENDER_WINS)
-        let (game_storage_root, game_status_proof) =
-            build_mpt_proof(&[(keccak256(&[0u8; 32]).to_vec(), encode_rlp_u64(2))], &keccak256(&[0u8; 32]))
-                .unwrap();
+        // Build game proxy storage trie with packed Solidity slot 0:
+        // status = 2 (DEFENDER_WINS) at byte 15, resolvedAt at bytes 16..24, createdAt at bytes 24..32.
+        let mut slot0_word = [0u8; 32];
+        slot0_word[15] = 2;
+        slot0_word[16..24].copy_from_slice(&1_735_003_600u64.to_be_bytes());
+        slot0_word[24..32].copy_from_slice(&1_735_000_000u64.to_be_bytes());
+        let (game_storage_root, game_status_proof) = build_mpt_proof(
+            &[(keccak256(&[0u8; 32]).to_vec(), encode_rlp_bytes(&slot0_word[15..32]))],
+            &keccak256(&[0u8; 32]),
+        )
+        .unwrap();
         let game_acct_rlp = encode_rlp_list(&[
             encode_rlp_u64(1),
             encode_rlp_u64(0),
@@ -957,6 +996,65 @@ mod tests {
                 BASE_SEPOLIA_DISPUTE_GAME_FACTORY
             ),
             Err(L2LcError::GameCodeHashMismatch)
+        ));
+
+        // Legacy mispacked slot 0 (status_word[31] == 2, status_word[15] == 0) MUST be rejected!
+        let (bad_game_storage_root, bad_game_status_proof) = build_mpt_proof(
+            &[(keccak256(&[0u8; 32]).to_vec(), encode_rlp_u64(2))],
+            &keccak256(&[0u8; 32]),
+        )
+        .unwrap();
+        let bad_game_acct_rlp = encode_rlp_list(&[
+            encode_rlp_u64(1),
+            encode_rlp_u64(0),
+            encode_rlp_bytes(&bad_game_storage_root),
+            encode_rlp_bytes(&game_code_hash),
+        ]);
+        let mut slot2_b = [0u8; 32];
+        slot2_b[31] = 2;
+        let mut proxy_word_b = [0u8; 32];
+        proxy_word_b[12..32].copy_from_slice(&game_proxy);
+        let dgf_elem_slot_b = dynamic_array_element_slot(BASE_DGF_DISPUTE_GAMES_SLOT, 5);
+        let (dgf_storage_root_b, dgf_slot_proof_b) = build_mpt_proof(
+            &[(keccak256(&dgf_elem_slot_b).to_vec(), encode_rlp_bytes(&proxy_word_b[12..32]))],
+            &keccak256(&dgf_elem_slot_b),
+        )
+        .unwrap();
+        let dgf_acct_rlp_b = encode_rlp_list(&[
+            encode_rlp_u64(1),
+            encode_rlp_u64(0),
+            encode_rlp_bytes(&dgf_storage_root_b),
+            encode_rlp_bytes(&[0xDD; 32]),
+        ]);
+        let bad_state_entries = vec![
+            (keccak256(&BASE_SEPOLIA_DISPUTE_GAME_FACTORY).to_vec(), dgf_acct_rlp_b),
+            (keccak256(&game_proxy).to_vec(), bad_game_acct_rlp),
+        ];
+        let (bad_l1_root, bad_dgf_acct_proof) =
+            build_mpt_proof(&bad_state_entries, &keccak256(&BASE_SEPOLIA_DISPUTE_GAME_FACTORY)).unwrap();
+        let (_, bad_game_acct_proof) =
+            build_mpt_proof(&bad_state_entries, &keccak256(&game_proxy)).unwrap();
+        let bad_dgf = BaseL2Update {
+            l1_block_number: 12_400_000,
+            source: BaseAnchorSource::DisputeGameFactory {
+                game_index: 5,
+                dgf_account_proof: bad_dgf_acct_proof,
+                dgf_slot_proof: dgf_slot_proof_b,
+                game_status_proof: bad_game_status_proof,
+            },
+            game_account_proof: bad_game_acct_proof,
+            game_code,
+            l2_header_rlp: upd_dgf.l2_header_rlp,
+            withdrawal_storage_root: wd_root,
+        };
+        assert!(matches!(
+            verify_base_l2_update(
+                bad_l1_root,
+                &bad_dgf,
+                BASE_SEPOLIA_ANCHOR_STATE_REGISTRY,
+                BASE_SEPOLIA_DISPUTE_GAME_FACTORY
+            ),
+            Err(L2LcError::GameNotDefenderWins(0))
         ));
     }
 

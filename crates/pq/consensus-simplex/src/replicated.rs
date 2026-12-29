@@ -1264,10 +1264,14 @@ pub async fn spawn_replicated_simplex_driver(
         let _ = std::fs::create_dir_all(bdir);
     }
 
-    let mut hwm = match hwm_path.as_deref().and_then(|p| std::fs::read(p).ok()) {
-        Some(bytes) => PersistedReplicatedHwm::from_postcard_compat(&bytes)
-            .map_err(|e| format!("corrupt replicated_hwm.postcard (refusing unsafe boot): {e:?}"))?,
-        None => PersistedReplicatedHwm::default(),
+    let mut hwm = match hwm_path.as_deref() {
+        Some(p) if p.exists() => {
+            let bytes = std::fs::read(p)
+                .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+            PersistedReplicatedHwm::from_postcard_compat(&bytes)
+                .map_err(|e| format!("corrupt replicated_hwm.postcard (refusing unsafe boot): {e:?}"))?
+        }
+        _ => PersistedReplicatedHwm::default(),
     };
 
     // Seed epoch 0 registrations into `epoch_registrations`.
@@ -3244,28 +3248,39 @@ impl ReplicatedSimplexActor {
             combined_bytes = combined_bytes.saturating_add(b.len());
             pq_txs.push(b.clone());
         }
-        // Track proposal inclusion attempts so txs that keep failing execution are auto-evicted
-        // after 3 uncommitted proposals even if the host fails to explicitly report rejections.
-        let mut stale_v1 = Vec::new();
+        // Track proposal inclusion attempts so txs that stall in repeated uncommitted proposals
+        // are dropped from the local mempool without permanently quarantining valid txs in
+        // `rejected_seen`, and filter stale txs OUT before encoding `da_payload`.
+        const MAX_PROPOSAL_ATTEMPTS: u8 = 12;
+        let mut stale_v1 = std::collections::BTreeSet::new();
         for b in &v1_txs {
             let k = tx_dedup_key(1, b);
             let c = self.proposal_attempts.entry(k).or_insert(0);
             *c = c.saturating_add(1);
-            if *c > 3 {
-                stale_v1.push(k);
+            if *c > MAX_PROPOSAL_ATTEMPTS {
+                stale_v1.insert(k);
             }
         }
-        let mut stale_pq = Vec::new();
+        let mut stale_pq = std::collections::BTreeSet::new();
         for b in &pq_txs {
             let k = tx_dedup_key(2, b);
             let c = self.proposal_attempts.entry(k).or_insert(0);
             *c = c.saturating_add(1);
-            if *c > 3 {
-                stale_pq.push(k);
+            if *c > MAX_PROPOSAL_ATTEMPTS {
+                stale_pq.insert(k);
             }
         }
         if !stale_v1.is_empty() || !stale_pq.is_empty() {
-            self.evict_rejected_txs(stale_v1, stale_pq);
+            v1_txs.retain(|b| !stale_v1.contains(&tx_dedup_key(1, b)));
+            pq_txs.retain(|b| !stale_pq.contains(&tx_dedup_key(2, b)));
+            for k in &stale_v1 {
+                self.proposal_attempts.remove(k);
+            }
+            for k in &stale_pq {
+                self.proposal_attempts.remove(k);
+            }
+            self.v1_mempool.retain(|(k, _)| !stale_v1.contains(k));
+            self.pq_mempool.retain(|(k, _)| !stale_pq.contains(k));
         }
 
         let Ok(da_payload) = encode_replicated_da_payload(slot_time_ms, &v1_txs, &pq_txs) else {

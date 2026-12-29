@@ -10,6 +10,7 @@
 //! Validators verify the 1-bit `R1csProof` without ever seeing plaintext `collateral`,
 //! `debt_principal`, `apr_bps`, `maint_bps`, `window_blocks`, or the exact liquidation price.
 
+use ligerito::AdmissionPolicy;
 use ligerito_binary_fields::BinaryElem128 as F;
 use serde::{Deserialize, Serialize};
 
@@ -354,12 +355,39 @@ pub fn prove_vault_solvency(
     r1cs_proof::prove(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, VAULT_SOLVENCY_QUERIES)
 }
 
+/// Client-side prover enforcing an explicit [`AdmissionPolicy`] (e.g. `Release128` with Grover-halved grinding).
+pub fn prove_vault_solvency_with_policy(
+    pub_in: &VaultSolvencyPublic,
+    witness: &VaultSolvencyWitness,
+    policy: AdmissionPolicy,
+    grind_bits: u32,
+) -> Result<R1csProof, R1csError> {
+    let mut cs = Cs::new_prover();
+    synthesize_vault_solvency(&mut cs, pub_in, Some(witness));
+    let ctx = pub_in.context_bytes();
+    let q = r1cs_proof::queries_for_policy_and_rate(policy, grind_bits, 3)
+        .ok_or_else(|| R1csError::Ligerito("no admissible rate-1/8 query count".into()))?;
+    r1cs_proof::prove_grinded_with_rate(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, q, grind_bits, 3)
+}
+
 /// Validator-side verifier: checks only public `(vault_cm, terms_hash, mark_price_micro, blocks_elapsed, is_long)`.
 pub fn verify_vault_solvency(pub_in: &VaultSolvencyPublic, proof: &R1csProof) -> bool {
     let mut cs = Cs::new_verifier();
     synthesize_vault_solvency(&mut cs, pub_in, None);
     let ctx = pub_in.context_bytes();
     r1cs_proof::verify(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, proof, VAULT_SOLVENCY_QUERIES)
+}
+
+/// Validator-side verifier enforcing an explicit [`AdmissionPolicy`] (e.g. `Release128`).
+pub fn verify_vault_solvency_with_policy(
+    pub_in: &VaultSolvencyPublic,
+    proof: &R1csProof,
+    policy: AdmissionPolicy,
+) -> bool {
+    let mut cs = Cs::new_verifier();
+    synthesize_vault_solvency(&mut cs, pub_in, None);
+    let ctx = pub_in.context_bytes();
+    r1cs_proof::verify_with_policy(&cs, VAULT_SOLVENCY_DOMAIN, &ctx, proof, policy)
 }
 
 #[cfg(test)]

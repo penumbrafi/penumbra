@@ -78,6 +78,8 @@ pub struct SolverLeaderboardRow {
 pub struct DexIntentSnapshot {
     pub escrow_pq_addr: String,
     pub open_intents: Vec<DexIntent>,
+    #[serde(default)]
+    pub pending_releases: Vec<DexIntent>,
     pub recent_fills: Vec<DexIntent>,
     pub total_submitted: u64,
     pub total_filled: u64,
@@ -131,6 +133,8 @@ pub struct DexIntentStore {
     pub intents: BTreeMap<String, DexIntent>,
     #[serde(skip)]
     in_flight: BTreeSet<String>,
+    #[serde(skip)]
+    pending_registrations: BTreeSet<String>,
     #[serde(default)]
     pub total_submitted: u64,
     #[serde(default)]
@@ -221,7 +225,9 @@ impl DexIntentStore {
         let mut closed: Vec<(u64, String)> = self
             .intents
             .iter()
-            .filter(|(_, it)| it.status != DexIntentStatus::Open)
+            .filter(|(_, it)| {
+                it.status != DexIntentStatus::Open && it.status != DexIntentStatus::PendingRelease
+            })
             .map(|(id, it)| (it.fill_height.unwrap_or(it.created_height), id.clone()))
             .collect();
         closed.sort();
@@ -251,7 +257,9 @@ impl DexIntentStore {
             .intents
             .values()
             .any(|it| it.status != DexIntentStatus::Open && it.status != DexIntentStatus::PendingRelease);
-        if self.intents.len() >= MAX_DEX_INTENTS && !has_closed {
+        if self.intents.len().saturating_add(self.pending_registrations.len()) >= MAX_DEX_INTENTS
+            && !has_closed
+        {
             return Err(DexIntentError::CapacityReached);
         }
         let expiry_height = input.current_height.saturating_add(ttl);
@@ -264,10 +272,138 @@ impl DexIntentStore {
             expiry_height,
             &input.nonce_hex,
         );
-        if self.intents.contains_key(&intent_id) {
+        if self.intents.contains_key(&intent_id)
+            || self.pending_registrations.contains(&intent_id)
+        {
             return Err(DexIntentError::Duplicate(intent_id));
         }
         Ok(intent_id)
+    }
+
+    /// Atomically reserve capacity and a fixed `(intent_id, expiry_height)` before submitting
+    /// the maker's escrow transaction on-chain. Caller MUST pair with `register_intent_reserved`
+    /// or `release_register_reservation`.
+    pub fn reserve_register_intent(
+        &mut self,
+        input: &RegisterDexIntentInput,
+    ) -> Result<(String, u64), DexIntentError> {
+        let intent_id = self.precheck_register_intent(input)?;
+        let ttl = input.ttl_blocks.unwrap_or(DEFAULT_INTENT_TTL_BLOCKS);
+        let expiry_height = input.current_height.saturating_add(ttl);
+        self.pending_registrations.insert(intent_id.clone());
+        Ok((intent_id, expiry_height))
+    }
+
+    pub fn release_register_reservation(&mut self, intent_id: &str) {
+        self.pending_registrations.remove(intent_id.trim());
+    }
+
+    /// Register a previously reserved intent using the exact `expiry_height` from
+    /// `reserve_register_intent`.
+    pub fn register_intent_reserved(
+        &mut self,
+        reserved_intent_id: &str,
+        reserved_expiry_height: u64,
+        input: RegisterDexIntentInput,
+    ) -> Result<DexIntent, DexIntentError> {
+        self.pending_registrations.remove(reserved_intent_id.trim());
+        let in_d = input.input_denom.trim();
+        let out_d = input.output_denom.trim();
+        let intent_id = compute_dex_intent_id(
+            &input.maker_pq_addr,
+            in_d,
+            out_d,
+            input.input_amount,
+            input.min_output_amount,
+            reserved_expiry_height,
+            &input.nonce_hex,
+        );
+        if intent_id != reserved_intent_id.trim() {
+            return Err(DexIntentError::Invalid("reserved intent id mismatch"));
+        }
+        self.prune_closed_if_needed();
+        if self.intents.len() >= MAX_DEX_INTENTS {
+            return Err(DexIntentError::CapacityReached);
+        }
+        if self.intents.contains_key(&intent_id) {
+            return Err(DexIntentError::Duplicate(intent_id));
+        }
+        let intent = DexIntent {
+            intent_id: intent_id.clone(),
+            maker_pq_addr: input.maker_pq_addr.trim().to_string(),
+            input_denom: in_d.to_string(),
+            output_denom: out_d.to_string(),
+            input_amount: input.input_amount,
+            min_output_amount: input.min_output_amount,
+            created_height: input.current_height,
+            expiry_height: reserved_expiry_height,
+            escrow_note_hex: input.escrow_note_hex,
+            escrow_position: input.escrow_position,
+            escrow_tx_hash: input.escrow_tx_hash,
+            cancel_auth_hash_hex: input.cancel_auth_hash_hex.map(|s| s.trim().to_ascii_lowercase()),
+            status: DexIntentStatus::Open,
+            filled_by: None,
+            solver_label: None,
+            fill_output_amount: None,
+            fill_tx_hash: None,
+            release_tx_hash: None,
+            fill_height: None,
+            improvement_bps: None,
+        };
+        self.intents.insert(intent_id, intent.clone());
+        self.total_submitted += 1;
+        Ok(intent)
+    }
+
+    /// Reserve a `PendingRelease` intent for idempotent escrow release retry.
+    pub fn begin_retry_release(&mut self, intent_id: &str) -> Result<DexIntent, DexIntentError> {
+        let id = intent_id.trim();
+        if self.in_flight.contains(id) {
+            return Err(DexIntentError::InFlight(id.to_string()));
+        }
+        let intent = self
+            .intents
+            .get(id)
+            .ok_or_else(|| DexIntentError::NotFound(id.to_string()))?;
+        if intent.status != DexIntentStatus::PendingRelease {
+            return Err(DexIntentError::NotOpen(id.to_string(), intent.status));
+        }
+        let cloned = intent.clone();
+        self.in_flight.insert(id.to_string());
+        Ok(cloned)
+    }
+
+    /// Finish a `PendingRelease` retry once the escrow release tx commits on-chain.
+    pub fn complete_retry_release(
+        &mut self,
+        intent_id: &str,
+        release_tx_hash: String,
+    ) -> Result<DexIntent, DexIntentError> {
+        let id = intent_id.trim();
+        self.in_flight.remove(id);
+        let intent = self
+            .intents
+            .get_mut(id)
+            .ok_or_else(|| DexIntentError::NotFound(id.to_string()))?;
+        if intent.status != DexIntentStatus::PendingRelease {
+            return Err(DexIntentError::NotOpen(id.to_string(), intent.status));
+        }
+        let output_amount = intent.fill_output_amount.unwrap_or(intent.min_output_amount);
+        let improvement_bps = if intent.min_output_amount > 0 {
+            (((output_amount.saturating_sub(intent.min_output_amount) as u128) * 10_000)
+                / (intent.min_output_amount as u128))
+                .min(u64::MAX as u128) as u64
+        } else {
+            0
+        };
+        intent.status = DexIntentStatus::Filled;
+        intent.release_tx_hash = Some(release_tx_hash);
+        intent.improvement_bps = Some(improvement_bps);
+        self.total_filled += 1;
+        self.total_improvement_bps = self
+            .total_improvement_bps
+            .saturating_add(improvement_bps as u128);
+        Ok(intent.clone())
     }
 
     /// Record that a solver's fill tx has committed on-chain while escrow release needs retry.
@@ -540,6 +676,7 @@ impl DexIntentStore {
 
     pub fn snapshot(&self, escrow_pq_addr: String, current_height: u64) -> DexIntentSnapshot {
         let mut open_intents = Vec::new();
+        let mut pending_releases = Vec::new();
         let mut recent_fills = Vec::new();
         let mut solver_map: BTreeMap<String, (String, u64, u128, u128)> = BTreeMap::new();
 
@@ -549,6 +686,11 @@ impl DexIntentStore {
                     let mut redacted = intent.clone();
                     redacted.escrow_note_hex.clear();
                     open_intents.push(redacted);
+                }
+                DexIntentStatus::PendingRelease => {
+                    let mut redacted = intent.clone();
+                    redacted.escrow_note_hex.clear();
+                    pending_releases.push(redacted);
                 }
                 DexIntentStatus::Filled => {
                     let mut redacted = intent.clone();
@@ -603,6 +745,7 @@ impl DexIntentStore {
         DexIntentSnapshot {
             escrow_pq_addr,
             open_intents,
+            pending_releases,
             recent_fills,
             total_submitted: self.total_submitted,
             total_filled: self.total_filled,
@@ -724,5 +867,69 @@ mod tests {
         assert!(!exp2);
         let done2 = store.complete_cancel(&i2.intent_id, exp2).unwrap();
         assert_eq!(done2.status, DexIntentStatus::Cancelled);
+    }
+
+    #[test]
+    fn pending_release_survives_pruning_and_retries_cleanly() {
+        let mut store = DexIntentStore::default();
+        let pr_in = mk_input("pending-rel", 100_000, 1, 100);
+        let pr_intent = store.register_intent(pr_in).unwrap();
+        let pr_id = pr_intent.intent_id.clone();
+        store
+            .mark_pending_release(
+                &pr_id,
+                "penumbra2_solver".into(),
+                "solver-1".into(),
+                105_000,
+                "filltx1".into(),
+                5,
+            )
+            .unwrap();
+        // Fill store to MAX_DEX_INTENTS with Filled intents so pruning runs.
+        for i in 0..MAX_DEX_INTENTS {
+            let inp = mk_input(&format!("n-{i}"), 1_000, 10, 100);
+            let it = store.register_intent(inp).unwrap();
+            store
+                .intents
+                .get_mut(&it.intent_id)
+                .unwrap()
+                .status = DexIntentStatus::Filled;
+        }
+        assert!(store.intents.contains_key(&pr_id), "PendingRelease must never be pruned");
+        let snap = store.snapshot("escrow".into(), 20);
+        assert_eq!(snap.pending_releases.len(), 1);
+        assert!(snap.pending_releases[0].escrow_note_hex.is_empty());
+
+        // Retry transitions PendingRelease -> Filled idempotently.
+        let r = store.begin_retry_release(&pr_id).unwrap();
+        assert_eq!(r.status, DexIntentStatus::PendingRelease);
+        assert!(matches!(
+            store.begin_retry_release(&pr_id),
+            Err(DexIntentError::InFlight(_))
+        ));
+        let done = store.complete_retry_release(&pr_id, "reltx1".into()).unwrap();
+        assert_eq!(done.status, DexIntentStatus::Filled);
+        assert_eq!(done.release_tx_hash.as_deref(), Some("reltx1"));
+        assert!(matches!(
+            store.begin_retry_release(&pr_id),
+            Err(DexIntentError::NotOpen(_, DexIntentStatus::Filled))
+        ));
+    }
+
+    #[test]
+    fn reserve_register_intent_blocks_duplicate_before_commit() {
+        let mut store = DexIntentStore::default();
+        let inp = mk_input("dup-res", 50_000, 100, 20);
+        let (rid, exp) = store.reserve_register_intent(&inp).unwrap();
+        assert_eq!(exp, 120);
+        assert!(matches!(
+            store.reserve_register_intent(&inp),
+            Err(DexIntentError::Duplicate(_))
+        ));
+        let mut moved = inp;
+        moved.current_height = 105; // commit height moved past reserve height
+        let reg = store.register_intent_reserved(&rid, exp, moved).unwrap();
+        assert_eq!(reg.intent_id, rid);
+        assert_eq!(reg.expiry_height, 120);
     }
 }
