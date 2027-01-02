@@ -1,5 +1,6 @@
 [Penumbra](./penumbra.md)
 - [Penumbra v2 (Post-Quantum)](./v2/overview.md)
+  - [End-to-End Architecture](./v2/architecture_end_to_end.md)
   - [Binary Fields & Vision-4](./v2/binary_fields_vision.md)
   - [Ligerito HVZK & Query Grinding](./v2/ligerito_hvzk.md)
   - [R1CS Circuits](./v2/circuits.md)
