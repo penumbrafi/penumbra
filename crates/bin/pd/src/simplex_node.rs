@@ -17261,6 +17261,7 @@ pub async fn run_simplex_node(
             chain_id_hash: blake3_hash(b"penumbra2-chain-id-v1", chain_id.as_bytes()),
             accidental_computer:
                 penumbra_consensus_simplex::AccidentalComputerEpochConfig::default(),
+            eddy_v2: penumbra_consensus_simplex::EddyV2EpochConfig::default(),
         })
         .await
         .map_err(|e| anyhow!("start replicated Simplex P2P driver: {e}"))?;

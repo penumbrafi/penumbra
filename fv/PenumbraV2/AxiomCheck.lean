@@ -253,6 +253,17 @@ import PenumbraV2
 #print axioms PenumbraV2.EddyV2Circuit.eddy_shifted_noise_mod64_eq
 #print axioms PenumbraV2.EddyV2Circuit.eddy_c2_linear_offset_eq
 #print axioms PenumbraV2.EddyV2Circuit.eddy_c2_linear_offset_vec_eq
+#print axioms PenumbraV2.EddyV2Reveal.reveal_disabled_before_activation
+#print axioms PenumbraV2.EddyV2Reveal.reveal_wrong_epoch_rejected
+#print axioms PenumbraV2.EddyV2Reveal.reveal_oversized_rejected
+#print axioms PenumbraV2.EddyV2Reveal.reveal_invalid_sig_rejected
+#print axioms PenumbraV2.EddyV2Reveal.reveal_admit_records_validator
+#print axioms PenumbraV2.EddyV2Reveal.reveal_duplicate_validator_rejected
+#print axioms PenumbraV2.EddyV2Reveal.reveal_duplicate_after_admit_rejected
+#print axioms PenumbraV2.EddyV2Reveal.reveal_validCount_mono
+#print axioms PenumbraV2.EddyV2Reveal.reveal_admit_count_le_succ
+#print axioms PenumbraV2.EddyV2Reveal.reveal_admit_preserves_nodup
+#print axioms PenumbraV2.EddyV2Reveal.reveal_quorum_reached_monotone
 #print axioms PenumbraV2.ComputeOpenRouter.bpe_token_bound_caps_overbilling
 #print axioms PenumbraV2.ComputeOpenRouter.failover_terminates_within_budget
 #print axioms PenumbraV2.ComputeOpenRouter.inflight_guard_release_conserves

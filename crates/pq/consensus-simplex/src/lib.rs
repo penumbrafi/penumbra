@@ -8,6 +8,7 @@ pub mod bsc_light_client;
 pub mod chat;
 pub mod cometbft_light_client;
 pub mod custody;
+pub mod eddy_reveal;
 pub mod escrow;
 pub mod eth_light_client;
 pub mod eth_mpt;
@@ -71,6 +72,11 @@ pub use custody::{
     BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature,
     FrostRound1Commitment, FrostRound1Secret, OperatorCryptoShare, OrchardThresholdSplit,
     StakeWeightedAllocation, ZcashFrostCommittee,
+};
+pub use eddy_reveal::{
+    flow_pair_digest, EddyRevealMetrics, EddyV2EpochConfig, FlowDecryptCollector, RevealError,
+    RevealOutcome, RevealSessionSpec, ShareCombineMode, MAX_FLOW_DECRYPT_SHARE_WIRE_BYTES,
+    MAX_TRACKED_PAIRS_PER_HEIGHT, MAX_TRACKED_REVEAL_HEIGHTS,
 };
 pub use escrow::{
     verify_dispute_verdict, BitcoinNestedEscrowRoom, DisputeClaim, DisputeVerdictCert,

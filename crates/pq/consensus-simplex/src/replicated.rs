@@ -49,6 +49,10 @@ use crate::accidental_computer::{
     ProposeFallbackOutcome, ZodaTranscriptBinding, MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
 };
 use crate::block_proof::{BlockProofKind, BlockProofStatement};
+use crate::eddy_reveal::{
+    EddyRevealMetrics, EddyV2EpochConfig, FlowDecryptCollector, RevealOutcome, RevealSessionSpec,
+    MAX_FLOW_DECRYPT_SHARE_WIRE_BYTES, MAX_TRACKED_PAIRS_PER_HEIGHT, MAX_TRACKED_REVEAL_HEIGHTS,
+};
 use crate::p2p::EPOCH_UPPER_DEPTH;
 use crate::pq_transport::{PeerRateLimiter, PqAuthSession};
 use crate::simplex::{SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity};
@@ -393,6 +397,34 @@ pub enum ReplicatedWireMsg {
         proof: Box<AccidentalComputerProof>,
         state_diff_bytes: Option<Vec<u8>>,
     },
+    /// Post-finality `eddy-v2` partial flow decryption share for one `(epoch, height, pair_digest)`.
+    /// Appended at the end of `ReplicatedWireMsg` to preserve all earlier `postcard` enum tags.
+    FlowDecryptShare {
+        epoch: u64,
+        height: u64,
+        pair_digest: Hash32,
+        share_bytes: Vec<u8>,
+    },
+}
+
+#[derive(Default)]
+struct EddyRevealCounters {
+    shares_ignored_disabled: AtomicU64,
+    shares_admitted: AtomicU64,
+    shares_rejected: AtomicU64,
+    reveals_completed: AtomicU64,
+}
+
+impl EddyRevealCounters {
+    fn snapshot(&self) -> EddyRevealMetrics {
+        EddyRevealMetrics {
+            shares_ignored_disabled: self.shares_ignored_disabled.load(Ordering::Relaxed),
+            shares_admitted: self.shares_admitted.load(Ordering::Relaxed),
+            shares_rejected: self.shares_rejected.load(Ordering::Relaxed),
+            reveals_completed: self.reveals_completed.load(Ordering::Relaxed),
+            nullify_timeout_overhead_ms: 0,
+        }
+    }
 }
 
 /// Snapshot of epoch-gated Accidental Computer proposal/verification counters.
@@ -484,6 +516,9 @@ pub struct ReplicatedP2pConfig {
     /// Deterministic epoch-boundary activation config for Accidental Computer mode.
     /// Defaults to disabled (`activation_epoch: None`).
     pub accidental_computer: AccidentalComputerEpochConfig,
+    /// Deterministic epoch-boundary activation config for post-finality `eddy-v2` reveals.
+    /// Defaults to disabled (`activation_epoch: None`, strictly fail-closed).
+    pub eddy_v2: EddyV2EpochConfig,
 }
 
 /// One finalized block delivered in lock-step to `pd simplex-start`'s v1+v2 execution loop.
@@ -630,6 +665,7 @@ enum DriverCmd {
         v1_keys: Vec<Hash32>,
         pq_keys: Vec<Hash32>,
     },
+    RegisterEddyRevealSession(Box<RevealSessionSpec>),
     Shutdown,
 }
 
@@ -656,6 +692,8 @@ pub struct ReplicatedConsensusHandle {
     shared_pending_schedules: Arc<RwLock<Vec<EpochValidatorSetSchedule>>>,
     compact_metrics: Arc<CompactProposalCounters>,
     ac_metrics: Arc<AccidentalComputerCounters>,
+    eddy_metrics: Arc<EddyRevealCounters>,
+    shared_eddy_results: Arc<RwLock<BTreeMap<(u64, u64, Hash32), u64>>>,
     zoda_cfg: ZodaConfig,
 }
 
@@ -831,6 +869,31 @@ impl ReplicatedConsensusHandle {
     /// Snapshot epoch-gated Accidental Computer counters (sent, verified, fallbacks).
     pub fn ac_proposal_metrics(&self) -> AccidentalComputerMetrics {
         self.ac_metrics.snapshot()
+    }
+
+    /// Snapshot post-finality `eddy-v2` `FlowDecryptShare` counters (`nullify_timeout_overhead_ms = 0`).
+    pub fn eddy_reveal_metrics(&self) -> EddyRevealMetrics {
+        self.eddy_metrics.snapshot()
+    }
+
+    /// Register a post-finality aggregate ciphertext reveal session for `(epoch, height, pair_digest)`.
+    pub fn register_eddy_reveal_session(&self, spec: RevealSessionSpec) {
+        let _ = self
+            .tx
+            .try_send(DriverCmd::RegisterEddyRevealSession(Box::new(spec)));
+    }
+
+    /// Return the recovered exact batch swap sum `W` for `(epoch, height, pair_digest)`, if complete.
+    pub fn recovered_flow_sum(
+        &self,
+        epoch: u64,
+        height: u64,
+        pair_digest: &Hash32,
+    ) -> Option<u64> {
+        self.shared_eddy_results
+            .read()
+            .ok()
+            .and_then(|g| g.get(&(epoch, height, *pair_digest)).copied())
     }
 
     /// Inject a raw wire message (used by adversarial fault-detection tests).
@@ -1989,6 +2052,8 @@ pub async fn spawn_replicated_simplex_driver(
     }
     let compact_metrics = Arc::new(CompactProposalCounters::default());
     let ac_metrics = Arc::new(AccidentalComputerCounters::default());
+    let eddy_metrics = Arc::new(EddyRevealCounters::default());
+    let shared_eddy_results = Arc::new(RwLock::new(BTreeMap::new()));
     let pull_limiters = (0..n)
         .map(|_| PeerRateLimiter::new(MAX_PULL_REQS_PER_SEC_PER_PEER, MAX_PULL_BYTES_PER_SEC_PER_PEER))
         .collect();
@@ -2005,6 +2070,10 @@ pub async fn spawn_replicated_simplex_driver(
         chain_id_hash: cfg.chain_id_hash,
         accidental_computer: cfg.accidental_computer,
         ac_metrics: ac_metrics.clone(),
+        eddy_v2: cfg.eddy_v2,
+        eddy_v2_collector: FlowDecryptCollector::new(cfg.eddy_v2),
+        eddy_metrics: eddy_metrics.clone(),
+        shared_eddy_results: shared_eddy_results.clone(),
         quorum,
         voting_powers: initial_voting_powers,
         shared_voting_powers: shared_voting_powers.clone(),
@@ -2113,6 +2182,8 @@ pub async fn spawn_replicated_simplex_driver(
             shared_pending_schedules,
             compact_metrics,
             ac_metrics,
+            eddy_metrics,
+            shared_eddy_results,
             zoda_cfg,
         },
         block_rx,
@@ -2157,6 +2228,10 @@ struct ReplicatedSimplexActor {
     chain_id_hash: Hash32,
     accidental_computer: AccidentalComputerEpochConfig,
     ac_metrics: Arc<AccidentalComputerCounters>,
+    eddy_v2: EddyV2EpochConfig,
+    eddy_v2_collector: FlowDecryptCollector,
+    eddy_metrics: Arc<EddyRevealCounters>,
+    shared_eddy_results: Arc<RwLock<BTreeMap<(u64, u64, Hash32), u64>>>,
     quorum: usize,
     voting_powers: Vec<u64>,
     shared_voting_powers: Arc<RwLock<Vec<u64>>>,
@@ -2274,6 +2349,15 @@ impl ReplicatedSimplexActor {
                         }
                         DriverCmd::EvictRejectedTxs { v1_keys, pq_keys } => {
                             self.evict_rejected_txs(v1_keys, pq_keys);
+                        }
+                        DriverCmd::RegisterEddyRevealSession(spec) => {
+                            if let Err(e) = self.eddy_v2_collector.register_session(*spec) {
+                                tracing::debug!(
+                                    validator = self.my_index,
+                                    error = %e,
+                                    "ignoring eddy-v2 reveal session registration"
+                                );
+                            }
                         }
                         DriverCmd::UpdateVotingPowers(updates) => {
                             let mut candidate = self.voting_powers.clone();
@@ -2480,6 +2564,16 @@ impl ReplicatedSimplexActor {
                             } else {
                                 break;
                             }
+                        }
+                    }
+                    // Strictly post-finality retention pruning for eddy-v2 reveal state (0 ms on nullify_timeout_ms).
+                    if self.eddy_v2.is_active_at_epoch(self.epoch_index) {
+                        let min_h = self
+                            .height
+                            .saturating_sub(MAX_TRACKED_REVEAL_HEIGHTS as u64);
+                        self.eddy_v2_collector.prune_below_height(min_h);
+                        if let Ok(mut results) = self.shared_eddy_results.write() {
+                            results.retain(|&(_, h, _), _| h >= min_h);
                         }
                     }
                     let _ = self
@@ -3867,6 +3961,95 @@ impl ReplicatedSimplexActor {
                         self.record_fault(ev, false);
                     }
                 }
+            }
+            ReplicatedWireMsg::FlowDecryptShare {
+                epoch,
+                height,
+                pair_digest,
+                share_bytes,
+            } => {
+                self.handle_flow_decrypt_share(from_peer, epoch, height, pair_digest, &share_bytes);
+            }
+        }
+    }
+
+    fn handle_flow_decrypt_share(
+        &mut self,
+        from_peer: Option<usize>,
+        epoch: u64,
+        height: u64,
+        pair_digest: Hash32,
+        share_bytes: &[u8],
+    ) {
+        // Strictly fail-closed before activation epoch (zero decoding overhead).
+        if !self.eddy_v2.is_active_at_epoch(epoch) {
+            self.eddy_metrics
+                .shares_ignored_disabled
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Hard pre-decode wire byte cap BEFORE decoding share_bytes.
+        if share_bytes.len() > MAX_FLOW_DECRYPT_SHARE_WIRE_BYTES {
+            self.eddy_metrics
+                .shares_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match self.eddy_v2_collector.admit_share_bytes(
+            from_peer,
+            epoch,
+            height,
+            pair_digest,
+            share_bytes,
+        ) {
+            Ok(RevealOutcome::Admitted { .. }) | Ok(RevealOutcome::AlreadyCompleted { .. }) => {
+                self.eddy_metrics
+                    .shares_admitted
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(RevealOutcome::Completed {
+                batch_sum,
+                shares_used,
+                ..
+            }) => {
+                self.eddy_metrics
+                    .shares_admitted
+                    .fetch_add(1, Ordering::Relaxed);
+                self.eddy_metrics
+                    .reveals_completed
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut results) = self.shared_eddy_results.write() {
+                    let cap = MAX_TRACKED_REVEAL_HEIGHTS.saturating_mul(MAX_TRACKED_PAIRS_PER_HEIGHT);
+                    results.insert((epoch, height, pair_digest), batch_sum);
+                    while results.len() > cap {
+                        if let Some(oldest) = results.keys().next().copied() {
+                            results.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                tracing::debug!(
+                    validator = self.my_index,
+                    epoch,
+                    height,
+                    batch_sum,
+                    shares_used,
+                    "completed post-finality eddy-v2 batch swap reveal"
+                );
+            }
+            Err(e) => {
+                self.eddy_metrics
+                    .shares_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::trace!(
+                    validator = self.my_index,
+                    ?from_peer,
+                    epoch,
+                    height,
+                    error = %e,
+                    "rejected FlowDecryptShare"
+                );
             }
         }
     }
@@ -5800,6 +5983,7 @@ mod tests {
                 compact_proposals: false,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn replicated validator");
@@ -5890,6 +6074,7 @@ mod tests {
                 compact_proposals: false,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -5958,6 +6143,7 @@ mod tests {
             compact_proposals: false,
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
+            eddy_v2: EddyV2EpochConfig::default(),
         })
         .await
         .expect("restart val 0");
@@ -6022,6 +6208,7 @@ mod tests {
                 compact_proposals: false,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -6155,6 +6342,7 @@ mod tests {
                 compact_proposals: false,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -6228,6 +6416,7 @@ mod tests {
                 compact_proposals: false,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -6319,6 +6508,7 @@ mod tests {
             compact_proposals: false,
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
+            eddy_v2: EddyV2EpochConfig::default(),
         })
         .await;
         assert!(
@@ -6369,6 +6559,7 @@ mod tests {
                 compact_proposals: false,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -6586,6 +6777,7 @@ mod tests {
                 compact_proposals: false,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn validator");
@@ -6736,7 +6928,11 @@ mod tests {
             compact_metrics: Arc::new(CompactProposalCounters::default()),
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
+            eddy_v2: EddyV2EpochConfig::default(),
+            eddy_v2_collector: FlowDecryptCollector::new(EddyV2EpochConfig::default()),
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
+            eddy_metrics: Arc::new(EddyRevealCounters::default()),
+            shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
             quorum: 3,
             voting_powers: vec![1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1])),
@@ -6880,6 +7076,7 @@ mod tests {
                     compact_proposals: compact,
                     chain_id_hash: [0u8; 32],
                     accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
                 })
                 .await
                 .expect("spawn");
@@ -6973,6 +7170,7 @@ mod tests {
                 compact_proposals: true,
                 chain_id_hash: [0u8; 32],
                 accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -7038,7 +7236,11 @@ mod tests {
             compact_metrics: Arc::new(CompactProposalCounters::default()),
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
+            eddy_v2: EddyV2EpochConfig::default(),
+            eddy_v2_collector: FlowDecryptCollector::new(EddyV2EpochConfig::default()),
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
+            eddy_metrics: Arc::new(EddyRevealCounters::default()),
+            shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
             quorum: 3,
             voting_powers: vec![1, 1, 1, 1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
@@ -7212,7 +7414,11 @@ mod tests {
             compact_metrics: Arc::new(CompactProposalCounters::default()),
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
+            eddy_v2: EddyV2EpochConfig::default(),
+            eddy_v2_collector: FlowDecryptCollector::new(EddyV2EpochConfig::default()),
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
+            eddy_metrics: Arc::new(EddyRevealCounters::default()),
+            shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
             quorum: 3,
             voting_powers: vec![1, 1, 1, 1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
@@ -7375,6 +7581,8 @@ mod tests {
             shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
             compact_metrics: Arc::new(CompactProposalCounters::default()),
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
+            eddy_metrics: Arc::new(EddyRevealCounters::default()),
+            shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
         };
         let mut sub = handle.subscribe_committed_blocks();
@@ -7416,7 +7624,11 @@ mod tests {
             compact_metrics: Arc::new(CompactProposalCounters::default()),
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
+            eddy_v2: EddyV2EpochConfig::default(),
+            eddy_v2_collector: FlowDecryptCollector::new(EddyV2EpochConfig::default()),
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
+            eddy_metrics: Arc::new(EddyRevealCounters::default()),
+            shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
             quorum: 3,
             voting_powers: vec![1; 4],
             shared_voting_powers: Arc::new(RwLock::new(vec![1; 4])),
@@ -7580,6 +7792,10 @@ mod tests {
             chain_id_hash,
             accidental_computer,
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
+            eddy_v2: EddyV2EpochConfig::default(),
+            eddy_v2_collector: FlowDecryptCollector::new(EddyV2EpochConfig::default()),
+            eddy_metrics: Arc::new(EddyRevealCounters::default()),
+            shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
             quorum: 3,
             voting_powers: vec![1; 4],
             shared_voting_powers: Arc::new(RwLock::new(vec![1; 4])),
@@ -7889,6 +8105,7 @@ mod tests {
                 compact_proposals: true,
                 chain_id_hash: chain_id,
                 accidental_computer: ac_cfg,
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -7978,6 +8195,7 @@ mod tests {
                 compact_proposals: true,
                 chain_id_hash: chain_id,
                 accidental_computer: ac_cfg,
+                eddy_v2: EddyV2EpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -8275,5 +8493,294 @@ mod tests {
         );
         assert_eq!(sel_comb, vec![high_1.clone()]);
         assert_eq!(cb_comb, init + unit_len);
+    }
+
+    #[tokio::test]
+    async fn test_eddy_reveal_wire_preserves_discriminants_and_ignores_when_disabled() {
+        // 1. Verify append-only FlowDecryptShare sits strictly AFTER ProposeAccidentalComputer (tag 15 -> 16).
+        let msg_fault = ReplicatedWireMsg::FaultEvidence(ConsensusFaultEvidence::DoubleNotarize {
+            view: 1,
+            validator_index: 0,
+            digest_a: [0u8; 32],
+            vote_a: vec![],
+            digest_b: [1u8; 32],
+            vote_b: vec![],
+        });
+        let fault_bytes = postcard::to_allocvec(&msg_fault).expect("encode fault");
+        assert_eq!(fault_bytes[0], 9, "FaultEvidence discriminant must remain 9");
+
+        let msg_reveal = ReplicatedWireMsg::FlowDecryptShare {
+            epoch: 0,
+            height: 1,
+            pair_digest: [0x55; 32],
+            share_bytes: vec![1, 2, 3],
+        };
+        let reveal_bytes = postcard::to_allocvec(&msg_reveal).expect("encode reveal");
+        assert_eq!(
+            reveal_bytes[0], 16,
+            "FlowDecryptShare must be appended at tag 16 without shifting prior variants"
+        );
+
+        // 2. Default EddyV2EpochConfig (activation_epoch: None) ignores FlowDecryptShare cleanly.
+        assert_eq!(EddyV2EpochConfig::default().activation_epoch, None);
+        let (mut actor, _, _) =
+            mk_ac_test_actor(0, [0x11; 32], AccidentalComputerEpochConfig::default());
+        actor.handle_net(
+            Some(1),
+            ReplicatedWireMsg::FlowDecryptShare {
+                epoch: 0,
+                height: 1,
+                pair_digest: [0xAA; 32],
+                share_bytes: vec![0xFF; MAX_FLOW_DECRYPT_SHARE_WIRE_BYTES + 128],
+            },
+        );
+        actor.handle_net(
+            Some(2),
+            ReplicatedWireMsg::FlowDecryptShare {
+                epoch: 42,
+                height: 9,
+                pair_digest: [0xBB; 32],
+                share_bytes: b"not-even-postcard".to_vec(),
+            },
+        );
+        let m = actor.eddy_metrics.snapshot();
+        assert_eq!(m.shares_ignored_disabled, 2);
+        assert_eq!(m.shares_admitted, 0);
+        assert_eq!(m.shares_rejected, 0);
+        assert_eq!(m.reveals_completed, 0);
+        assert_eq!(m.nullify_timeout_overhead_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn test_eddy_reveal_4_node_cluster_post_finality_3_of_4_and_rejections() {
+        use penumbra_pq_pool::eddy_v2::{
+            aggregate, encrypt, keygen_simulated_for_tests, pre_decrypt_with_rng,
+            EddyV2DecryptShare, EddyV2Params,
+        };
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+
+        let genesis = now_unix_ms() + 120;
+        let initial_root = blake3_hash(b"eddy-e4-cluster-root", b"v0");
+        let base_nullify_ms = 350u64;
+        let eddy_cfg = EddyV2EpochConfig {
+            activation_epoch: Some(0),
+        };
+
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..4 {
+            let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                slot_ms: 150,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: base_nullify_ms,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(bonsai_pks.clone()),
+                epoch_upper_depth: Some(EPOCH_UPPER_DEPTH),
+                data_dir: None,
+                mainnet_mode: true,
+                initial_height: 0,
+                initial_app_hash: initial_root,
+                compact_proposals: true,
+                chain_id_hash: blake3_hash(b"eddy-e4-chain", b"v1"),
+                accidental_computer: AccidentalComputerEpochConfig::default(),
+                eddy_v2: eddy_cfg,
+            })
+            .await
+            .expect("spawn validator");
+            assert_eq!(h.nullify_timeout_ms(), base_nullify_ms);
+            assert_eq!(h.eddy_reveal_metrics().nullify_timeout_overhead_ms, 0);
+            handles.push(h);
+            rxs.push(rx);
+        }
+
+        // 1. Encrypt 4 swaps under a 3-of-4 eddy-v2 committee key.
+        let params = EddyV2Params::default();
+        let mut rng = StdRng::seed_from_u64(0xE4_2027);
+        let swaps = [10_000u64, 25_000, 7_500, 57_500];
+        let expected_batch_sum: u64 = swaps.iter().sum();
+        let (pk, sk_shares) =
+            keygen_simulated_for_tests(&params, 3, 4, 0, &mut rng).expect("3-of-4 keygen");
+        let cts: Vec<_> = swaps
+            .iter()
+            .map(|&v| encrypt(&pk, v, &mut rng).expect("encrypt"))
+            .collect();
+        let agg_ct = aggregate(&params, &cts).expect("aggregate");
+        let commitments: BTreeMap<u32, Hash32> = sk_shares
+            .iter()
+            .map(|sk| (sk.validator_index, sk.share_commitment))
+            .collect();
+        let pair_digest = crate::eddy_reveal::flow_pair_digest(&[0x01; 32], &[0x02; 32]);
+
+        // Embed serialized ciphertexts inside a PQ tx gossip payload and finalize block 1 across all 4 nodes.
+        let swap_payload = postcard::to_allocvec(&cts).expect("encode swap cts");
+        handles[0].gossip_pq_tx(swap_payload);
+
+        let mut finalized_height = 0u64;
+        for rx in &mut rxs {
+            let blk = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("finalize timeout")
+                .expect("block channel open");
+            finalized_height = blk.height;
+            let next_root = blake3_hash(&blk.prev_app_hash, &blk.height.to_le_bytes());
+            let _ = blk.commit_ack.send(next_root);
+        }
+        assert_eq!(finalized_height, 1);
+
+        // 2. Register finalized reveal session on all 4 nodes (strictly post-finality).
+        for h in &handles {
+            h.register_eddy_reveal_session(RevealSessionSpec {
+                epoch: 0,
+                height: finalized_height,
+                pair_digest,
+                pk: pk.clone(),
+                agg_ct: agg_ct.clone(),
+                threshold: 3,
+                share_commitments: commitments.clone(),
+                combine_mode: crate::eddy_reveal::ShareCombineMode::LagrangeDynamic,
+            });
+        }
+
+        // Pre-compute partial decryptions for validators 0, 1, 3 (validator 2 stays OFFLINE!).
+        let s0_bytes = pre_decrypt_with_rng(&params, &sk_shares[0], &agg_ct, &mut rng)
+            .expect("pre_decrypt 0")
+            .to_postcard_bytes()
+            .expect("enc 0");
+        let s1_bytes = pre_decrypt_with_rng(&params, &sk_shares[1], &agg_ct, &mut rng)
+            .expect("pre_decrypt 1")
+            .to_postcard_bytes()
+            .expect("enc 1");
+        let s3_bytes = pre_decrypt_with_rng(&params, &sk_shares[3], &agg_ct, &mut rng)
+            .expect("pre_decrypt 3")
+            .to_postcard_bytes()
+            .expect("enc 3");
+
+        // Prepare adversarial payloads: spoofed peer, tampered share, oversized share.
+        let mut tampered = EddyV2DecryptShare::from_postcard_bytes(&s1_bytes).unwrap();
+        tampered.partial = tampered.partial.wrapping_add(42);
+        let tampered_bytes = tampered.to_postcard_bytes().unwrap();
+        let oversized_bytes = vec![0xAB; MAX_FLOW_DECRYPT_SHARE_WIRE_BYTES + 1];
+
+        for h in &handles {
+            // Oversized -> rejected pre-decode.
+            h.inject_wire_msg_from(
+                0,
+                ReplicatedWireMsg::FlowDecryptShare {
+                    epoch: 0,
+                    height: finalized_height,
+                    pair_digest,
+                    share_bytes: oversized_bytes.clone(),
+                },
+            );
+            // Spoofed peer identity (peer 3 claiming validator 0) -> rejected.
+            h.inject_wire_msg_from(
+                3,
+                ReplicatedWireMsg::FlowDecryptShare {
+                    epoch: 0,
+                    height: finalized_height,
+                    pair_digest,
+                    share_bytes: s0_bytes.clone(),
+                },
+            );
+            // Tampered share -> rejected.
+            h.inject_wire_msg_from(
+                1,
+                ReplicatedWireMsg::FlowDecryptShare {
+                    epoch: 0,
+                    height: finalized_height,
+                    pair_digest,
+                    share_bytes: tampered_bytes.clone(),
+                },
+            );
+            // Wrong epoch -> rejected (unknown session / epoch mismatch).
+            h.inject_wire_msg_from(
+                0,
+                ReplicatedWireMsg::FlowDecryptShare {
+                    epoch: 9,
+                    height: finalized_height,
+                    pair_digest,
+                    share_bytes: s0_bytes.clone(),
+                },
+            );
+            // Legitimate share 0 + DUPLICATE share 0 (must NOT count twice toward threshold 3!).
+            for _ in 0..3 {
+                h.inject_wire_msg_from(
+                    0,
+                    ReplicatedWireMsg::FlowDecryptShare {
+                        epoch: 0,
+                        height: finalized_height,
+                        pair_digest,
+                        share_bytes: s0_bytes.clone(),
+                    },
+                );
+            }
+            // Legitimate share 1 (total distinct = 2, still < threshold 3!).
+            h.inject_wire_msg_from(
+                1,
+                ReplicatedWireMsg::FlowDecryptShare {
+                    epoch: 0,
+                    height: finalized_height,
+                    pair_digest,
+                    share_bytes: s1_bytes.clone(),
+                },
+            );
+        }
+
+        // Wait briefly for actor processing and verify quorum has NOT fired yet (only 2 distinct shares).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for h in &handles {
+            assert_eq!(h.recovered_flow_sum(0, finalized_height, &pair_digest), None);
+        }
+
+        // Now deliver share 3 (validator 2 remains offline -> 3-of-4 threshold reached!).
+        for h in &handles {
+            h.inject_wire_msg_from(
+                3,
+                ReplicatedWireMsg::FlowDecryptShare {
+                    epoch: 0,
+                    height: finalized_height,
+                    pair_digest,
+                    share_bytes: s3_bytes.clone(),
+                },
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if handles
+                    .iter()
+                    .all(|h| h.recovered_flow_sum(0, finalized_height, &pair_digest) == Some(expected_batch_sum))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all 4 nodes must recover exact batch sum W with 1 offline validator");
+
+        for h in &handles {
+            let m = h.eddy_reveal_metrics();
+            assert_eq!(m.reveals_completed, 1);
+            assert_eq!(m.shares_admitted, 3);
+            assert!(m.shares_rejected >= 6);
+            assert_eq!(m.nullify_timeout_overhead_ms, 0);
+            assert_eq!(h.nullify_timeout_ms(), base_nullify_ms);
+            h.shutdown();
+        }
     }
 }
