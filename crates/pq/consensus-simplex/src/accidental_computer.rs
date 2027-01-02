@@ -150,6 +150,14 @@ pub enum AccidentalComputerError {
     SlotTimeMismatch { expected: u64, got: u64 },
     #[error("header tx_count {header} does not match proof statement tx_count {proof}")]
     TxCountMismatch { header: u32, proof: u32 },
+    #[error("expected pq_tx_count {expected} does not match proof pq_tx_count {got}")]
+    PqTxCountMismatch { expected: u32, got: u32 },
+    #[error("proof pq_txs_root does not match expected pq_txs_root")]
+    PqTxsRootMismatch,
+    #[error("proof batch_vision_root does not match expected batch_vision_root")]
+    BatchVisionRootMismatch,
+    #[error("proof total_fees {got} does not match expected total_fees {expected}")]
+    TotalFeesMismatch { expected: u64, got: u64 },
     #[error("no admissible Release128 query count for Accidental Computer parameters")]
     NoAdmissibleParams,
     #[error("failed to prove accidental computer circuit: {0}")]
@@ -390,6 +398,7 @@ impl AccidentalComputerStatement {
 pub struct AccidentalComputerProof {
     pub statement: AccidentalComputerStatement,
     pub zoda_binding: ZodaTranscriptBinding,
+    pub post_state_mode: AcPostStateMode,
     pub r1cs_proof: R1csProof,
 }
 
@@ -515,7 +524,7 @@ fn synthesize_ac_unified_prefix(
             pubs[5].clone(),
         ],
     );
-    let codeword_lc = gadgets::hash_elems(
+    let _codeword_lc = gadgets::hash_elems(
         cs,
         AC_CODEWORD_VISION_DOMAIN,
         &[
@@ -533,12 +542,6 @@ fn synthesize_ac_unified_prefix(
             zoda_link_lc[1].clone(),
         ],
     );
-    let cw0_val = cs.eval(&codeword_lc[0]);
-    let cw1_val = cs.eval(&codeword_lc[1]);
-    let cw0_wit = cs.witness(|| cw0_val);
-    let cw1_wit = cs.witness(|| cw1_val);
-    cs.enforce_eq(Lc::var(cw0_wit), codeword_lc[0].clone());
-    cs.enforce_eq(Lc::var(cw1_wit), codeword_lc[1].clone());
 
     // 2. Unified `LigeritoPqBatchV1` Vision-4 + 65-bit balance + 72-bit fee-sum constraints.
     let init_elems: [Lc; 10] = [
@@ -689,6 +692,9 @@ pub fn prove_accidental_computer_with_pq_txs(
     Ok(AccidentalComputerProof {
         statement,
         zoda_binding,
+        // Current prover emits a provisional header-bound post-state commitment rather than a
+        // full in-circuit zkVM execution proof.
+        post_state_mode: AcPostStateMode::ProvisionalCommitment,
         r1cs_proof,
     })
 }
@@ -773,7 +779,13 @@ pub fn verify_accidental_computer_fast_path(
     expected_prev_app_hash: Hash32,
     expected_parent_hash: Hash32,
     expected_slot_time_ms: u64,
+    expected_pq_tx_count: u32,
+    expected_pq_txs_root: Hash32,
+    expected_batch_vision_root: Option<[u128; 2]>,
+    expected_total_fees: Option<u64>,
+    required_post_state_mode: AcPostStateMode,
 ) -> Result<Hash32, AccidentalComputerError> {
+    verify_ac_post_state_mode(proof.post_state_mode, required_post_state_mode)?;
     if proof.statement.chain_id_hash != expected_chain_id_hash {
         return Err(AccidentalComputerError::ChainIdMismatch);
     }
@@ -804,7 +816,7 @@ pub fn verify_accidental_computer_fast_path(
             proof: proof.statement.view,
         });
     }
-    if header.digest() != proof.statement.header_digest {
+    if header.digest_for_chain(&expected_chain_id_hash) != proof.statement.header_digest {
         return Err(AccidentalComputerError::HeaderDigestMismatch);
     }
     if header.zoda_root != proof.statement.zoda_root {
@@ -832,6 +844,28 @@ pub fn verify_accidental_computer_fast_path(
             header: header.tx_count,
             proof: proof.statement.tx_count,
         });
+    }
+    if proof.statement.pq_tx_count != expected_pq_tx_count {
+        return Err(AccidentalComputerError::PqTxCountMismatch {
+            expected: expected_pq_tx_count,
+            got: proof.statement.pq_tx_count,
+        });
+    }
+    if proof.statement.pq_txs_root != expected_pq_txs_root {
+        return Err(AccidentalComputerError::PqTxsRootMismatch);
+    }
+    if let Some(exp_bvr) = expected_batch_vision_root {
+        if proof.statement.batch_vision_root != exp_bvr {
+            return Err(AccidentalComputerError::BatchVisionRootMismatch);
+        }
+    }
+    if let Some(exp_fees) = expected_total_fees {
+        if proof.statement.total_fees != exp_fees {
+            return Err(AccidentalComputerError::TotalFeesMismatch {
+                expected: exp_fees,
+                got: proof.statement.total_fees,
+            });
+        }
     }
 
     verify_accidental_computer(proof)?;
@@ -878,7 +912,7 @@ mod tests {
             height,
             view,
             parent_hash,
-            header_digest: header.digest(),
+            header_digest: header.digest_for_chain(&chain_id_hash),
             zoda_root: encoded.zoda_root,
             slot_time_ms,
             prev_app_hash,
@@ -928,6 +962,11 @@ mod tests {
             prev_app,
             parent,
             slot_ms,
+            proof_b.statement.pq_tx_count,
+            proof_b.statement.pq_txs_root,
+            Some(proof_b.statement.batch_vision_root),
+            Some(proof_b.statement.total_fees),
+            AcPostStateMode::ProvisionalCommitment,
         )
         .expect_err("codeword A shard paired with proof B must fail");
         assert_eq!(err, AccidentalComputerError::ZodaBindingMismatch);
@@ -959,9 +998,37 @@ mod tests {
             prev_app,
             parent,
             slot_ms,
+            proof.statement.pq_tx_count,
+            proof.statement.pq_txs_root,
+            Some(proof.statement.batch_vision_root),
+            Some(proof.statement.total_fees),
+            AcPostStateMode::ProvisionalCommitment,
         )
         .expect("baseline fast-path verification must succeed");
         assert_eq!(got_post, post_app);
+
+        // -1. Provisional proof rejected when FullExecutionProof is required.
+        assert_eq!(
+            verify_accidental_computer_fast_path(
+                chain_id,
+                &hdr,
+                &enc.shards[1],
+                cfg,
+                &proof,
+                prev_app,
+                parent,
+                slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::FullExecutionProof,
+            ),
+            Err(AccidentalComputerError::PostStateModeDowngrade {
+                actual: AcPostStateMode::ProvisionalCommitment,
+                required: AcPostStateMode::FullExecutionProof,
+            })
+        );
 
         // 0. Wrong chain_id_hash rejected.
         assert_eq!(
@@ -974,6 +1041,11 @@ mod tests {
                 prev_app,
                 parent,
                 slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
             ),
             Err(AccidentalComputerError::ChainIdMismatch)
         );
@@ -991,6 +1063,11 @@ mod tests {
                 prev_app,
                 parent,
                 slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
             ),
             Err(AccidentalComputerError::HeaderHeightMismatch {
                 header: 6,
@@ -1009,6 +1086,11 @@ mod tests {
                 [0xFFu8; 32],
                 parent,
                 slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
             ),
             Err(AccidentalComputerError::PrevAppHashMismatch)
         );
@@ -1027,6 +1109,11 @@ mod tests {
                 prev_app,
                 parent,
                 slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
             ),
             Err(AccidentalComputerError::ProofVerificationFailed)
         );
@@ -1046,6 +1133,11 @@ mod tests {
                 prev_app,
                 [0xEEu8; 32],
                 slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
             ),
             Err(AccidentalComputerError::ParentHashMismatch)
         );
@@ -1061,10 +1153,99 @@ mod tests {
                 prev_app,
                 parent,
                 slot_ms + 2_000,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
             ),
             Err(AccidentalComputerError::SlotTimeMismatch {
                 expected: slot_ms + 2_000,
                 got: slot_ms,
+            })
+        );
+
+        // 6. Mismatched pq_tx_count / pq_txs_root / batch_vision_root / total_fees rejected!
+        assert_eq!(
+            verify_accidental_computer_fast_path(
+                chain_id,
+                &hdr,
+                &enc.shards[1],
+                cfg,
+                &proof,
+                prev_app,
+                parent,
+                slot_ms,
+                proof.statement.pq_tx_count + 1,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
+            ),
+            Err(AccidentalComputerError::PqTxCountMismatch {
+                expected: proof.statement.pq_tx_count + 1,
+                got: proof.statement.pq_tx_count,
+            })
+        );
+        let mut bad_root = proof.statement.pq_txs_root;
+        bad_root[0] ^= 0xFF;
+        assert_eq!(
+            verify_accidental_computer_fast_path(
+                chain_id,
+                &hdr,
+                &enc.shards[1],
+                cfg,
+                &proof,
+                prev_app,
+                parent,
+                slot_ms,
+                proof.statement.pq_tx_count,
+                bad_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
+            ),
+            Err(AccidentalComputerError::PqTxsRootMismatch)
+        );
+        let mut bad_bvr = proof.statement.batch_vision_root;
+        bad_bvr[0] ^= 1;
+        assert_eq!(
+            verify_accidental_computer_fast_path(
+                chain_id,
+                &hdr,
+                &enc.shards[1],
+                cfg,
+                &proof,
+                prev_app,
+                parent,
+                slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(bad_bvr),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
+            ),
+            Err(AccidentalComputerError::BatchVisionRootMismatch)
+        );
+        assert_eq!(
+            verify_accidental_computer_fast_path(
+                chain_id,
+                &hdr,
+                &enc.shards[1],
+                cfg,
+                &proof,
+                prev_app,
+                parent,
+                slot_ms,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees + 1),
+                AcPostStateMode::ProvisionalCommitment,
+            ),
+            Err(AccidentalComputerError::TotalFeesMismatch {
+                expected: proof.statement.total_fees + 1,
+                got: proof.statement.total_fees,
             })
         );
     }
@@ -1218,6 +1399,11 @@ mod tests {
                             prev_app_hash,
                             parent_hash,
                             current_slot_time_ms,
+                            decoded_proof.statement.pq_tx_count,
+                            decoded_proof.statement.pq_txs_root,
+                            Some(decoded_proof.statement.batch_vision_root),
+                            Some(decoded_proof.statement.total_fees),
+                            AcPostStateMode::ProvisionalCommitment,
                         ) {
                             Ok(post) => verified_post_hashes.push(post),
                             Err(_) => nullifications += 1,
@@ -1230,7 +1416,7 @@ mod tests {
                         assert_eq!(*post, next_app_hash);
                     }
 
-                    parent_hash = hdr.digest();
+                    parent_hash = hdr.digest_for_chain(&chain_id);
                     prev_app_hash = verified_post_hashes[0];
                     ac_blocks += 1;
                     eprintln!(
@@ -1356,6 +1542,11 @@ mod tests {
                 [0x22; 32],
                 [0x11; 32],
                 1_700_000_005_000,
+                proof.statement.pq_tx_count,
+                proof.statement.pq_txs_root,
+                Some(proof.statement.batch_vision_root),
+                Some(proof.statement.total_fees),
+                AcPostStateMode::ProvisionalCommitment,
             ),
             Ok([0x33; 32])
         );

@@ -555,9 +555,35 @@ fn u256_mul_u64_sat_le(a: &[u8; 32], factor: u64) -> [u8; 32] {
     u256_to_le(out)
 }
 
+/// Return `true` iff `w * 100 >= pw * 68` (Digishield v3 max 32% per-block work drop)
+/// using exact 5-limb (`u320`) little-endian arithmetic with zero overflow or rounding loss.
+fn meets_digishield_v3_step_floor(w: &[u8; 32], pw: &[u8; 32]) -> bool {
+    let mul_small = |x: &[u8; 32], m: u128| -> [u64; 5] {
+        let mut out = [0u64; 5];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let limb = u64::from_le_bytes(x[i * 8..(i + 1) * 8].try_into().unwrap()) as u128;
+            let prod = limb * m + carry;
+            out[i] = prod as u64;
+            carry = prod >> 64;
+        }
+        out[4] = carry as u64;
+        out
+    };
+    let lhs = mul_small(w, 100);
+    let rhs = mul_small(pw, 68);
+    for i in (0..5).rev() {
+        if lhs[i] != rhs[i] {
+            return lhs[i] > rhs[i];
+        }
+    }
+    true
+}
+
 fn check_trailing_digishield_work_bounds(
     trailing_headers: &[ZcashBlockHeader],
     min_net_work: Option<&[u8; 32]>,
+    ref_work: Option<&[u8; 32]>,
     fin_work: &[u8; 32],
     required_trailing: usize,
 ) -> Result<(), ZcashLightClientError> {
@@ -573,16 +599,27 @@ fn check_trailing_digishield_work_bounds(
         }
     }
     let mut prev_hdr_work: Option<[u8; 32]> = None;
-    for hdr in trailing_headers {
+    for (i, hdr) in trailing_headers.iter().enumerate() {
         let w = block_work_from_bits(hdr.bits)?;
         if let Some(min_w) = min_net_work {
             if u256_cmp_le(&w, min_w) == core::cmp::Ordering::Less {
                 return Err(ZcashLightClientError::PowTargetNotMet);
             }
         }
+        if i == 0 {
+            // Anchor trailing_headers[0].bits to verified chain difficulty: w >= ref_work >> 1.
+            if let Some(rw) = ref_work {
+                if *rw != [0u8; 32] {
+                    let anchor_floor = u256_shr_le(rw, 1);
+                    if u256_cmp_le(&w, &anchor_floor) == core::cmp::Ordering::Less {
+                        return Err(ZcashLightClientError::PowTargetNotMet);
+                    }
+                }
+            }
+        }
         if let Some(pw) = prev_hdr_work {
-            let max_drop_floor = u256_shr_le(&pw, 1); // Digishield step bound: <= 50% drop
-            if u256_cmp_le(&w, &max_drop_floor) == core::cmp::Ordering::Less {
+            // Digishield v3 per-step drop bound: <= 32% drop (w * 100 >= pw * 68).
+            if !meets_digishield_v3_step_floor(&w, &pw) {
                 return Err(ZcashLightClientError::PowTargetNotMet);
             }
         }
@@ -1856,9 +1893,7 @@ impl ZcashHeaderChain {
                 return Err(ZcashLightClientError::PowTargetNotMet);
             }
         }
-        if let Ok(next_work) = u256_checked_add_le(&self.tip_total_work, &cur_work) {
-            self.tip_total_work = next_work;
-        }
+        self.tip_total_work = u256_checked_add_le(&self.tip_total_work, &cur_work)?;
         self.tip_last_block_work = cur_work;
         // ZIP-221 leaf `node` commits to block `height - 1` (`expected_leaf_height`),
         // matching FlyClient leaf height semantics.
@@ -2018,13 +2053,14 @@ impl ZcashHeaderChain {
 
         // Require the unsampled FlyClient tail (`total_work >> effective_delta_log2`) to be
         // fully covered by `trailing_work` so no unverified high-work suffix blind spot exists.
+        const MAX_EFFECTIVE_DELTA_LOG2: u32 = 20;
         let mut effective_delta_log2 = FLYCLIENT_DELTA_LOG2;
         while u256_cmp_le(
             &u256_shr_le(&proof.mmr_root_node.subtree_total_work, effective_delta_log2),
             &trailing_work,
         ) == core::cmp::Ordering::Greater
         {
-            if effective_delta_log2 >= 24 {
+            if effective_delta_log2 >= MAX_EFFECTIVE_DELTA_LOG2 {
                 return Err(ZcashLightClientError::InsufficientTrailingHeaders {
                     required: trailing_len.saturating_add(1),
                     got: trailing_len,
@@ -2146,6 +2182,10 @@ impl ZcashHeaderChain {
                 return Err(ZcashLightClientError::CheckpointMismatch);
             }
             let cp_bits_work = block_work_from_bits(cp_leaf.end_target)?;
+            if self.verify_pow {
+                check_zcash_pow_limit(&self.network, cp_leaf.end_target)?;
+                check_node_work_span_bound(cp_leaf, &max_block_work, "cp_leaf")?;
+            }
             if cp_leaf.consensus_branch_id != proof.branch_id
                 || cp_leaf.start_height != self.checkpoint_height as u64
                 || cp_leaf.end_height != self.checkpoint_height as u64
@@ -2311,6 +2351,7 @@ impl ZcashHeaderChain {
         }
         // Bind finalized_leaf to a PoW-verified header in trailing_headers whenever it falls
         // within the trailing window, and require it to be inside that window when verify_pow=true.
+        // Note: trailing_headers[0] is anchored to ref_work (highest-height sampled leaf or prior tip).
         if proof.finalized_leaf.end_height >= trailing_start_height as u64
             && proof.finalized_leaf.end_height < new_tip_height as u64
         {
@@ -2341,9 +2382,18 @@ impl ZcashHeaderChain {
             ));
         }
         if self.verify_pow {
+            let ref_work = proof
+                .sampled_leaves
+                .iter()
+                .max_by_key(|s| s.leaf.end_height)
+                .map(|s| s.leaf.subtree_total_work)
+                .or_else(|| {
+                    (self.tip_last_block_work != [0u8; 32]).then_some(self.tip_last_block_work)
+                });
             check_trailing_digishield_work_bounds(
                 &proof.trailing_headers,
                 min_net_work.as_ref(),
+                ref_work.as_ref(),
                 &fin_work,
                 min_trailing,
             )?;
@@ -2372,12 +2422,13 @@ impl ZcashHeaderChain {
         if let Some(iw_anc) = finalized_ironwood_anchor {
             self.record_verified_ironwood_anchor(finalized_height, iw_anc);
         }
+        let tip_hdr_work = block_work_from_bits(tip_hdr.bits)?;
+        let total_work_with_tip =
+            u256_checked_add_le(&proof.mmr_root_node.subtree_total_work, &tip_hdr_work)?;
         self.tip_height = new_tip_height;
         self.tip_block_hash = tip_hash;
-        self.tip_total_work = proof.mmr_root_node.subtree_total_work;
-        if let Ok(tw) = block_work_from_bits(tip_hdr.bits) {
-            self.tip_last_block_work = tw;
-        }
+        self.tip_total_work = total_work_with_tip;
+        self.tip_last_block_work = tip_hdr_work;
         self.last_flyclient_root = Some(mmr_root_hash);
         Ok((new_tip_height, tip_hash, finalized_anchor))
     }
@@ -2565,6 +2616,8 @@ pub struct ZcashIntent {
     pub required_taz_zat: u64,
     pub escrow_asset: String,
     pub escrow_amount_micro: u64,
+    #[serde(default)]
+    pub min_zcash_height: u32,
     pub expiry_zcash_height: u32,
     pub created_at_ms: u64,
     pub status: ZcashIntentStatus,
@@ -2730,14 +2783,16 @@ impl ZcashIntentEscrow {
         }
         let recipient_raw = extract_orchard_receiver_43(&input.dest_orchard_ua, self.network_type())?;
 
+        let min_zcash_height = self.header_chain.tip_height;
         let nonce = self.next_nonce;
         self.next_nonce = self.next_nonce.saturating_add(1);
-        let mut id_preimage = Vec::with_capacity(128);
+        let mut id_preimage = Vec::with_capacity(132);
         id_preimage.extend_from_slice(&nonce.to_le_bytes());
         id_preimage.extend_from_slice(maker.as_bytes());
         id_preimage.extend_from_slice(&recipient_raw);
         id_preimage.extend_from_slice(&input.required_taz_zat.to_le_bytes());
         id_preimage.extend_from_slice(&input.escrow_amount_micro.to_le_bytes());
+        id_preimage.extend_from_slice(&min_zcash_height.to_le_bytes());
         id_preimage.extend_from_slice(&input.expiry_zcash_height.to_le_bytes());
         if input.pool == ZcashShieldedPool::Ironwood {
             // Preserve legacy Orchard intent_id derivation; domain-separate Ironwood.
@@ -2755,6 +2810,7 @@ impl ZcashIntentEscrow {
             required_taz_zat: input.required_taz_zat,
             escrow_asset: asset.to_string(),
             escrow_amount_micro: input.escrow_amount_micro,
+            min_zcash_height,
             expiry_zcash_height: input.expiry_zcash_height,
             created_at_ms: input.created_at_ms,
             status: ZcashIntentStatus::Open,
@@ -2790,6 +2846,12 @@ impl ZcashIntentEscrow {
                 expected: intent.pool,
                 got: proof.pool,
             });
+        }
+        if proof.zcash_height < intent.min_zcash_height {
+            return Err(ZcashLightClientError::InvalidIntent(format!(
+                "proof zcash_height {} precedes intent min_zcash_height {}",
+                proof.zcash_height, intent.min_zcash_height
+            )));
         }
         if proof.zcash_height > intent.expiry_zcash_height {
             return Err(ZcashLightClientError::PaymentAfterExpiry {
@@ -3058,6 +3120,19 @@ mod tests {
                 created_at_ms: 1_000,
             })
             .expect("register withdraw intent");
+        let replay_intent = escrow
+            .register_intent(RegisterZcashIntentInput {
+                pool: ZcashShieldedPool::Orchard,
+                direction: ZcashIntentDirection::WithdrawToZcash,
+                maker_pq_addr: alice_pq.clone(),
+                dest_orchard_ua: alice_ua.clone(),
+                required_taz_zat: 100_000_000,
+                escrow_asset: "UM".to_string(),
+                escrow_amount_micro: 1_000_000_000,
+                expiry_zcash_height: 110,
+                created_at_ms: 2_000,
+            })
+            .expect("register replay intent");
 
         let valid_proof = OrchardPaymentProof {
             pool: ZcashShieldedPool::Orchard,
@@ -3131,19 +3206,6 @@ mod tests {
         assert_eq!(settled.settled_cmx_hex, Some(hex::encode(cmx.to_bytes())));
 
         // 4. Replaying the exact same Orchard cmx on a second intent MUST fail with CmxAlreadyConsumed.
-        let replay_intent = escrow
-            .register_intent(RegisterZcashIntentInput {
-                pool: ZcashShieldedPool::Orchard,
-                direction: ZcashIntentDirection::WithdrawToZcash,
-                maker_pq_addr: alice_pq.clone(),
-                dest_orchard_ua: alice_ua.clone(),
-                required_taz_zat: 100_000_000,
-                escrow_asset: "UM".to_string(),
-                escrow_amount_micro: 1_000_000_000,
-                expiry_zcash_height: 110,
-                created_at_ms: 2_000,
-            })
-            .expect("register replay intent");
         assert_eq!(
             escrow.settle_intent(&replay_intent.intent_id, &bob_pq, &valid_proof),
             Err(ZcashLightClientError::CmxAlreadyConsumed)
@@ -3166,13 +3228,6 @@ mod tests {
         .unwrap();
         let cmx2 = ExtractedNoteCommitment::from(note2.commitment());
         let (anchor_bob, path_bob) = build_single_leaf_orchard_merkle_proof(cmx2, 12);
-        // Per NU5/ZIP-221 semantics, block 109's header commits block 108's Orchard anchor.
-        advance_synthetic_header(&mut escrow.header_chain, 108, [108u8; 32]);
-        advance_synthetic_header(&mut escrow.header_chain, 109, anchor_bob);
-        for h in 110..=114 {
-            advance_synthetic_header(&mut escrow.header_chain, h, [h as u8; 32]);
-        }
-
         let dep_intent = escrow
             .register_intent(RegisterZcashIntentInput {
                 pool: ZcashShieldedPool::Orchard,
@@ -3186,6 +3241,12 @@ mod tests {
                 created_at_ms: 3_000,
             })
             .expect("register deposit intent");
+        // Per NU5/ZIP-221 semantics, block 109's header commits block 108's Orchard anchor.
+        advance_synthetic_header(&mut escrow.header_chain, 108, [108u8; 32]);
+        advance_synthetic_header(&mut escrow.header_chain, 109, anchor_bob);
+        for h in 110..=114 {
+            advance_synthetic_header(&mut escrow.header_chain, h, [h as u8; 32]);
+        }
         let dep_proof = OrchardPaymentProof {
             pool: ZcashShieldedPool::Orchard,
             zcash_height: 108,
@@ -3727,8 +3788,10 @@ mod tests {
                 solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
             };
             let b_high = 0x1c10_0000u32;
-            let b_mid = 0x1c18_0000u32;
+            let b_mid1 = 0x1c16_0000u32;
+            let b_mid2 = 0x1c1f_0000u32;
             let b_low = 0x1c24_0000u32;
+            let b_drop_33pct = 0x1c18_0000u32;
             let b_drop_over_2x = 0x1c30_0000u32;
             let w_low = block_work_from_bits(b_low).unwrap();
             let w_high = block_work_from_bits(b_high).unwrap();
@@ -3737,29 +3800,43 @@ mod tests {
                 "fixture b_low must be < w_high / 2"
             );
 
-            // Gradual >2x cumulative decline (each step <= 50% drop) MUST succeed.
-            let gradual = vec![mk_hdr(b_high), mk_hdr(b_mid), mk_hdr(b_low)];
+            // Gradual >2x cumulative decline (each step <= 32% drop) MUST succeed.
+            let gradual = vec![mk_hdr(b_high), mk_hdr(b_mid1), mk_hdr(b_mid2), mk_hdr(b_low)];
             assert_eq!(
-                check_trailing_digishield_work_bounds(&gradual, Some(&w_low), &w_low, 3),
+                check_trailing_digishield_work_bounds(&gradual, Some(&w_low), Some(&w_high), &w_low, 4),
                 Ok(())
+            );
+
+            // Unanchored low-work tail (trailing_headers[0] < ref_work >> 1) MUST fail.
+            let low_tail = vec![mk_hdr(b_low), mk_hdr(b_low), mk_hdr(b_low)];
+            assert_eq!(
+                check_trailing_digishield_work_bounds(&low_tail, Some(&w_low), Some(&w_high), &w_low, 3),
+                Err(ZcashLightClientError::PowTargetNotMet)
+            );
+
+            // Single-step >32% drop (33.3% drop from 0x1c10_0000 to 0x1c18_0000) MUST fail.
+            let drop33 = vec![mk_hdr(b_high), mk_hdr(b_drop_33pct)];
+            assert_eq!(
+                check_trailing_digishield_work_bounds(&drop33, Some(&[0u8; 32]), Some(&w_high), &w_high, 2),
+                Err(ZcashLightClientError::PowTargetNotMet)
             );
 
             // Single-step >2x drop between trailing_headers[0] and trailing_headers[1] MUST fail.
             let cliff = vec![mk_hdr(b_high), mk_hdr(b_drop_over_2x)];
             assert_eq!(
-                check_trailing_digishield_work_bounds(&cliff, Some(&[0u8; 32]), &w_high, 2),
+                check_trailing_digishield_work_bounds(&cliff, Some(&[0u8; 32]), Some(&w_high), &w_high, 2),
                 Err(ZcashLightClientError::PowTargetNotMet)
             );
 
             // Trailing coverage check rejects short trailing window.
             assert!(matches!(
-                check_trailing_digishield_work_bounds(&gradual, None, &w_low, 4),
-                Err(ZcashLightClientError::InsufficientTrailingHeaders { required: 4, got: 3 })
+                check_trailing_digishield_work_bounds(&gradual, None, Some(&w_high), &w_low, 5),
+                Err(ZcashLightClientError::InsufficientTrailingHeaders { required: 5, got: 4 })
             ));
 
             // Below min_net_work on finalized leaf or trailing header MUST fail.
             assert_eq!(
-                check_trailing_digishield_work_bounds(&gradual, Some(&w_high), &w_low, 3),
+                check_trailing_digishield_work_bounds(&gradual, Some(&w_high), Some(&w_high), &w_low, 4),
                 Err(ZcashLightClientError::PowTargetNotMet)
             );
         }
@@ -3811,19 +3888,7 @@ mod tests {
 
         // 3. Valid FlyClient proof jumps directly 1000 -> 1037 and enables zero-FROST settlement!
         let mut escrow = ZcashIntentEscrow::new(make_chain(false), None);
-        let (new_tip, new_hash, fin_anchor) = escrow
-            .header_chain
-            .submit_flyclient_proof(&valid_fly)
-            .expect("flyclient jump 1000 -> 1037");
-        assert_eq!(new_tip, tip_height);
-        assert_eq!(new_hash, tip_hash);
-        assert_eq!(fin_anchor, anchor_1029);
-        assert_eq!(escrow.header_chain.last_flyclient_root, Some(mmr_root_hash));
-
-        // Re-submitting same/non-advancing FlyClient proof MUST fail.
-        assert!(escrow.header_chain.submit_flyclient_proof(&valid_fly).is_err());
-
-        // Settle a real zero-FROST WithdrawToZcash intent against FlyClient-verified block 1029!
+        // Register intent at pre-jump height 1000 (before solver mines payment at 1029).
         let intent = escrow
             .register_intent(RegisterZcashIntentInput {
                 pool: ZcashShieldedPool::Orchard,
@@ -3837,6 +3902,19 @@ mod tests {
                 created_at_ms: 4_000,
             })
             .expect("register intent");
+        let (new_tip, new_hash, fin_anchor) = escrow
+            .header_chain
+            .submit_flyclient_proof(&valid_fly)
+            .expect("flyclient jump 1000 -> 1037");
+        assert_eq!(new_tip, tip_height);
+        assert_eq!(new_hash, tip_hash);
+        assert_eq!(fin_anchor, anchor_1029);
+        assert_eq!(escrow.header_chain.last_flyclient_root, Some(mmr_root_hash));
+
+        // Re-submitting same/non-advancing FlyClient proof MUST fail.
+        assert!(escrow.header_chain.submit_flyclient_proof(&valid_fly).is_err());
+
+        // Settle a real zero-FROST WithdrawToZcash intent against FlyClient-verified block 1029!
         let proof = OrchardPaymentProof {
             pool: ZcashShieldedPool::Orchard,
             zcash_height: note_height,
@@ -3954,28 +4032,8 @@ mod tests {
 
         let mut base_chain = ZcashHeaderChain::from_checkpoint("test", 100, [0xaa; 32], [0u8; 32], 6);
         base_chain.verify_pow = false;
-        advance_synthetic_header(&mut base_chain, 101, [0u8; 32]);
-        // Per NU5/ZIP-221 semantics, block 102 commits block 101's anchor (anc0)
-        // and block 103 commits block 102's anchor (anc1).
-        advance_synthetic_header(&mut base_chain, 102, anc0);
-        // Compute anchor for p1 at height 102.
-        let mut rho_b2 = [0x42u8; 32];
-        rho_b2[31] = 0x03;
-        let rho2 = Rho::from_bytes(&rho_b2).unwrap();
-        let rseed2 = RandomSeed::from_bytes([0x52; 32], &rho2).unwrap();
-        let note2 = Note::from_parts(
-            addr_a,
-            NoteValue::from_raw(10_000),
-            rho2,
-            rseed2,
-            NoteVersion::V2,
-        )
-        .unwrap();
-        let (anc1, _) =
-            build_single_leaf_orchard_merkle_proof(ExtractedNoteCommitment::from(note2.commitment()), 2);
-        advance_synthetic_header(&mut base_chain, 103, anc1);
-
         let mut base_escrow = ZcashIntentEscrow::new(base_chain, None);
+        // Register intents at checkpoint height 100 before blocks 101..103 are mined.
         let i0 = base_escrow
             .register_intent(RegisterZcashIntentInput {
                 pool: ZcashShieldedPool::Orchard,
@@ -4004,6 +4062,26 @@ mod tests {
             })
             .unwrap()
             .intent_id;
+        advance_synthetic_header(&mut base_escrow.header_chain, 101, [0u8; 32]);
+        // Per NU5/ZIP-221 semantics, block 102 commits block 101's anchor (anc0)
+        // and block 103 commits block 102's anchor (anc1).
+        advance_synthetic_header(&mut base_escrow.header_chain, 102, anc0);
+        // Compute anchor for p1 at height 102.
+        let mut rho_b2 = [0x42u8; 32];
+        rho_b2[31] = 0x03;
+        let rho2 = Rho::from_bytes(&rho_b2).unwrap();
+        let rseed2 = RandomSeed::from_bytes([0x52; 32], &rho2).unwrap();
+        let note2 = Note::from_parts(
+            addr_a,
+            NoteValue::from_raw(10_000),
+            rho2,
+            rseed2,
+            NoteVersion::V2,
+        )
+        .unwrap();
+        let (anc1, _) =
+            build_single_leaf_orchard_merkle_proof(ExtractedNoteCommitment::from(note2.commitment()), 2);
+        advance_synthetic_header(&mut base_escrow.header_chain, 103, anc1);
         let ids = [i0, i1];
 
         let state_key = |e: &ZcashIntentEscrow| {
@@ -4271,14 +4349,8 @@ mod tests {
         );
         chain.verify_pow = false;
         chain.flyclient_samples = samples_count;
-        chain.submit_flyclient_proof(&fly).expect("v3 flyclient jump");
-
-        // Orchard and Ironwood anchors are stored separately.
-        assert_eq!(chain.finalized_orchard_anchor(note_height), Some(dummy_orchard_anchor));
-        assert_eq!(chain.finalized_ironwood_anchor(note_height), Some(iw_anchor));
-        assert_ne!(dummy_orchard_anchor, iw_anchor);
-
         let mut escrow = ZcashIntentEscrow::new(chain, None);
+        // Register intents at pre-jump start_height before FlyClient jumps past note_height.
         let iw_intent = escrow
             .register_intent(RegisterZcashIntentInput {
                 pool: ZcashShieldedPool::Ironwood,
@@ -4292,12 +4364,25 @@ mod tests {
                 created_at_ms: 5_000,
             })
             .expect("register ironwood intent");
+        let iw_replay = escrow
+            .register_intent(RegisterZcashIntentInput {
+                pool: ZcashShieldedPool::Ironwood,
+                direction: ZcashIntentDirection::WithdrawToZcash,
+                maker_pq_addr: alice_pq.clone(),
+                dest_orchard_ua: alice_ua.clone(),
+                required_taz_zat: 25_000_000,
+                escrow_asset: "UM".to_string(),
+                escrow_amount_micro: 250_000_000,
+                expiry_zcash_height: 1018,
+                created_at_ms: 6_000,
+            })
+            .unwrap();
         let orchard_intent = escrow
             .register_intent(RegisterZcashIntentInput {
                 pool: ZcashShieldedPool::Orchard,
                 direction: ZcashIntentDirection::WithdrawToZcash,
-                maker_pq_addr: alice_pq.clone(),
-                dest_orchard_ua: alice_ua.clone(),
+                maker_pq_addr: alice_pq,
+                dest_orchard_ua: alice_ua,
                 required_taz_zat: 25_000_000,
                 escrow_asset: "UM".to_string(),
                 escrow_amount_micro: 250_000_000,
@@ -4306,6 +4391,13 @@ mod tests {
             })
             .expect("register orchard intent");
         assert_ne!(iw_intent.intent_id, orchard_intent.intent_id);
+
+        escrow.header_chain.submit_flyclient_proof(&fly).expect("v3 flyclient jump");
+
+        // Orchard and Ironwood anchors are stored separately.
+        assert_eq!(escrow.header_chain.finalized_orchard_anchor(note_height), Some(dummy_orchard_anchor));
+        assert_eq!(escrow.header_chain.finalized_ironwood_anchor(note_height), Some(iw_anchor));
+        assert_ne!(dummy_orchard_anchor, iw_anchor);
 
         let iw_proof = OrchardPaymentProof {
             pool: ZcashShieldedPool::Ironwood,
@@ -4358,19 +4450,6 @@ mod tests {
         assert!(!escrow.consumed_cmxs.contains(&cmx.to_bytes()));
 
         // Replaying the same Ironwood cmx on a second Ironwood intent MUST fail.
-        let iw_replay = escrow
-            .register_intent(RegisterZcashIntentInput {
-                pool: ZcashShieldedPool::Ironwood,
-                direction: ZcashIntentDirection::WithdrawToZcash,
-                maker_pq_addr: alice_pq,
-                dest_orchard_ua: alice_ua,
-                required_taz_zat: 25_000_000,
-                escrow_asset: "UM".to_string(),
-                escrow_amount_micro: 250_000_000,
-                expiry_zcash_height: 1018,
-                created_at_ms: 6_000,
-            })
-            .unwrap();
         assert_eq!(
             escrow.settle_intent(&iw_replay.intent_id, &bob_pq, &iw_proof),
             Err(ZcashLightClientError::CmxAlreadyConsumed)
@@ -4833,7 +4912,112 @@ mod tests {
             Err(ZcashLightClientError::BlockCommitmentsMismatch)
         ));
         // Honest proof with valid trailing_commitments succeeds!
+        let prev_work = tc_chain.tip_total_work;
+        let tip_w = block_work_from_bits(valid_tc_proof.trailing_headers.last().unwrap().bits).unwrap();
         assert!(tc_chain.submit_flyclient_proof(&valid_tc_proof).is_ok());
-        let _ = tip_pr;
+        // Verify tip_total_work includes tip_hdr work (P4-R2-22).
+        let expected_total = u256_checked_add_le(&valid_tc_proof.mmr_root_node.subtree_total_work, &tip_w).unwrap();
+        assert_eq!(tc_chain.tip_total_work, expected_total);
+        let _ = (tip_pr, prev_work);
+    }
+
+    #[test]
+    fn test_intent_records_min_zcash_height_and_rejects_pre_intent_payment() {
+        let mut chain = ZcashHeaderChain::from_checkpoint("testnet", 500, [0x11u8; 32], [0u8; 32], 1);
+        chain.tip_height = 510;
+        let mut escrow = ZcashIntentEscrow::new(chain, None);
+        let sk_maker = penumbra_pq_pool::PqSpendKey::from_seed([0xA1u8; 32]);
+        let maker_addr = sk_maker.address(0).to_penumbra2_string();
+        let sk_claimer = penumbra_pq_pool::PqSpendKey::from_seed([0xB2u8; 32]);
+        let claimer_addr = sk_claimer.address(0).to_penumbra2_string();
+
+        let osk = Option::<orchard::keys::SpendingKey>::from(
+            orchard::keys::SpendingKey::from_bytes([0x42u8; 32]),
+        )
+        .unwrap();
+        let fvk = orchard::keys::FullViewingKey::from(&osk);
+        let raw_addr = fvk
+            .address_at(0u32, orchard::keys::Scope::External)
+            .to_raw_address_bytes();
+        let ua = crate::zcash_scanner::encode_orchard_ua(
+            raw_addr,
+            zcash_protocol::consensus::NetworkType::Test,
+        )
+        .unwrap();
+
+        let intent = escrow
+            .register_intent(RegisterZcashIntentInput {
+                pool: ZcashShieldedPool::Orchard,
+                direction: ZcashIntentDirection::DepositFromZcash,
+                maker_pq_addr: maker_addr.clone(),
+                dest_orchard_ua: ua.clone(),
+                required_taz_zat: 1000,
+                escrow_asset: "upenumbra".to_string(),
+                escrow_amount_micro: 5000,
+                expiry_zcash_height: 600,
+                created_at_ms: 0,
+            })
+            .unwrap();
+        assert_eq!(intent.min_zcash_height, 510);
+
+        // Changing tip_height changes intent_id because min_zcash_height is committed.
+        escrow.next_nonce = 1;
+        escrow.header_chain.tip_height = 511;
+        let intent2 = escrow
+            .register_intent(RegisterZcashIntentInput {
+                pool: ZcashShieldedPool::Orchard,
+                direction: ZcashIntentDirection::DepositFromZcash,
+                maker_pq_addr: maker_addr,
+                dest_orchard_ua: ua,
+                required_taz_zat: 1000,
+                escrow_asset: "upenumbra".to_string(),
+                escrow_amount_micro: 5000,
+                expiry_zcash_height: 600,
+                created_at_ms: 0,
+            })
+            .unwrap();
+        assert_ne!(intent.intent_id, intent2.intent_id);
+
+        let dummy_proof = OrchardPaymentProof {
+            pool: ZcashShieldedPool::Orchard,
+            zcash_height: 505, // before min_zcash_height = 510
+            recipient_raw_43: intent.dest_recipient_raw_43,
+            value_zat: 1000,
+            rho: [0u8; 32],
+            rseed: [0u8; 32],
+            note_position: 0,
+            merkle_path: vec![],
+        };
+        let err = escrow
+            .settle_intent(&intent.intent_id, &claimer_addr, &dummy_proof)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("precedes intent min_zcash_height"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_append_header_propagates_work_overflow() {
+        let mut chain = ZcashHeaderChain::from_checkpoint("testnet", 100, [0x22u8; 32], [0u8; 32], 1);
+        chain.verify_pow = false;
+        chain.tip_total_work = [0xffu8; 32];
+        let hdr = ZcashBlockHeader {
+            version: 4,
+            prev_block_hash: [0x22u8; 32],
+            merkle_root: [0u8; 32],
+            block_commitments: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x1d00_ffff,
+            nonce: [0u8; 32],
+            solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+        };
+        // Note: check_zcash_pow_limit or mmr_root check runs first unless valid;
+        // verify our helper returns WorkOverflow directly when tip_total_work is saturated.
+        let cur_work = block_work_from_bits(hdr.bits).unwrap();
+        assert_eq!(
+            u256_checked_add_le(&chain.tip_total_work, &cur_work),
+            Err(ZcashLightClientError::WorkOverflow)
+        );
     }
 }

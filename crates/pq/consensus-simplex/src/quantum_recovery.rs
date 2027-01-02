@@ -137,7 +137,8 @@ fn hash_gf32_share(epoch: u64, holder_index: u32, words: &[BinaryElem32; SK_WORD
 ///
 /// Supports dealerless epoch resharing across arbitrary validator stake shifts WITHOUT ever
 /// materializing `sk`, and integrity-checks every individual share before Q-day reconstruction.
-#[derive(Clone, Debug)]
+/// `Debug` is redacted and all share material is zeroized on `Drop`.
+#[derive(Clone)]
 pub struct Gf32ShamirVault {
     pub epoch: u64,
     pub threshold: u32,
@@ -146,6 +147,33 @@ pub struct Gf32ShamirVault {
     pub sk_commitment: Hash32,
     shares: BTreeMap<u32, [BinaryElem32; SK_WORDS]>,
     share_digests: BTreeMap<u32, Hash32>,
+}
+
+impl std::fmt::Debug for Gf32ShamirVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gf32ShamirVault")
+            .field("epoch", &self.epoch)
+            .field("threshold", &self.threshold)
+            .field("total_shares", &self.total_shares)
+            .field("sk_commitment", &self.sk_commitment)
+            .field("share_count", &self.shares.len())
+            .field("shares", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for Gf32ShamirVault {
+    fn drop(&mut self) {
+        for words in self.shares.values_mut() {
+            for w in words.iter_mut() {
+                // SAFETY: BinaryElem32 is Copy/POD; volatile write prevents dead-store elimination.
+                unsafe {
+                    std::ptr::write_volatile(w, BinaryElem32::zero());
+                }
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Gf32ShamirVault {
@@ -209,14 +237,31 @@ impl Gf32ShamirVault {
         new_allocation: &StakeWeightedAllocation,
         dealer_shares: &[u32],
     ) -> Result<Self, CustodyError> {
+        let new_t = new_allocation.threshold;
+        let new_n = new_allocation.total_shares;
+        if new_epoch <= self.epoch {
+            return Err(CustodyError::InvalidAllocation(
+                "reshare epoch must strictly advance".into(),
+            ));
+        }
+        if new_t == 0 || new_t > new_n {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "invalid GF(2^32) reshare threshold {new_t}/{new_n}"
+            )));
+        }
         let mut unique_set = BTreeSet::new();
+        let mut complaints = Vec::new();
         for &idx in dealer_shares {
             if !self.shares.contains_key(&idx) {
-                return Err(CustodyError::InvalidAllocation(format!(
-                    "unknown GF(2^32) dealer share index {idx}"
-                )));
+                complaints.push(idx);
+                continue;
             }
             unique_set.insert(idx);
+        }
+        if !complaints.is_empty() {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "unknown GF(2^32) dealer share indices: complaints={complaints:?}"
+            )));
         }
         let unique: Vec<u32> = unique_set.into_iter().collect();
         if unique.len() < self.threshold as usize {
@@ -228,26 +273,18 @@ impl Gf32ShamirVault {
         let active = &unique[..self.threshold as usize];
         let lambdas = gf32_lagrange_at_zero(active)?;
 
-        // Verify dealer shares against stored integrity digests before dealing
+        // Verify all active dealer shares against stored integrity digests and emit an explicit
+        // complaint list if any dealer presents an unverifiable or corrupted share.
+        let mut bad_dealers = Vec::new();
         for &idx in active {
             let words = &self.shares[&idx];
             if hash_gf32_share(self.epoch, idx, words) != self.share_digests[&idx] {
-                return Err(CustodyError::QuantumRecoveryFailed(format!(
-                    "corrupted GF(2^32) dealer share {idx}"
-                )));
+                bad_dealers.push(idx);
             }
         }
-
-        let new_t = new_allocation.threshold;
-        let new_n = new_allocation.total_shares;
-        if new_epoch <= self.epoch {
-            return Err(CustodyError::InvalidAllocation(
-                "reshare epoch must strictly advance".into(),
-            ));
-        }
-        if new_t == 0 || new_t > new_n {
-            return Err(CustodyError::InvalidAllocation(format!(
-                "invalid GF(2^32) reshare threshold {new_t}/{new_n}"
+        if !bad_dealers.is_empty() {
+            return Err(CustodyError::QuantumRecoveryFailed(format!(
+                "corrupted GF(2^32) dealer shares rejected: complaints={bad_dealers:?}"
             )));
         }
         let mut rng = OsRng;
@@ -418,7 +455,12 @@ pub fn derive_orchard_qr_keys(sk: &[u8; 32]) -> Option<(PallasS, PallasP, Orchar
 
 /// Generate a distributed 32-byte `sk` via XOR of `num_contributors` independent OS-CSPRNG shares
 /// that yields a valid canonical Orchard keypair (`ask != 0`).
-pub fn sample_distributed_orchard_sk(num_contributors: usize) -> ([u8; 32], PallasS, PallasP, OrchardQrMetadata) {
+///
+/// NOTE: Single-process devnet/test-only ceremony helper. Production mainnet ceremonies must
+/// execute multi-party MPC/DKG across independent validator processes with verifiable commitments.
+pub fn sample_distributed_orchard_sk(
+    num_contributors: usize,
+) -> (zeroize::Zeroizing<[u8; 32]>, PallasS, PallasP, OrchardQrMetadata) {
     let contributors = num_contributors.max(1);
     let mut rng = OsRng;
     loop {
@@ -431,7 +473,7 @@ pub fn sample_distributed_orchard_sk(num_contributors: usize) -> ([u8; 32], Pall
             }
         }
         if let Some((ask, ak, meta)) = derive_orchard_qr_keys(&sk) {
-            return (*sk, ask, ak, meta);
+            return (sk, ask, ak, meta);
         }
     }
 }
@@ -456,6 +498,9 @@ pub fn split_pallas_ask_feldman(
         .map(|c| PallasP::generator().mul_scalar(c))
         .collect();
     if &commitments[0] != ak {
+        for c in &mut coeffs {
+            CurveScalar::zeroize(c);
+        }
         return Err(CustodyError::GroupKeyMismatch);
     }
 
@@ -472,11 +517,21 @@ pub fn split_pallas_ask_feldman(
         }
         // Feldman VSS check: [share_j]·G == Σ C_k · j^k
         if PallasP::generator().mul_scalar(&val) != expected_pub {
+            CurveScalar::zeroize(&mut val);
+            for c in &mut coeffs {
+                CurveScalar::zeroize(c);
+            }
+            for s in shares.values_mut() {
+                CurveScalar::zeroize(s);
+            }
             return Err(CustodyError::Frostito(format!(
                 "Feldman VSS verification failed for Pallas share {j}"
             )));
         }
         shares.insert(j, val);
+    }
+    for c in &mut coeffs {
+        CurveScalar::zeroize(c);
     }
     Ok(shares)
 }

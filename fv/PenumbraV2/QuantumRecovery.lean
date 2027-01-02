@@ -36,13 +36,22 @@ theorem qr_buggy_over_threshold_breaks_inv :
     ¬ QrVaultInv bad := by
   simp [QrVaultInv]
 
-/-- Guarded `reshare_dealerless` transition matching the fixed Rust implementation. -/
-inductive QrReshareStep : QrVaultState → QrVaultState → Prop where
-  | reshare {s : QrVaultState} {newEpoch newT newN : Nat}
-      (h_epoch : s.epoch < newEpoch)
-      (h_t_pos : 1 ≤ newT)
-      (h_t_le : newT ≤ newN) :
-      QrReshareStep s ⟨newEpoch, newT, newN⟩
+/-- Executable reshare validator directly mirroring `Gf32ShamirVault::reshare_dealerless`:
+    enforces strictly advancing epoch, `1 ≤ newT ≤ newN`, empty dealer complaint list,
+    and `s.threshold ≤ uniqueDealers`. -/
+def reshareCheck
+    (s : QrVaultState)
+    (newEpoch newT newN uniqueDealers : Nat)
+    (complaints : List Nat) : Option QrVaultState :=
+  if s.epoch < newEpoch && 1 ≤ newT && newT ≤ newN && complaints.isEmpty && s.threshold ≤ uniqueDealers then
+    some ⟨newEpoch, newT, newN⟩
+  else
+    none
+
+/-- Guarded `reshare_dealerless` transition defined directly by `reshareCheck`. -/
+def QrReshareStep (s s' : QrVaultState) : Prop :=
+  ∃ newEpoch newT newN uniqueDealers complaints,
+    reshareCheck s newEpoch newT newN uniqueDealers complaints = some s'
 
 /-- Multi-step non-empty reshare sequence. -/
 inductive QrReshareChain : QrVaultState → QrVaultState → Prop where
@@ -51,14 +60,36 @@ inductive QrReshareChain : QrVaultState → QrVaultState → Prop where
       (h1 : QrReshareStep s s')
       (h2 : QrReshareChain s' s'') : QrReshareChain s s''
 
-/-- Every guarded `reshare_dealerless` transition preserves `1 ≤ threshold ≤ totalShares`
-    and strictly advances `epoch`. -/
+/-- Non-empty dealer complaint list causes `reshareCheck` to reject immediately. -/
+theorem qr_reshare_rejects_complaints
+    (s : QrVaultState) (newEpoch newT newN uniqueDealers : Nat) (c : Nat) (cs : List Nat) :
+    reshareCheck s newEpoch newT newN uniqueDealers (c :: cs) = none := by
+  simp [reshareCheck]
+
+/-- Fewer than `s.threshold` distinct verified dealers causes `reshareCheck` to reject. -/
+theorem qr_reshare_rejects_insufficient_dealers
+    (s : QrVaultState) (newEpoch newT newN uniqueDealers : Nat) (complaints : List Nat)
+    (hshort : uniqueDealers < s.threshold) :
+    reshareCheck s newEpoch newT newN uniqueDealers complaints = none := by
+  unfold reshareCheck
+  have hfalse : ¬ (s.threshold ≤ uniqueDealers) := Nat.not_le_of_gt hshort
+  simp [hfalse]
+
+/-- Every accepted `reshareCheck` transition satisfies `1 ≤ threshold ≤ totalShares`
+    and strictly advances `epoch` (derived directly from `reshareCheck`, not assumed). -/
 theorem qr_reshare_preserves_inv {s s' : QrVaultState}
     (hstep : QrReshareStep s s') :
     QrVaultInv s' ∧ s.epoch < s'.epoch := by
-  cases hstep with
-  | reshare h_epoch h_t_pos h_t_le =>
-    exact ⟨⟨h_t_pos, h_t_le⟩, h_epoch⟩
+  obtain ⟨newEpoch, newT, newN, uniqueDealers, complaints, hchk⟩ := hstep
+  unfold reshareCheck at hchk
+  split at hchk
+  · rename_i hcond
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff] at hcond
+    obtain ⟨⟨⟨⟨hepoch, htpos⟩, htle⟩, _⟩, _⟩ := hcond
+    simp only [Option.some.injEq] at hchk
+    subst hchk
+    exact ⟨⟨htpos, htle⟩, hepoch⟩
+  · simp at hchk
 
 /-- Any non-empty chain of dealerless reshares strictly increases `epoch` and maintains
     `1 ≤ threshold ≤ totalShares` at the final state. -/

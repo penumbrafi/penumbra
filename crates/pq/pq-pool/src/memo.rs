@@ -115,13 +115,13 @@ fn derive_subkey(key: &[u8; 32], domain: &[u8]) -> [u8; 32] {
 }
 
 fn xor_keystream(key: &[u8; 32], nonce: &[u8; 24], data: &mut [u8]) {
-    let k_enc = derive_subkey(key, b"penumbra2-pq-memo-kenc-v1");
-    let mut block_input = [0u8; 64];
-    block_input[..32].copy_from_slice(&k_enc);
+    let k_enc = zeroize::Zeroizing::new(derive_subkey(key, b"penumbra2-pq-memo-kenc-v1"));
+    let mut block_input = zeroize::Zeroizing::new([0u8; 64]);
+    block_input[..32].copy_from_slice(&*k_enc);
     block_input[32..56].copy_from_slice(nonce);
     for (idx, chunk) in data.chunks_mut(32).enumerate() {
         block_input[56..64].copy_from_slice(&(idx as u64).to_le_bytes());
-        let ks = blake3_hash(b"penumbra2-pq-memo-ks-v1", &block_input);
+        let ks = zeroize::Zeroizing::new(blake3_hash(b"penumbra2-pq-memo-ks-v1", &*block_input));
         for (b, k) in chunk.iter_mut().zip(ks.iter()) {
             *b ^= *k;
         }
@@ -135,9 +135,9 @@ fn compute_mac(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Hash32 {
-    let k_mac = derive_subkey(key, b"penumbra2-pq-memo-kmac-v1");
-    let mut buf = Vec::with_capacity(64 + aad.len() + ciphertext.len());
-    buf.extend_from_slice(&k_mac);
+    let k_mac = zeroize::Zeroizing::new(derive_subkey(key, b"penumbra2-pq-memo-kmac-v1"));
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(64 + aad.len() + ciphertext.len()));
+    buf.extend_from_slice(&*k_mac);
     buf.extend_from_slice(nonce);
     buf.extend_from_slice(&(tier.bucket_bytes() as u32).to_le_bytes());
     buf.extend_from_slice(&(aad.len() as u32).to_le_bytes());

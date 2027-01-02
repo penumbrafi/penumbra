@@ -278,9 +278,10 @@ pub async fn accept_pq_encrypted_frame(
 // -----------------------------------------------------------------------------
 
 /// PQ5 header AAD and directional AEAD keys (s2c / c2s), explicitly bound to
-/// `MAGIC_PQ5_SERVER_HELLO || MAGIC_PQ5_CLIENT_FINISH` to prevent cross-version
-/// KDF collisions with PQ4 and bidirectional header key reuse.
+/// `MAGIC_PQ5_SERVER_HELLO || MAGIC_PQ5_CLIENT_FINISH || chain_id_hash` to prevent cross-version
+/// KDF collisions with PQ4, cross-chain session reuse, and bidirectional header key reuse.
 fn derive_pq5_hdr_keys(
+    chain_id_hash: &Hash32,
     server_ek: &[u8],
     server_x25519: &[u8; X25519_PK_LEN],
     client_ct: &[u8],
@@ -289,10 +290,11 @@ fn derive_pq5_hdr_keys(
     ss_x25519: &[u8; 32],
 ) -> (Hash32, Zeroizing<Hash32>, Zeroizing<Hash32>) {
     let mut h_in = Vec::with_capacity(
-        8 + server_ek.len() + X25519_PK_LEN + client_ct.len() + X25519_PK_LEN,
+        8 + 32 + server_ek.len() + X25519_PK_LEN + client_ct.len() + X25519_PK_LEN,
     );
     h_in.extend_from_slice(&MAGIC_PQ5_SERVER_HELLO);
     h_in.extend_from_slice(&MAGIC_PQ5_CLIENT_FINISH);
+    h_in.extend_from_slice(chain_id_hash);
     h_in.extend_from_slice(server_ek);
     h_in.extend_from_slice(server_x25519);
     h_in.extend_from_slice(client_ct);
@@ -307,9 +309,10 @@ fn derive_pq5_hdr_keys(
     (hdr_aad, k_hdr_s2c, k_hdr_c2s)
 }
 
-/// PQ4 header AAD and directional AEAD keys (`s2c` / `c2s`), matching PQ5 to prevent
-/// bidirectional header key reuse (`P2-05`).
+/// PQ4 header AAD and directional AEAD keys (`s2c` / `c2s`), bound to `chain_id_hash` to prevent
+/// cross-chain session reuse and bidirectional header key reuse.
 fn derive_pq4_hdr_keys(
+    chain_id_hash: &Hash32,
     ss_pq: &[u8],
     ss_x25519: &[u8],
     server_ek: &[u8],
@@ -318,8 +321,9 @@ fn derive_pq4_hdr_keys(
     client_x25519: &[u8],
 ) -> (Hash32, Zeroizing<Hash32>, Zeroizing<Hash32>) {
     let mut h_in = Vec::with_capacity(
-        server_ek.len() + server_x25519.len() + client_ct.len() + client_x25519.len(),
+        32 + server_ek.len() + server_x25519.len() + client_ct.len() + client_x25519.len(),
     );
+    h_in.extend_from_slice(chain_id_hash);
     h_in.extend_from_slice(server_ek);
     h_in.extend_from_slice(server_x25519);
     h_in.extend_from_slice(client_ct);
@@ -334,7 +338,9 @@ fn derive_pq4_hdr_keys(
     (hdr_aad, k_hdr_s2c, k_hdr_c2s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_auth_session_keys(
+    chain_id_hash: &Hash32,
     server_index: u32,
     client_index: u32,
     server_bonsai_pk: &[u8; BONSAI_PK_BYTES],
@@ -347,7 +353,7 @@ fn derive_auth_session_keys(
     client_x25519: &[u8],
 ) -> (Hash32, Hash32, Hash32) {
     let mut t_in = Vec::with_capacity(
-        8 + 8
+        8 + 32 + 8
             + 2 * BONSAI_PK_BYTES
             + server_ek.len()
             + server_x25519.len()
@@ -356,6 +362,7 @@ fn derive_auth_session_keys(
     );
     t_in.extend_from_slice(&MAGIC_AUTH_SERVER_HELLO);
     t_in.extend_from_slice(&MAGIC_AUTH_CLIENT_FINISH);
+    t_in.extend_from_slice(chain_id_hash);
     t_in.extend_from_slice(&server_index.to_le_bytes());
     t_in.extend_from_slice(&client_index.to_le_bytes());
     t_in.extend_from_slice(server_bonsai_pk);
@@ -464,7 +471,7 @@ impl PqAuthReader {
             .checked_add(1)
             .ok_or_else(|| "PQ stream rx nonce exhausted".to_string())?;
         let nonce_bytes = seq_nonce(seq);
-        let padded = self
+        let mut padded = self
             .cipher
             .decrypt(
                 Nonce::from_slice(&nonce_bytes),
@@ -491,7 +498,9 @@ impl PqAuthReader {
         if padded[4 + orig_len..].iter().any(|&b| b != 0) {
             return Err("non-zero padding bytes in PQ4 frame".to_string());
         }
-        Ok(padded[4..4 + orig_len].to_vec())
+        padded.drain(0..4);
+        padded.truncate(orig_len);
+        Ok(padded)
     }
 }
 
@@ -511,8 +520,10 @@ impl PqAuthSession {
         expected_peer_index: usize,
         my_bonsai_kp: &BonsaiKeyPair,
         peer_bonsai_pks: &[[u8; BONSAI_PK_BYTES]],
+        chain_id_hash: &Hash32,
     ) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
+        let chain_id_hash = *chain_id_hash;
         if my_index >= peer_bonsai_pks.len()
             || expected_peer_index >= peer_bonsai_pks.len()
             || my_index == expected_peer_index
@@ -581,6 +592,7 @@ impl PqAuthSession {
                 .map_err(|e| format!("flush PQ4 ClientFinish: {e}"))?;
 
             let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq4_hdr_keys(
+                &chain_id_hash,
                 ss_pq.as_ref(),
                 &ss_x25519,
                 server_ek,
@@ -646,6 +658,7 @@ impl PqAuthSession {
             // `my_index || client_sig` under `k_hdr` with `seq_nonce(1)`.
             let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
             let (transcript, key_c2s, key_s2c) = derive_auth_session_keys(
+                &chain_id_hash,
                 expected_peer_u32,
                 my_index_u32,
                 &peer_bonsai_pks[expected_peer_index],
@@ -724,8 +737,10 @@ impl PqAuthSession {
         my_index: usize,
         my_bonsai_kp: &BonsaiKeyPair,
         peer_bonsai_pks: &[[u8; BONSAI_PK_BYTES]],
+        chain_id_hash: &Hash32,
     ) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
+        let chain_id_hash = *chain_id_hash;
         if my_index >= peer_bonsai_pks.len() {
             return Err(format!("PQ4 server my_index {my_index} out of range"));
         }
@@ -790,6 +805,7 @@ impl PqAuthSession {
             )?;
 
             let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq4_hdr_keys(
+                &chain_id_hash,
                 ss_pq.as_ref(),
                 &ss_x25519,
                 ek_bytes.as_ref(),
@@ -877,6 +893,7 @@ impl PqAuthSession {
             }
 
             let (transcript, key_c2s, key_s2c) = derive_auth_session_keys(
+                &chain_id_hash,
                 my_index_u32,
                 client_index as u32,
                 &my_bonsai_pk,
@@ -983,7 +1000,9 @@ pub fn verify_mldsa65(
     vk.verify_with_context(msg, PQ5_CTX, &parsed_sig)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_pq5_session_keys(
+    chain_id_hash: &Hash32,
     server_index: u32,
     client_index: u32,
     server_mldsa_pk: &[u8; ML_DSA_65_PK_BYTES],
@@ -996,7 +1015,7 @@ fn derive_pq5_session_keys(
     client_x25519: &[u8],
 ) -> (Hash32, Hash32, Hash32) {
     let mut t_in = Vec::with_capacity(
-        8 + 8
+        8 + 32 + 8
             + 2 * ML_DSA_65_PK_BYTES
             + server_ek.len()
             + server_x25519.len()
@@ -1005,6 +1024,7 @@ fn derive_pq5_session_keys(
     );
     t_in.extend_from_slice(&MAGIC_PQ5_SERVER_HELLO);
     t_in.extend_from_slice(&MAGIC_PQ5_CLIENT_FINISH);
+    t_in.extend_from_slice(chain_id_hash);
     t_in.extend_from_slice(&server_index.to_le_bytes());
     t_in.extend_from_slice(&client_index.to_le_bytes());
     t_in.extend_from_slice(server_mldsa_pk);
@@ -1034,8 +1054,10 @@ impl PqAuthSession {
         expected_peer_index: usize,
         my_kp: &MlDsa65KeyPair,
         peer_pks: &[[u8; ML_DSA_65_PK_BYTES]],
+        chain_id_hash: &Hash32,
     ) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
+        let chain_id_hash = *chain_id_hash;
         if my_index >= peer_pks.len()
             || expected_peer_index >= peer_pks.len()
             || my_index == expected_peer_index
@@ -1119,6 +1141,7 @@ impl PqAuthSession {
                 .try_into()
                 .map_err(|_| "PQ5 client x25519 len mismatch".to_string())?;
             let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq5_hdr_keys(
+                &chain_id_hash,
                 &server_ek_arr,
                 &server_x_arr,
                 ct_bytes,
@@ -1183,6 +1206,7 @@ impl PqAuthSession {
 
             let my_pk = my_kp.public_key_bytes();
             let (transcript, key_c2s, key_s2c) = derive_pq5_session_keys(
+                &chain_id_hash,
                 expected_peer_u32,
                 my_index_u32,
                 &peer_pks[expected_peer_index],
@@ -1257,8 +1281,10 @@ impl PqAuthSession {
         my_index: usize,
         my_kp: &MlDsa65KeyPair,
         peer_pks: &[[u8; ML_DSA_65_PK_BYTES]],
+        chain_id_hash: &Hash32,
     ) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
+        let chain_id_hash = *chain_id_hash;
         if my_index >= peer_pks.len() {
             return Err(format!("PQ5 server my_index {my_index} out of range"));
         }
@@ -1335,6 +1361,7 @@ impl PqAuthSession {
                 .try_into()
                 .map_err(|_| "PQ5 client x25519 len mismatch".to_string())?;
             let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq5_hdr_keys(
+                &chain_id_hash,
                 &server_ek_arr,
                 &server_x_arr,
                 client_ct,
@@ -1424,6 +1451,7 @@ impl PqAuthSession {
                 return Err(format!("invalid PQ5 client_index {client_index}"));
             }
             let (transcript, key_c2s, key_s2c) = derive_pq5_session_keys(
+                &chain_id_hash,
                 my_index_u32,
                 client_index as u32,
                 &my_pk,
@@ -1556,6 +1584,7 @@ mod tests {
         let kp1 = BonsaiKeyPair::from_seed(&[0x22u8; 32]);
         let imposter = BonsaiKeyPair::from_seed(&[0x99u8; 32]);
         let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+        let chain_id = [0xA1u8; 32];
 
         // 1. Valid mutually Bonsai-authenticated persistent stream carrying 20 multiplexed frames.
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1564,7 +1593,7 @@ mod tests {
         let srv_pks = pks.clone();
         let srv_task = tokio::spawn(async move {
             let (s, _) = listener.accept().await.expect("accept");
-            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks)
+            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks, &chain_id)
                 .await
                 .expect("accept authenticated peer");
             assert_eq!(sess.peer_index, 1);
@@ -1579,7 +1608,7 @@ mod tests {
         });
 
         let c_stream = TcpStream::connect(addr).await.expect("connect");
-        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks)
+        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks, &chain_id)
             .await
             .expect("connect authenticated peer");
         assert_eq!(c_sess.peer_index, 0);
@@ -1605,10 +1634,10 @@ mod tests {
         let srv_pks2 = pks.clone();
         let srv_task2 = tokio::spawn(async move {
             let (s, _) = listener2.accept().await.expect("accept2");
-            PqAuthSession::accept_server(s, 0, &srv_kp2, &srv_pks2).await
+            PqAuthSession::accept_server(s, 0, &srv_kp2, &srv_pks2, &chain_id).await
         });
         let imp_stream = TcpStream::connect(addr2).await.expect("connect2");
-        let imp_res = PqAuthSession::connect_client(imp_stream, 1, 0, &imposter, &pks).await;
+        let imp_res = PqAuthSession::connect_client(imp_stream, 1, 0, &imposter, &pks, &chain_id).await;
         assert!(
             srv_task2.await.expect("join2").is_err(),
             "server must reject imposter Bonsai signature"
@@ -1629,10 +1658,10 @@ mod tests {
         let srv_pks3 = pks.clone();
         let srv_task3 = tokio::spawn(async move {
             let (s, _) = listener3.accept().await.expect("accept3");
-            PqAuthSession::accept_server(s, 0, &imp_srv, &srv_pks3).await
+            PqAuthSession::accept_server(s, 0, &imp_srv, &srv_pks3, &chain_id).await
         });
         let c_stream3 = TcpStream::connect(addr3).await.expect("connect3");
-        let c_res3 = PqAuthSession::connect_client(c_stream3, 1, 0, &kp1, &pks).await;
+        let c_res3 = PqAuthSession::connect_client(c_stream3, 1, 0, &kp1, &pks, &chain_id).await;
         assert!(c_res3.is_err(), "client must reject imposter server before signing");
         assert!(
             srv_task3.await.expect("join3").is_err(),
@@ -1645,22 +1674,23 @@ mod tests {
         let kp0 = BonsaiKeyPair::from_seed(&[0x31u8; 32]);
         let kp1 = BonsaiKeyPair::from_seed(&[0x32u8; 32]);
         let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+        let chain_id = [0xA2u8; 32];
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
 
         // Self-dial (`my_index == expected_peer_index`) MUST fail immediately.
         let s1 = TcpStream::connect(addr).await.expect("connect");
-        assert!(PqAuthSession::connect_client(s1, 0, 0, &kp0, &pks)
+        assert!(PqAuthSession::connect_client(s1, 0, 0, &kp0, &pks, &chain_id)
             .await
             .is_err());
         // Out-of-bounds `my_index` or `expected_peer_index` MUST fail immediately.
         let s2 = TcpStream::connect(addr).await.expect("connect2");
-        assert!(PqAuthSession::connect_client(s2, 2, 0, &kp0, &pks)
+        assert!(PqAuthSession::connect_client(s2, 2, 0, &kp0, &pks, &chain_id)
             .await
             .is_err());
         let s3 = TcpStream::connect(addr).await.expect("connect3");
-        assert!(PqAuthSession::connect_client(s3, 0, 2, &kp0, &pks)
+        assert!(PqAuthSession::connect_client(s3, 0, 2, &kp0, &pks, &chain_id)
             .await
             .is_err());
     }
@@ -1676,10 +1706,13 @@ mod tests {
         let sx = [3u8; X25519_PK_LEN];
         let cx = [4u8; X25519_PK_LEN];
         let ss = [5u8; 32];
+        let chain_a = [0xA1u8; 32];
+        let chain_b = [0xB2u8; 32];
 
-        let t_base = derive_auth_session_keys(0, 1, &spk_a, &cpk_a, &ss, &ss, &ek, &sx, &ct, &cx);
-        let t_srv = derive_auth_session_keys(0, 1, &spk_b, &cpk_a, &ss, &ss, &ek, &sx, &ct, &cx);
-        let t_cli = derive_auth_session_keys(0, 1, &spk_a, &cpk_b, &ss, &ss, &ek, &sx, &ct, &cx);
+        let t_base = derive_auth_session_keys(&chain_a, 0, 1, &spk_a, &cpk_a, &ss, &ss, &ek, &sx, &ct, &cx);
+        let t_srv = derive_auth_session_keys(&chain_a, 0, 1, &spk_b, &cpk_a, &ss, &ss, &ek, &sx, &ct, &cx);
+        let t_cli = derive_auth_session_keys(&chain_a, 0, 1, &spk_a, &cpk_b, &ss, &ss, &ek, &sx, &ct, &cx);
+        let t_chain = derive_auth_session_keys(&chain_b, 0, 1, &spk_a, &cpk_a, &ss, &ss, &ek, &sx, &ct, &cx);
 
         assert_ne!(t_base.0, t_srv.0, "transcript must bind server Bonsai pk");
         assert_ne!(t_base.1, t_srv.1, "c2s key must bind server Bonsai pk");
@@ -1687,6 +1720,9 @@ mod tests {
         assert_ne!(t_base.0, t_cli.0, "transcript must bind client Bonsai pk");
         assert_ne!(t_base.1, t_cli.1, "c2s key must bind client Bonsai pk");
         assert_ne!(t_base.2, t_cli.2, "s2c key must bind client Bonsai pk");
+        assert_ne!(t_base.0, t_chain.0, "transcript must bind chain_id_hash");
+        assert_ne!(t_base.1, t_chain.1, "c2s key must bind chain_id_hash");
+        assert_ne!(t_base.2, t_chain.2, "s2c key must bind chain_id_hash");
     }
 
     #[tokio::test]
@@ -1694,6 +1730,7 @@ mod tests {
         let kp0 = BonsaiKeyPair::from_seed(&[0x41u8; 32]);
         let kp1 = BonsaiKeyPair::from_seed(&[0x42u8; 32]);
         let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+        let chain_id = [0xA3u8; 32];
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -1701,7 +1738,7 @@ mod tests {
         let srv_pks = pks.clone();
         let srv_task = tokio::spawn(async move {
             let (s, _) = listener.accept().await.expect("accept");
-            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks)
+            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks, &chain_id)
                 .await
                 .expect("accept");
             assert_eq!(sess.reader.seq, 1);
@@ -1711,7 +1748,7 @@ mod tests {
         });
 
         let c_stream = TcpStream::connect(addr).await.expect("connect");
-        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks)
+        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks, &chain_id)
             .await
             .expect("connect");
         // Write a forged encrypted frame (length 32 + 32 junk bytes).
@@ -1728,6 +1765,7 @@ mod tests {
         let kp0 = BonsaiKeyPair::from_seed(&[0x51u8; 32]);
         let kp1 = BonsaiKeyPair::from_seed(&[0x52u8; 32]);
         let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+        let chain_id = [0xA4u8; 32];
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -1735,7 +1773,7 @@ mod tests {
         let srv_pks = pks.clone();
         let srv_task = tokio::spawn(async move {
             let (s, _) = listener.accept().await.expect("accept");
-            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks)
+            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks, &chain_id)
                 .await
                 .expect("accept");
             // Read raw wire lengths for 1-byte and 200-byte frames — BOTH must be 256 + 16 = 272 bytes!
@@ -1750,7 +1788,7 @@ mod tests {
         });
 
         let c_stream = TcpStream::connect(addr).await.expect("connect");
-        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks)
+        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks, &chain_id)
             .await
             .expect("connect");
         c_sess.writer.send_frame(&[0xAAu8; 1]).await.expect("send 1");
@@ -1768,6 +1806,7 @@ mod tests {
         let kp1 = MlDsa65KeyPair::from_seed(&[0x62u8; 32]);
         let imposter = MlDsa65KeyPair::from_seed(&[0x99u8; 32]);
         let pks = vec![kp0.public_key_bytes(), kp1.public_key_bytes()];
+        let chain_id = [0xA5u8; 32];
 
         // 1. Valid mutually ML-DSA-65 authenticated stream
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1776,7 +1815,7 @@ mod tests {
         let srv_pks = pks.clone();
         let srv_task = tokio::spawn(async move {
             let (s, _) = listener.accept().await.expect("accept");
-            let mut sess = PqAuthSession::accept_server_mldsa65(s, 0, &srv_kp, &srv_pks)
+            let mut sess = PqAuthSession::accept_server_mldsa65(s, 0, &srv_kp, &srv_pks, &chain_id)
                 .await
                 .expect("accept pq5");
             let msg = sess.reader.recv_frame(1024).await.expect("recv");
@@ -1784,7 +1823,7 @@ mod tests {
             sess.writer.send_frame(b"ack-pq5").await.expect("send ack");
         });
         let c_stream = TcpStream::connect(addr).await.expect("connect");
-        let mut c_sess = PqAuthSession::connect_client_mldsa65(c_stream, 1, 0, &kp1, &pks)
+        let mut c_sess = PqAuthSession::connect_client_mldsa65(c_stream, 1, 0, &kp1, &pks, &chain_id)
             .await
             .expect("connect pq5");
         c_sess.writer.send_frame(b"hello-pq5-mldsa65").await.expect("send");
@@ -1798,10 +1837,10 @@ mod tests {
         let srv_pks2 = pks.clone();
         let srv_task2 = tokio::spawn(async move {
             let (s, _) = listener2.accept().await.expect("accept2");
-            PqAuthSession::accept_server_mldsa65(s, 0, &imp_srv, &srv_pks2).await
+            PqAuthSession::accept_server_mldsa65(s, 0, &imp_srv, &srv_pks2, &chain_id).await
         });
         let c_stream2 = TcpStream::connect(addr2).await.expect("connect2");
-        assert!(PqAuthSession::connect_client_mldsa65(c_stream2, 1, 0, &kp1, &pks)
+        assert!(PqAuthSession::connect_client_mldsa65(c_stream2, 1, 0, &kp1, &pks, &chain_id)
             .await
             .is_err());
         assert!(srv_task2.await.expect("join2").is_err());
@@ -1813,19 +1852,68 @@ mod tests {
         let srv_pks3 = pks.clone();
         let srv_task3 = tokio::spawn(async move {
             let (s, _) = listener3.accept().await.expect("accept3");
-            PqAuthSession::accept_server_mldsa65(s, 0, &srv_kp3, &srv_pks3).await
+            PqAuthSession::accept_server_mldsa65(s, 0, &srv_kp3, &srv_pks3, &chain_id).await
         });
         let imp_stream = TcpStream::connect(addr3).await.expect("connect3");
-        let imp_res = PqAuthSession::connect_client_mldsa65(imp_stream, 1, 0, &imposter, &pks).await;
+        let imp_res = PqAuthSession::connect_client_mldsa65(imp_stream, 1, 0, &imposter, &pks, &chain_id).await;
         assert!(srv_task3.await.expect("join3").is_err());
         if let Ok(mut imp_sess) = imp_res {
             assert!(imp_sess.reader.recv_frame(1024).await.is_err());
         }
     }
 
+    #[tokio::test]
+    async fn test_pq4_and_pq5_mismatched_chain_id_fails_handshake() {
+        let chain_a = [0x11u8; 32];
+        let chain_b = [0x22u8; 32];
+
+        // PQ4 mismatch
+        let bkp0 = BonsaiKeyPair::from_seed(&[0x71u8; 32]);
+        let bkp1 = BonsaiKeyPair::from_seed(&[0x72u8; 32]);
+        let bpks = vec![bkp0.pk.to_bytes(), bkp1.pk.to_bytes()];
+        let l4 = TcpListener::bind("127.0.0.1:0").await.expect("bind4");
+        let a4 = l4.local_addr().expect("addr4");
+        let s4_kp = bkp0.clone();
+        let s4_pks = bpks.clone();
+        let srv4 = tokio::spawn(async move {
+            let (s, _) = l4.accept().await.expect("accept4");
+            PqAuthSession::accept_server(s, 0, &s4_kp, &s4_pks, &chain_a).await
+        });
+        let c4 = TcpStream::connect(a4).await.expect("connect4");
+        assert!(
+            PqAuthSession::connect_client(c4, 1, 0, &bkp1, &bpks, &chain_b)
+                .await
+                .is_err(),
+            "PQ4 handshake must fail on mismatched chain_id_hash"
+        );
+        assert!(srv4.await.expect("join4").is_err());
+
+        // PQ5 mismatch
+        let mkp0 = MlDsa65KeyPair::from_seed(&[0x81u8; 32]);
+        let mkp1 = MlDsa65KeyPair::from_seed(&[0x82u8; 32]);
+        let mpks = vec![mkp0.public_key_bytes(), mkp1.public_key_bytes()];
+        let l5 = TcpListener::bind("127.0.0.1:0").await.expect("bind5");
+        let a5 = l5.local_addr().expect("addr5");
+        let s5_kp = mkp0.clone();
+        let s5_pks = mpks.clone();
+        let srv5 = tokio::spawn(async move {
+            let (s, _) = l5.accept().await.expect("accept5");
+            PqAuthSession::accept_server_mldsa65(s, 0, &s5_kp, &s5_pks, &chain_a).await
+        });
+        let c5 = TcpStream::connect(a5).await.expect("connect5");
+        assert!(
+            PqAuthSession::connect_client_mldsa65(c5, 1, 0, &mkp1, &mpks, &chain_b)
+                .await
+                .is_err(),
+            "PQ5 handshake must fail on mismatched chain_id_hash"
+        );
+        assert!(srv5.await.expect("join5").is_err());
+    }
+
     #[test]
     fn test_pq4_hdr_keys_are_directional() {
         let (aad, k_s2c, k_c2s) = derive_pq4_hdr_keys(
+            &[0x09; 32],
             &[0x11; 32],
             &[0x22; 32],
             &[0x33; 16],

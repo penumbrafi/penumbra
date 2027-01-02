@@ -440,13 +440,48 @@ pub struct RollupZkVerifyContext<'a> {
     pub consumed_inbox_entries: &'a [RollupInboxEntry],
 }
 
-/// Sealed capability token proving `verify_rollup_zk_proof` succeeded. Cannot be
-/// constructed outside this module in non-test builds; wire-supplied
-/// `zk_proof_*` fields are never trusted, only this token.
-#[derive(Clone, Debug)]
+/// Domain-separated hash committing the full [`RollupZkVerifyContext`] (including
+/// `zk_inbox_slice_hash_words` over `consumed_inbox_entries`) so a [`VerifiedRollupZkToken`]
+/// cannot be replayed against a different rollup block or inbox slice.
+pub fn rollup_zk_context_hash(ctx: &RollupZkVerifyContext<'_>) -> [u8; 32] {
+    let mut pre = Vec::with_capacity(256);
+    for s in [
+        ctx.chain_id.trim(),
+        ctx.rollup_id.trim(),
+        ctx.expected_program_id_hex.trim(),
+        ctx.expected_prev_state_root_hex.trim(),
+        ctx.new_state_root_hex.trim(),
+        ctx.da_blob_hash_hex.trim(),
+    ] {
+        let low = s.to_ascii_lowercase();
+        let b = low.as_bytes();
+        pre.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        pre.extend_from_slice(b);
+    }
+    pre.extend_from_slice(&ctx.rollup_height.to_le_bytes());
+    pre.extend_from_slice(&ctx.remaining_cap_micro.to_le_bytes());
+    for w in zk_deltas_hash_words(ctx.settlement_deltas) {
+        pre.extend_from_slice(&w.to_le_bytes());
+    }
+    for w in zk_governance_hash_words(ctx.next_program_id_hex, ctx.next_collators) {
+        pre.extend_from_slice(&w.to_le_bytes());
+    }
+    pre.extend_from_slice(&ctx.prev_consumed_inbox_seq.to_le_bytes());
+    pre.extend_from_slice(&ctx.new_consumed_inbox_seq.to_le_bytes());
+    for w in zk_inbox_slice_hash_words(ctx.consumed_inbox_entries) {
+        pre.extend_from_slice(&w.to_le_bytes());
+    }
+    blake3_hash(b"penumbra2-rollup-zk-context-v1", &pre)
+}
+
+/// Non-cloneable sealed capability token proving `verify_rollup_zk_proof` succeeded for a
+/// specific [`RollupZkVerifyContext`]. Cannot be constructed outside this module in non-test
+/// builds; wire-supplied `zk_proof_*` fields are never trusted, only this token.
+#[derive(Debug)]
 pub struct VerifiedRollupZkToken {
     pub(crate) mode: String,
     pub(crate) proof_bytes: usize,
+    pub(crate) context_hash: [u8; 32],
     _sealed: (),
 }
 
@@ -459,18 +494,46 @@ impl VerifiedRollupZkToken {
         self.proof_bytes
     }
 
+    pub fn context_hash(&self) -> [u8; 32] {
+        self.context_hash
+    }
+
+    /// Enforce that this token was produced for the exact `RollupZkVerifyContext` being committed.
+    pub fn verify_context(&self, ctx: &RollupZkVerifyContext<'_>) -> Result<(), String> {
+        let expected = rollup_zk_context_hash(ctx);
+        if self.context_hash != expected {
+            return Err("VerifiedRollupZkToken context_hash mismatch".to_string());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(mode: impl Into<String>, proof_bytes: usize) -> Self {
         Self {
             mode: mode.into(),
             proof_bytes,
+            context_hash: [0u8; 32],
+            _sealed: (),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_context(
+        mode: impl Into<String>,
+        proof_bytes: usize,
+        ctx: &RollupZkVerifyContext<'_>,
+    ) -> Self {
+        Self {
+            mode: mode.into(),
+            proof_bytes,
+            context_hash: rollup_zk_context_hash(ctx),
             _sealed: (),
         }
     }
 }
 
 /// Result returned when L1 cryptographically verifies a rollup block ZK proof.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct VerifiedRollupZk {
     pub mode: String,
     pub proof_bytes: usize,
@@ -742,6 +805,7 @@ pub fn verify_rollup_zk_proof(
             let token = VerifiedRollupZkToken {
                 mode: mode_str.to_string(),
                 proof_bytes: proof_bytes.len(),
+                context_hash: rollup_zk_context_hash(ctx),
                 _sealed: (),
             };
             Ok(VerifiedRollupZk {
@@ -1358,5 +1422,54 @@ mod tests {
             ..d0[0].clone()
         }];
         assert_ne!(zk_deltas_hash_words(&d0), zk_deltas_hash_words(&d1));
+    }
+
+    #[test]
+    fn verified_rollup_zk_token_binds_full_context_and_inbox() {
+        let inbox = vec![RollupInboxEntry {
+            seq: 1,
+            sender_pq_addr: "penumbra2_alice".into(),
+            denom: "USDC".into(),
+            amount_micro: 250,
+            memo: "deposit".into(),
+            deposited_l1_height: 50,
+            deposit_tx_hash: "tx-abc".into(),
+            force_exited: false,
+            sender_ek_hex: None,
+        }];
+        let ctx = RollupZkVerifyContext {
+            chain_id: "penumbra-2-test",
+            rollup_id: "rollup-ctx",
+            expected_program_id_hex: "0000000000000000000000000000000000000000000000000000000000000001",
+            expected_prev_state_root_hex: "0000000000000000000000000000000000000000000000000000000000000002",
+            new_state_root_hex: "0000000000000000000000000000000000000000000000000000000000000003",
+            da_blob_hash_hex: "0000000000000000000000000000000000000000000000000000000000000004",
+            rollup_height: 7,
+            remaining_cap_micro: 500,
+            settlement_deltas: &[],
+            next_program_id_hex: None,
+            next_collators: None,
+            prev_consumed_inbox_seq: 0,
+            new_consumed_inbox_seq: 1,
+            consumed_inbox_entries: &inbox,
+        };
+        let tok = VerifiedRollupZkToken::for_test_with_context("ligerito-rv32i-hvzk", 1234, &ctx);
+        assert!(tok.verify_context(&ctx).is_ok());
+        assert_eq!(tok.context_hash(), rollup_zk_context_hash(&ctx));
+
+        // Mutating consumed_inbox_entries changes zk_inbox_slice_hash_words -> rejected!
+        let mut tampered_inbox = inbox.clone();
+        tampered_inbox[0].amount_micro = 251;
+        let mut bad_inbox_ctx = ctx.clone();
+        bad_inbox_ctx.consumed_inbox_entries = &tampered_inbox;
+        assert!(tok.verify_context(&bad_inbox_ctx).is_err());
+
+        // Mutating chain_id or rollup_height -> rejected!
+        let mut bad_chain = ctx.clone();
+        bad_chain.chain_id = "other-chain";
+        assert!(tok.verify_context(&bad_chain).is_err());
+        let mut bad_height = ctx.clone();
+        bad_height.rollup_height = 8;
+        assert!(tok.verify_context(&bad_height).is_err());
     }
 }

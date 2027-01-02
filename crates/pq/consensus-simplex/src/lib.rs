@@ -81,7 +81,7 @@ pub use eddy_epoch_coordinator::{
     BatchSwapTotals, CoordinatorError, EddyEpochCoordinator, MAX_COORDINATOR_RETAINED_HEIGHTS,
 };
 pub use eddy_gr64_bridge::{
-    decrypt_qc_gr64, pre_decrypt_qc_gr64, select_fallback_quorum, QcBridgeError,
+    decrypt_qc_gr64, pre_decrypt_qc_gr64_checked, select_fallback_quorum, QcBridgeError,
     QcPreweightedPartial,
 };
 pub use eddy_reveal::{
@@ -91,8 +91,8 @@ pub use eddy_reveal::{
 };
 pub use escrow::{
     verify_dispute_verdict, BitcoinNestedEscrowRoom, DisputeClaim, DisputeVerdictCert,
-    EscrowError, EscrowSettlementSignature, ZcashNestedEscrowRoom, SEAT_ALICE, SEAT_BOB,
-    SEAT_PENUMBRA,
+    EscrowError, EscrowSettlementSignature, ZcashNestedEscrowRoom, ESCROW_VIEW_BIT, SEAT_ALICE,
+    SEAT_BOB, SEAT_PENUMBRA,
 };
 pub use evm_bridge::{
     evm_asset_topic, evm_deposit_topic0, evm_recipient_topic, evm_testnet_by_id, parse_evm_address,
@@ -131,14 +131,15 @@ pub use p2p::{
     P2pNodeSnapshot, spawn_p2p_simplex_node,
 };
 pub use replicated::{
-    encode_replicated_da_payload, epoch_announce_digest, epoch_seed_for,
+    encode_replicated_da_payload, epoch_announce_digest, epoch_seed_for, epoch_seed_for_chain,
     spawn_replicated_simplex_driver, tx_dedup_key, validate_epoch_validator_set_schedule, validator_bonsai_keypair_from_seed,
     validator_bonsai_pk_from_seed, verify_consensus_fault, verify_epoch_announce,
     verify_observer_block_qc, ArchivedReplicatedBlock, CompactProposalMetrics,
     ConsensusFaultEvidence, EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec,
     PersistedReplicatedHwm, ReplicatedConsensusHandle, ReplicatedFinalizedBlock,
     ReplicatedP2pConfig, ReplicatedWireMsg, effective_caps_with_gov, effective_max_block_pq_bytes,
-    effective_max_block_pq_txs, DEFAULT_ACTIVE_VALIDATOR_LIMIT, MAX_BLOCK_PQ_BYTES,
+    effective_max_block_pq_bytes_for_mode, effective_max_block_pq_txs,
+    effective_max_block_pq_txs_for_mode, DEFAULT_ACTIVE_VALIDATOR_LIMIT, MAX_BLOCK_PQ_BYTES,
     MAX_BLOCK_PQ_TXS,
 };
 pub use perps::{
@@ -171,9 +172,9 @@ pub use watcher::{
 };
 pub use ligerito_wots::consensus::NotarizeVote;
 pub use simplex::{
-    detect_equivocation, run_simplex_block_round, verify_finality_cert, ConsensusApp,
-    ConsensusError, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexFinalityCert,
-    SimplexValidatorNode, ValidatorIdentity,
+    detect_equivocation, run_simplex_block_round, run_simplex_block_round_for_chain,
+    verify_finality_cert, ConsensusApp, ConsensusError, CustodyEpochInfo, PqPoolApp,
+    SimplexBlockHeader, SimplexFinalityCert, SimplexValidatorNode, ValidatorIdentity,
 };
 pub use zcash_pq_custody::{
     decode_pq_address, encode_minimal_push, encode_pq_address, encode_script_num,
@@ -270,7 +271,11 @@ mod tests {
         let alice = PqSpendKey::from_seed([0xAAu8; 32]);
         let prover = PqTxProver::new();
 
-        let mut app = PqPoolApp::new(PqShieldedPool::new(), 2);
+        let mut app = PqPoolApp::with_policy(
+            PqShieldedPool::new(),
+            2,
+            penumbra_pq_pool::pool::TxApplyPolicy::devnet(),
+        );
         app.pool.set_turnstile_cap(um, 10_000_000);
 
         let note_um = PqNote::new(um, 1000, alice.address(0), [1u8; 32]);
@@ -317,10 +322,13 @@ mod tests {
         let recovered_txs: Vec<Vec<u8>> = postcard::from_bytes(&recovered).unwrap();
         assert_eq!(recovered_txs, vec![tx1_bytes]);
 
+        let chain_id_hash = [0x01u8; 32];
         // 4. Tampered ZODA shard MUST be rejected before notarizing!
         let mut bad_shard = da1.shards[0].clone();
         bad_shard.words[0] ^= 1;
-        assert!(nodes[0].verify_da_and_notarize(&cert1.header, &bad_shard, ZodaConfig::validators_7()).is_err());
+        assert!(nodes[0]
+            .verify_da_and_notarize(&cert1.header, &bad_shard, ZodaConfig::validators_7(), &chain_id_hash)
+            .is_err());
 
         // 5. Block 2: spend note_um -> DEX swap + FROST burn + triggers Tachyon epoch pruning at height=2!
         let plan2 = PqTransactionPlan {
@@ -360,7 +368,7 @@ mod tests {
         let n_vote = nodes[3].sign_nullify(5);
         let mut dummy_hdr = cert2.header.clone();
         dummy_hdr.view = 5;
-        let (f_vote, _) = nodes[3].sign_finalize_fast(&dummy_hdr);
+        let (f_vote, _) = nodes[3].sign_finalize_fast(&dummy_hdr, &chain_id_hash);
         let fault = detect_equivocation(&ids[3], 5, &n_vote, &f_vote);
         assert!(fault.is_some());
     }
@@ -600,8 +608,11 @@ mod tests {
             da_payload_bytes: 20,
             tx_count: 1,
         };
-        let n0 = nodes[0].verify_da_and_notarize(&hdr, &da.shards[0], ZodaConfig::validators_7()).unwrap();
-        let (f0, _) = nodes[0].sign_finalize_fast(&hdr);
+        let chain_id_hash = [0x02u8; 32];
+        let n0 = nodes[0]
+            .verify_da_and_notarize(&hdr, &da.shards[0], ZodaConfig::validators_7(), &chain_id_hash)
+            .unwrap();
+        let (f0, _) = nodes[0].sign_finalize_fast(&hdr, &chain_id_hash);
         let stuffed_cert = SimplexFinalityCert {
             header: hdr.clone(),
             notarizations: vec![(0, n0.clone()); 5],
@@ -611,7 +622,7 @@ mod tests {
         };
         assert!(
             matches!(
-                verify_finality_cert(&stuffed_cert, &ids),
+                verify_finality_cert(&stuffed_cert, &ids, &chain_id_hash),
                 Err(ConsensusError::InvalidNotarizationQuorum)
             ),
             "vote stuffing by a single validator MUST be rejected"
@@ -624,7 +635,7 @@ mod tests {
             finalize_verify_ms: 0.0,
         };
         assert!(
-            verify_finality_cert(&oob_cert, &ids).is_err(),
+            verify_finality_cert(&oob_cert, &ids, &chain_id_hash).is_err(),
             "out-of-bounds validator index MUST fail cleanly without panicking"
         );
 
@@ -700,28 +711,33 @@ mod tests {
             payout_sighash: sighash.clone(),
         };
         let d_a = claim_a.verdict_digest();
-        let mut nodes = nodes;
+        let mut escrow_nodes: Vec<SimplexValidatorNode> = (0..7usize)
+            .map(|i| SimplexValidatorNode::new(i, [0x40u8 + i as u8; 32], ESCROW_VIEW_BIT, 2))
+            .collect();
+        let escrow_ids: Vec<ValidatorIdentity> =
+            escrow_nodes.iter().map(|n| n.public_identity()).collect();
+        let verdict_view = ESCROW_VIEW_BIT | 0;
         let sigs_a: Vec<(usize, ligerito_wots::consensus::NotarizeVote)> = (0..5)
-            .map(|i| (i, nodes[i].sign_notarize_digest(0, &d_a)))
+            .map(|i| (i, escrow_nodes[i].sign_notarize_digest(verdict_view, &d_a)))
             .collect();
         let verdict_a = DisputeVerdictCert {
             claim: claim_a,
-            view: 0,
+            view: verdict_view,
             signatures: sigs_a,
         };
         // Replaying Room A's ZEC verdict on Room B MUST fail with RoomMismatch!
         assert!(matches!(
-            zec_room_b.settle_dispute(&verdict_a, &ids, &[1, 2, 3, 4, 5], &sighash),
+            zec_room_b.settle_dispute(&verdict_a, &escrow_ids, &[1, 2, 3, 4, 5], &sighash),
             Err(EscrowError::RoomMismatch)
         ));
         // Replaying Room A's ZEC verdict on Room A's BTC room MUST fail with ChainMismatch!
         assert!(matches!(
-            btc_room_a.settle_dispute(&verdict_a, &ids, &[1, 2, 3, 4, 5], &sighash),
+            btc_room_a.settle_dispute(&verdict_a, &escrow_ids, &[1, 2, 3, 4, 5], &sighash),
             Err(EscrowError::ChainMismatch)
         ));
         // Legitimate Room A ZEC settlement succeeds!
         assert!(zec_room_a
-            .settle_dispute(&verdict_a, &ids, &[1, 2, 3, 4, 5], &sighash)
+            .settle_dispute(&verdict_a, &escrow_ids, &[1, 2, 3, 4, 5], &sighash)
             .is_ok());
 
         // 6. Proxy Security Budget: dust-splitting sub-cent ZEC deposits MUST NOT bypass TVL cap!

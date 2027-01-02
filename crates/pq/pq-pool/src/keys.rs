@@ -332,10 +332,10 @@ impl PqSpendKey {
     /// Derive the unlinkable diversified `PqAddress` at `index`:
     /// `pk_d = BLAKE3("penumbra2-pkd-v1", ivk || diversifier)[0..16]`.
     pub fn address(&self, index: u32) -> PqAddress {
-        let mut buf = [0u8; 36];
+        let mut buf = zeroize::Zeroizing::new([0u8; 36]);
         buf[..32].copy_from_slice(&self.seed);
         buf[32..36].copy_from_slice(&index.to_le_bytes());
-        let d = blake3_hash(b"penumbra2-diversifier", &buf);
+        let d = blake3_hash(b"penumbra2-diversifier", &*buf);
         let mut diversifier = [0u8; 16];
         diversifier.copy_from_slice(&d[..16]);
         let pk_d = derive_diversified_pk_d(&self.ivk, &diversifier);

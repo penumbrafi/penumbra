@@ -445,7 +445,7 @@ impl ZcashFrostCommittee {
             return Err(CustodyError::InvalidAllocation("no active validators".into()));
         }
         let (sk, _, _, _) = sample_distributed_orchard_sk(num_dealers);
-        Self::from_orchard_sk(epoch, allocation, sk)
+        Self::from_orchard_sk(epoch, allocation, *sk)
     }
 
     /// Deterministically reconstruct a Quantum-Recoverable stake-weighted Zcash Orchard
@@ -720,7 +720,11 @@ type SecpS = frost_core::Scalar<frost_secp256k1_tr::Secp256K1Sha256TR>;
 /// - `frostito::dkg` & dealerless key-preserving `frostito::reshare` over `secp256k1`
 ///   for stake-weighted multi-share committees (e.g. `67-of-100`, exact same Taproot `bc1p...`
 ///   address preserved across every epoch stake shift!), and
-/// - audited ZF `frost-secp256k1-tr` (RFC 9591 + BIP-340/341 Taproot tweak) for signing!
+/// - RFC 9591 + BIP-340/341 Taproot signing via `frost-secp256k1-tr`.
+///
+/// NOTE: Currently **classical-only** Taproot custody (secp256k1 key-path Schnorr spends).
+/// The optional `pq_tapleaf` commits a provably unspendable `OP_FALSE OP_RETURN` recovery root
+/// as a pre-commitment pending a future Bitcoin BIP-360 / P2QRH soft fork.
 pub struct BitcoinTaprootCommittee {
     pub epoch: u64,
     pub threshold: u32,
@@ -1247,7 +1251,7 @@ pub fn split_orchard_sk_for_operators(
             return Err(e);
         }
     };
-    let (ask, ak, qr_metadata) = match derive_orchard_qr_keys(&sk) {
+    let (mut ask, ak, qr_metadata) = match derive_orchard_qr_keys(&sk) {
         Some(v) => v,
         None => {
             sk.zeroize();
@@ -1256,7 +1260,9 @@ pub fn split_orchard_sk_for_operators(
             ));
         }
     };
-    let pallas_shares = match split_pallas_ask_feldman(&ask, &ak, &alloc) {
+    let pallas_shares = split_pallas_ask_feldman(&ask, &ak, &alloc);
+    CurveScalar::zeroize(&mut ask);
+    let pallas_shares = match pallas_shares {
         Ok(s) => s,
         Err(e) => {
             sk.zeroize();

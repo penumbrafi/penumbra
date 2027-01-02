@@ -104,6 +104,15 @@ impl SimplexHeader {
         let bytes = postcard::to_allocvec(self).map_err(|_| VerifyError::CodecError)?;
         Ok(blake3_hash(b"penumbra2-simplex-header-v1", &bytes))
     }
+
+    /// Compute the chain-ID-bound 32-byte block header digest to prevent cross-chain replay.
+    pub fn digest_for_chain(&self, chain_id_hash: &[u8; 32]) -> Result<Hash32, VerifyError> {
+        let bytes = postcard::to_allocvec(self).map_err(|_| VerifyError::CodecError)?;
+        let mut pre = Vec::with_capacity(32 + bytes.len());
+        pre.extend_from_slice(chain_id_hash);
+        pre.extend_from_slice(&bytes);
+        Ok(blake3_hash(b"penumbra2-simplex-header-chain-v2", &pre))
+    }
 }
 
 /// Public epoch registration and stake weight for one PQ Simplex validator.
@@ -330,6 +339,12 @@ pub fn verify_bonsai_quorum(
     if sigs.len() > operators.len() {
         return Err(VerifyError::DuplicateSigner);
     }
+    let mut seen_pks: BTreeSet<[u8; BONSAI_PK_BYTES]> = BTreeSet::new();
+    for op in operators {
+        if !seen_pks.insert(op.bonsai_pk) {
+            return Err(VerifyError::DuplicateSigner);
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut verified_weight: u128 = 0;
     for &(idx_u32, raw_sig) in sigs {
@@ -421,6 +436,38 @@ mod tests {
         assert_eq!(
             verify_simplex_finality(&proof, &[v, v]),
             Err(VerifyError::DuplicateSigner)
+        );
+    }
+
+    #[test]
+    fn verify_bonsai_quorum_rejects_duplicate_pk_and_header_binds_chain() {
+        let pk = [0x42u8; BONSAI_PK_BYTES];
+        let ops = vec![
+            BonsaiOperator {
+                bonsai_pk: pk,
+                weight: 10,
+            },
+            BonsaiOperator {
+                bonsai_pk: pk,
+                weight: 10,
+            },
+        ];
+        assert_eq!(
+            verify_bonsai_quorum(&[0u8; 32], &ops, 20, &[(0, &[]), (1, &[])]),
+            Err(VerifyError::DuplicateSigner)
+        );
+        let h = SimplexHeader {
+            height: 1,
+            view: 1,
+            parent_hash: [0u8; 32],
+            app_state_root: [0u8; 32],
+            zoda_root: [0u8; 32],
+            da_payload_bytes: 0,
+            tx_count: 0,
+        };
+        assert_ne!(
+            h.digest_for_chain(&[0x01; 32]).unwrap(),
+            h.digest_for_chain(&[0x02; 32]).unwrap()
         );
     }
 }

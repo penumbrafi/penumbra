@@ -225,8 +225,9 @@ mod tests {
         let mut finalizations = Vec::new();
         let mut pub_entries = Vec::new();
         for (i, n) in nodes.iter_mut().enumerate() {
-            let nv = n.sign_notarize_digest(header.view, &header.digest());
-            let (fv, _) = n.sign_finalize_fast(&header);
+            let d = header.digest();
+            let nv = n.sign_notarize_digest(header.view, &d);
+            let (fv, _) = n.sign_finalize_digest(header.view, &d);
             notarizations.push((i, b64.encode(nv.to_bytes())));
             finalizations.push((i, b64.encode(fv.to_bytes())));
             pub_entries.push(ValidatorPublicEntry::from_identity(&n.public_identity()));

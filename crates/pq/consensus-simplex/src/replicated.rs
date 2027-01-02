@@ -44,7 +44,7 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::accidental_computer::{
     decide_propose_mode, prove_accidental_computer_with_pq_txs, state_diff_root,
-    verify_accidental_computer_fast_path, verify_state_diff_sidecar,
+    verify_accidental_computer_fast_path, verify_state_diff_sidecar, AcPostStateMode,
     AccidentalComputerEpochConfig, AccidentalComputerProof, AccidentalComputerStatement,
     ProposeFallbackOutcome, ZodaTranscriptBinding, MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
 };
@@ -53,6 +53,7 @@ use crate::eddy_reveal::{
     EddyRevealMetrics, EddyV2EpochConfig, FlowDecryptCollector, RevealOutcome, RevealSessionSpec,
     MAX_FLOW_DECRYPT_SHARE_WIRE_BYTES, MAX_TRACKED_PAIRS_PER_HEIGHT, MAX_TRACKED_REVEAL_HEIGHTS,
 };
+use crate::escrow::ESCROW_VIEW_BIT;
 use crate::p2p::EPOCH_UPPER_DEPTH;
 use crate::pq_transport::{PeerRateLimiter, PqAuthSession};
 use crate::simplex::{SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity};
@@ -117,9 +118,10 @@ pub fn effective_max_block_pq_bytes() -> usize {
 }
 
 /// Effective `(max_pq_txs, max_pq_bytes)` caps: prefers active on-chain governance config
-/// (`config_version > 0`) over process env vars to prevent consensus splits.
+/// (`config_version > 0`) over mode-gated defaults/env overrides to prevent consensus splits.
 pub fn effective_caps_with_gov(
     gov_cfg: Option<&penumbra_pq_pool::pool::PqGovernanceConfig>,
+    mainnet_mode: bool,
 ) -> (usize, usize) {
     if let Some(gov) = gov_cfg {
         if gov.config_version > 0 {
@@ -129,7 +131,10 @@ pub fn effective_caps_with_gov(
             );
         }
     }
-    (effective_max_block_pq_txs(), effective_max_block_pq_bytes())
+    (
+        effective_max_block_pq_txs_for_mode(mainnet_mode),
+        effective_max_block_pq_bytes_for_mode(mainnet_mode),
+    )
 }
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 const MAX_SYNC_BATCH_BLOCKS: usize = 32;
@@ -138,6 +143,7 @@ const MAX_RETAINED_POST_APP_HASHES: usize = 1024;
 const COMMITTED_BLOCK_BROADCAST_CAP: usize = 64;
 const MAX_HWM_RETAINED_VIEWS: usize = 1024;
 const MAX_CONCURRENT_HANDSHAKES: usize = 32;
+const MAX_CONSECUTIVE_RATE_VIOLATIONS: u32 = 8;
 const MAX_FRAMES_PER_SEC_PER_PEER: u32 = 500;
 const MAX_BYTES_PER_SEC_PER_PEER: usize = 32 * 1024 * 1024;
 const PEER_OUTBOX_CAP: usize = 256;
@@ -154,8 +160,21 @@ pub fn validator_bonsai_pk_from_seed(seed: &Hash32) -> [u8; BONSAI_PK_BYTES] {
     validator_bonsai_keypair_from_seed(seed).pk.to_bytes()
 }
 
-/// Derive a validator's per-epoch `EpochTree` seed (`epoch 0` uses `seed` directly for full
-/// compatibility with existing `validators-public.json` genesis registrations).
+/// Derive a validator's per-epoch `EpochTree` seed bound to `chain_id_hash` (`epoch 0` uses
+/// `seed` directly for compatibility with genesis `validators-public.json` registrations).
+pub fn epoch_seed_for_chain(seed: &Hash32, epoch_index: u64, chain_id_hash: &Hash32) -> Hash32 {
+    if epoch_index == 0 {
+        return *seed;
+    }
+    let mut pre = [0u8; 72];
+    pre[..32].copy_from_slice(seed);
+    pre[32..40].copy_from_slice(&epoch_index.to_le_bytes());
+    pre[40..72].copy_from_slice(chain_id_hash);
+    blake3_hash(b"penumbra2-simplex-epoch-seed-v2", &pre)
+}
+
+/// Legacy per-epoch `EpochTree` seed helper without `chain_id_hash` binding.
+/// New callers MUST prefer [`epoch_seed_for_chain`].
 pub fn epoch_seed_for(seed: &Hash32, epoch_index: u64) -> Hash32 {
     if epoch_index == 0 {
         return *seed;
@@ -1276,6 +1295,7 @@ impl PersistedReplicatedHwm {
         self.signed_notarizes.retain(|&v, _| v >= floor);
         self.signed_finalizes.retain(|&v, _| v >= floor);
         self.signed_nullifies.retain(|&v, _| v >= floor);
+        self.proposed_views.retain(|&v, _| v >= floor);
     }
 }
 
@@ -1536,6 +1556,8 @@ impl PeerOutboxPool {
         my_bonsai_kp: &BonsaiKeyPair,
         bonsai_pks: &[[u8; BONSAI_PK_BYTES]],
         net_tx: &mpsc::Sender<DriverCmd>,
+        chain_id_hash: Hash32,
+        peer_limiters: Arc<Vec<std::sync::Mutex<PeerRateLimiter>>>,
     ) -> Self {
         let shared_pks = Arc::new(bonsai_pks.to_vec());
         let mut senders = Vec::with_capacity(peers.len());
@@ -1548,6 +1570,7 @@ impl PeerOutboxPool {
             let kp = my_bonsai_kp.clone();
             let pks = shared_pks.clone();
             let inbound_tx = net_tx.clone();
+            let limiters = peer_limiters.clone();
             tokio::spawn(async move {
                 let mut writer: Option<crate::pq_transport::PqAuthWriter> = None;
                 // Eagerly establish the persistent Bonsai-authenticated PQ3 stream on startup so
@@ -1559,23 +1582,42 @@ impl PeerOutboxPool {
                     {
                         if let Ok(Ok(sess)) = tokio::time::timeout(
                             Duration::from_secs(5),
-                            PqAuthSession::connect_client(stream, my_index, peer_idx, &kp, &pks),
+                            PqAuthSession::connect_client(
+                                stream,
+                                my_index,
+                                peer_idx,
+                                &kp,
+                                &pks,
+                                &chain_id_hash,
+                            ),
                         )
                         .await
                         {
                             let (w, mut r) = (sess.writer, sess.reader);
                             let r_tx = inbound_tx.clone();
+                            let r_limiters = limiters.clone();
                             tokio::spawn(async move {
-                                let mut limiter = PeerRateLimiter::new(
-                                    MAX_FRAMES_PER_SEC_PER_PEER,
-                                    MAX_BYTES_PER_SEC_PER_PEER,
-                                );
+                                let mut consecutive_rl = 0u32;
                                 loop {
                                     match r.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
                                         Ok(buf) => {
-                                            if !limiter.allow(buf.len()) {
+                                            let allowed = r_limiters
+                                                .get(peer_idx)
+                                                .and_then(|m| m.lock().ok())
+                                                .map(|mut l| l.allow(buf.len()))
+                                                .unwrap_or(false);
+                                            if !allowed {
+                                                consecutive_rl = consecutive_rl.saturating_add(1);
+                                                if consecutive_rl >= MAX_CONSECUTIVE_RATE_VIOLATIONS {
+                                                    tracing::warn!(
+                                                        peer = peer_idx,
+                                                        "disconnecting outbound PQ3 reader after repeated rate-limit violations"
+                                                    );
+                                                    break;
+                                                }
                                                 continue;
                                             }
+                                            consecutive_rl = 0;
                                             if let Ok(msg) =
                                                 postcard::from_bytes::<ReplicatedWireMsg>(&buf)
                                             {
@@ -1615,28 +1657,46 @@ impl PeerOutboxPool {
                                 if let Ok(Ok(sess)) = tokio::time::timeout(
                                     Duration::from_secs(5),
                                     PqAuthSession::connect_client(
-                                        stream, my_index, peer_idx, &kp, &pks,
+                                        stream,
+                                        my_index,
+                                        peer_idx,
+                                        &kp,
+                                        &pks,
+                                        &chain_id_hash,
                                     ),
                                 )
                                 .await
                                 {
                                     let (w, mut r) = (sess.writer, sess.reader);
                                     let r_tx = inbound_tx.clone();
+                                    let r_limiters = limiters.clone();
                                     tokio::spawn(async move {
-                                        let mut limiter = PeerRateLimiter::new(
-                                            MAX_FRAMES_PER_SEC_PER_PEER,
-                                            MAX_BYTES_PER_SEC_PER_PEER,
-                                        );
+                                        let mut consecutive_rl = 0u32;
                                         loop {
                                             match r.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
                                                 Ok(buf) => {
-                                                    if !limiter.allow(buf.len()) {
+                                                    let allowed = r_limiters
+                                                        .get(peer_idx)
+                                                        .and_then(|m| m.lock().ok())
+                                                        .map(|mut l| l.allow(buf.len()))
+                                                        .unwrap_or(false);
+                                                    if !allowed {
+                                                        consecutive_rl = consecutive_rl.saturating_add(1);
                                                         tracing::warn!(
                                                             peer = peer_idx,
+                                                            consecutive_rl,
                                                             "rate-limited incoming PQ3 frame"
                                                         );
+                                                        if consecutive_rl >= MAX_CONSECUTIVE_RATE_VIOLATIONS {
+                                                            tracing::warn!(
+                                                                peer = peer_idx,
+                                                                "disconnecting outbound PQ3 reader after repeated rate-limit violations"
+                                                            );
+                                                            break;
+                                                        }
                                                         continue;
                                                     }
+                                                    consecutive_rl = 0;
                                                     if let Ok(msg) =
                                                         postcard::from_bytes::<ReplicatedWireMsg>(
                                                             &buf,
@@ -1944,7 +2004,7 @@ pub async fn spawn_replicated_simplex_driver(
         if let Some(blk) = archived_at_init {
             height = blk.header.height;
             view = blk.header.view.saturating_add(1);
-            last_header_digest = blk.header.digest();
+            last_header_digest = blk.header.digest_for_chain(&cfg.chain_id_hash);
             last_slot_time_ms = blk.slot_time_ms;
             nullified_slots = hwm.nullified_slots;
             epoch_index = view / views_per_epoch;
@@ -1964,7 +2024,7 @@ pub async fn spawn_replicated_simplex_driver(
         let base_view = epoch_index * views_per_epoch;
         SimplexValidatorNode::new(
             cfg.validator_index,
-            epoch_seed_for(&my_seed, epoch_index),
+            epoch_seed_for_chain(&my_seed, epoch_index, &cfg.chain_id_hash),
             base_view,
             upper_depth,
         )
@@ -2042,6 +2102,7 @@ pub async fn spawn_replicated_simplex_driver(
     let srv_my_idx = cfg.validator_index;
     let srv_kp = my_bonsai_kp.clone();
     let srv_pks = Arc::new(bonsai_pks.clone());
+    let srv_chain_id = cfg.chain_id_hash;
     let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
     let peer_conn_counts: Arc<std::sync::Mutex<Vec<usize>>> =
         Arc::new(std::sync::Mutex::new(vec![0usize; n]));
@@ -2055,6 +2116,7 @@ pub async fn spawn_replicated_simplex_driver(
             })
             .collect(),
     );
+    let outbox_limiters = peer_limiters.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -2076,7 +2138,13 @@ pub async fn spawn_replicated_simplex_driver(
                             tokio::spawn(async move {
                                 let sess_res = tokio::time::timeout(
                                     Duration::from_secs(5),
-                                    PqAuthSession::accept_server(stream, srv_my_idx, &kp, &pks),
+                                    PqAuthSession::accept_server(
+                                        stream,
+                                        srv_my_idx,
+                                        &kp,
+                                        &pks,
+                                        &srv_chain_id,
+                                    ),
                                 )
                                 .await;
                                 // Release handshake concurrency slot immediately after handshake!
@@ -2119,6 +2187,7 @@ pub async fn spawn_replicated_simplex_driver(
                                     counts: conn_counts.clone(),
                                     peer_idx,
                                 };
+                                let mut consecutive_rl = 0u32;
                                 loop {
                                     match sess.reader.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
                                         Ok(buf) => {
@@ -2127,13 +2196,24 @@ pub async fn spawn_replicated_simplex_driver(
                                                 .map(|mut l| l.allow(buf.len()))
                                                 .unwrap_or(false);
                                             if !allowed {
+                                                consecutive_rl = consecutive_rl.saturating_add(1);
                                                 tracing::warn!(
                                                     validator = srv_my_idx,
                                                     peer = peer_idx,
+                                                    consecutive_rl,
                                                     "rate-limited persistent PQ3 peer stream"
                                                 );
+                                                if consecutive_rl >= MAX_CONSECUTIVE_RATE_VIOLATIONS {
+                                                    tracing::warn!(
+                                                        validator = srv_my_idx,
+                                                        peer = peer_idx,
+                                                        "disconnecting inbound PQ3 peer after repeated rate-limit violations"
+                                                    );
+                                                    break;
+                                                }
                                                 continue;
                                             }
+                                            consecutive_rl = 0;
                                             if let Ok(msg) = postcard::from_bytes::<ReplicatedWireMsg>(&buf) {
                                                 if tx
                                                     .try_send(DriverCmd::Net {
@@ -2168,6 +2248,8 @@ pub async fn spawn_replicated_simplex_driver(
         &my_bonsai_kp,
         &bonsai_pks,
         &cmd_tx,
+        cfg.chain_id_hash,
+        outbox_limiters,
     );
 
     let now_init = now_unix_ms();
@@ -2223,6 +2305,7 @@ pub async fn spawn_replicated_simplex_driver(
         zoda_cfg,
         compact_proposals: cfg.compact_proposals,
         compact_metrics: compact_metrics.clone(),
+        mainnet_mode: cfg.mainnet_mode,
         chain_id_hash: cfg.chain_id_hash,
         accidental_computer: cfg.accidental_computer,
         ac_metrics: ac_metrics.clone(),
@@ -2285,6 +2368,7 @@ pub async fn spawn_replicated_simplex_driver(
         recent_pq_txs: VecDeque::new(),
         received_shards: BTreeMap::new(),
         proposal_tx_ids: BTreeMap::new(),
+        seen_compact_digest_by_view: BTreeMap::new(),
         pull_limiters,
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
@@ -2386,6 +2470,7 @@ struct ReplicatedSimplexActor {
     zoda_cfg: ZodaConfig,
     compact_proposals: bool,
     compact_metrics: Arc<CompactProposalCounters>,
+    mainnet_mode: bool,
     chain_id_hash: Hash32,
     accidental_computer: AccidentalComputerEpochConfig,
     ac_metrics: Arc<AccidentalComputerCounters>,
@@ -2455,6 +2540,8 @@ struct ReplicatedSimplexActor {
     /// Exact `(v1_tx_ids, pq_tx_ids)` sets belonging to each known `(view, header_digest)` to
     /// block arbitrary unproposed mempool exfiltration via `RequestProposalTxs` (`P2-03`).
     proposal_tx_ids: BTreeMap<(u64, Hash32), (HashSet<Hash32>, HashSet<Hash32>)>,
+    /// First `ProposeCompact` digest observed per view to reject duplicate/conflicting pulls (`P2-R2-04`).
+    seen_compact_digest_by_view: BTreeMap<u64, Hash32>,
     /// Per-peer rate limiters for `RequestProposalTxs` / `RequestShard` pull requests.
     pull_limiters: Vec<PeerRateLimiter>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
@@ -2692,7 +2779,7 @@ impl ReplicatedSimplexActor {
 
     fn persist_archived_block(&mut self, blk: ArchivedReplicatedBlock) {
         let h = blk.header.height;
-        let digest = blk.header.digest();
+        let digest = blk.header.digest_for_chain(&self.chain_id_hash);
         if self.last_persisted_block == Some((h, digest)) {
             return;
         }
@@ -3051,7 +3138,7 @@ impl ReplicatedSimplexActor {
             tokio::task::spawn_blocking(move || {
                 let next_node = SimplexValidatorNode::new(
                     my_index,
-                    epoch_seed_for(&my_seed, next_epoch),
+                    epoch_seed_for_chain(&my_seed, next_epoch, &chain_id_hash),
                     next_base,
                     upper_depth,
                 );
@@ -3203,21 +3290,22 @@ impl ReplicatedSimplexActor {
             // Wait until >= 2/3 stake weight has announced its Bonsai-signed epoch root!
             return;
         }
+        let prev_hwm_epoch_index = self.hwm.epoch_index;
+        let prev_hwm_epoch_regs = self.hwm.epoch_registrations.clone();
+        let prev_hwm_pending_schedules = self.hwm.pending_epoch_schedules.clone();
+        let prev_hwm_voting_powers = self.hwm.voting_powers.clone();
+
         let new_node = match self.next_epoch_node.take() {
             Some((ep, node)) if ep == target_epoch => node,
             _ => {
                 let base_view = target_epoch * self.views_per_epoch;
                 let node = SimplexValidatorNode::new(
                     self.my_index,
-                    epoch_seed_for(&self.my_seed, target_epoch),
+                    epoch_seed_for_chain(&self.my_seed, target_epoch, &self.chain_id_hash),
                     base_view,
                     self.upper_depth,
                 );
                 let id = node.public_identity();
-                self.epoch_registrations
-                    .entry(target_epoch)
-                    .or_default()
-                    .insert(self.my_index, id.clone());
                 self.hwm
                     .epoch_registrations
                     .entry(target_epoch)
@@ -3226,28 +3314,17 @@ impl ReplicatedSimplexActor {
                 node
             }
         };
-        self.epoch_index = target_epoch;
-        self.epoch_counter.store(target_epoch, Ordering::Relaxed);
-        let retain_epoch_floor = self.epoch_index.saturating_sub(4);
-        self.epoch_registrations
-            .retain(|&ep, _| ep >= retain_epoch_floor);
+        let retain_epoch_floor = target_epoch.saturating_sub(4);
+        self.hwm.epoch_index = target_epoch;
         self.hwm
             .epoch_registrations
             .retain(|&ep, _| ep >= retain_epoch_floor);
-        self.verified_epoch_announces
-            .retain(|&(ep, _), _| ep >= retain_epoch_floor);
-        if let Ok(mut shared) = self.shared_epoch_announces.write() {
-            *shared = self.verified_epoch_announces.values().cloned().collect();
-        }
-        self.node = new_node;
-        self.identities =
-            build_epoch_identities_vec(self.peers.len(), target_epoch, &self.epoch_registrations);
-        for (i, id) in self.identities.iter_mut().enumerate() {
-            if let Some(&vp) = self.voting_powers.get(i) {
-                id.voting_power = vp;
-            }
-        }
-        if let Some(sched) = self.pending_epoch_schedules.remove(&target_epoch) {
+
+        // Compute any scheduled epoch-boundary validator set update prior to persisting HWM.
+        let mut next_voting_powers: Option<Vec<u64>> = None;
+        let mut consumed_schedule = false;
+        if let Some(sched) = self.pending_epoch_schedules.get(&target_epoch) {
+            consumed_schedule = true;
             self.hwm.pending_epoch_schedules.remove(&target_epoch);
             let mut candidate = vec![0u64; self.voting_powers.len()];
             let mut mismatch = false;
@@ -3269,13 +3346,59 @@ impl ReplicatedSimplexActor {
             }
             let total: u128 = candidate.iter().map(|&p| p as u128).sum();
             if !mismatch && total > 0 {
+                self.hwm.voting_powers = candidate.clone();
+                next_voting_powers = Some(candidate);
+            }
+        }
+
+        // Fail-closed: persist updated HWM epoch/schedule/voting-power state BEFORE rotating in memory.
+        if let Err(e) = self.persist_hwm_fsync() {
+            self.hwm.epoch_index = prev_hwm_epoch_index;
+            self.hwm.epoch_registrations = prev_hwm_epoch_regs;
+            self.hwm.pending_epoch_schedules = prev_hwm_pending_schedules;
+            self.hwm.voting_powers = prev_hwm_voting_powers;
+            self.next_epoch_node = Some((target_epoch, new_node));
+            tracing::error!(
+                validator = self.my_index,
+                target_epoch,
+                error = %e,
+                "failed to persist HWM on epoch rollover; refusing to rotate EpochTree"
+            );
+            return;
+        }
+
+        let self_id = new_node.public_identity();
+        self.epoch_registrations
+            .entry(target_epoch)
+            .or_default()
+            .entry(self.my_index)
+            .or_insert(self_id);
+        self.epoch_index = target_epoch;
+        self.epoch_counter.store(target_epoch, Ordering::Relaxed);
+        self.epoch_registrations
+            .retain(|&ep, _| ep >= retain_epoch_floor);
+        self.verified_epoch_announces
+            .retain(|&(ep, _), _| ep >= retain_epoch_floor);
+        if let Ok(mut shared) = self.shared_epoch_announces.write() {
+            *shared = self.verified_epoch_announces.values().cloned().collect();
+        }
+        self.node = new_node;
+        self.identities =
+            build_epoch_identities_vec(self.peers.len(), target_epoch, &self.epoch_registrations);
+        for (i, id) in self.identities.iter_mut().enumerate() {
+            if let Some(&vp) = self.voting_powers.get(i) {
+                id.voting_power = vp;
+            }
+        }
+        if consumed_schedule {
+            self.pending_epoch_schedules.remove(&target_epoch);
+            if let Some(candidate) = next_voting_powers {
                 self.voting_powers = candidate;
                 for (i, id) in self.identities.iter_mut().enumerate() {
                     if let Some(&vp) = self.voting_powers.get(i) {
                         id.voting_power = vp;
                     }
                 }
-                self.hwm.voting_powers = self.voting_powers.clone();
                 if let Ok(mut g) = self.shared_voting_powers.write() {
                     *g = self.voting_powers.clone();
                 }
@@ -3513,7 +3636,7 @@ impl ReplicatedSimplexActor {
         {
             return None;
         }
-        let digest = blk.header.digest();
+        let digest = blk.header.digest_for_chain(&self.chain_id_hash);
         let view = blk.header.view;
 
         // Verify >= 2f+1 distinct valid PQ NotarizeVotes BEFORE expensive ZODA encoding.
@@ -4055,7 +4178,7 @@ impl ReplicatedSimplexActor {
                     self.request_sync_from_peers();
                     return;
                 }
-                let digest = header.digest();
+                let digest = header.digest_for_chain(&self.chain_id_hash);
                 let view = header.view;
                 let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
                 if view < self.view.saturating_sub(4) || view > max_view {
@@ -4497,7 +4620,8 @@ impl ReplicatedSimplexActor {
         }
         let live_gov_cfg = self.shared_gov_config.read().ok().and_then(|g| g.clone());
         let live_fee_market = self.shared_fee_market.read().ok().and_then(|g| g.clone());
-        let (max_pq_txs, max_pq_bytes) = effective_caps_with_gov(live_gov_cfg.as_ref());
+        let (max_pq_txs, max_pq_bytes) =
+            effective_caps_with_gov(live_gov_cfg.as_ref(), self.mainnet_mode);
         let (mut pq_txs, _combined_bytes) = select_pq_mempool_batch(
             &self.pq_mempool,
             max_pq_txs,
@@ -4574,7 +4698,7 @@ impl ReplicatedSimplexActor {
             return;
         }
 
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
         let v1_tx_ids: Vec<Hash32> = v1_txs.iter().map(|b| tx_dedup_key(1, b)).collect();
         let pq_tx_ids: Vec<Hash32> = pq_txs.iter().map(|b| tx_dedup_key(2, b)).collect();
         for (id, body) in v1_tx_ids.iter().zip(v1_txs.iter()) {
@@ -4751,6 +4875,9 @@ impl ReplicatedSimplexActor {
         if self.pending_commit.is_some() || !self.sync_queue.is_empty() {
             return false;
         }
+        if header.view >= ESCROW_VIEW_BIT {
+            return false;
+        }
         if !self.node.epoch_tree().registration().contains(header.view) {
             return false;
         }
@@ -4911,7 +5038,7 @@ impl ReplicatedSimplexActor {
             }
         }
 
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
         // Persistent anti-equivocation HWM check BEFORE signing NotarizeVote!
         let prev_hwm = match self.hwm.try_record_notarize(header.view, header_digest) {
             Ok(prev) => prev,
@@ -4936,18 +5063,20 @@ impl ReplicatedSimplexActor {
             return;
         }
 
-        let vote = self.node.sign_notarize_verified_header(&header);
+        let vote = self
+            .node
+            .sign_notarize_verified_header(&header, &self.chain_id_hash);
         let vote_bytes = vote.to_bytes();
 
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
-        self.proposal_tx_ids.insert(
-            (header.view, header_digest),
-            (
-                v1_txs.iter().map(|b| tx_dedup_key(1, b)).collect(),
-                pq_txs.iter().map(|b| tx_dedup_key(2, b)).collect(),
-            ),
+        let verified_ids = (
+            v1_txs.iter().map(|b| tx_dedup_key(1, b)).collect(),
+            pq_txs.iter().map(|b| tx_dedup_key(2, b)).collect(),
         );
+        self.proposal_tx_ids
+            .entry((header.view, header_digest))
+            .or_insert(verified_ids);
         self.pending_compact.remove(&header.view);
         self.proposals.insert(
             header.view,
@@ -4988,16 +5117,9 @@ impl ReplicatedSimplexActor {
         if !self.validate_proposal_header_and_shard(from_peer, &header, slot_time_ms, &shard) {
             return;
         }
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
-        self.proposal_tx_ids.insert(
-            (header.view, header_digest),
-            (
-                v1_txs.iter().map(|b| tx_dedup_key(1, b)).collect(),
-                pq_txs.iter().map(|b| tx_dedup_key(2, b)).collect(),
-            ),
-        );
         self.finish_assembled_proposal(header, slot_time_ms, v1_txs, pq_txs, shard);
     }
 
@@ -5019,15 +5141,16 @@ impl ReplicatedSimplexActor {
         if !self.validate_proposal_header_and_shard(from_peer, &header, slot_time_ms, &shard) {
             return;
         }
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
+        if self.seen_compact_digest_by_view.contains_key(&header.view) {
+            return;
+        }
+        self.seen_compact_digest_by_view
+            .insert(header.view, header_digest);
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
         let v1_tx_id_set: HashSet<Hash32> = v1_tx_ids.iter().copied().collect();
         let pq_tx_id_set: HashSet<Hash32> = pq_tx_ids.iter().copied().collect();
-        self.proposal_tx_ids.insert(
-            (header.view, header_digest),
-            (v1_tx_id_set.clone(), pq_tx_id_set.clone()),
-        );
 
         let mut resolved_v1: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
         let mut missing_v1: Vec<Hash32> = Vec::new();
@@ -5198,6 +5321,11 @@ impl ReplicatedSimplexActor {
             self.last_app_hash,
             self.last_header_digest,
             slot_time_ms,
+            pq_tx_ids.len() as u32,
+            proof.statement.pq_txs_root,
+            None,
+            None,
+            AcPostStateMode::ProvisionalCommitment,
         ) {
             tracing::warn!(
                 validator = self.my_index,
@@ -5223,16 +5351,12 @@ impl ReplicatedSimplexActor {
         self.ac_metrics
             .ac_proposals_verified
             .fetch_add(1, Ordering::Relaxed);
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
         let expected_pq_txs_root = proof.statement.pq_txs_root;
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
         let v1_tx_id_set: HashSet<Hash32> = v1_tx_ids.iter().copied().collect();
         let pq_tx_id_set: HashSet<Hash32> = pq_tx_ids.iter().copied().collect();
-        self.proposal_tx_ids.insert(
-            (header.view, header_digest),
-            (v1_tx_id_set.clone(), pq_tx_id_set.clone()),
-        );
 
         let mut resolved_v1: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
         let mut missing_v1: Vec<Hash32> = Vec::new();
@@ -5569,6 +5693,9 @@ impl ReplicatedSimplexActor {
         header_digest: Hash32,
         vote_bytes: Vec<u8>,
     ) {
+        if view >= ESCROW_VIEW_BIT {
+            return;
+        }
         let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
         if view < self.view.saturating_sub(4) || view > max_view || validator_index >= self.peers.len()
         {
@@ -5628,6 +5755,9 @@ impl ReplicatedSimplexActor {
         header_digest: Hash32,
         vote_bytes: Vec<u8>,
     ) {
+        if view >= ESCROW_VIEW_BIT {
+            return;
+        }
         let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
         if view < self.view.saturating_sub(4) || view > max_view || validator_index >= self.peers.len()
         {
@@ -5735,6 +5865,9 @@ impl ReplicatedSimplexActor {
     }
 
     fn handle_nullify(&mut self, view: u64, validator_index: usize, vote_bytes: Vec<u8>) {
+        if view >= ESCROW_VIEW_BIT {
+            return;
+        }
         let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
         if view < self.view.saturating_sub(4) || view > max_view || validator_index >= self.peers.len()
         {
@@ -5942,7 +6075,7 @@ impl ReplicatedSimplexActor {
                 return;
             }
 
-            let (fvote, _) = self.node.sign_finalize_fast(&header);
+            let (fvote, _) = self.node.sign_finalize_fast(&header, &self.chain_id_hash);
             let vote_bytes = fvote.to_bytes();
             self.finalized_views.insert(view, true);
             self.finalizes
@@ -6104,6 +6237,8 @@ impl ReplicatedSimplexActor {
         self.pending_compact.retain(|&v, _| v > committed_view);
         self.received_shards.retain(|&(v, _), _| v >= keep_since);
         self.proposal_tx_ids.retain(|&(v, _), _| v >= keep_since);
+        self.seen_compact_digest_by_view
+            .retain(|&v, _| v > committed_view);
         self.notarizes.retain(|&v, _| v >= keep_since);
         self.finalizes.retain(|&v, _| v >= keep_since);
         self.nullifies.retain(|&v, _| v >= keep_since);
@@ -6124,7 +6259,11 @@ pub fn verify_observer_block_qc(
     notarize_votes: &[(usize, Vec<u8>)],
     finalize_votes: &[(usize, Vec<u8>)],
     validators: &[ValidatorIdentity],
+    chain_id_hash: &Hash32,
 ) -> Result<Hash32, String> {
+    if header.view >= ESCROW_VIEW_BIT {
+        return Err("ESCROW_VIEW_BIT is reserved for escrow verdicts".to_string());
+    }
     if da_payload.len() as u64 != header.da_payload_bytes {
         return Err(format!(
             "da_payload_bytes mismatch: header={} actual={}",
@@ -6153,7 +6292,7 @@ pub fn verify_observer_block_qc(
         return Err("empty validator set or zero total voting power".to_string());
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
-    let digest = header.digest();
+    let digest = header.digest_for_chain(chain_id_hash);
     let view = header.view;
 
     let mut n_signers = HashSet::new();
@@ -6587,11 +6726,12 @@ mod tests {
             tx_count: 0,
         };
         let nvote = byz.sign_nullify(view).to_bytes();
-        let (fvote, _) = byz.sign_finalize_fast(&header);
+        let test_chain = [0u8; 32];
+        let (fvote, _) = byz.sign_finalize_fast(&header, &test_chain);
         let fault_nf = ConsensusFaultEvidence::NullifyAndFinalize {
             view,
             validator_index: 2,
-            header_digest: header.digest(),
+            header_digest: header.digest_for_chain(&test_chain),
             nullify_vote: nvote,
             finalize_vote: fvote.to_bytes(),
         };
@@ -6912,7 +7052,7 @@ mod tests {
             da_payload_bytes: 0,
             tx_count: 0,
         };
-        let (fv3, _) = v3_node.sign_finalize_fast(&dummy_hdr);
+        let (fv3, _) = v3_node.sign_finalize_fast(&dummy_hdr, &[0u8; 32]);
         for h in &handles {
             h.inject_wire_msg(ReplicatedWireMsg::EpochAnnounce(ann_far.clone()));
             h.inject_wire_msg(ReplicatedWireMsg::EpochAnnounce(ann_bad_id.clone()));
@@ -6965,33 +7105,92 @@ mod tests {
             da_payload_bytes: payload.len() as u64,
             tx_count: 1,
         };
+        let test_chain = [0x42u8; 32];
         let mut not_votes = Vec::new();
         let mut fin_votes = Vec::new();
         for (i, node) in nodes.iter_mut().enumerate() {
-            let nv = node.verify_da_and_notarize(&header, &encoded.shards[i], zoda_cfg).unwrap();
-            let (fv, _) = node.sign_finalize_fast(&header);
+            let nv = node
+                .verify_da_and_notarize(&header, &encoded.shards[i], zoda_cfg, &test_chain)
+                .unwrap();
+            let (fv, _) = node.sign_finalize_fast(&header, &test_chain);
             not_votes.push((i, nv.to_bytes()));
             fin_votes.push((i, fv.to_bytes()));
         }
 
-        let digest = verify_observer_block_qc(&header, &payload, zoda_cfg, &not_votes, &fin_votes, &ids)
-            .expect("valid block QC must verify");
-        assert_eq!(digest, header.digest());
+        let digest = verify_observer_block_qc(
+            &header,
+            &payload,
+            zoda_cfg,
+            &not_votes,
+            &fin_votes,
+            &ids,
+            &test_chain,
+        )
+        .expect("valid block QC must verify");
+        assert_eq!(digest, header.digest_for_chain(&test_chain));
+
+        // Wrong chain_id_hash rejected.
+        assert!(verify_observer_block_qc(
+            &header,
+            &payload,
+            zoda_cfg,
+            &not_votes,
+            &fin_votes,
+            &ids,
+            &[0x99u8; 32],
+        )
+        .is_err());
 
         // Tampered payload rejected.
         let mut bad_payload = payload.clone();
         bad_payload[0] ^= 0xff;
-        assert!(verify_observer_block_qc(&header, &bad_payload, zoda_cfg, &not_votes, &fin_votes, &ids).is_err());
+        assert!(verify_observer_block_qc(
+            &header,
+            &bad_payload,
+            zoda_cfg,
+            &not_votes,
+            &fin_votes,
+            &ids,
+            &test_chain,
+        )
+        .is_err());
 
         // Insufficient quorum rejected (only 2 of 4 valid votes).
-        assert!(verify_observer_block_qc(&header, &payload, zoda_cfg, &not_votes[..2], &fin_votes, &ids).is_err());
-        assert!(verify_observer_block_qc(&header, &payload, zoda_cfg, &not_votes, &fin_votes[..2], &ids).is_err());
+        assert!(verify_observer_block_qc(
+            &header,
+            &payload,
+            zoda_cfg,
+            &not_votes[..2],
+            &fin_votes,
+            &ids,
+            &test_chain,
+        )
+        .is_err());
+        assert!(verify_observer_block_qc(
+            &header,
+            &payload,
+            zoda_cfg,
+            &not_votes,
+            &fin_votes[..2],
+            &ids,
+            &test_chain,
+        )
+        .is_err());
 
         // Flipped vote byte rejected (leaves only 2 valid votes out of 4).
         let mut bad_not = not_votes.clone();
         bad_not[0].1[0] ^= 0x01;
         bad_not[1].1[0] ^= 0x01;
-        assert!(verify_observer_block_qc(&header, &payload, zoda_cfg, &bad_not, &fin_votes, &ids).is_err());
+        assert!(verify_observer_block_qc(
+            &header,
+            &payload,
+            zoda_cfg,
+            &bad_not,
+            &fin_votes,
+            &ids,
+            &test_chain,
+        )
+        .is_err());
     }
 
     #[test]
@@ -7212,7 +7411,15 @@ mod tests {
         let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
         let kp = validator_bonsai_keypair_from_seed(&[1u8; 32]);
         let pk = validator_bonsai_pk_from_seed(&[1u8; 32]);
-        let peer_pool = PeerOutboxPool::spawn(0, &[], &kp, &[pk], &cmd_tx);
+        let peer_pool = PeerOutboxPool::spawn(
+            0,
+            &[],
+            &kp,
+            &[pk],
+            &cmd_tx,
+            [0u8; 32],
+            Arc::new(Vec::new()),
+        );
         let mut actor = ReplicatedSimplexActor {
             my_index: 0,
             my_seed: [1u8; 32],
@@ -7223,6 +7430,7 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: false,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            mainnet_mode: false,
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
             eddy_v2: EddyV2EpochConfig::default(),
@@ -7285,6 +7493,7 @@ mod tests {
             recent_pq_txs: VecDeque::new(),
             received_shards: BTreeMap::new(),
             proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
             pull_limiters: (0..4)
                 .map(|_| {
                     PeerRateLimiter::new(
@@ -7534,6 +7743,7 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: true,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            mainnet_mode: false,
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
             eddy_v2: EddyV2EpochConfig::default(),
@@ -7596,6 +7806,7 @@ mod tests {
             recent_pq_txs: VecDeque::new(),
             received_shards: BTreeMap::new(),
             proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
             pull_limiters: (0..4)
                 .map(|_| PeerRateLimiter::new(2, 1024))
                 .collect(),
@@ -7715,6 +7926,7 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: true,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            mainnet_mode: false,
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
             eddy_v2: EddyV2EpochConfig::default(),
@@ -7777,6 +7989,7 @@ mod tests {
             recent_pq_txs: VecDeque::new(),
             received_shards: BTreeMap::new(),
             proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
             pull_limiters: (0..4)
                 .map(|_| {
                     PeerRateLimiter::new(
@@ -7823,7 +8036,7 @@ mod tests {
             da_payload_bytes: payload.len() as u64,
             tx_count: 1,
         };
-        let digest = header.digest();
+        let digest = header.digest_for_chain(&[0u8; 32]);
 
         // Compact proposal arrives with missing tx -> enters pending_compact, no HWM write yet.
         actor.handle_propose_compact(
@@ -7919,7 +8132,15 @@ mod tests {
         let (ack_tx, ack_rx) = oneshot::channel();
         let node = SimplexValidatorNode::new(0, seeds[0], 0, EPOCH_UPPER_DEPTH);
         let my_bonsai_kp = validator_bonsai_keypair_from_seed(&seeds[0]);
-        let peer_pool = PeerOutboxPool::spawn(0, &[], &my_bonsai_kp, &bonsai_pks, &cmd_tx);
+        let peer_pool = PeerOutboxPool::spawn(
+            0,
+            &[],
+            &my_bonsai_kp,
+            &bonsai_pks,
+            &cmd_tx,
+            [0u8; 32],
+            Arc::new(Vec::new()),
+        );
         let mut actor = ReplicatedSimplexActor {
             my_index: 0,
             my_seed: seeds[0],
@@ -7930,6 +8151,7 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: false,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            mainnet_mode: false,
             chain_id_hash: [0u8; 32],
             accidental_computer: AccidentalComputerEpochConfig::default(),
             eddy_v2: EddyV2EpochConfig::default(),
@@ -7992,6 +8214,7 @@ mod tests {
             recent_pq_txs: VecDeque::new(),
             received_shards: BTreeMap::new(),
             proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
             pull_limiters: (0..4)
                 .map(|_| {
                     PeerRateLimiter::new(
@@ -8022,7 +8245,7 @@ mod tests {
                 height: 1,
                 view: 2,
                 slot_time_ms: 1_700_000_002_000,
-                header_digest: hdr.digest(),
+                header_digest: hdr.digest_for_chain(&chain_id_hash),
                 archived: archived.clone(),
                 ack_rx,
             }),
@@ -8058,7 +8281,7 @@ mod tests {
         assert_eq!(stmt.chain_id_hash, chain_id_hash);
         assert_eq!(stmt.height, 1);
         assert_eq!(stmt.view, 2);
-        assert_eq!(stmt.header_digest, hdr.digest());
+        assert_eq!(stmt.header_digest, hdr.digest_for_chain(&chain_id_hash));
         assert_eq!(stmt.prev_app_hash, prev_app_hash);
         assert_eq!(stmt.post_app_hash, post_app_hash);
         assert_eq!(stmt.proof_kind, BlockProofKind::LigeritoPqBatchV1);
@@ -8089,7 +8312,15 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel(4);
         let (block_tx, _block_rx) = mpsc::channel(8);
         let (shutdown_tx, _shutdown_rx) = oneshot::channel();
-        let peer_pool = PeerOutboxPool::spawn(my_index, &[], &my_bonsai_kp, &bonsai_pks, &cmd_tx);
+        let peer_pool = PeerOutboxPool::spawn(
+            my_index,
+            &[],
+            &my_bonsai_kp,
+            &bonsai_pks,
+            &cmd_tx,
+            chain_id_hash,
+            Arc::new(Vec::new()),
+        );
         let actor = ReplicatedSimplexActor {
             my_index,
             my_seed,
@@ -8100,6 +8331,7 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: true,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            mainnet_mode: false,
             chain_id_hash,
             accidental_computer,
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
@@ -8162,6 +8394,7 @@ mod tests {
             recent_pq_txs: VecDeque::new(),
             received_shards: BTreeMap::new(),
             proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
             pull_limiters: (0..4)
                 .map(|_| {
                     PeerRateLimiter::new(
@@ -8231,7 +8464,7 @@ mod tests {
             height,
             view,
             parent_hash: actor.last_header_digest,
-            header_digest: header.digest(),
+            header_digest: header.digest_for_chain(&chain_id_hash),
             zoda_root: header.zoda_root,
             slot_time_ms,
             prev_app_hash,
@@ -9371,5 +9604,174 @@ mod tests {
             vec![10, 10, 10, 0],
             "mismatched bonsai_pk schedule must be rejected atomically"
         );
+    }
+
+    #[test]
+    fn test_effective_caps_with_gov_ignores_env_in_mainnet_mode() {
+        unsafe {
+            std::env::set_var("PENUMBRA_MAX_BLOCK_PQ_TXS", "123");
+            std::env::set_var("PENUMBRA_MAX_BLOCK_PQ_BYTES", "1048576");
+        }
+        let mainnet_caps = effective_caps_with_gov(None, true);
+        let devnet_caps = effective_caps_with_gov(None, false);
+        unsafe {
+            std::env::remove_var("PENUMBRA_MAX_BLOCK_PQ_TXS");
+            std::env::remove_var("PENUMBRA_MAX_BLOCK_PQ_BYTES");
+        }
+        assert_eq!(mainnet_caps, (MAX_BLOCK_PQ_TXS, MAX_BLOCK_PQ_BYTES));
+        assert_eq!(devnet_caps, (123, 1_048_576));
+    }
+
+    #[test]
+    fn test_hwm_prune_below_prunes_proposed_views() {
+        let mut hwm = PersistedReplicatedHwm::default();
+        hwm.proposed_views.insert(5, true);
+        hwm.proposed_views.insert(9, true);
+        hwm.proposed_views.insert(10, true);
+        hwm.proposed_views.insert(15, true);
+        hwm.prune_below(10);
+        assert_eq!(hwm.pruned_below_view, 10);
+        assert!(!hwm.proposed_views.contains_key(&5));
+        assert!(!hwm.proposed_views.contains_key(&9));
+        assert!(hwm.proposed_views.contains_key(&10));
+        assert!(hwm.proposed_views.contains_key(&15));
+    }
+
+    #[test]
+    fn test_maybe_rollover_epoch_persists_hwm_and_fails_closed() {
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let (_seeds, _public_ids, bonsai_pks) = mk_4_isolated_validators(0);
+        let chain_id = blake3_hash(b"rollover-persist", b"v1");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "penumbra-rollover-hwm-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let hwm_file = tmp_dir.join("replicated_hwm.postcard");
+
+        let (mut actor, _, _) =
+            mk_ac_test_actor(0, chain_id, AccidentalComputerEpochConfig::default());
+        actor.peers = vec![addr; 4];
+        actor.bonsai_pks = bonsai_pks;
+        actor.upper_depth = 0;
+        actor.views_per_epoch = 32;
+        actor.view = 32;
+        actor.epoch_index = 0;
+        actor.hwm_path = Some(hwm_file.clone());
+        let mut ep1_regs = BTreeMap::new();
+        for i in 0..4 {
+            ep1_regs.insert(
+                i,
+                SimplexValidatorNode::new(
+                    i,
+                    epoch_seed_for_chain(&default_replicated_seed(i), 1, &chain_id),
+                    32,
+                    0,
+                )
+                .public_identity(),
+            );
+        }
+        actor.epoch_registrations.insert(1, ep1_regs);
+
+        // 1. Successful rollover persists `hwm.epoch_index == 1` to disk.
+        actor.maybe_rollover_epoch();
+        assert_eq!(actor.epoch_index, 1);
+        assert_eq!(actor.hwm.epoch_index, 1);
+        let disk_bytes = std::fs::read(&hwm_file).expect("hwm file written");
+        let disk_hwm = PersistedReplicatedHwm::from_postcard_compat(&disk_bytes).unwrap();
+        assert_eq!(disk_hwm.epoch_index, 1);
+
+        // 2. Unwritable hwm_path (directory) MUST fail closed and leave epoch_index unchanged.
+        actor.view = 64;
+        let mut ep2_regs = BTreeMap::new();
+        for i in 0..4 {
+            ep2_regs.insert(
+                i,
+                SimplexValidatorNode::new(
+                    i,
+                    epoch_seed_for_chain(&default_replicated_seed(i), 2, &chain_id),
+                    64,
+                    0,
+                )
+                .public_identity(),
+            );
+        }
+        actor.epoch_registrations.insert(2, ep2_regs);
+        actor.hwm_path = Some(tmp_dir.clone()); // pointing at a directory forces fsync/rename failure
+        actor.maybe_rollover_epoch();
+        assert_eq!(actor.epoch_index, 1, "rollover must fail closed when HWM persist fails");
+        assert_eq!(actor.hwm.epoch_index, 1);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_replicated_no_pre_da_proposal_tx_ids_and_dedup_compact_proposal() {
+        let chain_id = blake3_hash(b"compact-dedup", b"v1");
+        let (mut actor, _, prev_app_hash) =
+            mk_ac_test_actor(1, chain_id, AccidentalComputerEpochConfig::default());
+        let tx_a = b"rep-compact-a".to_vec();
+        let tx_b = b"rep-compact-b".to_vec();
+        let key_a = tx_dedup_key(1, &tx_a);
+        let key_b = tx_dedup_key(1, &tx_b);
+        let slot_time_ms = actor.slot_open_ms(0).max(actor.last_slot_time_ms + 1);
+        let da_payload = encode_replicated_da_payload(slot_time_ms, &[tx_a], &[]).unwrap();
+        let da = encode_block_da(&da_payload, actor.zoda_cfg).unwrap();
+        let hdr = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: actor.last_header_digest,
+            app_state_root: prev_app_hash,
+            zoda_root: da.zoda_root,
+            da_payload_bytes: da_payload.len() as u64,
+            tx_count: 1,
+        };
+
+        actor.handle_propose_compact(
+            Some(0),
+            hdr.clone(),
+            slot_time_ms,
+            vec![key_a],
+            vec![],
+            da.shards[1].clone(),
+        );
+        assert_eq!(
+            actor.compact_metrics.request_proposal_txs_sent.load(Ordering::Relaxed),
+            1
+        );
+        assert!(
+            actor.proposal_tx_ids.is_empty(),
+            "proposal_tx_ids must NOT be populated prior to DA verification"
+        );
+
+        // Duplicate and conflicting ProposeCompact for view 0 must NOT trigger another pull request.
+        actor.handle_propose_compact(
+            Some(0),
+            hdr.clone(),
+            slot_time_ms,
+            vec![key_a],
+            vec![],
+            da.shards[1].clone(),
+        );
+        let mut hdr_conflict = hdr;
+        hdr_conflict.parent_hash = [0x99u8; 32];
+        actor.handle_propose_compact(
+            Some(0),
+            hdr_conflict,
+            slot_time_ms,
+            vec![key_b],
+            vec![],
+            da.shards[1].clone(),
+        );
+        assert_eq!(
+            actor.compact_metrics.request_proposal_txs_sent.load(Ordering::Relaxed),
+            1
+        );
+
+        // ESCROW_VIEW_BIT must be rejected by replicated handle_notarize/finalize/nullify.
+        actor.handle_notarize(ESCROW_VIEW_BIT | 0, 0, [0u8; 32], vec![]);
+        assert!(actor.notarizes.is_empty());
     }
 }

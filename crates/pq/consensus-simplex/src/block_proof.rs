@@ -82,7 +82,7 @@ impl BlockProofStatement {
             height: blk.header.height,
             view: blk.header.view,
             parent_hash: blk.header.parent_hash,
-            header_digest: blk.header.digest(),
+            header_digest: blk.header.digest_for_chain(&chain_id_hash),
             zoda_root: blk.header.zoda_root,
             slot_time_ms: blk.slot_time_ms,
             prev_app_hash: blk.header.app_state_root,
@@ -281,7 +281,7 @@ mod tests {
         );
         assert_eq!(stmt.prev_app_hash, [0xAA; 32]);
         assert_eq!(stmt.post_app_hash, [0xBB; 32]);
-        assert_eq!(stmt.header_digest, hdr.digest());
+        assert_eq!(stmt.header_digest, hdr.digest_for_chain(&[0xCC; 32]));
         assert_eq!(stmt.v1_tx_count, 1);
         assert_eq!(stmt.pq_tx_count, 2);
         assert_eq!(

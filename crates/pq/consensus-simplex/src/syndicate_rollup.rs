@@ -2220,22 +2220,9 @@ impl SyndicateRollupStore {
             }
             None => None,
         };
-        let next_cols_norm = match input.next_collators {
-            Some(cols) => {
-                let norm = normalize_collator_set(cols, rec.min_collator_bond_micro)?;
-                validate_sovereign_governance_rotation(rec, &norm)?;
-                Some(norm)
-            }
-            None => None,
-        };
-
         let zk = verified_zk.ok_or(SyndicateRollupError::Invalid(
             "rollup requires a verified Ligerito-VM ZK proof for every block",
         ))?;
-        // Never trust wire-supplied ZK fields; populate strictly from the sealed token.
-        input.zk_proof_verified = true;
-        input.zk_proof_mode = Some(zk.mode.clone());
-        input.zk_proof_bytes = Some(zk.proof_bytes);
 
         if input.consumed_inbox_seq < rec.consumed_inbox_seq
             || input.consumed_inbox_seq > rec.next_inbox_seq
@@ -2246,6 +2233,45 @@ impl SyndicateRollupStore {
                 max: rec.next_inbox_seq,
             });
         }
+
+        let inbox_slice_for_zk: Vec<RollupInboxEntry> = rec
+            .inbox
+            .iter()
+            .filter(|e| e.seq > rec.consumed_inbox_seq && e.seq <= input.consumed_inbox_seq)
+            .cloned()
+            .collect();
+        let zk_ctx = crate::syndicate_rollup_zk::RollupZkVerifyContext {
+            chain_id,
+            rollup_id: input.rollup_id.trim(),
+            expected_program_id_hex: &rec.program_id_hex,
+            expected_prev_state_root_hex: &rec.state_root_hex,
+            new_state_root_hex: &input.new_state_root_hex,
+            da_blob_hash_hex: &input.da_blob_hash_hex,
+            rollup_height: input.rollup_height,
+            remaining_cap_micro: rec.remaining_cap_micro(),
+            settlement_deltas: &input.settlement_deltas,
+            next_program_id_hex: input.next_program_id_hex.as_deref(),
+            next_collators: input.next_collators.as_deref(),
+            prev_consumed_inbox_seq: rec.consumed_inbox_seq,
+            new_consumed_inbox_seq: input.consumed_inbox_seq,
+            consumed_inbox_entries: &inbox_slice_for_zk,
+        };
+        zk.verify_context(&zk_ctx)
+            .map_err(|_| SyndicateRollupError::Invalid("zk token context_hash mismatch"))?;
+
+        let next_cols_norm = match input.next_collators {
+            Some(cols) => {
+                let norm = normalize_collator_set(cols, rec.min_collator_bond_micro)?;
+                validate_sovereign_governance_rotation(rec, &norm)?;
+                Some(norm)
+            }
+            None => None,
+        };
+
+        // Never trust wire-supplied ZK fields; populate strictly from the sealed token.
+        input.zk_proof_verified = true;
+        input.zk_proof_mode = Some(zk.mode.clone());
+        input.zk_proof_bytes = Some(zk.proof_bytes);
 
         let delta_sum = sum_deltas(&input.settlement_deltas)?;
         // Compute promoted inbox funds (unconsumed && !force_exited in `(prev, new]`).
@@ -3039,19 +3065,51 @@ mod tests {
     use super::*;
     use crate::syndicate_rollup_zk::VerifiedRollupZkToken;
 
-    /// Sealed test token minted only when `zk == true`.
-    fn test_token(zk: bool) -> Option<VerifiedRollupZkToken> {
-        zk.then(|| VerifiedRollupZkToken::for_test("hvzk", 1024))
+    /// Sealed test token minted for the exact `RollupZkVerifyContext` when `zk == true`.
+    fn test_token_for(
+        store: &SyndicateRollupStore,
+        chain: &str,
+        input: &SubmitRollupBlockInput,
+    ) -> Option<VerifiedRollupZkToken> {
+        if !input.zk_proof_verified {
+            return None;
+        }
+        let Some(rec) = store.rollups.get(input.rollup_id.trim()) else {
+            return Some(VerifiedRollupZkToken::for_test("hvzk", 1024));
+        };
+        let inbox_slice: Vec<RollupInboxEntry> = rec
+            .inbox
+            .iter()
+            .filter(|e| e.seq > rec.consumed_inbox_seq && e.seq <= input.consumed_inbox_seq)
+            .cloned()
+            .collect();
+        let ctx = crate::syndicate_rollup_zk::RollupZkVerifyContext {
+            chain_id: chain,
+            rollup_id: input.rollup_id.trim(),
+            expected_program_id_hex: &rec.program_id_hex,
+            expected_prev_state_root_hex: &rec.state_root_hex,
+            new_state_root_hex: &input.new_state_root_hex,
+            da_blob_hash_hex: &input.da_blob_hash_hex,
+            rollup_height: input.rollup_height,
+            remaining_cap_micro: rec.remaining_cap_micro(),
+            settlement_deltas: &input.settlement_deltas,
+            next_program_id_hex: input.next_program_id_hex.as_deref(),
+            next_collators: input.next_collators.as_deref(),
+            prev_consumed_inbox_seq: rec.consumed_inbox_seq,
+            new_consumed_inbox_seq: input.consumed_inbox_seq,
+            consumed_inbox_entries: &inbox_slice,
+        };
+        Some(VerifiedRollupZkToken::for_test_with_context("hvzk", 1024, &ctx))
     }
 
     /// Submit using a sealed test token derived from the input's wire
     /// `zk_proof_verified` flag (wire fields are ignored by the gate).
     fn sb(store: &mut SyndicateRollupStore, input: SubmitRollupBlockInput) -> Result<RollupBlockHeader, SyndicateRollupError> {
-        let token = test_token(input.zk_proof_verified);
+        let token = test_token_for(store, "", &input);
         store.submit_block(input, token.as_ref())
     }
     fn sbc(store: &mut SyndicateRollupStore, chain: &str, h: u64, input: SubmitRollupBlockInput) -> Result<RollupBlockHeader, SyndicateRollupError> {
-        let token = test_token(input.zk_proof_verified);
+        let token = test_token_for(store, chain, &input);
         store.submit_block_with_context(chain, h, input, token.as_ref())
     }
 
@@ -5084,5 +5142,75 @@ mod tests {
             store.rollups["stitches-stage2"].pending_inbox_escrow_micro,
             escrow_before
         );
+    }
+
+    #[test]
+    fn zk_token_context_mismatch_rejected() {
+        let mut store = SyndicateRollupStore::default();
+        let (c0, kp0) = mk_collator("c0", 41, 1, 10_000_000);
+        let prog = "22".repeat(32);
+        let gen = "33".repeat(32);
+        let new_root = "44".repeat(32);
+        let da_hash = "55".repeat(32);
+        store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "ctx-bind".into(),
+                slug: "ctx-bind".into(),
+                share_token_id: "tok".into(),
+                program_id_hex: prog.clone(),
+                genesis_state_root_hex: gen.clone(),
+                min_collator_bond_micro: 1_000_000,
+                treasury_escrow_cap_micro: 50_000_000,
+                treasury_pq_addr: "penumbra2_vault".into(),
+                require_funded_vault: false,
+                escape_hatch_delay_blocks: 100,
+                permissionless_fallback_blocks: 16,
+                initial_collators: vec![c0],
+                l1_height: 1,
+                genesis_state_words: None,
+            })
+            .unwrap();
+        let input = sign_input(
+            "ctx-bind", 1, 2, &gen, &new_root, &da_hash, &prog, "c0", vec![], &kp0, 0, true,
+        );
+
+        // Token minted for chain-A MUST be rejected when submitted on empty/default chain.
+        let wrong_chain_tok = test_token_for(&store, "chain-A", &input).unwrap();
+        let err = store
+            .submit_block_with_context("", 2, input.clone(), Some(&wrong_chain_tok))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SyndicateRollupError::Invalid("zk token context_hash mismatch")
+        ));
+
+        // Token minted before an inbox deposit MUST be rejected if consumed_inbox_seq advances.
+        let stale_tok = test_token_for(&store, "", &input).unwrap();
+        store
+            .deposit_inbox(
+                "ctx-bind",
+                "penumbra2_alice".into(),
+                "upenumbra".into(),
+                1_000,
+                "memo".into(),
+                "66".repeat(32),
+                2,
+            )
+            .unwrap();
+        let mut input2 = sign_input(
+            "ctx-bind", 1, 2, &gen, &new_root, &da_hash, &prog, "c0", vec![], &kp0, 1, true,
+        );
+        let hh2 = compute_rollup_header_hash(
+            "ctx-bind", 1, 2, &gen, &new_root, &da_hash, &prog, "c0", &[], None, None, 1,
+        );
+        input2.sig = kp0.sign_header(1, &hh2).unwrap();
+        input2.consumed_inbox_seq = 1;
+        let err2 = store
+            .submit_block_with_context("", 2, input2, Some(&stale_tok))
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            SyndicateRollupError::Invalid("zk token context_hash mismatch")
+        ));
     }
 }

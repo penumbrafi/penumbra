@@ -20,7 +20,11 @@ use axum::{
 use cnidarium::Storage;
 use penumbra_consensus_simplex::{
     encode_block_da, reconstruct_and_verify, spawn_replicated_simplex_driver,
-    validator_bonsai_pk_from_seed, verify_deposit_quorum_via_proxy, verify_epoch_announce,
+    validator_bonsai_pk_from_seed, verify_deposit_quorum_via_proxy,
+    replicated::{
+        effective_max_block_pq_bytes_for_mode, effective_max_block_pq_txs_for_mode,
+        verify_epoch_announce_for_chain,
+    },
     verify_finality_cert, verify_observer_block_qc, BatchFillReceipt, BatchOrder,
     BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, ChainTapeEvent, ChannelSnapshot,
     CharterMode, ConsensusFaultEvidence, CurveType, CustodyChain, CustodyEpochInfo,
@@ -29,7 +33,6 @@ use penumbra_consensus_simplex::{
     EscrowSlashFault, FrostCustodySignature, GovernanceAction, LaunchedToken, OnChainRegistry,
     OnChainRegistrySnapshot, OwnershipTierProof, ReplicatedP2pConfig, SimplexBlockHeader,
     SimplexFinalityCert, SimplexValidatorNode, StakeWeightedAllocation, TieredSyndicateChat,
-    effective_max_block_pq_bytes, effective_max_block_pq_txs,
     TokenLaunchParams, TokenLaunchpad, TokenProposal, ValidatorIdentity, ZcashFrostCommittee,
     ZcashNestedEscrowRoom, ZodaConfig, ZodaEncodedBlock, EPOCH_UPPER_DEPTH, RESERVED_TICKERS,
     SEAT_ALICE, SEAT_BOB, BuyListingReceipt, CreateListingParams, EncryptedListing,
@@ -3129,8 +3132,8 @@ async fn handle_pq_status(
         last_block_ms: g.last_block_ms,
         slot_ms: g.slot_ms,
         empty_block_interval_ms: g.empty_block_interval_ms,
-        max_block_pq_txs: effective_max_block_pq_txs(),
-        max_block_pq_bytes: effective_max_block_pq_bytes(),
+        max_block_pq_txs: effective_max_block_pq_txs_for_mode(st.mainnet_mode),
+        max_block_pq_bytes: effective_max_block_pq_bytes_for_mode(st.mainnet_mode),
         pq_epoch_blocks: effective_pq_epoch_blocks_for_mode(st.mainnet_mode),
         last_block_time_ms: g.last_block_time_ms,
         last_block_tx_count: g.last_block_tx_count,
@@ -3849,9 +3852,10 @@ fn sign_proxy_quorum_monotonic(
     const PROXY_UPPER_DEPTH: usize = 2; // 4 subtrees * 32 views = 128 views per proxy EpochTree
     const PROXY_EPOCH_VIEWS: u64 = 128;
 
-    let view = g.proxy_view;
-    g.proxy_view = g.proxy_view.saturating_add(1);
-    let base_view = (view / 32) * 32;
+    let view = g.proxy_view | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    let seq = g.proxy_view & !penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    g.proxy_view = seq.saturating_add(1) | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    let base_view = ((seq / 32) * 32) | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
 
     let mut sigs = Vec::with_capacity(indices.len());
     let mut signed_power = 0u64;
@@ -7110,11 +7114,21 @@ fn prepare_interop_mint(
         current_epoch,
     ) {
         Ok(nf) => nf,
-        Err(e @ (InteropTurnstileError::VelocityCapExceeded { .. } | InteropTurnstileError::SupplyCapExceeded { .. })) => {
+        Err(e @ InteropTurnstileError::VelocityCapExceeded { .. }) => {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("InteropTurnstile velocity cap exceeded (transient; retry next epoch): {e}"),
+            ));
+        }
+        Err(e @ InteropTurnstileError::SupplyCapExceeded { .. }) => {
             g.interop_turnstile
                 .trip_bucket_breaker(req.chain_id, req.denom, e.to_string());
-            if let Err(e) = g.interop_turnstile.save(&g.interop_turnstile_path) {
-                tracing::error!(error = %e, "failed to persist interop_turnstile");
+            if let Err(save_err) = g.interop_turnstile.save(&g.interop_turnstile_path) {
+                tracing::error!(error = %save_err, "CRITICAL: failed to persist interop_turnstile breaker state");
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("CRITICAL: InteropTurnstile supply cap breaker tripped ({e}) and persistence failed: {save_err}"),
+                ));
             }
             return Err((StatusCode::TOO_MANY_REQUESTS, format!("InteropTurnstile breaker tripped: {e}")));
         }
@@ -14572,9 +14586,10 @@ async fn handle_market_escalate(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let beacon = g.last_header_digest;
     let ord = g
         .marketplace
-        .escalate_to_court(&req.order_id, now_unix_ms())
+        .escalate_to_court(&req.order_id, now_unix_ms(), beacon)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     persist_marketplace(&g);
     push_tape(
@@ -14654,6 +14669,7 @@ async fn handle_market_appeal_fund(
         .bridge
         .lock()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+    let beacon = g.last_header_digest;
     let ord = g
         .marketplace
         .fund_appeal(
@@ -14662,6 +14678,7 @@ async fn handle_market_appeal_fund(
             req.funder.unwrap_or_else(|| "crowdfunder".to_string()),
             req.amount_um_micro,
             now_unix_ms(),
+            beacon,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     persist_marketplace(&g);
@@ -15032,7 +15049,7 @@ async fn handle_perps_margin(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
     let pos = g
         .perps
-        .add_margin(req.position_id, req.added_margin_micro)
+        .add_margin_at(req.position_id, req.added_margin_micro, now_unix_ms())
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     push_tape(
         &mut g,
@@ -18692,8 +18709,19 @@ pub async fn run_simplex_node(
     } else {
         SimplexTendermintBridge::new(&chain_id, validators)?
     };
-    if let Ok(true) = tm_bridge.load_checkpoint(&tm_checkpoint_path) {
-        tracing::info!(path = %tm_checkpoint_path.display(), "restored 07-tendermint IBC continuity checkpoint");
+    match tm_bridge.load_checkpoint(&tm_checkpoint_path) {
+        Ok(true) => {
+            tracing::info!(path = %tm_checkpoint_path.display(), "restored 07-tendermint IBC continuity checkpoint");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to load 07-tendermint IBC continuity checkpoint {}",
+                    tm_checkpoint_path.display()
+                )
+            });
+        }
     }
     let encrypted_notes_path = data_dir.join("pq_encrypted_notes.json");
     let encrypted_notes_write_lock = Arc::new(Mutex::new(()));
@@ -18716,7 +18744,7 @@ pub async fn run_simplex_node(
         security_budget,
         proxy_registry,
         proxy_signers,
-        proxy_view: 0,
+        proxy_view: penumbra_consensus_simplex::ESCROW_VIEW_BIT,
         zec_rooms: BTreeMap::new(),
         btc_rooms: BTreeMap::new(),
         room_records: BTreeMap::new(),
@@ -19199,7 +19227,7 @@ pub async fn run_simplex_node(
                     }
                     if !seen_announces.contains(&(ann.epoch_index, ann.validator_index)) {
                         if let Some(pk) = pinned_bonsai.get(&ann.validator_index) {
-                            if verify_epoch_announce(ann, pk) {
+                            if verify_epoch_announce_for_chain(&driver_chain_id_hash, ann, pk) {
                                 let vp = active_ids
                                     .iter()
                                     .find(|v| v.index == ann.validator_index)
@@ -19379,6 +19407,7 @@ pub async fn run_simplex_node(
                         &not_votes,
                         &fin_votes,
                         &verify_ids,
+                        &driver_chain_id_hash,
                     );
                     // Unauthenticated epoch identity refresh is allowed ONLY off mainnet when
                     // no pinned validators-public.json was provided and upstream is non-replicated devnet.
@@ -19398,6 +19427,7 @@ pub async fn run_simplex_node(
                                 &not_votes,
                                 &fin_votes,
                                 &refreshed,
+                                &driver_chain_id_hash,
                             );
                             if qc_res.is_ok() {
                                 active_ids = refreshed.clone();
@@ -19485,7 +19515,7 @@ pub async fn run_simplex_node(
                                                     .unwrap_or_else(|| base_id.clone())
                                             })
                                             .collect();
-                                        if verify_observer_block_qc(&next_blk.header, &nda, zoda_cfg, &notv, &finv, &nids).is_ok() {
+                                        if verify_observer_block_qc(&next_blk.header, &nda, zoda_cfg, &notv, &finv, &nids, &driver_chain_id_hash).is_ok() {
                                             Some(next_blk.header.app_state_root)
                                         } else {
                                             None
@@ -20143,8 +20173,8 @@ pub async fn run_simplex_node(
                     v1_batch_bytes = v1_batch_bytes.saturating_add(next_item.0.len());
                     v1_batch.push(next_item);
                 }
-                let max_pq_txs = effective_max_block_pq_txs();
-                let max_pq_bytes = effective_max_block_pq_bytes();
+                let max_pq_txs = effective_max_block_pq_txs_for_mode(mainnet_mode);
+                let max_pq_bytes = effective_max_block_pq_bytes_for_mode(mainnet_mode);
                 let mut pq_batch = Vec::new();
                 let mut pq_batch_bytes = 0usize;
                 while pq_batch.len() < max_pq_txs {
@@ -21070,7 +21100,7 @@ pub async fn run_simplex_node(
                                                     v_opt.as_ref().map(|v| v.new_state_words.clone());
                                                 // ZK verification is required for every block:
                                                 // None rejects inside submit_block_with_context.
-                                                let verified_token = v_opt.as_ref().map(|v| v.token().clone());
+                                                let verified_token = v_opt.as_ref().map(|v| v.token());
                                                 match driver_bridge.lock() {
                                                     Ok(mut g) => {
                                                         let state_ok = g
@@ -21078,11 +21108,21 @@ pub async fn run_simplex_node(
                                                             .rollups
                                                             .get(&rid)
                                                             .map(|rec| {
+                                                                let cur_inbox_slice: Vec<_> = rec
+                                                                    .inbox
+                                                                    .iter()
+                                                                    .filter(|e| {
+                                                                        e.seq > rec.consumed_inbox_seq
+                                                                            && e.seq <= input.consumed_inbox_seq
+                                                                    })
+                                                                    .cloned()
+                                                                    .collect();
                                                                 rec.program_id_hex == snap.1
                                                                     && rec.state_root_hex == snap.2
                                                                     && rec.rollup_height == snap.3
                                                                     && rec.remaining_cap_micro() == snap.4
                                                                     && rec.consumed_inbox_seq == snap.5
+                                                                    && cur_inbox_slice == snap.6
                                                             })
                                                             .unwrap_or(false);
                                                         let nonzero_deltas = input
@@ -21106,7 +21146,7 @@ pub async fn run_simplex_node(
                                                                 &chain_id_cur,
                                                                 next_height,
                                                                 input,
-                                                                verified_token.as_ref(),
+                                                                verified_token,
                                                             ) {
                                                                 Ok(header) => {
                                                                     let mut disbursed = Vec::new();
@@ -22475,13 +22515,36 @@ pub async fn run_simplex_node(
                             pending_pq_root = Some(pq_root);
                         }
                         Err(e) => {
-                            tracing::error!(height = next_height, error = ?e, "failed to serialize pq_pool snapshot; keeping previous committed root marker");
+                            fatal_exit(&format!(
+                                "fatal: failed to serialize pq_pool snapshot at height {next_height}: {e:?}"
+                            ));
                         }
                     }
-                    compute_snapshot = postcard::to_allocvec(&bg.pool.compute).ok();
-                    da_pins_snapshot = postcard::to_allocvec(&bg.pool.da_pins).ok();
+                    compute_snapshot = match postcard::to_allocvec(&bg.pool.compute) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            fatal_exit(&format!(
+                                "fatal: failed to serialize compute snapshot at height {next_height}: {e:?}"
+                            ));
+                        }
+                    };
+                    da_pins_snapshot = match postcard::to_allocvec(&bg.pool.da_pins) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            fatal_exit(&format!(
+                                "fatal: failed to serialize da_pins snapshot at height {next_height}: {e:?}"
+                            ));
+                        }
+                    };
                     if bg.pool.gov_registry.commitment().is_some() {
-                        gov_registry_snapshot = postcard::to_allocvec(&bg.pool.gov_registry).ok();
+                        gov_registry_snapshot = match postcard::to_allocvec(&bg.pool.gov_registry) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                fatal_exit(&format!(
+                                    "fatal: failed to serialize gov_registry snapshot at height {next_height}: {e:?}"
+                                ));
+                            }
+                        };
                     }
                     if bg.pool.fee_market.commitment().is_some() {
                         match serde_json::to_vec(&bg.pool.fee_market) {
@@ -22504,7 +22567,9 @@ pub async fn run_simplex_node(
                             pending_rollups_root = Some(rollups_root);
                         }
                         Err(e) => {
-                            tracing::error!(height = next_height, error = %e, "failed to serialize syndicate_rollups snapshot; keeping previous committed root marker");
+                            fatal_exit(&format!(
+                                "fatal: failed to serialize syndicate_rollups snapshot at height {next_height}: {e}"
+                            ));
                         }
                     }
                 }
@@ -22915,7 +22980,7 @@ pub async fn run_simplex_node(
                         height: p2p_header.height,
                         view: p2p_header.view,
                         parent_hash: p2p_header.parent_hash,
-                        header_digest: p2p_header.digest(),
+                        header_digest: p2p_header.digest_for_chain(&driver_chain_id_hash),
                         zoda_root: p2p_header.zoda_root,
                         slot_time_ms,
                         prev_app_hash: block_prev_app_hash,
@@ -23054,10 +23119,15 @@ pub async fn run_simplex_node(
                     let mut notarizations = Vec::with_capacity(simplex_nodes.len());
                     let mut finalizations = Vec::with_capacity(simplex_nodes.len());
                     for (i, node) in simplex_nodes.iter_mut().enumerate() {
-                        if let Ok(nvote) = node.verify_da_and_notarize(&header, &encoded_da.shards[i], zoda_cfg) {
+                        if let Ok(nvote) = node.verify_da_and_notarize(
+                            &header,
+                            &encoded_da.shards[i],
+                            zoda_cfg,
+                            &driver_chain_id_hash,
+                        ) {
                             notarizations.push((i, nvote));
                         }
-                        let (fvote, _) = node.sign_finalize_fast(&header);
+                        let (fvote, _) = node.sign_finalize_fast(&header, &driver_chain_id_hash);
                         finalizations.push((i, fvote));
                         identities[i] = node.public_identity();
                     }
@@ -23068,7 +23138,7 @@ pub async fn run_simplex_node(
                         notarize_verify_ms: 0.0,
                         finalize_verify_ms: 0.0,
                     };
-                    if let Err(e) = verify_finality_cert(&cert, &identities) {
+                    if let Err(e) = verify_finality_cert(&cert, &identities, &driver_chain_id_hash) {
                         tracing::error!(?e, "PQ Simplex finality cert failed");
                         continue;
                     }
@@ -23078,7 +23148,7 @@ pub async fn run_simplex_node(
                             height: header.height,
                             view: header.view,
                             parent_hash: header.parent_hash,
-                            header_digest: header.digest(),
+                            header_digest: header.digest_for_chain(&driver_chain_id_hash),
                             zoda_root: header.zoda_root,
                             slot_time_ms,
                             prev_app_hash: block_prev_app_hash,
@@ -23103,7 +23173,7 @@ pub async fn run_simplex_node(
                         };
                         prover.submit(stmt, witness);
                     }
-                    last_header_digest = header.digest();
+                    last_header_digest = header.digest_for_chain(&driver_chain_id_hash);
                     let zroot = encoded_da.zoda_root;
                     let nb = cert.notarize_wire_bytes();
                     let fb = cert.finalize_wire_bytes();
@@ -24343,8 +24413,9 @@ mod pacer_tests {
         let mut fins = Vec::new();
         let mut pub_entries = Vec::new();
         for (i, n) in nodes.iter_mut().enumerate() {
-            nots.push((i, b64.encode(n.sign_notarize_digest(header.view, &header.digest()).to_bytes())));
-            fins.push((i, b64.encode(n.sign_finalize_fast(&header).0.to_bytes())));
+            let d = header.digest();
+            nots.push((i, b64.encode(n.sign_notarize_digest(header.view, &d).to_bytes())));
+            fins.push((i, b64.encode(n.sign_finalize_digest(header.view, &d).0.to_bytes())));
             pub_entries.push(ValidatorPublicEntry::from_identity(&n.public_identity()));
         }
         let dto = crate::simplex_join::ArchivedBlockDto {

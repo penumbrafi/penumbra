@@ -603,8 +603,12 @@ pub struct PqShieldedPool {
     pub fee_market: crate::fee_market::FeeMarket2dState,
     /// Set of recorded DEX batch swap commitments authorized for `DexSwapClaim`
     /// when `TxApplyPolicy::require_recorded_swap_output` is enabled.
-    #[serde(skip)]
+    #[serde(default)]
     pub recorded_swap_commitments: BTreeSet<Hash32>,
+    /// Exact insertion order of spent canonical nullifiers so `spent_nf_tree` can be
+    /// reconstructed with a bit-for-bit identical root after snapshot restore.
+    #[serde(default)]
+    pub spent_nf_order: Vec<Nullifier>,
 }
 
 impl Default for PqShieldedPool {
@@ -802,16 +806,29 @@ impl PqShieldedPool {
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
             recorded_swap_commitments: BTreeSet::new(),
+            spent_nf_order: Vec::new(),
         }
     }
 
     /// Ensure `spent_nf_tree` matches `spent_canonical_nullifiers` (e.g. after postcard restore).
     pub fn ensure_spent_nf_tree_synced(&mut self) {
-        if !self.spent_canonical_nullifiers.is_empty()
-            && self.spent_nf_tree.root() == crate::tree::IndexedNullifierTree::new().root()
-        {
-            self.spent_nf_tree =
-                crate::tree::IndexedNullifierTree::from_spent_set(&self.spent_canonical_nullifiers);
+        let expected_len = self.spent_canonical_nullifiers.len() as u64 + 1;
+        if self.spent_nf_tree.len() != expected_len {
+            if !self.spent_nf_order.is_empty() {
+                let mut tree = crate::tree::IndexedNullifierTree::from_ordered_nullifiers(
+                    &self.spent_nf_order,
+                );
+                if tree.len() != expected_len {
+                    for &nf in &self.spent_canonical_nullifiers {
+                        let _ = tree.insert(nf);
+                    }
+                }
+                self.spent_nf_tree = tree;
+            } else {
+                self.spent_nf_tree = crate::tree::IndexedNullifierTree::from_spent_set(
+                    &self.spent_canonical_nullifiers,
+                );
+            }
         }
     }
 
@@ -898,8 +915,103 @@ impl PqShieldedPool {
     /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to older
     /// snapshot layouts so live testnet notes are never lost across upgrades.
     pub fn from_postcard_compat(bytes: &[u8]) -> Option<Self> {
-        if let Ok(v6) = postcard::from_bytes::<Self>(bytes) {
-            return Some(v6);
+        if let Ok(v7) = postcard::from_bytes::<Self>(bytes) {
+            return Some(v7);
+        }
+        #[derive(Deserialize)]
+        struct PqShieldedPoolV6 {
+            state_tree: PqStateTree,
+            nullifiers: TachyonNullifierAccumulator,
+            swap_outputs: BatchSwapOutputAccumulator,
+            valid_anchors: BTreeSet<Hash32>,
+            turnstile_caps: BTreeMap<AssetId, u64>,
+            turnstile_migrated: BTreeMap<AssetId, u64>,
+            penumbra1_spent_nfs: BTreeSet<Hash32>,
+            frost_received_deposits: BTreeSet<(String, Hash32)>,
+            pending_frost_withdrawals: Vec<PendingFrostWithdrawal>,
+            ibcv2_received_packets: BTreeSet<(u64, u64)>,
+            pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
+            next_ibcv2_sequence: u64,
+            claimed_swaps: BTreeSet<Hash32>,
+            closed_positions: BTreeSet<Hash32>,
+            withdrawn_positions: BTreeSet<Hash32>,
+            used_vote_nullifiers: BTreeSet<Hash32>,
+            gov_tallies: BTreeMap<u64, GovTally>,
+            delegated_by_validator: BTreeMap<Hash32, u128>,
+            active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
+            withdrawn_auctions: BTreeSet<Hash32>,
+            active_escrows: BTreeMap<Hash32, ShieldedEscrowRecord>,
+            settled_escrows: BTreeSet<Hash32>,
+            verified_zkvm_verdicts: BTreeMap<Hash32, VerifiedZkVmVerdict>,
+            active_loan_offers: BTreeMap<Hash32, ShieldedLoanOfferRecord>,
+            cancelled_loan_offers: BTreeSet<Hash32>,
+            active_margin_positions: BTreeMap<Hash32, ShieldedMarginPositionRecord>,
+            closed_margin_positions: BTreeSet<Hash32>,
+            syndicate_treasuries: BTreeMap<(Hash32, AssetId), u128>,
+            syndicate_shares_minted: BTreeMap<Hash32, u128>,
+            ibcv1_received_packets: BTreeSet<(String, u64)>,
+            ibcv1_refunded_packets: BTreeSet<(String, u64)>,
+            pending_ibcv1_packets: Vec<PendingIbcV1Packet>,
+            next_ibcv1_sequence: BTreeMap<String, u64>,
+            legacy_v1_frozen: bool,
+            turnstile_window_bps: u32,
+            turnstile_window_migrated: BTreeMap<AssetId, u64>,
+            turnstile_breaker_tripped: bool,
+            spent_canonical_nullifiers: BTreeSet<Nullifier>,
+            anchor_history: VecDeque<Hash32>,
+            min_security_profile: SecurityProfile,
+        }
+        if let Ok(v6) = postcard::from_bytes::<PqShieldedPoolV6>(bytes) {
+            return Some(Self {
+                state_tree: v6.state_tree,
+                nullifiers: v6.nullifiers,
+                swap_outputs: v6.swap_outputs,
+                valid_anchors: v6.valid_anchors,
+                turnstile_caps: v6.turnstile_caps,
+                turnstile_migrated: v6.turnstile_migrated,
+                penumbra1_spent_nfs: v6.penumbra1_spent_nfs,
+                frost_received_deposits: v6.frost_received_deposits,
+                pending_frost_withdrawals: v6.pending_frost_withdrawals,
+                ibcv2_received_packets: v6.ibcv2_received_packets,
+                pending_ibcv2_packets: v6.pending_ibcv2_packets,
+                next_ibcv2_sequence: v6.next_ibcv2_sequence,
+                claimed_swaps: v6.claimed_swaps,
+                closed_positions: v6.closed_positions,
+                withdrawn_positions: v6.withdrawn_positions,
+                used_vote_nullifiers: v6.used_vote_nullifiers,
+                gov_tallies: v6.gov_tallies,
+                delegated_by_validator: v6.delegated_by_validator,
+                active_auctions: v6.active_auctions,
+                withdrawn_auctions: v6.withdrawn_auctions,
+                active_escrows: v6.active_escrows,
+                settled_escrows: v6.settled_escrows,
+                verified_zkvm_verdicts: v6.verified_zkvm_verdicts,
+                active_loan_offers: v6.active_loan_offers,
+                cancelled_loan_offers: v6.cancelled_loan_offers,
+                active_margin_positions: v6.active_margin_positions,
+                closed_margin_positions: v6.closed_margin_positions,
+                syndicate_treasuries: v6.syndicate_treasuries,
+                syndicate_shares_minted: v6.syndicate_shares_minted,
+                ibcv1_received_packets: v6.ibcv1_received_packets,
+                ibcv1_refunded_packets: v6.ibcv1_refunded_packets,
+                pending_ibcv1_packets: v6.pending_ibcv1_packets,
+                next_ibcv1_sequence: v6.next_ibcv1_sequence,
+                legacy_v1_frozen: v6.legacy_v1_frozen,
+                turnstile_window_bps: v6.turnstile_window_bps,
+                turnstile_window_migrated: v6.turnstile_window_migrated,
+                turnstile_breaker_tripped: v6.turnstile_breaker_tripped,
+                spent_canonical_nullifiers: v6.spent_canonical_nullifiers,
+                anchor_history: v6.anchor_history,
+                min_security_profile: v6.min_security_profile,
+                compute: Default::default(),
+                da_pins: Default::default(),
+                authorized_relayer_proofs: Default::default(),
+                gov_registry: Default::default(),
+                spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
+                fee_market: crate::fee_market::FeeMarket2dState::default(),
+                recorded_swap_commitments: BTreeSet::new(),
+                spent_nf_order: Vec::new(),
+            });
         }
         #[derive(Deserialize)]
         struct PqShieldedPoolV5 {
@@ -987,6 +1099,7 @@ impl PqShieldedPool {
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
             recorded_swap_commitments: BTreeSet::new(),
+            spent_nf_order: Vec::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1072,6 +1185,7 @@ impl PqShieldedPool {
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
             recorded_swap_commitments: BTreeSet::new(),
+            spent_nf_order: Vec::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1151,6 +1265,7 @@ impl PqShieldedPool {
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
             recorded_swap_commitments: BTreeSet::new(),
+            spent_nf_order: Vec::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1225,6 +1340,7 @@ impl PqShieldedPool {
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
             recorded_swap_commitments: BTreeSet::new(),
+            spent_nf_order: Vec::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1292,14 +1408,24 @@ impl PqShieldedPool {
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
             recorded_swap_commitments: BTreeSet::new(),
+            spent_nf_order: Vec::new(),
             })
+    }
+
+    fn recorded_swap_commitments_digest(&self) -> Hash32 {
+        let mut buf = Vec::with_capacity(8 + self.recorded_swap_commitments.len() * 32);
+        buf.extend_from_slice(&(self.recorded_swap_commitments.len() as u64).to_le_bytes());
+        for c in &self.recorded_swap_commitments {
+            buf.extend_from_slice(c);
+        }
+        crate::keys::blake3_hash(b"penumbra2-recorded-swap-commitments-v1", &buf)
     }
 
     /// Canonical 32-byte cryptographic state root of the entire `PqShieldedPool`
     /// committed atomically inside Cnidarium's JMT (`pq_pool/state_root`) every block so
     /// `Header.app_hash` authenticates the PQ shielded pool!
     pub fn state_commitment(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(128);
+        let mut buf = Vec::with_capacity(200);
         buf.extend_from_slice(&self.state_tree.root());
         buf.extend_from_slice(&self.state_tree.len().to_le_bytes());
         buf.extend_from_slice(&self.nullifiers.current_epoch.to_le_bytes());
@@ -1311,17 +1437,20 @@ impl PqShieldedPool {
         buf.extend_from_slice(&(self.syndicate_treasuries.len() as u64).to_le_bytes());
         buf.push(u8::from(self.legacy_v1_frozen));
         buf.push(u8::from(self.turnstile_breaker_tripped));
-        if let Some(c) = self.compute.commitment() {
-            buf.extend_from_slice(&c);
-        }
-        if let Some(c) = self.da_pins.commitment() {
-            buf.extend_from_slice(&c);
-        }
-        if let Some(c) = self.gov_registry.commitment() {
-            buf.extend_from_slice(&c);
-        }
-        if let Some(c) = self.fee_market.commitment() {
-            buf.extend_from_slice(&c);
+        buf.extend_from_slice(&self.recorded_swap_commitments_digest());
+        for opt in [
+            self.compute.commitment(),
+            self.da_pins.commitment(),
+            self.gov_registry.commitment(),
+            self.fee_market.commitment(),
+        ] {
+            match opt {
+                Some(c) => {
+                    buf.push(1u8);
+                    buf.extend_from_slice(&c);
+                }
+                None => buf.push(0u8),
+            }
         }
         crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
     }
@@ -1426,6 +1555,7 @@ impl PqShieldedPool {
     }
 
     /// Verify and apply a `penumbra-2` transaction atomically under default devnet policy.
+    #[deprecated(note = "use apply_tx_with_policy with explicit TxApplyPolicy")]
     pub fn apply_tx(&mut self, tx: &PqTransaction) -> Result<TxVerifyMetrics, PqPoolError> {
         self.apply_tx_with_policy(tx, TxApplyPolicy::devnet())
     }
@@ -2455,7 +2585,9 @@ impl PqShieldedPool {
         for &nf in &tx.body.nullifiers {
             self.nullifiers.insert(nf);
             self.spent_canonical_nullifiers.insert(nf);
-            let _ = self.spent_nf_tree.insert(nf);
+            if self.spent_nf_tree.insert(nf) {
+                self.spent_nf_order.push(nf);
+            }
             self.gov_registry
                 .spent_nullifier_heights
                 .insert(nf, self.gov_registry.current_height);
@@ -2958,16 +3090,20 @@ impl PqShieldedPool {
 
     /// Compute the 32-byte combined state root of `penumbra-2` (for Simplex consensus headers).
     pub fn state_root(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(136);
+        let mut buf = Vec::with_capacity(176);
         buf.extend_from_slice(&self.state_tree.root());
         buf.extend_from_slice(&self.nullifiers.historical_accumulator_root);
         buf.extend_from_slice(&self.swap_outputs.root());
         buf.extend_from_slice(&self.nullifiers.current_epoch.to_le_bytes());
-        if let Some(c) = self.da_pins.commitment() {
-            buf.extend_from_slice(&c);
-        }
-        if let Some(c) = self.gov_registry.commitment() {
-            buf.extend_from_slice(&c);
+        buf.extend_from_slice(&self.recorded_swap_commitments_digest());
+        for opt in [self.da_pins.commitment(), self.gov_registry.commitment()] {
+            match opt {
+                Some(c) => {
+                    buf.push(1u8);
+                    buf.extend_from_slice(&c);
+                }
+                None => buf.push(0u8),
+            }
         }
         blake3_hash(b"penumbra2-pool-state-root", &buf)
     }
@@ -3269,6 +3405,61 @@ mod tests {
 
         pool.record_swap_commitment(unknown_cm);
         assert!(pool.apply_tx_with_policy(&claim_tx, policy).is_ok());
+    }
+
+    #[test]
+    fn recorded_swap_commitments_persist_and_commit_in_both_roots() {
+        let mut pool = PqShieldedPool::new();
+        let sc0 = pool.state_commitment();
+        let sr0 = pool.state_root();
+        let cm = [0x42u8; 32];
+        pool.record_swap_commitment(cm);
+        let sc1 = pool.state_commitment();
+        let sr1 = pool.state_root();
+        assert_ne!(sc0, sc1);
+        assert_ne!(sr0, sr1);
+
+        let bytes = postcard::to_allocvec(&pool).expect("serialize pool");
+        let restored = PqShieldedPool::from_postcard_compat(&bytes).expect("restore pool");
+        assert!(restored.recorded_swap_commitments.contains(&cm));
+        assert_eq!(restored.state_commitment(), sc1);
+        assert_eq!(restored.state_root(), sr1);
+    }
+
+    #[test]
+    fn spent_nf_order_persists_exact_tree_root_and_resyncs_on_mismatch() {
+        let mut pool = PqShieldedPool::new();
+        // Deliberately non-sorted insertion order!
+        let nf_hi = [0xB0u8; 32];
+        let nf_lo = [0x10u8; 32];
+        let nf_mid = [0x50u8; 32];
+        for nf in [nf_hi, nf_lo, nf_mid] {
+            pool.spent_canonical_nullifiers.insert(nf);
+            if pool.spent_nf_tree.insert(nf) {
+                pool.spent_nf_order.push(nf);
+            }
+        }
+        let expected_root = pool.spent_nf_tree.root();
+        let sorted_root =
+            crate::tree::IndexedNullifierTree::from_spent_set(&pool.spent_canonical_nullifiers)
+                .root();
+        assert_ne!(expected_root, sorted_root);
+
+        let bytes = postcard::to_allocvec(&pool).expect("serialize pool");
+        let mut restored = PqShieldedPool::from_postcard_compat(&bytes).expect("restore pool");
+        // Simulate partial/desynced skipped tree after restore (e.g. only 1 leaf instead of 4).
+        assert_eq!(restored.spent_nf_tree.len(), 1);
+        restored.ensure_spent_nf_tree_synced();
+        assert_eq!(restored.spent_nf_tree.len(), 4);
+        assert_eq!(restored.spent_nf_tree.root(), expected_root);
+
+        // Also trigger rebuild when tree len is non-empty yet short (e.g. missing 1 entry).
+        restored.spent_nf_tree = crate::tree::IndexedNullifierTree::new();
+        restored.spent_nf_tree.insert(nf_hi);
+        assert_eq!(restored.spent_nf_tree.len(), 2);
+        restored.ensure_spent_nf_tree_synced();
+        assert_eq!(restored.spent_nf_tree.len(), 4);
+        assert_eq!(restored.spent_nf_tree.root(), expected_root);
     }
 }
 

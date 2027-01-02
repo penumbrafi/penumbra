@@ -60,14 +60,17 @@ structure PoolState where
   turnstileCap : Nat
   epochCap : Nat
   legacyV1Frozen : Bool
+  bridgePaused : Bool
+  bridgeSupplyCap : Nat
   nativeUmSupply : Nat
   bridgedSupply : Nat
 
 /-- Transition validity invariant: every accepted bridge/spend step checks nullifier freshness,
-    turnstile cap, epoch velocity breaker, and `legacy_v1_frozen`. -/
+    turnstile cap, epoch velocity breaker, bridge supply cap, and `legacy_v1_frozen`. -/
 def PoolState.inv (s : PoolState) : Prop :=
   s.legacyCumInflow ≤ s.turnstileCap ∧
-  s.legacyEpochInflow ≤ s.epochCap
+  s.legacyEpochInflow ≤ s.epochCap ∧
+  s.bridgedSupply ≤ s.bridgeSupplyCap
 
 /-- Single state transition step for `PqShieldedPool`. -/
 inductive PoolStep : PoolState → PoolState → Prop
@@ -81,31 +84,40 @@ inductive PoolStep : PoolState → PoolState → Prop
       PoolStep s { s with
         legacyCumInflow := s.legacyCumInflow + amt
         legacyEpochInflow := s.legacyEpochInflow + amt }
-  | externalBridgeMint (s : PoolState) (amt : Nat) :
-      PoolStep s { s with bridgedSupply := s.bridgedSupply + amt }
+  | externalBridgeMint (s : PoolState) (nf amt : Nat)
+      (hnotPaused : s.bridgePaused = false)
+      (hfresh : nf ∉ s.spentNullifiers)
+      (hpos : 0 < amt)
+      (hcap : s.bridgedSupply + amt ≤ s.bridgeSupplyCap) :
+      PoolStep s { s with
+        spentNullifiers := nf :: s.spentNullifiers
+        bridgedSupply := s.bridgedSupply + amt }
   | epochRollover (s : PoolState) :
       PoolStep s { s with legacyEpochInflow := 0 }
   | freezeLegacy (s : PoolState) :
       PoolStep s { s with legacyV1Frozen := true }
+  | pauseBridge (s : PoolState) :
+      PoolStep s { s with bridgePaused := true }
 
 /-- **Monotonic Nullifier Invariant (`double_spend_impossible`):**
-    A previously spent nullifier can never be re-spent in a `spend` step. -/
+    A previously spent nullifier can never be re-spent in a `spend` or `externalBridgeMint` step. -/
 theorem double_spend_impossible {s s' : PoolState} {nf : Nat}
     (hstep : PoolStep s s') (hspent : nf ∈ s.spentNullifiers) :
     nf ∈ s'.spentNullifiers := by
   cases hstep <;> simp [hspent]
 
 /-- **Turnstile Cap & Velocity Breaker Invariant (`turnstile_cap_invariant`):**
-    Every accepted pool transition preserves both cumulative and per-epoch turnstile bounds. -/
+    Every accepted pool transition preserves legacy cumulative, per-epoch, and bridge supply caps. -/
 theorem turnstile_cap_invariant {s s' : PoolState}
     (hinv : s.inv) (hstep : PoolStep s s') : s'.inv := by
-  obtain ⟨hcum, hepoch⟩ := hinv
+  obtain ⟨hcum, hepoch, hbc⟩ := hinv
   cases hstep with
-  | spend => exact ⟨hcum, hepoch⟩
-  | legacyMigrate _ _ hc he => exact ⟨hc, he⟩
-  | externalBridgeMint => exact ⟨hcum, hepoch⟩
-  | epochRollover => exact ⟨hcum, Nat.zero_le _⟩
-  | freezeLegacy => exact ⟨hcum, hepoch⟩
+  | spend => exact ⟨hcum, hepoch, hbc⟩
+  | legacyMigrate _ _ hc he => exact ⟨hc, he, hbc⟩
+  | externalBridgeMint _ _ _ _ _ hcap => exact ⟨hcum, hepoch, hcap⟩
+  | epochRollover => exact ⟨hcum, Nat.zero_le _, hbc⟩
+  | freezeLegacy => exact ⟨hcum, hepoch, hbc⟩
+  | pauseBridge => exact ⟨hcum, hepoch, hbc⟩
 
 /-- **Legacy Freeze Invariant (`legacy_freeze_stops_inflow`):**
     When `legacy_v1_frozen = true`, no transition can increase `legacyCumInflow`. -/
@@ -118,6 +130,20 @@ theorem legacy_freeze_stops_inflow {s s' : PoolState}
   | externalBridgeMint => rfl
   | epochRollover => rfl
   | freezeLegacy => rfl
+  | pauseBridge => rfl
+
+/-- **Bridge Pause Invariant (`bridge_pause_stops_mint`):**
+    When `bridgePaused = true`, no transition can increase `bridgedSupply`. -/
+theorem bridge_pause_stops_mint {s s' : PoolState}
+    (hpaused : s.bridgePaused = true) (hstep : PoolStep s s') :
+    s'.bridgedSupply = s.bridgedSupply := by
+  cases hstep with
+  | spend => rfl
+  | legacyMigrate => rfl
+  | externalBridgeMint _ _ hnp => exact absurd (hpaused.symm.trans hnp) (by decide)
+  | epochRollover => rfl
+  | freezeLegacy => rfl
+  | pauseBridge => rfl
 
 /-- **Native `UM` Supply Isolation (`external_bridge_preserves_native_um`):**
     External bridge mints never alter native `UM` supply. -/

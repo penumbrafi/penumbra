@@ -414,6 +414,9 @@ impl SimplexTendermintBridge {
     }
 
     /// Restore IBC light-client continuity checkpoint from disk after a node restart.
+    ///
+    /// All fields are validated and rebuilt into local variables before mutating `self` so a
+    /// corrupt or mismatched checkpoint never leaves the bridge in a half-updated state.
     pub fn load_checkpoint(&mut self, path: &std::path::Path) -> Result<bool> {
         if !path.exists() {
             return Ok(false);
@@ -423,9 +426,19 @@ impl SimplexTendermintBridge {
         if cp.chain_id != self.chain_id.as_str() {
             return Ok(false);
         }
-        self.last_block_id = cp.last_block_id;
-        self.last_commit_hash = cp.last_commit_hash;
-        self.last_committed_app_hash = cp.last_committed_app_hash;
+
+        let mut new_val_state: Option<(
+            tendermint::account::Id,
+            tendermint::validator::Info,
+            Vec<SimplexConsensusValidator>,
+            Hash,
+            ValidatorSet,
+        )> = None;
+        let mut new_next_val_state: Option<(
+            Option<Vec<SimplexConsensusValidator>>,
+            Option<ValidatorSet>,
+            Hash,
+        )> = None;
 
         if cp.validator_set.is_some() || cp.next_validator_set.is_some() {
             let mut known_signers: Vec<SimplexConsensusValidator> = self.validators.clone();
@@ -441,6 +454,10 @@ impl SimplexTendermintBridge {
             }
             let rebuild_signers =
                 |vs: &ValidatorSet| -> Result<Vec<SimplexConsensusValidator>> {
+                    ensure!(
+                        !vs.validators().is_empty(),
+                        "checkpoint validator set must not be empty"
+                    );
                     let mut out = Vec::with_capacity(vs.validators().len());
                     for val_info in vs.validators() {
                         let matched = known_signers
@@ -461,19 +478,19 @@ impl SimplexTendermintBridge {
                     Ok(out)
                 };
 
-            if let Some(vs) = cp.validator_set {
+            let effective_validators_hash = if let Some(vs) = cp.validator_set {
                 let rebuilt = rebuild_signers(&vs)?;
                 let hash = vs.hash();
                 let proposer_info = vs
                     .proposer()
                     .clone()
                     .unwrap_or_else(|| vs.validators()[0].clone());
-                self.proposer_address = proposer_info.address;
-                self.proposer_info = proposer_info;
-                self.validators = rebuilt;
-                self.validators_hash = hash;
-                self.validator_set = vs;
-            }
+                new_val_state = Some((proposer_info.address, proposer_info, rebuilt, hash, vs));
+                hash
+            } else {
+                self.validators_hash
+            };
+
             if let Some(next_vs) = cp.next_validator_set {
                 let next_hash = next_vs.hash();
                 if let Some(saved_hash) = cp.next_validators_hash {
@@ -483,16 +500,39 @@ impl SimplexTendermintBridge {
                     );
                 }
                 let rebuilt_next = rebuild_signers(&next_vs)?;
-                self.next_validators = Some(rebuilt_next);
-                self.next_validator_set = Some(next_vs);
-                self.next_validators_hash = next_hash;
+                new_next_val_state = Some((Some(rebuilt_next), Some(next_vs), next_hash));
             } else {
-                self.next_validators = None;
-                self.next_validator_set = None;
-                self.next_validators_hash = self.validators_hash;
+                if let Some(saved_hash) = cp.next_validators_hash {
+                    ensure!(
+                        saved_hash == effective_validators_hash,
+                        "checkpoint next_validators_hash mismatch when next_validator_set is absent: saved={saved_hash}, expected={effective_validators_hash}"
+                    );
+                }
+                new_next_val_state = Some((None, None, effective_validators_hash));
             }
         } else if let Some(saved_next_hash) = cp.next_validators_hash {
-            self.next_validators_hash = saved_next_hash;
+            new_next_val_state = Some((
+                self.next_validators.clone(),
+                self.next_validator_set.clone(),
+                saved_next_hash,
+            ));
+        }
+
+        // Validation succeeded for all fields: commit atomically to `self`.
+        self.last_block_id = cp.last_block_id;
+        self.last_commit_hash = cp.last_commit_hash;
+        self.last_committed_app_hash = cp.last_committed_app_hash;
+        if let Some((prop_addr, prop_info, rebuilt, hash, vs)) = new_val_state {
+            self.proposer_address = prop_addr;
+            self.proposer_info = prop_info;
+            self.validators = rebuilt;
+            self.validators_hash = hash;
+            self.validator_set = vs;
+        }
+        if let Some((next_vals, next_vs, next_hash)) = new_next_val_state {
+            self.next_validators = next_vals;
+            self.next_validator_set = next_vs;
+            self.next_validators_hash = next_hash;
         }
         Ok(true)
     }
@@ -1651,6 +1691,61 @@ mod tests {
         assert!(bridge.signed_headers.is_empty());
         assert!(bridge.tm_validators_response(Some(1)).is_err());
         assert!(bridge.tm_validators_response(Some(42)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_checkpoint_corrupted_next_validator_set_leaves_state_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cp_path = dir.path().join("bad_cp.json");
+        let mut bridge = SimplexTendermintBridge::new("penumbra-2-atomic-cp", 4)?;
+        let orig_app_hash = [0x11u8; 32];
+        bridge.last_committed_app_hash = orig_app_hash;
+        let orig_val_hash = bridge.validators_hash();
+        let orig_next_hash = bridge.next_validators_hash;
+        let orig_val_count = bridge.validator_set().validators().len();
+
+        // Save a valid checkpoint then corrupt next_validators_hash while changing validator_set & app_hash.
+        let mut cp_val_set = bridge.validator_set().clone();
+        let subset_vals: Vec<_> = cp_val_set.validators().iter().take(3).cloned().collect();
+        cp_val_set = ValidatorSet::without_proposer(subset_vals);
+        let cp = SimplexTendermintCheckpoint {
+            chain_id: "penumbra-2-atomic-cp".to_string(),
+            last_block_id: Some(tendermint::block::Id {
+                hash: Hash::Sha256([0x99u8; 32]),
+                part_set_header: tendermint::block::parts::Header::new(1, Hash::Sha256([0x88u8; 32]))?,
+            }),
+            last_commit_hash: Some(Hash::Sha256([0x77u8; 32])),
+            last_committed_app_hash: [0x22u8; 32],
+            latest_height: 5,
+            validator_set: Some(cp_val_set.clone()),
+            next_validator_set: Some(cp_val_set),
+            next_validators_hash: Some(Hash::Sha256([0xDEu8; 32])),
+        };
+        std::fs::write(&cp_path, serde_json::to_vec(&cp)?)?;
+
+        assert!(bridge.load_checkpoint(&cp_path).is_err());
+        assert_eq!(bridge.last_committed_app_hash, orig_app_hash);
+        assert!(bridge.last_block_id.is_none());
+        assert!(bridge.last_commit_hash.is_none());
+        assert_eq!(bridge.validators_hash(), orig_val_hash);
+        assert_eq!(bridge.next_validators_hash, orig_next_hash);
+        assert_eq!(bridge.validator_set().validators().len(), orig_val_count);
+
+        // Also reject mismatched next_validators_hash when next_validator_set is None.
+        let cp_none_mismatch = SimplexTendermintCheckpoint {
+            chain_id: "penumbra-2-atomic-cp".to_string(),
+            last_block_id: None,
+            last_commit_hash: None,
+            last_committed_app_hash: [0x33u8; 32],
+            latest_height: 6,
+            validator_set: Some(bridge.validator_set().clone()),
+            next_validator_set: None,
+            next_validators_hash: Some(Hash::Sha256([0xADu8; 32])),
+        };
+        std::fs::write(&cp_path, serde_json::to_vec(&cp_none_mismatch)?)?;
+        assert!(bridge.load_checkpoint(&cp_path).is_err());
+        assert_eq!(bridge.last_committed_app_hash, orig_app_hash);
         Ok(())
     }
 }

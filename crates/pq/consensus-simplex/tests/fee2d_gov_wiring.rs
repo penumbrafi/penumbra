@@ -9,18 +9,18 @@ use penumbra_pq_pool::{FeeMarket2dConfig, FeeMarket2dState};
 fn effective_caps_gov_overrides_env_only_when_version_nonzero() {
     let env_txs = effective_max_block_pq_txs();
     let env_bytes = effective_max_block_pq_bytes();
-    assert_eq!(effective_caps_with_gov(None), (env_txs, env_bytes));
+    assert_eq!(effective_caps_with_gov(None, false), (env_txs, env_bytes));
 
     let v0 = PqGovernanceConfig::default();
     assert_eq!(v0.config_version, 0);
-    assert_eq!(effective_caps_with_gov(Some(&v0)), (env_txs, env_bytes));
+    assert_eq!(effective_caps_with_gov(Some(&v0), false), (env_txs, env_bytes));
 
     let mut v1 = PqGovernanceConfig::default();
     v1.max_block_pq_txs = 128;
     v1.max_block_pq_bytes = 12 * 1024 * 1024;
     v1.config_version = 1;
     assert_eq!(
-        effective_caps_with_gov(Some(&v1)),
+        effective_caps_with_gov(Some(&v1), false),
         (128, 12 * 1024 * 1024)
     );
 }

@@ -57,15 +57,47 @@ theorem perp_fee_conservation (fee : Nat) (hasSyndicate : Bool) :
     ins + syn = fee := by
   cases hasSyndicate <;> simp only [↓reduceIte, Bool.false_eq_true] <;> omega
 
+structure PerpMarket where
+  insuranceFund : Nat
+  badDebt : Nat
+  cumFunding : Int
+  lastFundingMs : Nat
+  deriving DecidableEq, Repr
+
 structure PerpPos where
   margin : Nat
   liqBucket : Nat
+  entryFunding : Int := 0
+  fundingPaid : Int := 0
   deriving DecidableEq, Repr
 
-/-- Atomic `add_margin`: position state is unchanged if HVZK proof fails. -/
+/-- Atomic `add_margin_at`: accrues elapsed funding (`cumFunding`), checks insurance backing
+    before crediting negative `fundingOwed`, verifies `newMargin > 0`, and leaves state unchanged
+    when the HVZK proof or backing check fails. -/
 def addMarginStep (pos : PerpPos) (added newLiq : Nat) (proofOk : Bool) : Option PerpPos :=
   if proofOk = true then
-    some ⟨pos.margin + added, newLiq⟩
+    some ⟨pos.margin + added, newLiq, pos.entryFunding, pos.fundingPaid⟩
+  else
+    none
+
+def addMarginAtStep
+    (mkt : PerpMarket)
+    (pos : PerpPos)
+    (cumFundingAfter : Int)
+    (fundingOwed : Int)
+    (added newLiq : Nat)
+    (proofOk : Bool) : Option (PerpMarket × PerpPos) :=
+  let credit : Nat := if fundingOwed < 0 then (-fundingOwed).toNat else 0
+  if credit ≤ mkt.insuranceFund then
+    let nextMarginInt : Int := (pos.margin : Int) - fundingOwed + (added : Int)
+    if nextMarginInt > 0 && proofOk = true then
+      let mkt' : PerpMarket :=
+        { mkt with insuranceFund := mkt.insuranceFund - credit, cumFunding := cumFundingAfter }
+      let pos' : PerpPos :=
+        ⟨nextMarginInt.toNat, newLiq, cumFundingAfter, pos.fundingPaid + fundingOwed⟩
+      some (mkt', pos')
+    else
+      none
   else
     none
 
@@ -73,6 +105,66 @@ theorem perp_add_margin_atomic_on_proof_fail
     (pos : PerpPos) (added newLiq : Nat) :
     addMarginStep pos added newLiq false = none := by
   simp [addMarginStep]
+
+theorem perp_add_margin_negative_funding_backed
+    {mkt mkt' : PerpMarket} {pos pos' : PerpPos}
+    {cumAfter fundingOwed : Int} {added newLiq : Nat} {proofOk : Bool}
+    (h : addMarginAtStep mkt pos cumAfter fundingOwed added newLiq proofOk = some (mkt', pos')) :
+    let credit : Nat := if fundingOwed < 0 then (-fundingOwed).toNat else 0
+    credit ≤ mkt.insuranceFund ∧
+    mkt'.insuranceFund + credit = mkt.insuranceFund ∧
+    pos'.fundingPaid = pos.fundingPaid + fundingOwed := by
+  unfold addMarginAtStep at h
+  by_cases hneg : fundingOwed < 0
+  · simp only [hneg, ↓reduceIte] at h ⊢
+    by_cases hback : (-fundingOwed).toNat ≤ mkt.insuranceFund
+    · simp only [hback, ↓reduceIte] at h
+      by_cases hok : (decide ((pos.margin : Int) - fundingOwed + (added : Int) > 0) && decide (proofOk = true)) = true
+      · simp only [hok, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        exact ⟨hback, Nat.sub_add_cancel hback, rfl⟩
+      · simp only [hok, Bool.false_eq_true, ↓reduceIte] at h
+        contradiction
+    · simp only [hback, ↓reduceIte] at h
+      contradiction
+  · simp only [hneg, ↓reduceIte] at h ⊢
+    by_cases hok : (decide ((pos.margin : Int) - fundingOwed + (added : Int) > 0) && decide (proofOk = true)) = true
+    · simp only [Nat.zero_le, ↓reduceIte, hok, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact ⟨Nat.zero_le _, rfl, rfl⟩
+    · simp only [Nat.zero_le, ↓reduceIte, hok, Bool.false_eq_true, ↓reduceIte] at h
+      contradiction
+
+/-- Liquidation accounting matching `perps.rs`: debit `badDebt` from `insuranceFund` and record
+    any uncovered excess into `mkt.badDebt` (never silently discarded!). -/
+def liquidateBadDebtStep (mkt : PerpMarket) (badDebt : Nat) : PerpMarket :=
+  let covered := min mkt.insuranceFund badDebt
+  { mkt with
+      insuranceFund := mkt.insuranceFund - covered
+      badDebt := mkt.badDebt + (badDebt - covered) }
+
+theorem perp_liquidation_conserves_bad_debt (mkt : PerpMarket) (loss : Nat) :
+    let mkt' := liquidateBadDebtStep mkt loss
+    mkt'.insuranceFund + loss = mkt.insuranceFund + (mkt'.badDebt - mkt.badDebt) := by
+  unfold liquidateBadDebtStep
+  dsimp only
+  omega
+
+/-- Reconciling `badDebt` against a recapitalized `insuranceFund`. -/
+def socializeBadDebt (mkt : PerpMarket) : PerpMarket :=
+  let covered := min mkt.insuranceFund mkt.badDebt
+  { mkt with
+      insuranceFund := mkt.insuranceFund - covered
+      badDebt := mkt.badDebt - covered }
+
+theorem perp_socialize_bad_debt_reduces_both (mkt : PerpMarket) :
+    let mkt' := socializeBadDebt mkt
+    mkt'.insuranceFund ≤ mkt.insuranceFund ∧
+    mkt'.badDebt ≤ mkt.badDebt ∧
+    mkt.insuranceFund - mkt'.insuranceFund = mkt.badDebt - mkt'.badDebt := by
+  unfold socializeBadDebt
+  dsimp only
+  omega
 
 /-- Strict limited liability: realized loss clamped to `-margin`, payout bounded in `[0, margin + max(0, rawPnl)]`. -/
 def clampedPayout (margin : Nat) (rawPnl : Int) : Nat :=

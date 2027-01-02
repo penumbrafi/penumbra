@@ -190,6 +190,7 @@ impl FastBridgeStore {
         self.in_flight.contains(&intent_key(chain_id, nonce))
     }
 
+    #[cfg(test)]
     pub fn load_or_init(path: &Path) -> Self {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::default();
@@ -294,12 +295,39 @@ impl FastBridgeStore {
             }
         }
         const MAX_FAST_BRIDGE_INTENTS: usize = 50_000;
+        const MAX_OPEN_INTENTS_PER_RECIPIENT: usize = 64;
+        let open_for_recipient = self
+            .intents
+            .values()
+            .filter(|it| {
+                it.status == IntentStatus::Open
+                    && inp.now_unix < it.expiry_unix
+                    && it.recipient_sha256_hex == recip_hash_hex
+            })
+            .count();
+        if open_for_recipient >= MAX_OPEN_INTENTS_PER_RECIPIENT {
+            return Err(FastBridgeError::InvalidIntent(
+                "too many open fast bridge intents for recipient",
+            ));
+        }
         if self.intents.len() >= MAX_FAST_BRIDGE_INTENTS {
             self.intents.retain(|_, it| {
                 !(it.status == IntentStatus::Open && inp.now_unix >= it.expiry_unix)
             });
             if self.intents.len() >= MAX_FAST_BRIDGE_INTENTS {
-                return Err(FastBridgeError::InvalidIntent("fast bridge intent table full"));
+                let oldest_open = self
+                    .intents
+                    .iter()
+                    .filter(|(k, it)| it.status == IntentStatus::Open && !self.in_flight.contains(*k))
+                    .min_by_key(|(_, it)| (it.expiry_unix, it.created_at_unix))
+                    .map(|(k, _)| k.clone());
+                if let Some(evict_key) = oldest_open {
+                    self.intents.remove(&evict_key);
+                } else {
+                    return Err(FastBridgeError::InvalidIntent(
+                        "fast bridge intent table full",
+                    ));
+                }
             }
         }
 
@@ -361,7 +389,7 @@ impl FastBridgeStore {
                 status: intent.status,
             });
         }
-        if inp.now_unix > intent.expiry_unix {
+        if inp.now_unix >= intent.expiry_unix {
             return Err(FastBridgeError::Expired {
                 chain_id: inp.chain_id,
                 nonce: inp.nonce,
@@ -403,12 +431,19 @@ impl FastBridgeStore {
     }
 
     /// Record a finalized on-chain filler `PqTransaction` as the canonical settlement assignee.
+    ///
+    /// Requires the intent to have been reserved via [`Self::validate_and_reserve_fill`] and
+    /// re-validates all immutable intent fields and fee bounds before committing.
     pub fn commit_fill(
         &mut self,
         inp: CommitFillInput,
     ) -> Result<FastFillAssignment, FastBridgeError> {
         let key = intent_key(inp.chain_id, inp.nonce);
-        self.in_flight.remove(&key);
+        if !self.in_flight.remove(&key) {
+            return Err(FastBridgeError::FillMismatch(
+                "intent is not reserved in-flight",
+            ));
+        }
         if self.fills.contains_key(&key) {
             return Err(FastBridgeError::NotOpen {
                 chain_id: inp.chain_id,
@@ -420,17 +455,51 @@ impl FastBridgeStore {
             chain_id: inp.chain_id,
             nonce: inp.nonce,
         })?;
+        if intent.status != IntentStatus::Open {
+            return Err(FastBridgeError::NotOpen {
+                chain_id: inp.chain_id,
+                nonce: inp.nonce,
+                status: intent.status,
+            });
+        }
+        let denom = inp.denom.trim();
+        let recipient = inp.recipient_pq_addr.trim();
+        if intent.denom != denom {
+            return Err(FastBridgeError::FillMismatch("denom does not match intent"));
+        }
+        if intent.gross_amount_micro != inp.gross_amount_micro {
+            return Err(FastBridgeError::FillMismatch(
+                "gross_amount_micro does not match intent",
+            ));
+        }
+        if intent.recipient_pq_addr != recipient {
+            return Err(FastBridgeError::FillMismatch(
+                "recipient_pq_addr does not match intent",
+            ));
+        }
+        if inp.net_amount_micro == 0 || inp.net_amount_micro > inp.gross_amount_micro {
+            return Err(FastBridgeError::FillMismatch(
+                "net_amount_micro must be in 1..=gross_amount_micro",
+            ));
+        }
+        let fee_micro = inp.gross_amount_micro - inp.net_amount_micro;
+        let max_fee_micro = max_fee_for_intent(intent.gross_amount_micro, intent.max_fee_bps);
+        if fee_micro > max_fee_micro {
+            return Err(FastBridgeError::FillFeeTooHigh {
+                fee_micro,
+                max_fee_micro,
+            });
+        }
         intent.status = IntentStatus::Filled;
-        let recipient_sha256 = sha256_recipient(&inp.recipient_pq_addr);
-        let fee_micro = inp.gross_amount_micro.saturating_sub(inp.net_amount_micro);
+        let recipient_sha256 = sha256_recipient(recipient);
         let assignment = FastFillAssignment {
             chain_id: inp.chain_id,
             nonce: inp.nonce,
-            denom: inp.denom,
+            denom: denom.to_string(),
             gross_amount_micro: inp.gross_amount_micro,
             net_amount_micro: inp.net_amount_micro,
             fee_micro,
-            recipient_pq_addr: inp.recipient_pq_addr,
+            recipient_pq_addr: recipient.to_string(),
             recipient_sha256,
             filler_pq_addr: inp.filler_pq_addr,
             fill_height: inp.fill_height,
@@ -507,7 +576,7 @@ impl FastBridgeStore {
                     }
                 }
                 let mut view_intent = intent.clone();
-                if view_intent.status == IntentStatus::Open && now_unix > view_intent.expiry_unix {
+                if view_intent.status == IntentStatus::Open && now_unix >= view_intent.expiry_unix {
                     view_intent.status = IntentStatus::Expired;
                 }
                 if let Some(sf) = status_filter {
@@ -527,7 +596,7 @@ impl FastBridgeStore {
         let (mut open, mut filled, mut settled, mut expired) = (0, 0, 0, 0);
         for intent in self.intents.values() {
             match intent.status {
-                IntentStatus::Open if now_unix > intent.expiry_unix => expired += 1,
+                IntentStatus::Open if now_unix >= intent.expiry_unix => expired += 1,
                 IntentStatus::Open => open += 1,
                 IntentStatus::Filled => filled += 1,
                 IntentStatus::Settled => settled += 1,
@@ -757,5 +826,115 @@ mod tests {
             None
         );
         assert_eq!(s.total_settled_fills, 1);
+    }
+
+    #[test]
+    fn fast_bridge_commit_requires_in_flight_exact_expiry_and_per_recipient_cap() {
+        let mut s = FastBridgeStore::default();
+        s.register_intent(RegisterIntentInput {
+            chain_id: 421614,
+            nonce: 9,
+            tx_hash: TX.to_string(),
+            token_hex: String::new(),
+            denom: "ETH".to_string(),
+            gross_amount_micro: 50_000,
+            recipient_pq_addr: RECIP.to_string(),
+            max_fee_bps: 10,
+            ttl_secs: Some(60),
+            now_unix: 1000,
+        })
+        .unwrap();
+
+        // Exact expiry timestamp (`now == expiry_unix == 1060`) MUST be rejected.
+        assert!(matches!(
+            s.validate_and_reserve_fill(&ReserveFillInput {
+                chain_id: 421614,
+                nonce: 9,
+                denom: "ETH".to_string(),
+                gross_amount_micro: 50_000,
+                net_amount_micro: 49_950,
+                recipient_pq_addr: RECIP.to_string(),
+                now_unix: 1060,
+            }),
+            Err(FastBridgeError::Expired { .. })
+        ));
+
+        // Unreserved commit_fill MUST be rejected.
+        assert!(matches!(
+            s.commit_fill(CommitFillInput {
+                chain_id: 421614,
+                nonce: 9,
+                denom: "ETH".to_string(),
+                gross_amount_micro: 50_000,
+                net_amount_micro: 49_950,
+                recipient_pq_addr: RECIP.to_string(),
+                filler_pq_addr: FILLER.to_string(),
+                fill_height: 1,
+                fill_output_position: 0,
+                fill_tx_effect_hash_hex: "aa".repeat(32),
+                now_unix: 1010,
+            }),
+            Err(FastBridgeError::FillMismatch(_))
+        ));
+
+        // Reserved commit_fill with tampered fee MUST be rejected.
+        s.validate_and_reserve_fill(&ReserveFillInput {
+            chain_id: 421614,
+            nonce: 9,
+            denom: "ETH".to_string(),
+            gross_amount_micro: 50_000,
+            net_amount_micro: 49_950,
+            recipient_pq_addr: RECIP.to_string(),
+            now_unix: 1010,
+        })
+        .unwrap();
+        assert!(matches!(
+            s.commit_fill(CommitFillInput {
+                chain_id: 421614,
+                nonce: 9,
+                denom: "ETH".to_string(),
+                gross_amount_micro: 50_000,
+                net_amount_micro: 40_000,
+                recipient_pq_addr: RECIP.to_string(),
+                filler_pq_addr: FILLER.to_string(),
+                fill_height: 1,
+                fill_output_position: 0,
+                fill_tx_effect_hash_hex: "aa".repeat(32),
+                now_unix: 1011,
+            }),
+            Err(FastBridgeError::FillFeeTooHigh { .. })
+        ));
+
+        // Per-recipient Open intent cap (64) blocks flooding from one recipient.
+        for n in 100u64..164 {
+            s.register_intent(RegisterIntentInput {
+                chain_id: 421614,
+                nonce: n,
+                tx_hash: TX.to_string(),
+                token_hex: String::new(),
+                denom: "ETH".to_string(),
+                gross_amount_micro: 1_000,
+                recipient_pq_addr: FILLER.to_string(),
+                max_fee_bps: 10,
+                ttl_secs: Some(600),
+                now_unix: 1000,
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            s.register_intent(RegisterIntentInput {
+                chain_id: 421614,
+                nonce: 164,
+                tx_hash: TX.to_string(),
+                token_hex: String::new(),
+                denom: "ETH".to_string(),
+                gross_amount_micro: 1_000,
+                recipient_pq_addr: FILLER.to_string(),
+                max_fee_bps: 10,
+                ttl_secs: Some(600),
+                now_unix: 1000,
+            }),
+            Err(FastBridgeError::InvalidIntent(_))
+        ));
     }
 }

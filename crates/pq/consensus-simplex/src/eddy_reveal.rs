@@ -100,68 +100,155 @@ pub enum ShareCombineMode {
 /// Hard cap on alternative `threshold`-sized share subsets attempted when decryption fails.
 const MAX_REVEAL_SUBSET_ATTEMPTS: usize = 32;
 
-/// Try up to `MAX_REVEAL_SUBSET_ATTEMPTS` distinct `threshold`-sized subsets from `all_shares`
-/// (starting with the first `threshold` shares, then leave-one-out replacements using newly
-/// arrived shares, then bounded lexicographic combinations).
-fn collect_candidate_subsets(len: usize, threshold: usize, max_attempts: usize) -> Vec<Vec<usize>> {
+/// Hard cap on cached failed subset keys retained per reveal session.
+const MAX_FAILED_SUBSET_CACHE: usize = 1024;
+
+/// Try up to `max_attempts` distinct uncached `threshold`-sized subsets ordered by arrival time:
+/// 1. Earliest `threshold` arrived shares (canonical fast path when no share is poisoned);
+/// 2. Newest `threshold` arrived shares (evades early poisoned low-index shares);
+/// 3. Disjoint `threshold`-sized arrival chunks;
+/// 4. Leave-one-out replacements against the newest and earliest windows;
+/// 5. Bounded DFS over arrival positions ordered newest-first.
+fn collect_candidate_subsets_by_arrival(
+    arrival_order: &[u32],
+    threshold: usize,
+    failed_subsets: &BTreeSet<Vec<u32>>,
+    max_attempts: usize,
+) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let len = arrival_order.len();
     let mut out = Vec::new();
     if len < threshold || threshold == 0 || max_attempts == 0 {
         return out;
     }
-    let first: Vec<usize> = (0..threshold).collect();
-    let mut seen = BTreeSet::new();
-    seen.insert(first.clone());
-    out.push(first);
+    let mut queued = BTreeSet::new();
+    fn push_candidate(
+        raw: Vec<u32>,
+        failed_subsets: &BTreeSet<Vec<u32>>,
+        queued: &mut BTreeSet<Vec<u32>>,
+        out: &mut Vec<(Vec<u32>, Vec<u32>)>,
+        max_attempts: usize,
+    ) {
+        if out.len() >= max_attempts {
+            return;
+        }
+        let mut key = raw.clone();
+        key.sort_unstable();
+        if failed_subsets.contains(&key) || !queued.insert(key.clone()) {
+            return;
+        }
+        out.push((raw, key));
+    }
+
+    // 1. Earliest `threshold` shares (fast path).
+    push_candidate(
+        arrival_order[..threshold].to_vec(),
+        failed_subsets,
+        &mut queued,
+        &mut out,
+        max_attempts,
+    );
     if len == threshold || out.len() >= max_attempts {
         return out;
     }
-    // Prioritize leave-one-out replacements using the newest extra shares first.
+
+    // 2. Newest `threshold` shares (immediately bypasses poisoned shares that arrived first).
+    push_candidate(
+        arrival_order[(len - threshold)..len].to_vec(),
+        failed_subsets,
+        &mut queued,
+        &mut out,
+        max_attempts,
+    );
+    if out.len() >= max_attempts {
+        return out;
+    }
+
+    // 3. Disjoint `threshold`-sized chunks from arrival order.
+    let mut start = 0;
+    while start + threshold <= len && out.len() < max_attempts {
+        push_candidate(
+            arrival_order[start..(start + threshold)].to_vec(),
+            failed_subsets,
+            &mut queued,
+            &mut out,
+            max_attempts,
+        );
+        start += threshold;
+    }
+    if out.len() >= max_attempts {
+        return out;
+    }
+
+    // 4. Leave-one-out replacements using newest extra shares on the earliest window.
     for extra in (threshold..len).rev() {
         for drop_idx in 0..threshold {
             if out.len() >= max_attempts {
                 return out;
             }
-            let mut sub: Vec<usize> = (0..threshold).collect();
-            sub[drop_idx] = extra;
-            sub.sort_unstable();
-            if seen.insert(sub.clone()) {
-                out.push(sub);
-            }
+            let mut sub: Vec<u32> = arrival_order[..threshold].to_vec();
+            sub[drop_idx] = arrival_order[extra];
+            push_candidate(sub, failed_subsets, &mut queued, &mut out, max_attempts);
         }
     }
-    // Fill remaining budget with lexicographic combinations.
-    fn dfs(
+
+    // 5. Fill remaining budget with combinations prioritizing newest shares.
+    let pos_order: Vec<usize> = (0..len).rev().collect();
+    let mut cur = Vec::with_capacity(threshold);
+    fn dfs_collect(
+        pos_order: &[usize],
+        arrival_order: &[u32],
         start: usize,
-        len: usize,
         need: usize,
-        cur: &mut Vec<usize>,
-        seen: &mut BTreeSet<Vec<usize>>,
-        out: &mut Vec<Vec<usize>>,
+        cur: &mut Vec<u32>,
+        failed_subsets: &BTreeSet<Vec<u32>>,
+        queued: &mut BTreeSet<Vec<u32>>,
+        out: &mut Vec<(Vec<u32>, Vec<u32>)>,
         max_attempts: usize,
     ) {
         if out.len() >= max_attempts {
             return;
         }
         if need == 0 {
-            if seen.insert(cur.clone()) {
-                out.push(cur.clone());
+            let mut key = cur.clone();
+            key.sort_unstable();
+            if !failed_subsets.contains(&key) && queued.insert(key.clone()) {
+                out.push((cur.clone(), key));
             }
             return;
         }
-        if len - start < need {
+        if pos_order.len() - start < need {
             return;
         }
-        for i in start..=(len - need) {
-            cur.push(i);
-            dfs(i + 1, len, need - 1, cur, seen, out, max_attempts);
+        for i in start..=(pos_order.len() - need) {
+            cur.push(arrival_order[pos_order[i]]);
+            dfs_collect(
+                pos_order,
+                arrival_order,
+                i + 1,
+                need - 1,
+                cur,
+                failed_subsets,
+                queued,
+                out,
+                max_attempts,
+            );
             cur.pop();
             if out.len() >= max_attempts {
                 return;
             }
         }
     }
-    let mut cur = Vec::with_capacity(threshold);
-    dfs(0, len, threshold, &mut cur, &mut seen, &mut out, max_attempts);
+    dfs_collect(
+        &pos_order,
+        arrival_order,
+        0,
+        threshold,
+        &mut cur,
+        failed_subsets,
+        &mut queued,
+        &mut out,
+        max_attempts,
+    );
     out
 }
 
@@ -243,6 +330,10 @@ struct RevealSession {
     combine_mode: ShareCombineMode,
     /// Strictly deduplicated valid shares keyed by `validator_index`.
     shares: BTreeMap<u32, EddyV2DecryptShare>,
+    /// Arrival order of distinct valid `validator_index` values (decoupled from ascending index).
+    arrival_order: Vec<u32>,
+    /// Sorted `validator_index` subsets already proven to fail decryption in this session.
+    failed_subsets: BTreeSet<Vec<u32>>,
     /// Cached exact batch sum `W` once `threshold` valid shares have been combined.
     recovered_sum: Option<u64>,
 }
@@ -400,6 +491,8 @@ impl FlowDecryptCollector {
                 share_commitments: spec.share_commitments,
                 combine_mode: spec.combine_mode,
                 shares: BTreeMap::new(),
+                arrival_order: Vec::new(),
+                failed_subsets: BTreeSet::new(),
                 recovered_sum: None,
             },
         );
@@ -485,14 +578,16 @@ impl FlowDecryptCollector {
         // If already completed, record distinct valid share for auditability without re-decrypting.
         if let Some(batch_sum) = session.recovered_sum {
             session.shares.insert(validator_index, share);
+            session.arrival_order.push(validator_index);
             return Ok(RevealOutcome::AlreadyCompleted {
                 validator_index,
                 batch_sum,
             });
         }
 
-        // Admit share into deduplicated map.
+        // Admit share into deduplicated map and track arrival order separately.
         session.shares.insert(validator_index, share);
+        session.arrival_order.push(validator_index);
         let valid_count = session.shares.len();
 
         if valid_count < session.threshold {
@@ -503,22 +598,24 @@ impl FlowDecryptCollector {
             });
         }
 
-        // Threshold reached! Try the canonical first `threshold` shares first, and if decryption
-        // fails (e.g. a share committed to an out-of-range noisy partial), try bounded alternative
-        // `threshold`-sized subsets from `session.shares`.
-        let all_shares: Vec<EddyV2DecryptShare> = session.shares.values().cloned().collect();
+        // Threshold reached! Try uncached `threshold`-sized subsets ordered by arrival time
+        // (earliest, newest, disjoint chunks, leave-one-out, bounded newest-first DFS).
         let commits: Vec<(u32, Hash32)> = session
             .share_commitments
             .iter()
             .map(|(&idx, &c)| (idx, c))
             .collect();
-        let candidate_indices =
-            collect_candidate_subsets(all_shares.len(), session.threshold, MAX_REVEAL_SUBSET_ATTEMPTS);
+        let candidate_subsets = collect_candidate_subsets_by_arrival(
+            &session.arrival_order,
+            session.threshold,
+            &session.failed_subsets,
+            MAX_REVEAL_SUBSET_ATTEMPTS,
+        );
         let mut recovered = None;
         let mut last_err = None;
-        for idxs in candidate_indices {
+        for (idxs, sorted_key) in candidate_subsets {
             let selected: Vec<EddyV2DecryptShare> =
-                idxs.into_iter().map(|i| all_shares[i].clone()).collect();
+                idxs.into_iter().map(|i| session.shares[&i].clone()).collect();
             let res = match session.combine_mode {
                 ShareCombineMode::AdditiveOrPreWeighted => decrypt_with_commitments(
                     &session.pk.params,
@@ -542,6 +639,9 @@ impl FlowDecryptCollector {
                     break;
                 }
                 Err(e) => {
+                    if session.failed_subsets.len() < MAX_FAILED_SUBSET_CACHE {
+                        session.failed_subsets.insert(sorted_key);
+                    }
                     last_err = Some(e);
                 }
             }
@@ -707,8 +807,13 @@ fn decrypt_lagrange_cleared(
         });
     }
     let value = shifted / scaled_delta;
-    let max_exclusive =
-        (((1u128 << 64) - (scaled_delta as u128 / 2)) / (scaled_delta as u128)) as u64;
+    let q = 1u128 << 64;
+    let d128 = scaled_delta as u128;
+    let max_exclusive = if q % d128 == 0 {
+        (q / d128) as u64
+    } else {
+        ((q - d128 / 2) / d128) as u64
+    };
     if value >= max_exclusive {
         return Err(EddyV2Error::PlaintextOutOfRange {
             value,
@@ -1119,19 +1224,34 @@ mod tests {
 
     #[test]
     fn decrypt_lagrange_cleared_rejects_out_of_range_plaintext() {
-        let params = EddyV2Params::default();
+        let params = EddyV2Params {
+            d: 4,
+            delta: 1u64 << 32,
+            max_batch: 8,
+            max_signers: 4,
+            secret_bound: 1,
+            pk_noise_bound: 4,
+            r_bound: 1,
+            e1_bound: 4,
+            e2_bound: 8,
+            smudge_bound: 1u64 << 16,
+        };
         let mut rng = StdRng::seed_from_u64(0xE4_0010);
         let (pk, sk_shares) =
             keygen_simulated_for_tests(&params, 3, 4, 0, &mut rng).expect("keygen");
-        // For indices [0, 1, 2], x = [1, 2, 3], common_den = 1.
-        let (common_den, _coeffs) = integer_lagrange_weights_at_zero(&[0, 1, 2]).unwrap();
+        // For indices [0, 1, 3], x = [1, 2, 4], common_den = 3 so 2^64 % scaled_delta != 0.
+        let (common_den, _coeffs) = integer_lagrange_weights_at_zero(&[0, 1, 3]).unwrap();
+        assert_eq!(common_den, 3);
+        let q = 1u128 << 64;
         let scaled_delta = common_den * (params.delta as u128);
-        let max_exclusive = (((1u128 << 64) - (scaled_delta / 2)) / scaled_delta) as u64;
+        assert_ne!(q % scaled_delta, 0);
+        let max_exclusive = ((q - (scaled_delta / 2)) / scaled_delta) as u64;
 
         // Craft zero ciphertext, then shift c2 by max_exclusive * delta so value == max_exclusive.
         let mut ct = encrypt(&pk, 0, &mut rng).expect("encrypt 0");
         ct.c2 = ct.c2.wrapping_add(max_exclusive.wrapping_mul(params.delta));
-        let shares: Vec<EddyV2DecryptShare> = (0..3)
+        let shares: Vec<EddyV2DecryptShare> = [0usize, 1, 3]
+            .into_iter()
             .map(|i| pre_decrypt_with_rng(&params, &sk_shares[i], &ct, &mut rng).unwrap())
             .collect();
         assert!(matches!(
@@ -1139,5 +1259,168 @@ mod tests {
             Err(EddyV2Error::PlaintextOutOfRange { value, max_exclusive: me })
                 if value >= me && me == max_exclusive
         ));
+    }
+
+    #[test]
+    fn decrypt_lagrange_cleared_accepts_u32_max_when_common_den_is_one() {
+        let params = EddyV2Params {
+            d: 4,
+            delta: 1u64 << 32,
+            max_batch: 8,
+            max_signers: 4,
+            secret_bound: 1,
+            pk_noise_bound: 4,
+            r_bound: 1,
+            e1_bound: 4,
+            e2_bound: 8,
+            smudge_bound: 1u64 << 16,
+        };
+        let mut rng = StdRng::seed_from_u64(0xE4_0011);
+        let (pk, sk_shares) =
+            keygen_simulated_for_tests(&params, 3, 4, 0, &mut rng).expect("keygen");
+        // For indices [0, 1, 2], x = [1, 2, 3], common_den == 1.
+        let (common_den, _coeffs) = integer_lagrange_weights_at_zero(&[0, 1, 2]).unwrap();
+        assert_eq!(common_den, 1);
+        let mut ct = encrypt(&pk, 0, &mut rng).expect("encrypt 0");
+        ct.c2 = ct.c2.wrapping_add((u32::MAX as u64).wrapping_mul(params.delta));
+        let shares: Vec<EddyV2DecryptShare> = (0..3)
+            .map(|i| pre_decrypt_with_rng(&params, &sk_shares[i], &ct, &mut rng).unwrap())
+            .collect();
+        assert_eq!(
+            decrypt_lagrange_cleared(&params, &ct, &shares, 3),
+            Ok(u32::MAX as u64)
+        );
+    }
+
+    #[test]
+    fn high_threshold_recovers_with_two_poisoned_low_index_shares() {
+        let epoch = 11u64;
+        let height = 77u64;
+        let pair = test_pair();
+        let threshold = 31usize;
+        let committee = 33usize;
+        let params = EddyV2Params {
+            d: 4,
+            delta: 1u64 << 32,
+            max_batch: 4,
+            max_signers: committee,
+            secret_bound: 1,
+            pk_noise_bound: 4,
+            r_bound: 1,
+            e1_bound: 4,
+            e2_bound: 8,
+            smudge_bound: 1u64 << 14,
+        };
+        let mut rng = StdRng::seed_from_u64(0xE4_0012);
+        // Additive/pre-weighted mode with exact additive shares avoids O(n!) Lagrange coeff blowup
+        // at threshold=31 while exercising the exact same subset selection path in FlowDecryptCollector.
+        let (pk, _shamir_shares) =
+            keygen_simulated_for_tests(&params, threshold, committee, epoch, &mut rng)
+                .expect("keygen");
+        // Build additive share commitments matching the exact `secret_eval` sum of `threshold`
+        // honest shares by generating additive shares of zero + honest partials via additive mode.
+        let swaps = [1_234u64, 5_678u64];
+        let expected_sum: u64 = swaps.iter().sum();
+        let cts: Vec<_> = swaps.iter().map(|&v| encrypt(&pk, v, &mut rng).unwrap()).collect();
+        let agg_ct = aggregate(&params, &cts).unwrap();
+        let ct_digest = agg_ct.digest();
+
+        // Use a valid key with 1-of-committee additive share for testing subset selection:
+        // create `committee` shares where indices 2..33 each contribute an honest additive partial
+        // such that any 31 honest shares sum to `c2 - delta * expected_sum`, while indices 0 & 1
+        // are commitment-valid poisoned shares.
+        let target_inner = agg_ct.c2.wrapping_sub(expected_sum.wrapping_mul(params.delta));
+        let per_honest = target_inner / (threshold as u64);
+        let rem_honest = target_inner % (threshold as u64);
+
+        let mut commitments = BTreeMap::new();
+        let mut wire_shares = Vec::with_capacity(committee);
+        for idx in 0..committee {
+            let sk_commit = blake3_hash(b"test-sk-commit", &idx.to_le_bytes());
+            commitments.insert(idx as u32, sk_commit);
+            let partial = if idx < 2 {
+                // Commitment-valid wildly poisoned low-index share.
+                0x5555_5555_5555_5555u64
+            } else if idx == 2 {
+                per_honest.wrapping_add(rem_honest)
+            } else {
+                per_honest
+            };
+            let commitment = EddyV2DecryptShare::compute_commitment(
+                &pk.key_id,
+                epoch,
+                idx as u32,
+                &ct_digest,
+                &sk_commit,
+                partial,
+            );
+            let share_digest = EddyV2DecryptShare::compute_digest(
+                &pk.key_id,
+                epoch,
+                idx as u32,
+                &ct_digest,
+                partial,
+                &commitment,
+            );
+            let bytes = EddyV2DecryptShare {
+                validator_index: idx as u32,
+                epoch,
+                key_id: pk.key_id,
+                ct_digest,
+                partial,
+                commitment,
+                share_digest,
+            }
+            .to_postcard_bytes()
+            .unwrap();
+            wire_shares.push(bytes);
+        }
+
+        let mut collector = FlowDecryptCollector::new(EddyV2EpochConfig {
+            activation_epoch: Some(epoch),
+        });
+        collector
+            .register_session(RevealSessionSpec {
+                epoch,
+                height,
+                pair_digest: pair,
+                pk,
+                agg_ct,
+                threshold,
+                share_commitments: commitments,
+                combine_mode: ShareCombineMode::AdditiveOrPreWeighted,
+            })
+            .unwrap();
+
+        // Admit the 2 poisoned low-index shares FIRST.
+        for idx in 0..2 {
+            assert!(matches!(
+                collector.admit_share_bytes(Some(idx), epoch, height, pair, &wire_shares[idx]),
+                Ok(RevealOutcome::Admitted { .. })
+            ));
+        }
+        // Admit 28 honest shares (indices 2..30): total 30 < threshold (31).
+        for idx in 2..30 {
+            assert!(matches!(
+                collector.admit_share_bytes(Some(idx), epoch, height, pair, &wire_shares[idx]),
+                Ok(RevealOutcome::Admitted { .. })
+            ));
+        }
+        // Shares 30 and 31 bring totals to 31 and 32: every threshold subset still contains >= 1 poisoned share.
+        for idx in 30..32 {
+            assert!(matches!(
+                collector.admit_share_bytes(Some(idx), epoch, height, pair, &wire_shares[idx]),
+                Err(RevealError::DecryptFailed(_))
+            ));
+        }
+        // When the 31st honest share (idx 32) arrives, arrival-ordered newest subset [2..33] succeeds!
+        assert_eq!(
+            collector.admit_share_bytes(Some(32), epoch, height, pair, &wire_shares[32]),
+            Ok(RevealOutcome::Completed {
+                validator_index: 32,
+                batch_sum: expected_sum,
+                shares_used: threshold,
+            })
+        );
     }
 }

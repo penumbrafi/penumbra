@@ -418,7 +418,16 @@ impl InteropTurnstile {
                         .unwrap_or_else(|| "manual pause".to_string()),
                 });
             }
-            if b.net_minted_micro.saturating_add(amount) > b.max_supply_micro {
+            let next_net = b
+                .net_minted_micro
+                .checked_add(amount)
+                .ok_or_else(|| InteropTurnstileError::SupplyCapExceeded {
+                    bucket: key.clone(),
+                    net: b.net_minted_micro,
+                    amount,
+                    cap: b.max_supply_micro,
+                })?;
+            if next_net > b.max_supply_micro {
                 return Err(InteropTurnstileError::SupplyCapExceeded {
                     bucket: key.clone(),
                     net: b.net_minted_micro,
@@ -439,7 +448,15 @@ impl InteropTurnstile {
             } else {
                 b.epoch_minted_micro
             };
-            if used.saturating_add(amount) > b.max_epoch_mint_micro {
+            let next_used =
+                used.checked_add(amount)
+                    .ok_or_else(|| InteropTurnstileError::VelocityCapExceeded {
+                        bucket: key.clone(),
+                        used,
+                        amount,
+                        cap: b.max_epoch_mint_micro,
+                    })?;
+            if next_used > b.max_epoch_mint_micro {
                 return Err(InteropTurnstileError::VelocityCapExceeded {
                     bucket: key.clone(),
                     used,
@@ -479,35 +496,103 @@ impl InteropTurnstile {
         let key = bucket_key(chain_id, denom);
         let b = self
             .buckets
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| BridgeBucket::new(chain_id, denom, current_epoch));
-        if current_epoch > b.epoch_window_id {
-            b.epoch_window_id = current_epoch;
-            b.epoch_minted_micro = 0;
-        }
-        b.net_minted_micro = b.net_minted_micro.saturating_add(amount);
-        b.total_minted_micro = b.total_minted_micro.saturating_add(amount);
-        b.epoch_minted_micro = b.epoch_minted_micro.saturating_add(amount);
+        let (next_epoch_window, base_epoch_minted) = if current_epoch > b.epoch_window_id {
+            (current_epoch, 0)
+        } else {
+            (b.epoch_window_id, b.epoch_minted_micro)
+        };
+        let next_net = b
+            .net_minted_micro
+            .checked_add(amount)
+            .ok_or_else(|| InteropTurnstileError::SupplyCapExceeded {
+                bucket: key.clone(),
+                net: b.net_minted_micro,
+                amount,
+                cap: b.max_supply_micro,
+            })?;
+        let next_total = b
+            .total_minted_micro
+            .checked_add(amount)
+            .ok_or_else(|| InteropTurnstileError::SupplyCapExceeded {
+                bucket: key.clone(),
+                net: b.total_minted_micro,
+                amount,
+                cap: u128::MAX,
+            })?;
+        let next_epoch = base_epoch_minted
+            .checked_add(amount)
+            .ok_or_else(|| InteropTurnstileError::VelocityCapExceeded {
+                bucket: key.clone(),
+                used: base_epoch_minted,
+                amount,
+                cap: b.max_epoch_mint_micro,
+            })?;
+        b.epoch_window_id = next_epoch_window;
+        b.net_minted_micro = next_net;
+        b.total_minted_micro = next_total;
+        b.epoch_minted_micro = next_epoch;
         self.claimed_nullifiers.insert(nf);
         Ok(())
     }
 
-    /// Record an outbound burn/export from Penumbra to `chain_id`.
-    pub fn record_outbound_export(&mut self, chain_id: u64, denom: &str, amount_micro: u64) {
+    /// Record an outbound burn/export from Penumbra to `chain_id`, enforcing allowlist, pause,
+    /// checked overflow on `exported_um_by_chain`, and checked underflow on bucket `net_minted_micro`.
+    pub fn record_outbound_export(
+        &mut self,
+        chain_id: u64,
+        denom: &str,
+        amount_micro: u64,
+    ) -> Result<(), InteropTurnstileError> {
+        if amount_micro == 0 {
+            return Err(InteropTurnstileError::ZeroAmount);
+        }
+        if self.paused_chains.contains(&chain_id) {
+            return Err(InteropTurnstileError::ChainPaused(chain_id));
+        }
+        validate_origin_allowlist(chain_id, denom)?;
         let amount = amount_micro as u128;
-        if denom.trim() == "upenumbra" {
-            let entry = self.exported_um_by_chain.entry(chain_id).or_insert(0);
-            *entry = entry.saturating_add(amount);
-        }
         let key = bucket_key(chain_id, denom);
-        if let Some(b) = self.buckets.get_mut(&key) {
-            b.net_minted_micro = b.net_minted_micro.saturating_sub(amount);
+        let next_exported = if denom.trim() == "upenumbra" {
+            let cur = self.exported_um_by_chain.get(&chain_id).copied().unwrap_or(0);
+            Some(
+                cur.checked_add(amount)
+                    .ok_or_else(|| InteropTurnstileError::SupplyCapExceeded {
+                        bucket: key.clone(),
+                        net: cur,
+                        amount,
+                        cap: u128::MAX,
+                    })?,
+            )
+        } else {
+            None
+        };
+        let next_net = if let Some(b) = self.buckets.get(&key) {
+            Some(
+                b.net_minted_micro
+                    .checked_sub(amount)
+                    .ok_or(InteropTurnstileError::UnbackedUmReturn {
+                        chain_id,
+                        requested: amount,
+                        available: b.net_minted_micro,
+                    })?,
+            )
+        } else {
+            None
+        };
+        if let Some(exp) = next_exported {
+            self.exported_um_by_chain.insert(chain_id, exp);
         }
+        if let (Some(net), Some(b)) = (next_net, self.buckets.get_mut(&key)) {
+            b.net_minted_micro = net;
+        }
+        Ok(())
     }
 
     /// Idempotent outbound export recorder keyed by global packet sequence number.
     /// Compacts contiguous sequences into `recorded_outbound_hwm` to prevent unbounded JSON growth.
-    /// Returns `true` if newly applied, or `false` if `seq` was already recorded.
+    /// Returns `true` if newly applied, or `false` if `seq` was already recorded or rejected.
     pub fn record_outbound_export_idempotent(
         &mut self,
         seq: u64,
@@ -518,12 +603,13 @@ impl InteropTurnstile {
         if seq == 0 {
             return false;
         }
-        if seq <= self.recorded_outbound_hwm {
+        if seq <= self.recorded_outbound_hwm || self.recorded_outbound_seqs.contains(&seq) {
             return false;
         }
-        if !self.recorded_outbound_seqs.insert(seq) {
+        if self.record_outbound_export(chain_id, denom, amount_micro).is_err() {
             return false;
         }
+        self.recorded_outbound_seqs.insert(seq);
         // Advance contiguous high-water mark to keep `recorded_outbound_seqs` O(1).
         while self
             .recorded_outbound_seqs
@@ -533,7 +619,6 @@ impl InteropTurnstile {
         }
         // Also compact if legacy entries below hwm exist.
         self.recorded_outbound_seqs.retain(|&s| s > self.recorded_outbound_hwm);
-        self.record_outbound_export(chain_id, denom, amount_micro);
         true
     }
 }
@@ -592,7 +677,8 @@ mod tests {
             Err(InteropTurnstileError::UnbackedUmReturn { .. })
         ));
         // After exporting 500 UM to Tempo, returning 500 UM succeeds and returning 1 more fails.
-        ts.record_outbound_export(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 500);
+        ts.record_outbound_export(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 500)
+            .unwrap();
         let nf = ts
             .validate_inbound(CHAIN_ID_TEMPO_MODERATO, "upenumbra", 500, &pid, 1)
             .unwrap();
@@ -744,5 +830,35 @@ mod tests {
         }
         assert!(ts.claimed_nullifiers.is_empty());
         assert!(ts.buckets.is_empty());
+    }
+
+    #[test]
+    fn record_outbound_export_enforces_pause_allowlist_and_checked_arithmetic() {
+        let mut ts = InteropTurnstile::default();
+        // Unallowlisted denom rejected
+        assert!(matches!(
+            ts.record_outbound_export(CHAIN_ID_ETH_SEPOLIA, "BTC", 100),
+            Err(InteropTurnstileError::OriginViolation { .. })
+        ));
+        // Paused chain rejected
+        ts.paused_chains.insert(CHAIN_ID_ETH_SEPOLIA);
+        assert!(matches!(
+            ts.record_outbound_export(CHAIN_ID_ETH_SEPOLIA, "upenumbra", 100),
+            Err(InteropTurnstileError::ChainPaused(CHAIN_ID_ETH_SEPOLIA))
+        ));
+        ts.paused_chains.remove(&CHAIN_ID_ETH_SEPOLIA);
+        // Underflow on bucket net_minted_micro rejected
+        let key = bucket_key(CHAIN_ID_ETH_SEPOLIA, "ETH.sep");
+        ts.buckets.insert(key, BridgeBucket::new(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 1));
+        assert!(matches!(
+            ts.record_outbound_export(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 10),
+            Err(InteropTurnstileError::UnbackedUmReturn { .. })
+        ));
+        // Overflow on exported_um_by_chain rejected
+        ts.exported_um_by_chain.insert(CHAIN_ID_ETH_SEPOLIA, u128::MAX);
+        assert!(matches!(
+            ts.record_outbound_export(CHAIN_ID_ETH_SEPOLIA, "upenumbra", 1),
+            Err(InteropTurnstileError::SupplyCapExceeded { .. })
+        ));
     }
 }

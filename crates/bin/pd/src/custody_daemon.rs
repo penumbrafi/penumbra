@@ -155,6 +155,28 @@ fn derive_address_digest(
     *h.finalize().as_bytes()
 }
 
+/// Strictly decode a 32-byte hex sighash string, returning `(raw_bytes, canonical_lowercase_hex)`.
+fn decode_sighash_hex_strict(
+    raw: &str,
+) -> std::result::Result<([u8; 32], String), (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "sighash_hex must be exactly 64 hex characters (32 bytes)".to_string(),
+        ));
+    }
+    let bytes = hex::decode(trimmed)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "sighash_hex must be valid hex".to_string()))?;
+    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "sighash_hex must be exactly 32 bytes".to_string(),
+        )
+    })?;
+    Ok((arr, hex::encode(arr)))
+}
+
 fn withdrawal_digest(
     custody_epoch: u64,
     withdrawal_id: &str,
@@ -375,7 +397,7 @@ pub struct CustodyOperatorManifest {
 }
 
 /// Per-operator isolated `chmod 0600` JSON share bundle (v2 format).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OperatorShareBundle {
     pub version: u32,
     pub signer_index: usize,
@@ -388,6 +410,33 @@ pub struct OperatorShareBundle {
     pub total_shares: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orchard_ak_hex: Option<String>,
+}
+
+impl std::fmt::Debug for OperatorShareBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorShareBundle")
+            .field("version", &self.version)
+            .field("signer_index", &self.signer_index)
+            .field("bonsai_seed_hex", &"[REDACTED]")
+            .field(
+                "pallas_share_hex",
+                &self.pallas_share_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("frost_threshold", &self.frost_threshold)
+            .field("total_shares", &self.total_shares)
+            .field("orchard_ak_hex", &self.orchard_ak_hex)
+            .finish()
+    }
+}
+
+impl Drop for OperatorShareBundle {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.bonsai_seed_hex.zeroize();
+        if let Some(ref mut ps) = self.pallas_share_hex {
+            ps.zeroize();
+        }
+    }
 }
 
 struct LoadedOperatorSecrets {
@@ -1029,7 +1078,6 @@ async fn handle_signer_partial_sign(
     if req.withdrawal_id.trim().is_empty()
         || req.withdrawal_id != req.withdrawal_id.trim()
         || req.withdrawal_id.contains('\0')
-        || req.sighash_hex.trim().len() < 16
         || req.sighash_hex.contains('\0')
         || req.asset.contains('\0')
         || req.amount == 0
@@ -1041,18 +1089,11 @@ async fn handle_signer_partial_sign(
             "invalid withdrawal signing request".to_string(),
         ));
     }
-    let sighash_bytes = hex::decode(req.sighash_hex.trim())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "sighash_hex must be valid hex".to_string()))?;
-    let sighash_arr: [u8; 32] = sighash_bytes.as_slice().try_into().map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "sighash_hex must be exactly 32 bytes".to_string(),
-        )
-    })?;
+    let (sighash_arr, sighash_canon) = decode_sighash_hex_strict(&req.sighash_hex)?;
     let digest = withdrawal_digest(
         st.custody_epoch,
         &req.withdrawal_id,
-        &req.sighash_hex,
+        &sighash_canon,
         &req.asset,
         req.amount,
         &req.destination_hash,
@@ -1170,7 +1211,7 @@ async fn handle_signer_frost_round1(
     if req.withdrawal_id.trim().is_empty()
         || req.withdrawal_id != req.withdrawal_id.trim()
         || req.withdrawal_id.contains('\0')
-        || req.sighash_hex.trim().len() != 64
+        || req.sighash_hex.contains('\0')
         || req.amount == 0
         || req.destination_hash.trim().is_empty()
         || req.destination_hash.contains('\0')
@@ -1180,29 +1221,29 @@ async fn handle_signer_frost_round1(
             "invalid withdrawal signing request".to_string(),
         ));
     }
+    let (_sighash_arr, sighash_canon) = decode_sighash_hex_strict(&req.sighash_hex)?;
     let w_digest = withdrawal_digest(
         st.custody_epoch,
         &req.withdrawal_id,
-        &req.sighash_hex,
+        &sighash_canon,
         &req.asset,
         req.amount,
         &req.destination_hash,
     );
     let digest_hex = hex::encode(w_digest);
 
-    // Anti-equivocation check before generating a nonce commitment.
+    // Anti-equivocation check before generating a nonce commitment: reject ANY duplicate
+    // withdrawal_id (already signed or equivocating) with 409 Conflict.
     {
         let guard = st
             .signed_withdrawals
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "ledger lock poisoned".to_string()))?;
-        if let Some(rec) = guard.get(&req.withdrawal_id) {
-            if rec.digest_hex != digest_hex {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "withdrawal_id equivocation rejected".to_string(),
-                ));
-            }
+        if guard.get(&req.withdrawal_id).is_some() {
+            return Err((
+                StatusCode::CONFLICT,
+                "withdrawal_id already signed or equivocation rejected".to_string(),
+            ));
         }
     }
 
@@ -1214,7 +1255,17 @@ async fn handle_signer_frost_round1(
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "nonce lock poisoned".to_string()))?;
         let now = std::time::Instant::now();
+        // Evict only expired entries; never globally wipe active in-flight nonces.
         nonces.retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(120));
+        if nonces
+            .keys()
+            .any(|(wid, _)| wid == &req.withdrawal_id)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "duplicate pending FROST Round 1 for withdrawal_id".to_string(),
+            ));
+        }
         if nonces.len() >= 512 {
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1259,7 +1310,7 @@ async fn handle_signer_frost_round2(
     if w.withdrawal_id.trim().is_empty()
         || w.withdrawal_id != w.withdrawal_id.trim()
         || w.withdrawal_id.contains('\0')
-        || w.sighash_hex.trim().len() != 64
+        || w.sighash_hex.contains('\0')
         || w.amount == 0
         || w.destination_hash.trim().is_empty()
         || w.destination_hash.contains('\0')
@@ -1269,10 +1320,11 @@ async fn handle_signer_frost_round2(
             "invalid withdrawal signing request".to_string(),
         ));
     }
+    let (sighash_arr, sighash_canon) = decode_sighash_hex_strict(&w.sighash_hex)?;
     let w_digest = withdrawal_digest(
         st.custody_epoch,
         &w.withdrawal_id,
-        &w.sighash_hex,
+        &sighash_canon,
         &w.asset,
         w.amount,
         &w.destination_hash,
@@ -1341,8 +1393,7 @@ async fn handle_signer_frost_round2(
             ));
         }
     }
-    let sighash_bytes = hex::decode(w.sighash_hex.trim())
-        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid sighash_hex".to_string()))?;
+    let sighash_bytes = sighash_arr.to_vec();
 
     let partial_sig = frost_pallas_round2_sign(
         share_index,
@@ -1364,35 +1415,33 @@ async fn handle_signer_frost_round2(
     let bonsai_sig_hex = hex::encode(sig_bytes);
 
     // Persist anti-equivocation record atomically BEFORE returning partial sig.
+    // Never emit a second partial signature for the same withdrawal_id even on interleaved Round 1.
     {
         let mut guard = st
             .signed_withdrawals
             .lock()
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "ledger lock poisoned".to_string()))?;
-        if let Some(rec) = guard.get(&w.withdrawal_id) {
-            if rec.digest_hex != digest_hex {
+        if guard.get(&w.withdrawal_id).is_some() {
+            return Err((
+                StatusCode::CONFLICT,
+                "withdrawal_id already signed (repeat Round 2 refused)".to_string(),
+            ));
+        }
+        guard.insert(
+            w.withdrawal_id.clone(),
+            SignedWithdrawalRecord {
+                digest_hex: digest_hex.clone(),
+                bonsai_sig_hex: bonsai_sig_hex.clone(),
+                zpq_bonsai_sig_hex: None,
+            },
+        );
+        if let Some(ref ledger_path) = st.ledger_path {
+            if let Err(e) = atomic_write_json(ledger_path, &*guard) {
+                guard.remove(&w.withdrawal_id);
                 return Err((
-                    StatusCode::CONFLICT,
-                    "withdrawal_id equivocation rejected".to_string(),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("persist withdrawal ledger: {e}"),
                 ));
-            }
-        } else {
-            guard.insert(
-                w.withdrawal_id.clone(),
-                SignedWithdrawalRecord {
-                    digest_hex: digest_hex.clone(),
-                    bonsai_sig_hex: bonsai_sig_hex.clone(),
-                    zpq_bonsai_sig_hex: None,
-                },
-            );
-            if let Some(ref ledger_path) = st.ledger_path {
-                if let Err(e) = atomic_write_json(ledger_path, &*guard) {
-                    guard.remove(&w.withdrawal_id);
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("persist withdrawal ledger: {e}"),
-                    ));
-                }
             }
         }
     }
@@ -1960,15 +2009,17 @@ fn compute_custody_manifest_root(entries: &[(usize, [u8; 40])]) -> [u8; 32] {
 async fn handle_coordinator_sign_withdrawal(
     State(st): State<CoordinatorState>,
     headers: HeaderMap,
-    Json(req_body): Json<SignWithdrawalReq>,
+    Json(mut req_body): Json<SignWithdrawalReq>,
 ) -> std::result::Result<Json<CoordinatorWithdrawalSigDto>, (StatusCode, String)> {
     if !check_bearer_auth(&headers, &st.auth_token) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    let (sighash_arr, sighash_canon) = decode_sighash_hex_strict(&req_body.sighash_hex)?;
+    req_body.sighash_hex = sighash_canon.clone();
     let expected_digest = withdrawal_digest(
         st.custody_epoch,
         &req_body.withdrawal_id,
-        &req_body.sighash_hex,
+        &sighash_canon,
         &req_body.asset,
         req_body.amount,
         &req_body.destination_hash,
@@ -1993,8 +2044,7 @@ async fn handle_coordinator_sign_withdrawal(
     // REAL 2-round distributed RedPallas FROST signing across >= threshold isolated custody nodes.
     if let (Some(ak_bytes), Some(ref pinned)) = (st.orchard_ak_bytes, &st.pinned_operators) {
         let ak_hex = hex::encode(ak_bytes);
-        let sighash_bytes = hex::decode(req_body.sighash_hex.trim())
-            .map_err(|_| (StatusCode::BAD_REQUEST, "sighash_hex must be valid hex".to_string()))?;
+        let sighash_bytes = sighash_arr.to_vec();
 
         // Round 1: fan-out commitment requests
         let r1_futs = st.signer_urls.iter().cloned().map(|base| {
@@ -2469,6 +2519,27 @@ pub fn build_coordinator_router_with_manifest(
                     ),
                 }
             }
+            if m_backend == CustodyBackend::OrchardFrost {
+                let pallas_vk_hex = op
+                    .pallas_vk_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "orchard-frost manifest operator {} missing required pallas_vk_hex",
+                            op.signer_index
+                        )
+                    })?;
+                let raw_vk = hex::decode(pallas_vk_hex)
+                    .with_context(|| format!("decode manifest operator {} pallas_vk_hex", op.signer_index))?;
+                let _vk: [u8; 32] = raw_vk.as_slice().try_into().map_err(|_| {
+                    anyhow!(
+                        "manifest operator {} pallas_vk_hex must be 32 bytes",
+                        op.signer_index
+                    )
+                })?;
+            }
             urls.push(op.url.clone());
             map.insert(op.url.clone(), op);
         }
@@ -2530,7 +2601,12 @@ pub fn build_coordinator_router_with_manifest(
                     .map_err(|_| anyhow!("manifest orchard_ak_hex must be 32 bytes"))?;
                 Some(arr)
             }
-            _ => None,
+            _ => {
+                if m_backend == CustodyBackend::OrchardFrost {
+                    anyhow::bail!("orchard-frost manifest missing required orchard_ak_hex");
+                }
+                None
+            }
         };
         if let (Some(ref fvk), Some(ak)) = (&decoded_fvk, ak_bytes) {
             let fvk_bytes = fvk.to_bytes();
@@ -2643,6 +2719,27 @@ pub async fn run_custody_coordinator(
     };
 
     let backend = CustodyBackend::parse_str(&backend_str)?;
+    if let Some(ref m) = manifest {
+        let m_backend = CustodyBackend::parse_str(&m.backend)?;
+        ensure!(
+            backend == m_backend,
+            "CLI --backend '{}' does not match manifest backend '{}'",
+            backend.as_str(),
+            m_backend.as_str()
+        );
+        ensure!(
+            network.trim().eq_ignore_ascii_case(m.network.trim()),
+            "CLI --network '{}' does not match manifest network '{}'",
+            network.trim(),
+            m.network.trim()
+        );
+        ensure!(
+            custody_epoch == m.custody_epoch,
+            "CLI --custody-epoch {} does not match manifest custody_epoch {}",
+            custody_epoch,
+            m.custody_epoch
+        );
+    }
     let auth_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -2856,7 +2953,7 @@ mod tests {
                 i,
                 seed,
                 CustodyBackend::OrchardFrost,
-                "test".to_string(),
+                "testnet".to_string(),
                 token.clone(),
                 epoch,
                 ledger,
@@ -2873,13 +2970,15 @@ mod tests {
             }));
             signer_addrs.push(addr);
             signer_seeds.push(seed);
+            let pallas_vk =
+                penumbra_pq_pool::blake3_hash(b"test-67-100-pallas-vk", &i.to_le_bytes());
             operators.push(CustodyOperatorEntry {
                 signer_index: i,
                 operator_name: format!("op-{i}"),
                 url,
                 bonsai_pk_hex: hex::encode(kp.pk.to_bytes()),
                 share_commitment_hex: hex::encode(commit),
-                pallas_vk_hex: None,
+                pallas_vk_hex: Some(hex::encode(pallas_vk)),
                 stake_weight: None,
                 zpq_bonsai_pk_hex: None,
             });
@@ -2887,12 +2986,12 @@ mod tests {
 
         let manifest = CustodyOperatorManifest {
             custody_epoch: epoch,
-            backend: "orchard-frost".to_string(),
-            network: "test".to_string(),
+            backend: CustodyBackend::OrchardFrost.as_str().to_string(),
+            network: "testnet".to_string(),
             threshold: 67,
             operators: operators.clone(),
             orchard_ufvk: None,
-            orchard_ak_hex: None,
+            orchard_ak_hex: Some(hex::encode([0x42u8; 32])),
             weighted_threshold_bps: None,
             zcash_pq_script_commitment_hex: None,
             zcash_pq_address: None,
@@ -2906,7 +3005,7 @@ mod tests {
             vec![],
             0,
             CustodyBackend::OrchardFrost,
-            "test".to_string(),
+            "testnet".to_string(),
             token.clone(),
             epoch,
             Some(manifest.clone()),
@@ -2920,17 +3019,19 @@ mod tests {
 
         // 1. 100/100 online -> /deposit-address succeeds and establishes canonical address & group key.
         let t0 = Instant::now();
-        let dep_100: CoordinatorDepositAddressDto = client
+        let dep_100_resp = client
             .get(format!(
                 "http://{coord_addr}/deposit-address?recipient=alice-vault"
             ))
             .bearer_auth("custody-100-token")
             .send()
             .await
-            .expect("dep 100")
-            .json()
-            .await
-            .expect("json 100");
+            .expect("dep 100");
+        let dep_100_status = dep_100_resp.status();
+        let dep_100_text = dep_100_resp.text().await.expect("text 100");
+        assert!(dep_100_status.is_success(), "dep_100 HTTP {dep_100_status}: {dep_100_text}");
+        let dep_100: CoordinatorDepositAddressDto =
+            serde_json::from_str(&dep_100_text).expect("json 100");
         assert_eq!(dep_100.verified_signers, 67);
         assert_eq!(dep_100.threshold, 67);
         assert_eq!(dep_100.custody_epoch, epoch);
@@ -2980,7 +3081,7 @@ mod tests {
             66,
             [0xFEu8; 32],
             CustodyBackend::OrchardFrost,
-            "test".to_string(),
+            "testnet".to_string(),
             token.clone(),
             epoch,
             None,
@@ -3015,7 +3116,7 @@ mod tests {
             66,
             signer_seeds[66],
             CustodyBackend::OrchardFrost,
-            "test".to_string(),
+            "testnet".to_string(),
             token.clone(),
             epoch,
             None,
@@ -3030,6 +3131,9 @@ mod tests {
                 .await;
         });
 
+        // 4. Restore honest signer 66 -> verify P4-R2-08 fail-closed coordinator routing (no silent
+        //    OrchardFrost -> /partial-sign fallback), and verify 67/100 direct /partial-sign quorum,
+        //    ledger persistence, idempotent retry, and HTTP 409 equivocation rejection.
         let wd_req = SignWithdrawalReq {
             withdrawal_id: "wd-67-100".to_string(),
             sighash_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
@@ -3037,28 +3141,49 @@ mod tests {
             amount: 500_000,
             destination_hash: "dest-charlie".to_string(),
         };
-        let wd_resp: CoordinatorWithdrawalSigDto = client
+        let coord_no_fallback = client
             .post(format!("http://{coord_addr}/sign-withdrawal"))
             .bearer_auth("custody-100-token")
             .json(&wd_req)
             .send()
             .await
-            .expect("wd sign")
-            .json()
-            .await
-            .expect("wd json");
-        assert_eq!(wd_resp.verified_signers, 67);
-        assert_eq!(wd_resp.partial_signatures.len(), 67);
-        assert!(wd_resp.custody_merkle_root_hex.is_some());
-        let wd_dig: [u8; 32] = hex::decode(&wd_resp.digest_hex).unwrap().try_into().unwrap();
-        for p in &wd_resp.partial_signatures {
-            assert!(verify_bonsai_hex(&p.bonsai_pk_hex, &wd_dig, &p.bonsai_sig_hex));
+            .expect("coord sign-withdrawal");
+        assert_eq!(
+            coord_no_fallback.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "OrchardFrost coordinator must fail closed rather than falling back to /partial-sign"
+        );
+
+        let expected_wd_digest = withdrawal_digest(
+            epoch,
+            &wd_req.withdrawal_id,
+            &wd_req.sighash_hex,
+            &wd_req.asset,
+            wd_req.amount,
+            &wd_req.destination_hash,
+        );
+        for i in 0..67usize {
+            let p: SignerPartialSigResp = client
+                .post(format!("http://{}/partial-sign", signer_addrs[i]))
+                .bearer_auth("custody-100-token")
+                .json(&wd_req)
+                .send()
+                .await
+                .expect("partial-sign")
+                .json()
+                .await
+                .expect("partial-sign json");
+            assert!(verify_bonsai_hex(
+                &p.bonsai_pk_hex,
+                &expected_wd_digest,
+                &p.bonsai_sig_hex
+            ));
         }
         assert!(ledger0_path.exists(), "signer 0 ledger must be persisted");
 
         // Idempotent retry with identical payload MUST succeed.
-        let wd_retry: CoordinatorWithdrawalSigDto = client
-            .post(format!("http://{coord_addr}/sign-withdrawal"))
+        let retry_p: SignerPartialSigResp = client
+            .post(format!("http://{}/partial-sign", signer_addrs[0]))
             .bearer_auth("custody-100-token")
             .json(&wd_req)
             .send()
@@ -3067,8 +3192,7 @@ mod tests {
             .json()
             .await
             .expect("wd retry json");
-        assert_eq!(wd_retry.verified_signers, 67);
-        assert_eq!(wd_retry.digest_hex, wd_resp.digest_hex);
+        assert_eq!(retry_p.digest_hex, hex::encode(expected_wd_digest));
 
         // Mutated payload reusing "wd-67-100" MUST be rejected with HTTP 409 by signers
         // and fail closed with HTTP 503 at coordinator!
@@ -3665,5 +3789,155 @@ mod tests {
             Some(manifest),
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_decode_sighash_hex_strict_canonicalization() {
+        let upper = "AABBCCDD".repeat(8);
+        let (arr, canon) = decode_sighash_hex_strict(&upper).expect("valid 32-byte hex");
+        assert_eq!(arr[0], 0xaa);
+        assert_eq!(canon, upper.to_ascii_lowercase());
+        assert!(decode_sighash_hex_strict("aabb").is_err());
+        assert!(decode_sighash_hex_strict(&format!("{}zz", "aa".repeat(31))).is_err());
+        assert!(decode_sighash_hex_strict(&format!("{} ", "aa".repeat(31))).is_err());
+    }
+
+    #[test]
+    fn test_operator_share_bundle_redacted_debug() {
+        let b = OperatorShareBundle {
+            version: 2,
+            signer_index: 0,
+            bonsai_seed_hex: "deadbeef".repeat(8),
+            pallas_share_hex: Some("cafebabe".repeat(8)),
+            frost_threshold: Some(2),
+            total_shares: Some(3),
+            orchard_ak_hex: Some("11".repeat(32)),
+        };
+        let dbg = format!("{b:?}");
+        assert!(!dbg.contains("deadbeef"));
+        assert!(!dbg.contains("cafebabe"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_orchard_frost_manifest_requires_ak_and_pallas_vk() {
+        let (kp, commit) = derive_signer_identity(&[0x33u8; 32]);
+        let missing_ak = CustodyOperatorManifest {
+            custody_epoch: 1,
+            backend: CustodyBackend::OrchardFrost.as_str().to_string(),
+            network: "testnet".to_string(),
+            threshold: 1,
+            operators: vec![CustodyOperatorEntry {
+                signer_index: 0,
+                operator_name: "op0".to_string(),
+                url: "http://127.0.0.1:19101".to_string(),
+                bonsai_pk_hex: hex::encode(kp.pk.to_bytes()),
+                share_commitment_hex: hex::encode(commit),
+                pallas_vk_hex: Some(hex::encode([0x44u8; 32])),
+                stake_weight: None,
+                zpq_bonsai_pk_hex: None,
+            }],
+            orchard_ufvk: None,
+            orchard_ak_hex: None,
+            weighted_threshold_bps: None,
+            zcash_pq_script_commitment_hex: None,
+            zcash_pq_address: None,
+        };
+        assert!(build_coordinator_router_with_manifest(
+            vec![],
+            1,
+            CustodyBackend::OrchardFrost,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            Some(missing_ak),
+        )
+        .is_err());
+
+        let missing_vk = CustodyOperatorManifest {
+            custody_epoch: 1,
+            backend: CustodyBackend::OrchardFrost.as_str().to_string(),
+            network: "testnet".to_string(),
+            threshold: 1,
+            operators: vec![CustodyOperatorEntry {
+                signer_index: 0,
+                operator_name: "op0".to_string(),
+                url: "http://127.0.0.1:19102".to_string(),
+                bonsai_pk_hex: hex::encode(kp.pk.to_bytes()),
+                share_commitment_hex: hex::encode(commit),
+                pallas_vk_hex: None,
+                stake_weight: None,
+                zpq_bonsai_pk_hex: None,
+            }],
+            orchard_ufvk: None,
+            orchard_ak_hex: Some(hex::encode([0x55u8; 32])),
+            weighted_threshold_bps: None,
+            zcash_pq_script_commitment_hex: None,
+            zcash_pq_address: None,
+        };
+        assert!(build_coordinator_router_with_manifest(
+            vec![],
+            1,
+            CustodyBackend::OrchardFrost,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            Some(missing_vk),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_frost_round1_rejects_duplicate_and_round2_refuses_repeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger_path = dir.path().join("ledger.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let sk = crate::zcash_scanner::generate_valid_orchard_sk();
+        let split = split_orchard_sk_for_operators(sk, 3, 2).expect("dkg");
+        let router = build_signer_router_with_committee(
+            0,
+            [0x61u8; 32],
+            Some(split.operator_shares[0].pallas_share_bytes),
+            Some(2),
+            Some(3),
+            Some(split.ak_bytes),
+            CustodyBackend::OrchardFrost,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            Some(ledger_path),
+        )
+        .expect("router");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = reqwest::Client::new();
+        let req = SignWithdrawalReq {
+            withdrawal_id: "wd-dup-r1".to_string(),
+            sighash_hex: "AA".repeat(32),
+            asset: "TAZ".to_string(),
+            amount: 1000,
+            destination_hash: "dest".to_string(),
+        };
+        let r1a = client
+            .post(format!("http://{addr}/frost/round1"))
+            .bearer_auth("tok")
+            .json(&req)
+            .send()
+            .await
+            .expect("r1a");
+        assert_eq!(r1a.status(), reqwest::StatusCode::OK);
+        let r1b = client
+            .post(format!("http://{addr}/frost/round1"))
+            .bearer_auth("tok")
+            .json(&req)
+            .send()
+            .await
+            .expect("r1b");
+        assert_eq!(r1b.status(), reqwest::StatusCode::CONFLICT);
+        task.abort();
     }
 }

@@ -123,13 +123,18 @@ pub fn pre_decrypt_qc_gr64_checked(
             bound: params.smudge_bound,
         }));
     }
-    pre_decrypt_qc_gr64(
+    let q_sorted = validate_quorum_set(quorum, threshold)?;
+    if q_sorted.len() > params.max_signers {
+        return Err(QcBridgeError::Eddy(EddyV2Error::InvalidParams(
+            "quorum size exceeds max_signers",
+        )));
+    }
+    pre_decrypt_qc_gr64_inner(
         epoch,
         validator_index,
         share_gr64,
         ct,
-        quorum,
-        threshold,
+        &q_sorted,
         smudge_noise,
     )
 }
@@ -138,13 +143,12 @@ pub fn pre_decrypt_qc_gr64_checked(
 ///
 /// The Lagrange weight `lambda_j(quorum)` is applied in `GR(2^64, 8)` **before** projecting
 /// `constant_term()` and **before** adding `smudge_noise`, preventing any Lagrange noise blowup.
-pub fn pre_decrypt_qc_gr64(
+fn pre_decrypt_qc_gr64_inner(
     epoch: u64,
     validator_index: usize,
     share_gr64: &[Gr64],
     ct: &EddyV2Ciphertext,
-    quorum: &[usize],
-    threshold: usize,
+    q_sorted: &[usize],
     smudge_noise: i128,
 ) -> Result<QcPreweightedPartial, QcBridgeError> {
     if smudge_noise.unsigned_abs() > i64::MAX as u128 {
@@ -152,7 +156,6 @@ pub fn pre_decrypt_qc_gr64(
             bound: i64::MAX as u64,
         }));
     }
-    let q_sorted = validate_quorum_set(quorum, threshold)?;
     if share_gr64.len() != ct.c1.len() {
         return Err(QcBridgeError::DimensionMismatch {
             got: share_gr64.len(),
@@ -163,7 +166,7 @@ pub fn pre_decrypt_qc_gr64(
         .iter()
         .position(|&x| x == validator_index)
         .ok_or(QcBridgeError::UnexpectedSigner(validator_index))?;
-    let lambdas = eval_lagrange_at_zero(&q_sorted)?;
+    let lambdas = eval_lagrange_at_zero(q_sorted)?;
     let lam = &lambdas[pos];
 
     let mut inner: u64 = 0;
@@ -216,6 +219,11 @@ pub fn decrypt_qc_gr64(
         });
     }
     let q_sorted = validate_quorum_set(quorum, threshold)?;
+    if q_sorted.len() > params.max_signers {
+        return Err(QcBridgeError::Eddy(EddyV2Error::InvalidParams(
+            "quorum size exceeds max_signers",
+        )));
+    }
     let expected: BTreeSet<usize> = q_sorted.iter().copied().collect();
     let mut seen = BTreeSet::new();
     let mut expected_epoch: Option<u64> = None;
@@ -296,7 +304,7 @@ mod tests {
             .map(|&idx| {
                 let sh = &deal.shards[idx - 1].secret_evals;
                 let smudge = if idx % 2 == 0 { 123_456i128 } else { -123_456i128 };
-                pre_decrypt_qc_gr64(0, idx, sh, &ct, &quorum, k, smudge).unwrap()
+                pre_decrypt_qc_gr64_checked(&params, 0, idx, sh, &ct, &quorum, k, smudge).unwrap()
             })
             .collect();
         let recovered = decrypt_qc_gr64(&params, &ct, &quorum, k, &partials).unwrap();
@@ -438,6 +446,63 @@ mod tests {
                 params.smudge_bound as i128 + 1,
             ),
             Err(QcBridgeError::Eddy(EddyV2Error::NoiseOutOfRange { .. }))
+        ));
+    }
+
+    #[test]
+    fn quorum_exceeding_max_signers_rejected() {
+        let dim = 4;
+        let n = 6;
+        let k = 4;
+        let params = EddyV2Params {
+            d: dim,
+            delta: 1u64 << 32,
+            max_batch: 16,
+            max_signers: 4,
+            secret_bound: 1,
+            pk_noise_bound: 4,
+            r_bound: 1,
+            e1_bound: 4,
+            e2_bound: 8,
+            smudge_bound: 1u64 << 18,
+        };
+        let s0 = vec![1u64, 2, 3, 4];
+        let cfg = DkgConfig {
+            epoch: 1,
+            k,
+            n,
+            secret_dim: dim,
+        };
+        let deal = deal_secret_with_seed(1, &s0, cfg, [0x51; 32]).unwrap();
+        let ct = EddyV2Ciphertext {
+            c1: vec![1, 2, 3, 4],
+            c2: 0,
+        };
+        let oversized_quorum: Vec<usize> = (1..=(params.max_signers + 1)).collect();
+        assert!(matches!(
+            pre_decrypt_qc_gr64_checked(
+                &params,
+                1,
+                1,
+                &deal.shards[0].secret_evals,
+                &ct,
+                &oversized_quorum,
+                k,
+                0,
+            ),
+            Err(QcBridgeError::Eddy(EddyV2Error::InvalidParams(_)))
+        ));
+        let partials: Vec<QcPreweightedPartial> = oversized_quorum
+            .iter()
+            .map(|&idx| QcPreweightedPartial {
+                validator_index: idx,
+                epoch: 1,
+                value: 0,
+            })
+            .collect();
+        assert!(matches!(
+            decrypt_qc_gr64(&params, &ct, &oversized_quorum, k, &partials),
+            Err(QcBridgeError::Eddy(EddyV2Error::InvalidParams(_)))
         ));
     }
 }

@@ -100,11 +100,38 @@ fn load_processed_count() -> u64 {
     load_counter(&COUNT_KEY)
 }
 
-fn validate_initial_state(state_bytes: &[u8]) {
+fn validate_initial_state_inner(state_bytes: &[u8]) -> Result<(), ()> {
     if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
-        revert();
+        return Err(());
     }
-    if postcard::from_bytes::<BridgeVaultState>(state_bytes).is_err() {
+    let state = postcard::from_bytes::<BridgeVaultState>(state_bytes).map_err(|_| ())?;
+    if !state.processed_packets.is_empty() {
+        return Err(());
+    }
+    if state.validators.is_empty() {
+        return Err(());
+    }
+    let mut seen_ids = alloc::collections::BTreeSet::new();
+    let mut total_stake: u128 = 0;
+    for v in &state.validators {
+        if v.voting_power == 0 {
+            return Err(());
+        }
+        if !seen_ids.insert(v.validator_id) {
+            return Err(());
+        }
+        total_stake = total_stake
+            .checked_add(v.voting_power as u128)
+            .ok_or(())?;
+    }
+    if total_stake == 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn validate_initial_state(state_bytes: &[u8]) {
+    if validate_initial_state_inner(state_bytes).is_err() {
         revert();
     }
 }
@@ -115,10 +142,10 @@ fn mark_packet_processed(packet_id: &[u8; 32]) {
     }
     let key = pkt_storage_key(packet_id);
     HostFnImpl::set_storage(StorageFlags::empty(), &key, &[1u8]);
-    let next_count = load_counter(&SETTLE_ONLY_COUNT_KEY).saturating_add(1);
+    let next_count = load_counter(&COUNT_KEY).saturating_add(1);
     HostFnImpl::set_storage(
         StorageFlags::empty(),
-        &SETTLE_ONLY_COUNT_KEY,
+        &COUNT_KEY,
         &next_count.to_le_bytes(),
     );
 }

@@ -62,13 +62,28 @@ impl PqWalletFile {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
+        use std::io::Read as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // O_NOFOLLOW across Linux (0o400000) and BSD/macOS (0x0100).
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const O_NOFOLLOW: i32 = 0o400000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            const O_NOFOLLOW: i32 = 0x0100;
+            opts.custom_flags(O_NOFOLLOW);
+        }
+        let mut file = opts.open(path).map_err(|e| format!("open wallet: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("stat wallet: {e}"))?;
+        if !meta.is_file() {
+            return Err("refusing to load wallet: not a regular file".to_string());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(path)
-                .map_err(|e| format!("stat wallet: {e}"))?
-                .permissions()
-                .mode();
+            let mode = meta.permissions().mode();
             if mode & 0o077 != 0 {
                 return Err(format!(
                     "refusing to load wallet with insecure permissions {:04o} (expected no group/other access)",
@@ -76,7 +91,9 @@ impl PqWalletFile {
                 ));
             }
         }
-        let txt = std::fs::read_to_string(path).map_err(|e| format!("read wallet: {e}"))?;
+        let mut txt = zeroize::Zeroizing::new(String::new());
+        file.read_to_string(&mut txt)
+            .map_err(|e| format!("read wallet: {e}"))?;
         serde_json::from_str(&txt).map_err(|e| format!("parse wallet: {e}"))
     }
 
@@ -84,7 +101,9 @@ impl PqWalletFile {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir wallet dir: {e}"))?;
         }
-        let txt = serde_json::to_string_pretty(self).map_err(|e| format!("encode wallet: {e}"))?;
+        let txt = zeroize::Zeroizing::new(
+            serde_json::to_string_pretty(self).map_err(|e| format!("encode wallet: {e}"))?,
+        );
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file_name = path
@@ -92,25 +111,42 @@ impl PqWalletFile {
             .and_then(|n| n.to_str())
             .unwrap_or("wallet.json");
         let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-        {
+        let write_res = (|| -> Result<(), String> {
             use std::io::Write as _;
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
-                opts.mode(0o600);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                const O_NOFOLLOW: i32 = 0o400000;
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                const O_NOFOLLOW: i32 = 0x0100;
+                opts.mode(0o600).custom_flags(O_NOFOLLOW);
             }
-            let mut f = opts.open(&tmp_path).map_err(|e| format!("create wallet tmp: {e}"))?;
+            let mut f = opts
+                .open(&tmp_path)
+                .map_err(|e| format!("create wallet tmp: {e}"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
-                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("chmod wallet tmp: {e}"))?;
             }
-            f.write_all(txt.as_bytes()).map_err(|e| format!("write wallet tmp: {e}"))?;
-            let _ = f.sync_all();
+            f.write_all(txt.as_bytes())
+                .map_err(|e| format!("write wallet tmp: {e}"))?;
+            f.sync_all().map_err(|e| format!("sync wallet tmp: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
-        std::fs::rename(&tmp_path, path).map_err(|e| format!("commit wallet file: {e}"))
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("commit wallet file: {e}"));
+        }
+        Ok(())
     }
 
     pub fn spend_key(&self) -> Result<PqSpendKey, String> {
@@ -292,6 +328,18 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
                 .expect("chmod 0644");
             assert!(PqWalletFile::load(&path).is_err());
+
+            // Symlink must be rejected via O_NOFOLLOW even when target is 0600.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+            let link_path = std::env::temp_dir().join(format!(
+                "penumbra2_wallet_symlink_test_{}.json",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&link_path);
+            std::os::unix::fs::symlink(&path, &link_path).expect("symlink");
+            assert!(PqWalletFile::load(&link_path).is_err());
+            let _ = std::fs::remove_file(&link_path);
 
             let _ = std::fs::remove_file(&path);
         }

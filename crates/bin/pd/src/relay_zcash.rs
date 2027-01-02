@@ -22,7 +22,7 @@ use crate::zcash_intent_light_client::{
     compute_nu5_block_commitments, flyclient_sample_target_work, hash_meets_target,
     u256_checked_add_le, u256_cmp_le, u256_shr_le, verify_equihash_200_9, FlyClientProof,
     FlyClientSampledLeaf, FlyClientTrailingCommitment, ZcashBlockHeader, Zip221MmrBuilder,
-    Zip221NodeV2, DEFAULT_FLYCLIENT_SAMPLES, FLYCLIENT_DELTA_LOG2, NU5_TESTNET_BRANCH_ID,
+    Zip221NodeV2, DEFAULT_FLYCLIENT_SAMPLES, FLYCLIENT_DELTA_LOG2,
 };
 
 #[derive(Clone, Debug)]
@@ -235,8 +235,11 @@ async fn fetch_chain_epoch_meta(
     let branch_hex = info
         .pointer("/consensus/chaintip")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let branch_id = u32::from_str_radix(branch_hex.trim(), 16).unwrap_or(NU5_TESTNET_BRANCH_ID);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing /consensus/chaintip in getblockchaininfo (refusing default branch ID)"))?;
+    let branch_id = u32::from_str_radix(branch_hex, 16)
+        .with_context(|| format!("invalid /consensus/chaintip hex '{branch_hex}'"))?;
 
     let epoch_start = if let Some(h) = epoch_override {
         h

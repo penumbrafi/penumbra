@@ -4,16 +4,27 @@ namespace PenumbraV2.PqBridgeContract
 def qmdbBitActive (bitmapWord loc : Nat) : Bool :=
   ((bitmapWord >>> (loc % 64)) &&& 1) == 1
 
+/-- Exact equivalence between `qmdbBitActive` and bit `(loc % 64)` of `bitmapWord`. -/
+theorem qmdb_bit_active_iff (bitmapWord loc : Nat) :
+    qmdbBitActive bitmapWord loc = true ↔ (bitmapWord / 2 ^ (loc % 64)) % 2 = 1 := by
+  unfold qmdbBitActive
+  rw [beq_iff_eq, Nat.shiftRight_eq_div_pow, Nat.and_one_is_mod]
+
 /-- **Theorem (`qmdb_inactive_bit_rejected`):**
     If bit `loc % 64` of `bitmapWord` is `0`, `qmdbBitActive` strictly returns `false`
     (blocking deleted or overwritten QMDB log entries). -/
 theorem qmdb_inactive_bit_rejected (bitmapWord loc : Nat)
     (hzero : ((bitmapWord >>> (loc % 64)) &&& 1) = 0) :
     qmdbBitActive bitmapWord loc = false := by
-  unfold qmdbBitActive
-  simp [hzero]
+  cases h : qmdbBitActive bitmapWord loc
+  · rfl
+  · exfalso
+    have hbit := (qmdb_bit_active_iff bitmapWord loc).mp h
+    rw [Nat.shiftRight_eq_div_pow, Nat.and_one_is_mod] at hzero
+    omega
 
-/-- Recursive MMR mountain lookup matching `qmdb.rs:149-162` (scanning descending heights). -/
+/-- Recursive MMR mountain lookup matching `qmdb.rs:142-176` (scanning descending heights
+    after enforcing `h < 63`, strictly descending heights, and `sum(2^h_i) = leaf_count`). -/
 def findMountain (loc start : Nat) : List (Nat × Nat) → Option (Nat × Nat)
   | [] => none
   | (h, peak) :: rest =>
@@ -21,27 +32,76 @@ def findMountain (loc start : Nat) : List (Nat × Nat) → Option (Nat × Nat)
       if loc < start + size then some (h, peak)
       else findMountain loc (start + size) rest
 
-/-- **Theorem (`qmdb_mountain_interval_disjoint`):**
-    If `findMountain` returns `some (h, peak)`, then `h` is guaranteed to lie inside the
-    mountain list AND `loc` lies strictly below `start + sum(2^h_i)`. -/
+/-- Exact leaf span covered by a list of MMR mountains starting at `start`. -/
+def mountainsTotalLeaves : List (Nat × Nat) → Nat
+  | [] => 0
+  | (h, _) :: rest => 2 ^ h + mountainsTotalLeaves rest
+
+/-- Strict descending height invariant matching `qmdb.rs:142-158` (`peaks_asc` reversed). -/
+def StrictlyDescendingHeights : List (Nat × Nat) → Prop
+  | [] => True
+  | (h, _) :: rest =>
+      h < 63 ∧ (∀ hp ∈ rest, hp.1 < h) ∧ StrictlyDescendingHeights rest
+
+/-- Exact mountain interval match returning `(h, peak, mountainStart)`. -/
+def findMountainWithStart (loc start : Nat) : List (Nat × Nat) → Option (Nat × Nat × Nat)
+  | [] => none
+  | (h, peak) :: rest =>
+      let size := 2 ^ h
+      if loc < start + size then some (h, peak, start)
+      else findMountainWithStart loc (start + size) rest
+
+/-- **Theorem (`qmdb_mountain_exact_interval`):**
+    Starting from any `start ≤ loc`, if `findMountainWithStart` selects `(h, peak, mStart)`,
+    then `(h, peak) ∈ peaks`, `start ≤ mStart ≤ loc < mStart + 2^h`, and
+    `loc < start + mountainsTotalLeaves peaks`. -/
+theorem qmdb_mountain_exact_interval (loc start : Nat) (peaks : List (Nat × Nat))
+    (hle0 : start ≤ loc) {h peak mStart : Nat}
+    (hf : findMountainWithStart loc start peaks = some (h, peak, mStart)) :
+    (h, peak) ∈ peaks ∧
+    start ≤ mStart ∧
+    mStart ≤ loc ∧
+    loc < mStart + 2 ^ h ∧
+    loc < start + mountainsTotalLeaves peaks := by
+  induction peaks generalizing start with
+  | nil => simp [findMountainWithStart] at hf
+  | cons hp rest ih =>
+    rcases hp with ⟨h0, p0⟩
+    unfold findMountainWithStart at hf
+    unfold mountainsTotalLeaves
+    dsimp only at hf
+    split at hf
+    · rename_i hlt
+      cases hf
+      refine ⟨List.mem_cons_self, Nat.le_refl _, hle0, hlt, ?_⟩
+      omega
+    · rename_i hnlt
+      have hle_next : start + 2 ^ h0 ≤ loc := Nat.le_of_not_lt hnlt
+      obtain ⟨hmem, hsm, hml, hlt, htot⟩ := ih (start + 2 ^ h0) hle_next hf
+      refine ⟨List.mem_cons_of_mem _ hmem,
+              Nat.le_trans (Nat.le_add_right start (2 ^ h0)) hsm,
+              hml, hlt, ?_⟩
+      omega
+
+/-- **Theorem (`qmdb_mountain_interval_bounds`):**
+    If `findMountain` returns `some (h, peak)` starting at `0`, then `(h, peak) ∈ peaks`
+    and `loc < mountainsTotalLeaves peaks` (exact `qmdb.rs:142-176` bound). -/
 theorem qmdb_mountain_interval_bounds (loc start : Nat) (peaks : List (Nat × Nat))
     {h peak : Nat} (hf : findMountain loc start peaks = some (h, peak)) :
-    (h, peak) ∈ peaks ∧
-    start ≤ loc ∨ (loc < start ∧ (h, peak) ∈ peaks) := by
+    (h, peak) ∈ peaks ∧ loc < start + mountainsTotalLeaves peaks := by
   induction peaks generalizing start with
   | nil => simp [findMountain] at hf
   | cons hp rest ih =>
     rcases hp with ⟨h0, p0⟩
     unfold findMountain at hf
+    unfold mountainsTotalLeaves
     dsimp only at hf
     split at hf
-    · cases hf
-      by_cases hle : start ≤ loc
-      · left; exact ⟨List.mem_cons_self, hle⟩
-      · right; exact ⟨by omega, List.mem_cons_self⟩
-    · rcases ih (start + 2 ^ h0) hf with ⟨hmem, hle⟩ | ⟨hlt, hmem⟩
-      · left; exact ⟨List.mem_cons_of_mem _ hmem, Nat.le_trans (Nat.le_add_right start (2 ^ h0)) hle⟩
-      · exact absurd hlt ‹¬ loc < start + 2 ^ h0›
+    · rename_i hlt
+      cases hf
+      exact ⟨List.mem_cons_self, by omega⟩
+    · obtain ⟨hmem, htot⟩ := ih (start + 2 ^ h0) hf
+      exact ⟨List.mem_cons_of_mem _ hmem, by omega⟩
 
 /-- Abstract model of the `#![no_std]` `BridgeVaultState` (`crates/pq/pq-bridge-contract/src/lib.rs`). -/
 structure BridgeVaultModel where

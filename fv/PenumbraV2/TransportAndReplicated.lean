@@ -9,10 +9,11 @@
 
 namespace PenumbraV2.TransportAndReplicated
 
-/-- Abstract PQ3 handshake transcript parameters binding static Bonsai identities & ephemerals. -/
+/-- Abstract PQ3/PQ4/PQ5 handshake transcript parameters binding chain ID, static keys & ephemerals. -/
 structure Pq3Transcript where
   magicServer : Nat
   magicClient : Nat
+  chainIdHash : Nat
   serverIdx   : Nat
   clientIdx   : Nat
   serverPk    : Nat
@@ -23,12 +24,13 @@ structure Pq3Transcript where
   clientX     : Nat
   deriving DecidableEq, Repr
 
-/-- 1. Under a collision-resistant hash, binding static Bonsai keys & indices ensures any
-       difference in peer identity, static key, or protocol magic yields a distinct transcript. -/
+/-- 1. Under a collision-resistant hash, binding chain ID, static Bonsai keys & indices ensures any
+       difference in chain ID, peer identity, static key, or protocol magic yields a distinct transcript. -/
 theorem pq3_transcript_binds_identities_and_keys
     {H : Pq3Transcript → Nat} (hCR : Function.Injective H)
     (t1 t2 : Pq3Transcript)
     (hSame : H t1 = H t2) :
+    t1.chainIdHash = t2.chainIdHash ∧
     t1.serverPk = t2.serverPk ∧
     t1.clientPk = t2.clientPk ∧
     t1.serverIdx = t2.serverIdx ∧
@@ -37,7 +39,7 @@ theorem pq3_transcript_binds_identities_and_keys
     t1.magicClient = t2.magicClient := by
   have heq : t1 = t2 := hCR hSame
   subst heq
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Client-side PQ3 index guard matching `PqAuthSession::connect_client`. -/
 def validClientPeerIndices (myIdx peerIdx n : Nat) : Bool :=

@@ -579,10 +579,14 @@ async fn cache_and_relay_base_outputs(
     finalized_l1: u64,
 ) -> Result<()> {
     let cache_path = base_output_cache_path();
-    let mut cache: BaseOutputCache = std::fs::read_to_string(&cache_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut cache: BaseOutputCache = match std::fs::read_to_string(&cache_path) {
+        Ok(s) => serde_json::from_str(&s)
+            .with_context(|| format!("corrupt BaseOutputCache at {} (refusing silent reset)", cache_path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BaseOutputCache::default(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("read BaseOutputCache at {}", cache_path.display()));
+        }
+    };
 
     let dgf_hex = format!("0x{}", hex::encode(BASE_SEPOLIA_DISPUTE_GAME_FACTORY));
     let cnt_hex = fetch_json_rpc(
@@ -646,9 +650,10 @@ async fn cache_and_relay_base_outputs(
                                                 break;
                                             }
                                         }
-                                        if let Ok(serialized) = serde_json::to_vec_pretty(&cache) {
-                                            let _ = atomic_write_private_json(&cache_path, &serialized);
-                                        }
+                                        let serialized = serde_json::to_vec_pretty(&cache)
+                                            .context("serialize BaseOutputCache")?;
+                                        atomic_write_private_json(&cache_path, &serialized)
+                                            .with_context(|| format!("write BaseOutputCache at {}", cache_path.display()))?;
                                         tracing::info!(game_index = latest_idx, l2_blk, "cached Base Sepolia withdrawalStorageRoot");
                                     }
                                 }

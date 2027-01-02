@@ -735,6 +735,21 @@ async fn try_fill_intent(
         return Ok(true);
     }
     if status == reqwest::StatusCode::CONFLICT {
+        let lower = body.to_ascii_lowercase();
+        let is_transient = lower.contains("inflight")
+            || lower.contains("in-flight")
+            || lower.contains("in_flight")
+            || lower.contains("pending")
+            || lower.contains("retry");
+        if is_transient {
+            tracing::info!(
+                chain_id = it.chain_id,
+                nonce = it.nonce,
+                %body,
+                "intent fill currently in-flight; will retry later without blacklisting"
+            );
+            return Ok(false);
+        }
         state.attempted_intents.insert(intent_id);
         state.save(state_path)?;
         tracing::info!(chain_id = it.chain_id, nonce = it.nonce, %body, "intent already filled/claimed");

@@ -115,6 +115,42 @@ impl EddyEpochCoordinator {
                 got: reshared.config.epoch,
             });
         }
+        if reshared.accepted_dealers.is_empty() {
+            return Err(CoordinatorError::Dkg(crate::zoda_dkg::DkgError::EmptyCommittee));
+        }
+        if let Some(prev) = &self.active_committee {
+            if reshared.config.secret_dim != prev.config.secret_dim {
+                return Err(CoordinatorError::Dkg(
+                    crate::zoda_dkg::DkgError::DimensionMismatch {
+                        expected: prev.config.secret_dim,
+                        got: reshared.config.secret_dim,
+                    },
+                ));
+            }
+        }
+        if reshared.shares.len() != reshared.config.n {
+            return Err(CoordinatorError::Dkg(
+                crate::zoda_dkg::DkgError::InsufficientShares {
+                    needed: reshared.config.n,
+                    got: reshared.shares.len(),
+                },
+            ));
+        }
+        for idx in 1..=reshared.config.n {
+            let Some(share) = reshared.shares.get(&idx) else {
+                return Err(CoordinatorError::Dkg(
+                    crate::zoda_dkg::DkgError::InvalidPointIndex { index: idx },
+                ));
+            };
+            if share.len() != reshared.config.secret_dim {
+                return Err(CoordinatorError::Dkg(
+                    crate::zoda_dkg::DkgError::DimensionMismatch {
+                        expected: reshared.config.secret_dim,
+                        got: share.len(),
+                    },
+                ));
+            }
+        }
         self.active_epoch = next_epoch;
         self.active_committee = Some(reshared);
         Ok(())
@@ -195,6 +231,73 @@ mod tests {
         assert!(matches!(
             coord.advance_reshared_epoch(1, invalid_comm),
             Err(CoordinatorError::Dkg(_))
+        ));
+        assert_eq!(coord.active_epoch, 0);
+    }
+
+    #[test]
+    fn advance_reshared_epoch_validates_dealers_shares_and_secret_dim() {
+        let cfg = DkgConfig {
+            epoch: 0,
+            k: 3,
+            n: 4,
+            secret_dim: 2,
+        };
+        let d = deal_secret_with_seed(1, &[10, 20], cfg, [0x01; 32]).unwrap();
+        let mut coord = EddyEpochCoordinator::new();
+        coord.install_epoch_dkg(&[d], cfg).unwrap();
+
+        let next_cfg = DkgConfig { epoch: 1, ..cfg };
+        let next_d = deal_secret_with_seed(1, &[10, 20], next_cfg, [0x02; 32]).unwrap();
+        let base_comm = aggregate_committee(&[next_d], next_cfg).unwrap();
+
+        // 1. Empty accepted_dealers rejected.
+        let mut empty_dealers = base_comm.clone();
+        empty_dealers.accepted_dealers.clear();
+        assert_eq!(
+            coord.advance_reshared_epoch(1, empty_dealers),
+            Err(CoordinatorError::Dkg(crate::zoda_dkg::DkgError::EmptyCommittee))
+        );
+
+        // 2. Missing share key rejected.
+        let mut missing_share = base_comm.clone();
+        missing_share.shares.remove(&2);
+        assert!(matches!(
+            coord.advance_reshared_epoch(1, missing_share),
+            Err(CoordinatorError::Dkg(_))
+        ));
+
+        // 3. Extra/wrong share key with same len rejected.
+        let mut wrong_key = base_comm.clone();
+        let s4 = wrong_key.shares.remove(&4).unwrap();
+        wrong_key.shares.insert(99, s4);
+        assert!(matches!(
+            coord.advance_reshared_epoch(1, wrong_key),
+            Err(CoordinatorError::Dkg(_))
+        ));
+
+        // 4. Truncated share vector rejected.
+        let mut short_share = base_comm.clone();
+        short_share.shares.get_mut(&1).unwrap().pop();
+        assert!(matches!(
+            coord.advance_reshared_epoch(1, short_share),
+            Err(CoordinatorError::Dkg(crate::zoda_dkg::DkgError::DimensionMismatch { .. }))
+        ));
+
+        // 5. secret_dim mismatch against prior active_committee rejected.
+        let dim3_cfg = DkgConfig {
+            epoch: 1,
+            secret_dim: 3,
+            ..cfg
+        };
+        let dim3_d = deal_secret_with_seed(1, &[10, 20, 30], dim3_cfg, [0x03; 32]).unwrap();
+        let dim3_comm = aggregate_committee(&[dim3_d], dim3_cfg).unwrap();
+        assert!(matches!(
+            coord.advance_reshared_epoch(1, dim3_comm),
+            Err(CoordinatorError::Dkg(crate::zoda_dkg::DkgError::DimensionMismatch {
+                expected: 2,
+                got: 3,
+            }))
         ));
         assert_eq!(coord.active_epoch, 0);
     }

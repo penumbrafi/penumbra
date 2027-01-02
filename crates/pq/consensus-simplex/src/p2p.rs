@@ -24,6 +24,7 @@ use ligerito_wots::consensus::{
     NullifyVote, VIEWS_PER_SUBTREE,
 };
 use ligerito_wots::Hash16;
+use penumbra_pq_pool::pool::TxApplyPolicy;
 use penumbra_pq_pool::{
     asset_id_from_denom, blake3_hash, Hash32, MerklePath, PendingFrostWithdrawal, PqShieldedPool,
     PqTransaction,
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::escrow::ESCROW_VIEW_BIT;
 use crate::pq_transport::{BonsaiKeyPair, PeerRateLimiter, PqAuthSession, BONSAI_PK_BYTES};
 use crate::qmdb::{QmdbOp, QmdbStore};
 use crate::replicated::validator_bonsai_keypair_from_seed;
@@ -150,6 +152,8 @@ pub struct P2pNodeConfig {
     /// When `true`, leader sends `ProposeCompact` (ordered tx IDs + unique ZODA shard) instead
     /// of full `Propose`. Defaults to `false` during rolling upgrades.
     pub compact_proposals: bool,
+    /// Domain-separated chain ID hash bound into header digests and PQ transport handshakes.
+    pub chain_id_hash: Hash32,
 }
 
 /// Result returned to RPC callers once a submitted transaction finalizes across `>= 2f + 1` peers.
@@ -218,6 +222,8 @@ struct PersistedCheckpoint {
 const MAX_P2P_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_TX_BYTES: usize = 1024 * 1024;
 const MAX_P2P_CONCURRENT_HANDSHAKES: usize = 32;
+const MAX_P2P_CONCURRENT_CONNS_PER_PEER: usize = 2;
+const MAX_P2P_CONSECUTIVE_RATE_VIOLATIONS: u32 = 8;
 const MAX_P2P_FRAMES_PER_SEC_PER_PEER: u32 = 500;
 const MAX_P2P_BYTES_PER_SEC_PER_PEER: usize = 32 * 1024 * 1024;
 const MAX_P2P_PULL_REQS_PER_SEC_PER_PEER: u32 = 64;
@@ -325,6 +331,7 @@ fn spawn_peer_outboxes(
     peers: &[SocketAddr],
     my_bonsai_kp: &Arc<BonsaiKeyPair>,
     peer_bonsai_pks: &Arc<Vec<[u8; BONSAI_PK_BYTES]>>,
+    chain_id_hash: Hash32,
 ) -> Vec<Option<mpsc::Sender<Arc<Vec<u8>>>>> {
     let mut outboxes = Vec::with_capacity(peers.len());
     for (peer_index, &addr) in peers.iter().enumerate() {
@@ -347,7 +354,12 @@ fn spawn_peer_outboxes(
                             if let Ok(Ok(sess)) = tokio::time::timeout(
                                 Duration::from_secs(15),
                                 PqAuthSession::connect_client(
-                                    stream, my_index, peer_index, &kp, &pks,
+                                    stream,
+                                    my_index,
+                                    peer_index,
+                                    &kp,
+                                    &pks,
+                                    &chain_id_hash,
                                 ),
                             )
                             .await
@@ -518,6 +530,12 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         None => None,
     };
 
+    let tx_policy = if cfg.mainnet_mode {
+        TxApplyPolicy::mainnet()
+    } else {
+        TxApplyPolicy::devnet()
+    };
+
     let (
         app,
         height,
@@ -532,8 +550,9 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         last_shard,
     ) = if let Some(ref db) = qmdb {
         if let Some(raw_cp) = db.get(b"checkpoint") {
-            let cp: PersistedCheckpoint = postcard::from_bytes(raw_cp)
+            let mut cp: PersistedCheckpoint = postcard::from_bytes(raw_cp)
                 .map_err(|e| format!("decode QMDB checkpoint: {e:?}"))?;
+            cp.app.policy = tx_policy;
             let shard = if cp.height > 0 {
                 db.load_zoda_shard(cp.height).ok().flatten()
             } else {
@@ -570,7 +589,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
             pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
             pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
             (
-                PqPoolApp::new(pool, cfg.blocks_per_epoch),
+                PqPoolApp::with_policy(pool, cfg.blocks_per_epoch, tx_policy),
                 0,
                 0,
                 [0u8; 32],
@@ -593,7 +612,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         pool.set_turnstile_cap(asset_id_from_denom("pZEC"), 21_000_000_000_000);
         pool.set_turnstile_cap(asset_id_from_denom("pBTC"), 21_000_000_000_000);
         (
-            PqPoolApp::new(pool, cfg.blocks_per_epoch),
+            PqPoolApp::with_policy(pool, cfg.blocks_per_epoch, tx_policy),
             0,
             0,
             [0u8; 32],
@@ -665,7 +684,10 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
     let srv_index = cfg.validator_index;
     let srv_kp = my_bonsai_kp.clone();
     let srv_pks = peer_bonsai_pks.clone();
+    let srv_chain_id = cfg.chain_id_hash;
     let handshake_sem = Arc::new(tokio::sync::Semaphore::new(MAX_P2P_CONCURRENT_HANDSHAKES));
+    let peer_conn_counts: Arc<std::sync::Mutex<Vec<usize>>> =
+        Arc::new(std::sync::Mutex::new(vec![0usize; n]));
     let peer_limiters: Arc<Vec<std::sync::Mutex<PeerRateLimiter>>> = Arc::new(
         (0..n)
             .map(|_| {
@@ -686,11 +708,18 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                     let tx = net_tx.clone();
                     let kp = srv_kp.clone();
                     let pks = srv_pks.clone();
+                    let conn_counts = peer_conn_counts.clone();
                     let limiters = peer_limiters.clone();
                     tokio::spawn(async move {
                         let sess_res = tokio::time::timeout(
                             Duration::from_secs(10),
-                            PqAuthSession::accept_server(stream, srv_index, &kp, &pks),
+                            PqAuthSession::accept_server(
+                                stream,
+                                srv_index,
+                                &kp,
+                                &pks,
+                                &srv_chain_id,
+                            ),
                         )
                         .await;
                         drop(permit);
@@ -699,19 +728,62 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                             if peer_idx >= limiters.len() {
                                 return;
                             }
+                            {
+                                let Ok(mut counts) = conn_counts.lock() else {
+                                    return;
+                                };
+                                if counts[peer_idx] >= MAX_P2P_CONCURRENT_CONNS_PER_PEER {
+                                    tracing::warn!(
+                                        validator = srv_index,
+                                        peer = peer_idx,
+                                        "dropped duplicate inbound P2P conn: per-peer cap reached"
+                                    );
+                                    return;
+                                }
+                                counts[peer_idx] += 1;
+                            }
+                            struct ConnGuard {
+                                counts: Arc<std::sync::Mutex<Vec<usize>>>,
+                                peer_idx: usize,
+                            }
+                            impl Drop for ConnGuard {
+                                fn drop(&mut self) {
+                                    if let Ok(mut c) = self.counts.lock() {
+                                        if self.peer_idx < c.len() {
+                                            c[self.peer_idx] = c[self.peer_idx].saturating_sub(1);
+                                        }
+                                    }
+                                }
+                            }
+                            let _conn_guard = ConnGuard {
+                                counts: conn_counts.clone(),
+                                peer_idx,
+                            };
+                            let mut consecutive_rl = 0u32;
                             while let Ok(buf) = sess.reader.recv_frame(MAX_P2P_FRAME_BYTES).await {
                                 let allowed = limiters[peer_idx]
                                     .lock()
                                     .map(|mut l| l.allow(buf.len()))
                                     .unwrap_or(false);
                                 if !allowed {
+                                    consecutive_rl = consecutive_rl.saturating_add(1);
                                     tracing::warn!(
                                         validator = srv_index,
                                         peer = peer_idx,
+                                        consecutive_rl,
                                         "rate-limited P2P peer stream prior to decode"
                                     );
+                                    if consecutive_rl >= MAX_P2P_CONSECUTIVE_RATE_VIOLATIONS {
+                                        tracing::warn!(
+                                            validator = srv_index,
+                                            peer = peer_idx,
+                                            "disconnecting P2P peer after repeated rate-limit violations"
+                                        );
+                                        break;
+                                    }
                                     continue;
                                 }
+                                consecutive_rl = 0;
                                 if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
                                     if tx.try_send(ActorCmd::Net { from: peer_idx, msg }).is_err()
                                         && tx.is_closed()
@@ -735,6 +807,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         &cfg.peers,
         &my_bonsai_kp,
         &peer_bonsai_pks,
+        cfg.chain_id_hash,
     );
 
     let total_power: u128 = identities.iter().map(|id| id.voting_power as u128).sum();
@@ -759,6 +832,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         peer_outboxes,
         zoda_cfg,
         compact_proposals: cfg.compact_proposals,
+        chain_id_hash: cfg.chain_id_hash,
         quorum,
         quorum_power,
         slot_ms: cfg.slot_ms,
@@ -790,6 +864,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         recent_txs: VecDeque::new(),
         received_shards: BTreeMap::new(),
         proposal_tx_ids: BTreeMap::new(),
+        seen_compact_digest_by_view: BTreeMap::new(),
         pull_limiters: (0..n)
             .map(|_| {
                 PeerRateLimiter::new(
@@ -849,6 +924,7 @@ struct SimplexP2pActor {
     peer_outboxes: Vec<Option<mpsc::Sender<Arc<Vec<u8>>>>>,
     zoda_cfg: ZodaConfig,
     compact_proposals: bool,
+    chain_id_hash: Hash32,
     #[allow(dead_code)]
     quorum: usize,
     quorum_power: u128,
@@ -884,6 +960,8 @@ struct SimplexP2pActor {
     received_shards: BTreeMap<(u64, Hash32), ZodaShard>,
     /// Exact tx IDs belonging to each known `(view, header_digest)` to block mempool exfiltration (`P2-03`).
     proposal_tx_ids: BTreeMap<(u64, Hash32), HashSet<Hash32>>,
+    /// First `ProposeCompact` digest observed per view to drop duplicate/conflicting pulls (`P2-R2-04`).
+    seen_compact_digest_by_view: BTreeMap<u64, Hash32>,
     /// Per-peer rate limiters for `RequestProposalTxs` / `ProposalTxs` (`P2-15`).
     pull_limiters: Vec<PeerRateLimiter>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
@@ -1518,15 +1596,13 @@ impl SimplexP2pActor {
             return;
         }
 
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
         let tx_ids: Vec<Hash32> = valid_blobs.iter().map(|b| tx_waiter_key(b)).collect();
         for (k, b) in tx_ids.iter().zip(valid_blobs.iter()) {
             self.cache_recent_tx(*k, b.clone());
         }
         self.received_shards
             .insert((view, header_digest), encoded_da.shards[self.my_index].clone());
-        self.proposal_tx_ids
-            .insert((view, header_digest), tx_ids.iter().copied().collect());
 
         for (i, &peer_addr) in self.peers.iter().enumerate() {
             if i == self.my_index {
@@ -1574,6 +1650,9 @@ impl SimplexP2pActor {
     ) -> bool {
         let expected_leader = (header.view as usize) % self.peers.len();
         if from_peer.is_some_and(|p| p != expected_leader) {
+            return false;
+        }
+        if header.view >= ESCROW_VIEW_BIT {
             return false;
         }
         if !self.node.epoch_tree().registration().contains(header.view) {
@@ -1707,14 +1786,20 @@ impl SimplexP2pActor {
             self.notarized_views.remove(&header.view);
             return;
         }
-        let vote = self.node.sign_notarize_verified_header(&header);
-        let header_digest = header.digest();
+        let vote = self
+            .node
+            .sign_notarize_verified_header(&header, &self.chain_id_hash);
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
         let vote_bytes = vote.to_bytes();
         let subtree_root = self.identities[self.my_index].epoch_root;
         let upper_path = self.node.upper_path_for_view(header.view);
 
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
+        let tx_id_set: HashSet<Hash32> = tx_blobs.iter().map(|b| tx_waiter_key(b)).collect();
+        self.proposal_tx_ids
+            .entry((header.view, header_digest))
+            .or_insert(tx_id_set);
         self.pending_compact.remove(&header.view);
         self.proposals.insert(
             header.view,
@@ -1758,13 +1843,9 @@ impl SimplexP2pActor {
         if !self.validate_header_and_shard(from_peer, &header, &shard) {
             return;
         }
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
-        self.proposal_tx_ids.insert(
-            (header.view, header_digest),
-            tx_blobs.iter().map(|b| tx_waiter_key(b)).collect(),
-        );
         self.finish_assembled_proposal(header, tx_blobs, shard, Instant::now());
     }
 
@@ -1781,12 +1862,15 @@ impl SimplexP2pActor {
         if !self.validate_header_and_shard(from_peer, &header, &shard) {
             return;
         }
-        let header_digest = header.digest();
+        let header_digest = header.digest_for_chain(&self.chain_id_hash);
+        if self.seen_compact_digest_by_view.contains_key(&header.view) {
+            return;
+        }
+        self.seen_compact_digest_by_view
+            .insert(header.view, header_digest);
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
         let tx_id_set: HashSet<Hash32> = tx_ids.iter().copied().collect();
-        self.proposal_tx_ids
-            .insert((header.view, header_digest), tx_id_set.clone());
 
         let mut resolved = BTreeMap::new();
         let mut missing = Vec::new();
@@ -1843,6 +1927,9 @@ impl SimplexP2pActor {
         _subtree_root: Hash16,
         _upper_path: Vec<Hash16>,
     ) {
+        if view >= ESCROW_VIEW_BIT {
+            return;
+        }
         let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
         if view < self.view || view > max_view || validator_index >= self.identities.len() {
             return;
@@ -1871,6 +1958,9 @@ impl SimplexP2pActor {
         _header_digest: Hash32,
         vote_bytes: Vec<u8>,
     ) {
+        if view >= ESCROW_VIEW_BIT {
+            return;
+        }
         let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
         if view < self.view || view > max_view || validator_index >= self.identities.len() {
             return;
@@ -1908,6 +1998,9 @@ impl SimplexP2pActor {
         _subtree_root: Hash16,
         _upper_path: Vec<Hash16>,
     ) {
+        if view >= ESCROW_VIEW_BIT {
+            return;
+        }
         let max_view = self.view.saturating_add(VIEWS_PER_SUBTREE as u64);
         if view < self.view || view > max_view || validator_index >= self.identities.len() {
             return;
@@ -1996,6 +2089,8 @@ impl SimplexP2pActor {
             .retain(|&(v, _), _| v >= self.view.saturating_sub(4));
         self.proposal_tx_ids
             .retain(|&(v, _), _| v >= self.view.saturating_sub(4));
+        self.seen_compact_digest_by_view
+            .retain(|&v, _| v >= self.view);
         self.notarizes.retain(|&v, _| v >= self.view);
         self.finalizes.retain(|&v, _| v >= self.view);
         self.nullifies.retain(|&v, _| v >= self.view);
@@ -2118,7 +2213,7 @@ impl SimplexP2pActor {
                 self.finalized_views.remove(&view);
                 return;
             }
-            let (fast, _full) = self.node.sign_finalize_fast(&header);
+            let (fast, _full) = self.node.sign_finalize_fast(&header, &self.chain_id_hash);
             let fast_bytes = fast.to_bytes();
             self.finalizes
                 .entry(view)
@@ -2285,6 +2380,7 @@ mod tests {
                 validator_bonsai_pks: None,
                 mainnet_mode: false,
                 compact_proposals: false,
+                chain_id_hash: [0x11u8; 32],
             })
             .await
             .expect("spawn p2p node");
@@ -2423,6 +2519,7 @@ mod tests {
                 validator_bonsai_pks: None,
                 mainnet_mode: false,
                 compact_proposals: false,
+                chain_id_hash: [0x11u8; 32],
             })
             .await
             .expect("spawn p2p node");
@@ -2480,6 +2577,7 @@ mod tests {
             validator_bonsai_pks: None,
             mainnet_mode: true,
             compact_proposals: false,
+            chain_id_hash: [0x22u8; 32],
         })
         .await;
         assert!(fail_res.is_err(), "mainnet_mode must fail closed without explicit seed/identities");
@@ -2526,21 +2624,38 @@ mod tests {
                 validator_bonsai_pks: Some(public_bonsai_pks.clone()),
                 mainnet_mode: true,
                 compact_proposals: false,
+                chain_id_hash: [0x22u8; 32],
             })
             .await
             .expect("spawn isolated-secret mainnet validator");
             handles.push(h);
         }
 
-        // Submit a Qrom128-proved transaction to validator 2 and verify all 4 isolated validators finalize.
+        // Submit a Qrom128-proved transaction valid under TxApplyPolicy::mainnet() (no privileged
+        // mints!) to validator 2 and verify all 4 isolated validators finalize.
         let um = asset_id_from_denom("upenumbra");
         let alice = PqSpendKey::from_seed([0xEEu8; 32]);
         let prover = PqTxProver::with_profile(penumbra_pq_pool::SecurityProfile::Qrom128);
-        let note = PqNote::new(um, 25_000, alice.address(0), [9u8; 32]);
+        let note = PqNote::new(um, 0, alice.address(0), [9u8; 32]);
         let plan = PqTransactionPlan {
             epoch: 0,
             spends: vec![],
             outputs: vec![note],
+            swaps: vec![],
+            external_flows: vec![],
+        };
+        let tmp_pool = PqShieldedPool::new();
+        let (tx, _) = prover
+            .prove_tx(&plan, &tmp_pool.state_tree, &alice)
+            .expect("prove Qrom128 tx");
+        let tx_bytes = postcard::to_allocvec(&tx).expect("encode");
+
+        // Also assert that a privileged IbcV1Mint tx is rejected by mainnet_mode PqPoolApp!
+        let bad_note = PqNote::new(um, 25_000, alice.address(0), [10u8; 32]);
+        let bad_plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![],
+            outputs: vec![bad_note],
             swaps: vec![],
             external_flows: vec![ExternalValueFlow::IbcV1Mint {
                 channel_id: "channel-0".to_string(),
@@ -2551,11 +2666,16 @@ mod tests {
                 sender: "osmo1mainnet".to_string(),
             }],
         };
-        let tmp_pool = PqShieldedPool::new();
-        let (tx, _) = prover
-            .prove_tx(&plan, &tmp_pool.state_tree, &alice)
-            .expect("prove Qrom128 tx");
-        let tx_bytes = postcard::to_allocvec(&tx).expect("encode");
+        let (bad_tx, _) = prover
+            .prove_tx(&bad_plan, &tmp_pool.state_tree, &alice)
+            .expect("prove bad mint tx");
+        let mut mainnet_app = PqPoolApp::new(PqShieldedPool::new(), 4);
+        assert!(
+            mainnet_app
+                .deliver_tx(&postcard::to_allocvec(&bad_tx).expect("encode"))
+                .is_err(),
+            "mainnet_mode PqPoolApp must reject unauthorized public IbcV1Mint"
+        );
 
         let commit = handles[2]
             .submit_tx(tx_bytes)
@@ -2629,6 +2749,7 @@ mod tests {
             peer_outboxes,
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: true,
+            chain_id_hash: [0x33u8; 32],
             quorum: 3,
             quorum_power: 3,
             slot_ms: 0,
@@ -2660,6 +2781,7 @@ mod tests {
             recent_txs: VecDeque::new(),
             received_shards: BTreeMap::new(),
             proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
             pull_limiters: (0..4).map(|_| PeerRateLimiter::new(2, 1024)).collect(),
             notarizes: BTreeMap::new(),
             finalizes: BTreeMap::new(),
@@ -2729,5 +2851,144 @@ mod tests {
             rx_peer2.try_recv().is_err(),
             "3rd RequestProposalTxs within window must be rate-limited"
         );
+    }
+
+    #[test]
+    fn test_p2p_no_pre_da_proposal_tx_ids_and_dedup_compact_proposal() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let peers = vec![addr, addr, addr, addr];
+        let mut peer_outboxes = Vec::new();
+        let mut rx_leader = None;
+        for i in 0..4 {
+            let (tx, rx) = mpsc::channel(8);
+            if i == 0 {
+                rx_leader = Some(rx);
+            }
+            peer_outboxes.push(Some(tx));
+        }
+        let mut rx_leader = rx_leader.unwrap();
+        let node = SimplexValidatorNode::new(1, default_validator_seed(1), 0, EPOCH_UPPER_DEPTH);
+        let identities: Vec<ValidatorIdentity> = (0..4)
+            .map(|i| {
+                SimplexValidatorNode::new(i, default_validator_seed(i), 0, EPOCH_UPPER_DEPTH)
+                    .public_identity()
+            })
+            .collect();
+        let app = PqPoolApp::new(PqShieldedPool::new(), 4);
+        let snap = Arc::new(RwLock::new(P2pNodeSnapshot {
+            validator_index: 1,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            slot_ms: 0,
+            genesis_unix_ms: 0,
+            last_block_time_ms: 0,
+            last_block_tx_count: 0,
+            nullified_slots: 0,
+            mempool_len: 0,
+            validators: 4,
+            frost_threshold: 3,
+            zoda_k: 2,
+            zoda_n: 4,
+            anchor_root: app.pool.state_tree.root(),
+            state_root: app.pool.state_root(),
+            qmdb_root: [0u8; 32],
+            qmdb_log_bytes: 0,
+            last_zoda_root: [0u8; 32],
+            note_count: 0,
+            active_nullifiers: 0,
+            pruned_nullifiers: 0,
+            last_notarize_bytes: 0,
+            last_finalize_bytes: 0,
+            last_block_ms: 0.0,
+            pending_withdrawals: Vec::new(),
+            last_shard: None,
+        }));
+        let mut actor = SimplexP2pActor {
+            my_index: 1,
+            peers,
+            peer_outboxes,
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: true,
+            chain_id_hash: [0x44u8; 32],
+            quorum: 3,
+            quorum_power: 3,
+            slot_ms: 0,
+            genesis_unix_ms: 0,
+            nullify_timeout_ms: 3000,
+            zoda_retain_blocks: 8,
+            node,
+            identities,
+            app,
+            qmdb: None,
+            wal_path: None,
+            height: 0,
+            view: 0,
+            last_header_digest: [0u8; 32],
+            last_zoda_root: [0u8; 32],
+            last_block_time_ms: 0,
+            last_block_tx_count: 0,
+            nullified_slots: 0,
+            last_notarize_bytes: 0,
+            last_finalize_bytes: 0,
+            last_block_ms: 0.0,
+            last_shard: None,
+            mempool: Vec::new(),
+            mempool_seen: HashSet::new(),
+            view_tx_pending_since_ms: None,
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
+            pull_limiters: (0..4).map(|_| PeerRateLimiter::new(8, 4096)).collect(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            tx_waiters: HashMap::new(),
+            snapshot: snap,
+        };
+
+        let tx_a = b"compact-tx-a".to_vec();
+        let tx_b = b"compact-tx-b".to_vec();
+        let key_a = tx_waiter_key(&tx_a);
+        let key_b = tx_waiter_key(&tx_b);
+        let da_payload = postcard::to_allocvec(&vec![tx_a]).unwrap();
+        let da = encode_block_da(&da_payload, ZodaConfig { k: 2, n: 4 }).unwrap();
+        let hdr = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: [0u8; 32],
+            zoda_root: da.zoda_root,
+            da_payload_bytes: da_payload.len() as u64,
+            tx_count: 1,
+        };
+
+        // First ProposeCompact triggers RequestProposalTxs but MUST NOT insert into proposal_tx_ids pre-DA.
+        actor.handle_propose_compact(Some(0), hdr.clone(), vec![key_a], da.shards[1].clone());
+        assert!(rx_leader.try_recv().is_ok(), "first compact proposal should request missing tx");
+        assert!(
+            actor.proposal_tx_ids.is_empty(),
+            "proposal_tx_ids must NOT be populated before DA verification"
+        );
+
+        // Duplicate or conflicting ProposeCompact for same view MUST be rejected without requesting txs.
+        actor.handle_propose_compact(Some(0), hdr.clone(), vec![key_a], da.shards[1].clone());
+        assert!(rx_leader.try_recv().is_err(), "duplicate compact proposal must not re-request");
+        let mut hdr_conflict = hdr;
+        hdr_conflict.app_state_root = [9u8; 32];
+        actor.handle_propose_compact(Some(0), hdr_conflict, vec![key_b], da.shards[1].clone());
+        assert!(rx_leader.try_recv().is_err(), "conflicting compact proposal must not re-request");
+
+        // ESCROW_VIEW_BIT must be rejected by handle_notarize/finalize/nullify.
+        actor.handle_notarize(ESCROW_VIEW_BIT | 0, 0, [0u8; 32], vec![], [0u8; 16], vec![]);
+        assert!(actor.notarizes.is_empty());
     }
 }

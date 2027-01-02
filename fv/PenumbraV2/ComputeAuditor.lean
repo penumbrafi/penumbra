@@ -1,15 +1,15 @@
 namespace PenumbraV2.ComputeAuditor
 
-def auditorBountyBps : Nat := 2000
+def maxAuditorBountyBps : Nat := 5000
 
 def slashAmount (bond slashBps : Nat) : Nat :=
   (bond * Nat.min slashBps 10000) / 10000
 
-def auditorBounty (slashed : Nat) : Nat :=
-  (slashed * auditorBountyBps) / 10000
+def auditorBounty (slashed bountyBps : Nat) : Nat :=
+  (slashed * Nat.min bountyBps maxAuditorBountyBps) / 10000
 
-def poolRecovery (slashed : Nat) : Nat :=
-  slashed - auditorBounty slashed
+def poolRecovery (slashed bountyBps : Nat) : Nat :=
+  slashed - auditorBounty slashed bountyBps
 
 inductive Verdict where
   | honest
@@ -24,11 +24,15 @@ theorem honest_provider_never_slashed (drift cap : Nat) (h : drift ≤ cap) :
   unfold evalVerdict
   rw [if_pos h]
 
-theorem slash_split_exact_conservation (slashed : Nat) :
-    auditorBounty slashed + poolRecovery slashed = slashed := by
-  have hle : auditorBounty slashed ≤ slashed := by
-    unfold auditorBounty auditorBountyBps
-    omega
+theorem slash_split_exact_conservation (slashed bountyBps : Nat) (_h : bountyBps ≤ maxAuditorBountyBps) :
+    auditorBounty slashed bountyBps + poolRecovery slashed bountyBps = slashed := by
+  have hle : auditorBounty slashed bountyBps ≤ slashed := by
+    unfold auditorBounty maxAuditorBountyBps
+    have hmin : Nat.min bountyBps 5000 ≤ 10000 :=
+      Nat.le_trans (Nat.min_le_right bountyBps 5000) (by decide)
+    calc (slashed * Nat.min bountyBps 5000) / 10000
+        ≤ (slashed * 10000) / 10000 := Nat.div_le_div_right (Nat.mul_le_mul_left slashed hmin)
+      _ = slashed := Nat.mul_div_cancel slashed (by decide)
   unfold poolRecovery
   omega
 

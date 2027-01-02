@@ -660,8 +660,9 @@ pub fn deal_secret_with_seed(
     cfg: DkgConfig,
     mut seed: [u8; 32],
 ) -> Result<DkgDeal, DkgError> {
-    let embedded: Vec<Gr64> = secret.iter().copied().map(Gr64::from_u64).collect();
+    let mut embedded: Vec<Gr64> = secret.iter().copied().map(Gr64::from_u64).collect();
     let res = deal_ring_secret_with_seed(dealer_id, &embedded, cfg, seed);
+    zeroize_gr64(&mut embedded);
     zeroize_bytes(&mut seed);
     res
 }
@@ -1014,10 +1015,11 @@ pub fn reshare_dealerless(
     let mut sub_deals = Vec::with_capacity(active.len());
     for (&dealer_idx, &lam) in active.iter().zip(lambdas.iter()) {
         let share = &old.shares[&dealer_idx];
-        let weighted: Vec<Gr64> = share.iter().map(|s| lam.mul(s)).collect();
+        let mut weighted: Vec<Gr64> = share.iter().map(|s| lam.mul(s)).collect();
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
         let deal_res = deal_ring_secret_with_seed(dealer_idx as u32, &weighted, new_cfg, seed);
+        zeroize_gr64(&mut weighted);
         zeroize_bytes(&mut seed);
         let deal = deal_res?;
         sub_deals.push(deal);
@@ -1079,6 +1081,9 @@ pub fn apply_zero_offset_refresh(
         }
     }
 
+    if accepted.is_empty() {
+        return Err(DkgError::EmptyCommittee);
+    }
     accepted.sort_unstable();
     let disqualified: Vec<u32> = disqualified_set.into_iter().collect();
     Ok(CommitteeKeyShares {
@@ -1544,5 +1549,34 @@ mod tests {
         assert_eq!(a.mul(&b).mul(&c), a.mul(&b.mul(&c)));
         assert_eq!(a.mul(&b.add(&c)), a.mul(&b).add(&a.mul(&c)));
         assert_eq!(CHECK_POLY_COUNT, 16);
+    }
+
+    #[test]
+    fn apply_zero_offset_refresh_rejects_empty_and_all_invalid_deals() {
+        let cfg = DkgConfig {
+            epoch: 0,
+            k: 3,
+            n: 4,
+            secret_dim: 2,
+        };
+        let initial = vec![10u64, 20u64];
+        let deal0 = deal_secret_with_seed(1, &initial, cfg, [0x61; 32]).unwrap();
+        let comm = aggregate_committee(&[deal0], cfg).unwrap();
+
+        // Empty offset_deals rejected.
+        assert_eq!(
+            apply_zero_offset_refresh(&comm, &[], 1),
+            Err(DkgError::EmptyCommittee)
+        );
+
+        // All-invalid offset_deals rejected.
+        let refresh_cfg = DkgConfig { epoch: 1, ..cfg };
+        let nonzero = deal_secret(2, &[5, 0], refresh_cfg).unwrap();
+        let mut corrupted = deal_zero_offset(3, refresh_cfg).unwrap();
+        corrupted.shards[0].secret_evals[0] = corrupted.shards[0].secret_evals[0].add(&Gr64::ONE);
+        assert_eq!(
+            apply_zero_offset_refresh(&comm, &[nonzero, corrupted], 1),
+            Err(DkgError::EmptyCommittee)
+        );
     }
 }

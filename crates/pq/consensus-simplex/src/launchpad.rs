@@ -848,7 +848,7 @@ impl TokenLaunchpad {
                 let rec = BatchFillReceipt {
                     trader: b.trader.clone(),
                     is_buy: true,
-                    amount_in: b.amount_in,
+                    amount_in: filled_quote,
                     amount_out: buyer_tokens,
                     fee_to_treasury: filled_ratio_fee,
                     uniform_clearing_price_micro: uniform_price,
@@ -905,8 +905,17 @@ impl TokenLaunchpad {
                 } else {
                     s.amount_in
                 };
-                let gross = (((s.amount_in as u128) * total_gross_quote) / total_tokens_in)
-                    .min(u64::MAX as u128) as u64;
+                let gross = if sold_tokens < total_tokens_in {
+                    if filled_amount_in == 0 {
+                        0
+                    } else {
+                        (((filled_amount_in as u128) * total_gross_quote) / sold_tokens)
+                            .min(u64::MAX as u128) as u64
+                    }
+                } else {
+                    (((s.amount_in as u128) * total_gross_quote) / total_tokens_in)
+                        .min(u64::MAX as u128) as u64
+                };
                 let fee = ((gross as u128) * (token.fee_bps as u128) / 10_000) as u64;
                 let net_out = gross.saturating_sub(fee);
                 token.treasury_quote_balance = token.treasury_quote_balance.saturating_add(fee);
@@ -928,13 +937,8 @@ impl TokenLaunchpad {
             token.circulating_supply = token.circulating_supply.saturating_sub(sold_tokens as u64);
         }
 
-        // Update spot price, market cap, % change, progress, and OHLCV candle!
-        token.spot_price_micro = token
-            .tranches
-            .iter()
-            .find(|t| t.token_reserve > 0)
-            .map(|t| t.price_micro_quote)
-            .unwrap_or(token.end_price_micro);
+        // Update spot price (anchored to burned curve / deep asks), market cap, % change, progress, and OHLCV candle!
+        token.spot_price_micro = Self::recompute_anchored_spot_price(token, token.end_price_micro);
         token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
         token.change_pct = if token.start_price_micro > 0 {
             ((token.spot_price_micro as f64 - token.start_price_micro as f64)
@@ -984,6 +988,30 @@ impl TokenLaunchpad {
         Ok(receipts)
     }
 
+    /// Anchor spot price to burned-curve depth whenever available (or sufficiently deep asks)
+    /// so a tiny 1-token MM ask at price 1 cannot manipulate `spot_price_micro` for derivatives.
+    fn recompute_anchored_spot_price_from_tranches(
+        tranches: &[CurveTranche],
+        total_supply: u64,
+        fallback_spot: u64,
+    ) -> u64 {
+        let min_spot_depth = (total_supply / 100).max(1);
+        tranches
+            .iter()
+            .find(|t| t.is_burned_curve && t.token_reserve > 0)
+            .or_else(|| tranches.iter().find(|t| t.token_reserve >= min_spot_depth))
+            .map(|t| t.price_micro_quote)
+            .unwrap_or(fallback_spot)
+    }
+
+    fn recompute_anchored_spot_price(token: &LaunchedToken, fallback_spot: u64) -> u64 {
+        Self::recompute_anchored_spot_price_from_tranches(
+            &token.tranches,
+            token.total_supply,
+            fallback_spot,
+        )
+    }
+
     /// Add an organic concentrated DEX Market-Maker LP position directly onto a launched token's
     /// unified orderbook (sorted by price alongside the burned bonding-curve LPs!).
     ///
@@ -1022,7 +1050,7 @@ impl TokenLaunchpad {
                 .map(|t| t.price_micro_quote)
                 .max()
                 .unwrap_or(0);
-            if price_micro_quote < highest_bid {
+            if price_micro_quote <= highest_bid {
                 return Err(LaunchpadError::InvalidParams(
                     "market-maker ask crosses existing bid price".into(),
                 ));
@@ -1068,19 +1096,8 @@ impl TokenLaunchpad {
         token.tranches.sort_by_key(|t| (t.price_micro_quote, t.index));
         // Anchor spot price to burned-curve depth whenever available (or sufficiently deep asks)
         // so a tiny 1-token MM ask at price 1 cannot crash spot_price_micro for derivatives.
-        let min_spot_depth = (token.total_supply / 100).max(1);
-        token.spot_price_micro = token
-            .tranches
-            .iter()
-            .find(|t| t.is_burned_curve && t.token_reserve > 0)
-            .or_else(|| {
-                token
-                    .tranches
-                    .iter()
-                    .find(|t| t.token_reserve >= min_spot_depth)
-            })
-            .map(|t| t.price_micro_quote)
-            .unwrap_or(token.spot_price_micro);
+        token.spot_price_micro =
+            Self::recompute_anchored_spot_price(token, token.spot_price_micro);
         token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
         Ok(pos)
     }
@@ -1304,12 +1321,8 @@ impl TokenLaunchpad {
                 Self::record_voc_epoch_spend(token, spent_quote);
                 token.treasury_quote_balance -= spent_quote;
                 token.burned_supply = token.burned_supply.saturating_add(burned);
-                token.spot_price_micro = token
-                    .tranches
-                    .iter()
-                    .find(|t| t.token_reserve > 0)
-                    .map(|t| t.price_micro_quote)
-                    .unwrap_or(token.end_price_micro);
+                token.spot_price_micro =
+                    Self::recompute_anchored_spot_price(token, token.end_price_micro);
                 token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
                 if token.total_supply > 0 {
                     token.progress_pct = ((token
@@ -1579,12 +1592,11 @@ impl TokenLaunchpad {
         if let Some(first_tr) = token.tranches.iter_mut().find(|t| t.is_burned_curve) {
             first_tr.quote_reserve = first_tr.quote_reserve.saturating_add(to_liquidity);
         }
-        token.spot_price_micro = token
-            .tranches
-            .iter()
-            .find(|t| t.token_reserve > 0)
-            .map(|t| t.price_micro_quote)
-            .unwrap_or(token.end_price_micro);
+        token.spot_price_micro = Self::recompute_anchored_spot_price_from_tranches(
+            &token.tranches,
+            token.total_supply,
+            token.end_price_micro,
+        );
         token.market_cap_micro = token.total_supply.saturating_mul(token.spot_price_micro);
         token.volume_quote = token.volume_quote.saturating_add(actual_quote);
         token.progress_pct = ((voc.raised_quote_micro as f64 / voc.target_quote_micro.max(1) as f64) * 100.0).min(100.0);
@@ -2679,6 +2691,102 @@ mod tests {
                 "partial sell receipt must record filled qty, got {}",
                 r.amount_in
             );
+        }
+    }
+
+    #[test]
+    fn anchored_spot_buy_receipt_tiny_partial_sell_and_ask_at_bid_rejected() {
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "Anchor".into(),
+                    symbol: "ANC".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 1_000,
+                    start_price_micro: 100,
+                    end_price_micro: 500,
+                    curve: CurveType::Linear,
+                    num_positions: 2,
+                    fee_bps: 100,
+                    charter_mode: CharterMode::BondingCurve,
+                    subscription_target_quote: None,
+                    permanent_treasury_bps: None,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        // Add a 1-token MM ask at price 1 (below curve start price 100).
+        lp.add_market_maker_lp(&tok.token_id, "mm".into(), 1, 1, 0)
+            .unwrap();
+        // Batch execution MUST keep spot anchored to burned curve, not the 1-token MM ask!
+        lp.execute_uniform_slot_batch(
+            &tok.token_id,
+            &[BatchOrder {
+                trader: "buyer".into(),
+                is_buy: true,
+                amount_in: 500,
+            }],
+            1,
+        )
+        .unwrap();
+        assert!(
+            lp.tokens[&tok.token_id].spot_price_micro >= 100,
+            "1-token MM ask must not crash spot price after batch execution"
+        );
+        // Over-buying past curve exhaustion MUST record filled_quote (<= b.amount_in) in receipt.
+        let huge_buy = 1_000_000_000u64;
+        let buy_recs = lp
+            .execute_uniform_slot_batch(
+                &tok.token_id,
+                &[BatchOrder {
+                    trader: "whale".into(),
+                    is_buy: true,
+                    amount_in: huge_buy,
+                }],
+                2,
+            )
+            .unwrap();
+        assert!(
+            buy_recs[0].amount_in < huge_buy,
+            "buy receipt must record actual filled_quote, got {}",
+            buy_recs[0].amount_in
+        );
+        // MM ask at or below highest_bid MUST be rejected (check before huge sell drains quote_reserve).
+        let highest_bid = lp.tokens[&tok.token_id]
+            .tranches
+            .iter()
+            .filter(|t| t.quote_reserve > 0)
+            .map(|t| t.price_micro_quote)
+            .max()
+            .unwrap();
+        assert!(matches!(
+            lp.add_market_maker_lp(&tok.token_id, "mm2".into(), highest_bid, 10, 0),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+        // Tiny partial sell alongside huge sell must never emit amount_in == 0 with amount_out > 0.
+        let sell_recs = lp
+            .execute_uniform_slot_batch(
+                &tok.token_id,
+                &[
+                    BatchOrder {
+                        trader: "tiny".into(),
+                        is_buy: false,
+                        amount_in: 1,
+                    },
+                    BatchOrder {
+                        trader: "huge".into(),
+                        is_buy: false,
+                        amount_in: u64::MAX / 4,
+                    },
+                ],
+                3,
+            )
+            .unwrap();
+        for r in &sell_recs {
+            if r.amount_in == 0 {
+                assert_eq!(r.amount_out, 0, "zero filled sell must pay zero amount_out");
+            }
         }
     }
 }

@@ -27,6 +27,7 @@ pub fn embeddings_prompt_bytes(input: &serde_json::Value) -> u64 {
         serde_json::Value::Array(items) => items.iter().fold(0u64, |acc, v| match v {
             serde_json::Value::String(s) => acc.saturating_add(s.len() as u64),
             serde_json::Value::Array(nums) => acc.saturating_add(nums.len() as u64),
+            serde_json::Value::Number(_) => acc.saturating_add(1),
             _ => acc,
         }),
         _ => 0,
@@ -69,5 +70,10 @@ mod tests {
         assert_eq!(embeddings_prompt_bytes(&arr), 10);
         assert_eq!(embeddings_bound_units(&arr, 100), 1);
         assert_eq!(embeddings_bound_units(&serde_json::json!(""), 100), 0);
+
+        // Flat token-ID arrays (numbers) count 1 byte/token per element (P3-R2-18).
+        let ids = serde_json::json!([101, 202, 303, 404, 505]);
+        assert_eq!(embeddings_prompt_bytes(&ids), 5);
+        assert_eq!(embeddings_bound_units(&ids, 4), 2);
     }
 }

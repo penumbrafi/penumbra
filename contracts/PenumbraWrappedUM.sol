@@ -214,11 +214,14 @@ contract PenumbraWrappedUM {
             uint256 elapsed = nowTs - uint256(windowStart);
             if (elapsed >= uint256(rateWindowSeconds)) {
                 mintedInWindow = 0;
+                windowStart = uint64(nowTs);
             } else {
                 uint256 decay = (mintCapPerWindow * elapsed) / uint256(rateWindowSeconds);
-                mintedInWindow = decay >= mintedInWindow ? 0 : mintedInWindow - decay;
+                if (decay > 0) {
+                    mintedInWindow = decay >= mintedInWindow ? 0 : mintedInWindow - decay;
+                    windowStart = uint64(nowTs);
+                }
             }
-            windowStart = uint64(nowTs);
         }
         if (mintedInWindow + amount > mintCapPerWindow) revert MintCapExceeded();
         mintedInWindow += amount;

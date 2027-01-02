@@ -615,6 +615,9 @@ impl WeightedBonsaiVault {
         validators: &[PqValidatorKey],
         threshold_bps: Option<u32>,
     ) -> Result<Self, ZcashPqCustodyError> {
+        if total_shards == 0 || shard_index >= total_shards {
+            return Err(ZcashPqCustodyError::InvalidShardSize(shard_index as usize));
+        }
         if validators.is_empty() {
             return Err(ZcashPqCustodyError::InvalidValidatorSet(
                 "validator set cannot be empty".into(),
@@ -947,9 +950,11 @@ impl ShardedWeightedBonsaiCustody {
 /// Deterministic epoch-to-epoch vault sweep plan (zero DKG, zero key resharing).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochRotationPlan {
+    pub network: ZcashPqNetwork,
     pub from_epoch: u64,
     pub to_epoch: u64,
     pub shard_index: u32,
+    pub total_shards: u32,
     pub from_commitment: [u8; 32],
     pub to_commitment: [u8; 32],
     pub from_address: String,
@@ -990,9 +995,11 @@ impl EpochRotationPlan {
             )));
         }
         Ok(Self {
+            network: old_vault.network,
             from_epoch: old_vault.epoch,
             to_epoch: new_vault.epoch,
             shard_index: old_vault.shard_index,
+            total_shards: old_vault.total_shards,
             from_commitment: old_vault.script_commitment,
             to_commitment: new_vault.script_commitment,
             from_address: old_vault.pq_address.clone(),
@@ -1000,16 +1007,23 @@ impl EpochRotationPlan {
         })
     }
 
-    /// Canonical domain-separated sighash binding this rotation plan's source and destination
-    /// vault commitments, epochs, and shard index.
+    /// Canonical domain-separated sighash binding this rotation plan's network, shard topology,
+    /// epochs, and source/destination vault commitments.
     pub fn canonical_sighash(&self) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(84);
+        let mut buf = Vec::with_capacity(89);
+        let net_tag: u8 = match self.network {
+            ZcashPqNetwork::Mainnet => 0,
+            ZcashPqNetwork::Testnet => 1,
+            ZcashPqNetwork::Regtest => 2,
+        };
+        buf.push(net_tag);
         buf.extend_from_slice(&self.from_epoch.to_le_bytes());
         buf.extend_from_slice(&self.to_epoch.to_le_bytes());
         buf.extend_from_slice(&self.shard_index.to_le_bytes());
+        buf.extend_from_slice(&self.total_shards.to_le_bytes());
         buf.extend_from_slice(&self.from_commitment);
         buf.extend_from_slice(&self.to_commitment);
-        blake3_hash(b"penumbra2-zcash-pq-epoch-sweep-v1", &buf)
+        blake3_hash(b"penumbra2-zcash-pq-epoch-sweep-v2", &buf)
     }
 }
 
@@ -1707,5 +1721,50 @@ mod tests {
                 "unexpected error for opcode 0x{bad_op:02x}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn vault_rejects_invalid_shard_bounds_and_rotation_binds_network_and_total_shards() {
+        let vals = vec![PqValidatorKey {
+            validator_index: 0,
+            stake: 100,
+            bonsai_pk: [0x11u8; ZPQ_BONSAI_PK_BYTES],
+        }];
+        assert!(WeightedBonsaiVault::from_validators(
+            0,
+            0,
+            0,
+            ZcashPqNetwork::Testnet,
+            &vals,
+            None
+        )
+        .is_err());
+        assert!(WeightedBonsaiVault::from_validators(
+            0,
+            2,
+            2,
+            ZcashPqNetwork::Testnet,
+            &vals,
+            None
+        )
+        .is_err());
+
+        let base = EpochRotationPlan {
+            network: ZcashPqNetwork::Testnet,
+            from_epoch: 1,
+            to_epoch: 2,
+            shard_index: 0,
+            total_shards: 2,
+            from_commitment: [1u8; 32],
+            to_commitment: [2u8; 32],
+            from_address: "a".into(),
+            to_address: "b".into(),
+        };
+        let mut diff_net = base.clone();
+        diff_net.network = ZcashPqNetwork::Mainnet;
+        assert_ne!(base.canonical_sighash(), diff_net.canonical_sighash());
+        let mut diff_total = base.clone();
+        diff_total.total_shards = 3;
+        assert_ne!(base.canonical_sighash(), diff_total.canonical_sighash());
     }
 }

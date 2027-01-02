@@ -16,7 +16,35 @@ use penumbra_consensus_simplex::polkadot_light_client::{
 };
 use serde_json::{json, Value};
 
-use crate::relay_evm::{fetch_json, fetch_json_rpc, hex_to_bytes, hex_to_u64};
+use crate::relay_evm::{fetch_json, fetch_json_rpc, hex_to_bytes, hex_to_u64, load_scan_cursor, save_scan_cursor};
+
+/// `twox128("Grandpa") || twox128("CurrentSetId")` storage key for querying the exact historical
+/// GRANDPA authority set ID at a pinned relay block hash.
+const GRANDPA_CURRENT_SET_ID_KEY: &str =
+    "0x5f9cc45b7a00c5899361e1c6099678dc8a2d09463effcc78a22d75b9cb87dffc";
+
+async fn fetch_grandpa_set_id_at_block(
+    client: &reqwest::Client,
+    relay_rpc: &str,
+    block_hash_hex: &str,
+) -> Result<u64> {
+    let raw_hex = fetch_json_rpc(
+        client,
+        relay_rpc,
+        "state_getStorage",
+        json!([GRANDPA_CURRENT_SET_ID_KEY, block_hash_hex]),
+    )
+    .await?
+    .as_str()
+    .with_context(|| format!("Grandpa::CurrentSetId absent at {block_hash_hex}"))?
+    .to_string();
+    let bytes = hex_to_bytes(&raw_hex)?;
+    let arr: [u8; 8] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Grandpa::CurrentSetId must be 8 bytes (got {})", bytes.len()))?;
+    Ok(u64::from_le_bytes(arr))
+}
 
 pub const DEFAULT_DOT_VAULT: &str = "0x982494c173b3482821d8b2e845f044704d24fb57";
 
@@ -131,9 +159,8 @@ async fn verify_dot_live(client: &reqwest::Client, opts: &RelayDotOptions) -> Re
     let computed_relay_hash = blake2b_256(&target_hdr_scale);
     let hash_match = computed_relay_hash == fp_hash;
 
-    // Fetch GRANDPA set_id + authorities at the target block
-    let rs = fetch_json_rpc(client, &opts.relay_rpc, "grandpa_roundState", json!([])).await?;
-    let set_id = rs["setId"].as_u64().context("grandpa_roundState setId")?;
+    // Fetch GRANDPA set_id + authorities pinned at the exact target block hash.
+    let set_id = fetch_grandpa_set_id_at_block(client, &opts.relay_rpc, &fp_hash_hex).await?;
     let auths_hex = fetch_json_rpc(
         client,
         &opts.relay_rpc,
@@ -307,8 +334,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayDotOptions) -> Resul
         let para_proof = hex_vec_from_proof(&rp["proof"])?;
 
         let resp = if !bootstrapped {
-            let rs = fetch_json_rpc(client, &opts.relay_rpc, "grandpa_roundState", json!([])).await?;
-            let set_id = rs["setId"].as_u64().context("setId")?;
+            let set_id = fetch_grandpa_set_id_at_block(client, &opts.relay_rpc, &fp_hash_hex).await?;
             let auths_hex = fetch_json_rpc(
                 client,
                 &opts.relay_rpc,
@@ -367,7 +393,13 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayDotOptions) -> Resul
         let ah_hash_hex = st2.pointer("/tip/ah_block_hash").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if ah_block > 0 && !ah_hash_hex.is_empty() {
             let topic0 = format!("0x{}", hex::encode(shielded_deposit_v2_topic0()));
-            let from = ah_block.saturating_sub(200);
+            let from = match load_scan_cursor("dot") {
+                Some(cursor) => cursor.saturating_add(1).min(ah_block),
+                None => ah_block.saturating_sub(200),
+            };
+            if from > ah_block {
+                return Ok(());
+            }
             if let Ok(Value::Array(logs)) = fetch_json_rpc(
                 client,
                 &opts.evm_rpc,
@@ -381,6 +413,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayDotOptions) -> Resul
             )
             .await
             {
+                let mut all_ok = true;
                 for log in logs {
                     let Some(topics) = log.get("topics").and_then(|v| v.as_array()) else { continue };
                     if topics.len() != 4 { continue; }
@@ -401,20 +434,20 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayDotOptions) -> Resul
                     let mut acct_key = Vec::with_capacity(52);
                     acct_key.extend_from_slice(&REVIVE_ACCOUNT_INFO_PREFIX);
                     acct_key.extend_from_slice(&vault);
-                    let Ok(acct_rp) = fetch_json_rpc(client, &opts.ah_rpc, "state_getReadProof", json!([[format!("0x{}", hex::encode(&acct_key))], ah_hash_hex])).await else { continue };
-                    let Ok(acct_proof) = hex_vec_from_proof(&acct_rp["proof"]) else { continue };
-                    let Ok(Some(acct_hex)) = fetch_json_rpc(client, &opts.ah_rpc, "state_getStorage", json!([format!("0x{}", hex::encode(&acct_key)), ah_hash_hex])).await.map(|v| v.as_str().map(str::to_string)) else { continue };
-                    let Ok(acct_raw) = hex_to_bytes(&acct_hex) else { continue };
-                    if acct_raw.len() < 34 { continue; }
+                    let Ok(acct_rp) = fetch_json_rpc(client, &opts.ah_rpc, "state_getReadProof", json!([[format!("0x{}", hex::encode(&acct_key))], ah_hash_hex])).await else { all_ok = false; continue };
+                    let Ok(acct_proof) = hex_vec_from_proof(&acct_rp["proof"]) else { all_ok = false; continue };
+                    let Ok(Some(acct_hex)) = fetch_json_rpc(client, &opts.ah_rpc, "state_getStorage", json!([format!("0x{}", hex::encode(&acct_key)), ah_hash_hex])).await.map(|v| v.as_str().map(str::to_string)) else { all_ok = false; continue };
+                    let Ok(acct_raw) = hex_to_bytes(&acct_hex) else { all_ok = false; continue };
+                    if acct_raw.len() < 34 { all_ok = false; continue; }
                     let mut child_key = Vec::with_capacity(CHILD_STORAGE_DEFAULT_PREFIX.len() + 32);
                     child_key.extend_from_slice(CHILD_STORAGE_DEFAULT_PREFIX);
                     child_key.extend_from_slice(&acct_raw[2..34]);
-                    let Ok(child_root_rp) = fetch_json_rpc(client, &opts.ah_rpc, "state_getReadProof", json!([[format!("0x{}", hex::encode(&child_key))], ah_hash_hex])).await else { continue };
-                    let Ok(child_root_proof) = hex_vec_from_proof(&child_root_rp["proof"]) else { continue };
+                    let Ok(child_root_rp) = fetch_json_rpc(client, &opts.ah_rpc, "state_getReadProof", json!([[format!("0x{}", hex::encode(&child_key))], ah_hash_hex])).await else { all_ok = false; continue };
+                    let Ok(child_root_proof) = hex_vec_from_proof(&child_root_rp["proof"]) else { all_ok = false; continue };
                     let evm_slot = deposit_commitment_storage_slot(nonce, VAULT_V2_DEPOSIT_COMMITMENTS_SLOT);
                     let rev_slot_key = blake2b_256(&evm_slot);
-                    let Ok(child_slot_rp) = fetch_json_rpc(client, &opts.ah_rpc, "state_getChildReadProof", json!([format!("0x{}", hex::encode(&child_key)), [format!("0x{}", hex::encode(rev_slot_key))], ah_hash_hex])).await else { continue };
-                    let Ok(child_slot_proof) = hex_vec_from_proof(&child_slot_rp["proof"]) else { continue };
+                    let Ok(child_slot_rp) = fetch_json_rpc(client, &opts.ah_rpc, "state_getChildReadProof", json!([format!("0x{}", hex::encode(&child_key)), [format!("0x{}", hex::encode(rev_slot_key))], ah_hash_hex])).await else { all_ok = false; continue };
+                    let Ok(child_slot_proof) = hex_vec_from_proof(&child_slot_rp["proof"]) else { all_ok = false; continue };
                     let dep = VerifiedShieldedDepositLog {
                         chain_id: POLKADOT_PASEO_EVM_CHAIN_ID,
                         token,
@@ -424,7 +457,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayDotOptions) -> Resul
                         recipient_sha256,
                         nonce,
                     };
-                    let presp = client
+                    let presp = match client
                         .post(format!("{pd}/bridge/dot/prove-deposit"))
                         .json(&json!({
                             "ah_block_number": ah_block,
@@ -435,13 +468,27 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayDotOptions) -> Resul
                             "relayer_pq_addr": opts.relayer_address,
                         }))
                         .send()
-                        .await?;
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!(nonce, error = %e, "Polkadot Paseo prove-deposit request failed; skipping log");
+                            all_ok = false;
+                            continue;
+                        }
+                    };
                     let ps = presp.status();
                     let pt = presp.text().await.unwrap_or_default();
                     if ps.is_success() {
                         tracing::info!(nonce, resp = %pt, "Polkadot Paseo deposit proven via 4-hop trie");
                     } else if ps.as_u16() != 409 {
                         tracing::warn!(nonce, %ps, resp = %pt, "Polkadot Paseo deposit proof rejected");
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    if let Err(e) = save_scan_cursor("dot", ah_block) {
+                        tracing::warn!(error = %e, "failed to save Polkadot Paseo relay cursor");
                     }
                 }
             }

@@ -24,12 +24,49 @@ theorem eth_sync_committee_overlap_172 {q1 q2 : Fin 512 → Bool}
   have hi := custody_quorum_intersection h1 h2
   omega
 
-/-- Abstract Ethereum light client period-tracking state (`verify.rs`). -/
+/-- Abstract Ethereum light client period-tracking state (`crates/util/ibc-client-eth/src/verify.rs`,
+    which carries an explicit `frozen : Bool` field). For `consensus-simplex/src/eth_light_client.rs`
+    (which has NO `frozen` field), see `BeaconSyncState` and `beacon_sync_step_preserves_inv` below. -/
 structure EthPeriodState where
   finalizedSlot : Nat
   currentPeriod : Nat
   nextPeriod : Option Nat
   frozen : Bool
+
+/-- Concrete Beacon Sync state mirroring `crates/pq/consensus-simplex/src/eth_light_client.rs`
+    (no `frozen` field; strictly monotonic slot and monotonic budget epoch). -/
+structure BeaconSyncState where
+  finalizedSlot : Nat
+  currentPeriod : Nat
+  budgetEpoch : Nat
+  epochSpent : Nat
+
+def BeaconSyncInv (s : BeaconSyncState) : Prop :=
+  s.currentPeriod = s.finalizedSlot / SLOTS_PER_PERIOD
+
+inductive BeaconSyncStep : BeaconSyncState → BeaconSyncState → Prop where
+  | advanceSlot (s : BeaconSyncState) (newSlot : Nat)
+      (hadv : newSlot > s.finalizedSlot) :
+      BeaconSyncStep s { s with
+        finalizedSlot := newSlot
+        currentPeriod := newSlot / SLOTS_PER_PERIOD }
+
+theorem beacon_sync_step_preserves_inv {s s' : BeaconSyncState}
+    (hstep : BeaconSyncStep s s') :
+    BeaconSyncInv s' ∧ s'.finalizedSlot > s.finalizedSlot ∧ s'.budgetEpoch = s.budgetEpoch := by
+  cases hstep with
+  | advanceSlot newSlot hadv =>
+    exact ⟨rfl, hadv, rfl⟩
+
+/-- Monotonic budget epoch guard matching `eth_light_client.rs` / `l2_light_client.rs`. -/
+def beaconRollEpoch (s : BeaconSyncState) (epoch : Nat) : BeaconSyncState :=
+  if epoch > s.budgetEpoch then { s with budgetEpoch := epoch, epochSpent := 0 } else s
+
+theorem beacon_sync_stale_budget_epoch_noop (s : BeaconSyncState) (epoch : Nat)
+    (hle : epoch ≤ s.budgetEpoch) :
+    beaconRollEpoch s epoch = s := by
+  unfold beaconRollEpoch
+  simp [Nat.not_lt.mpr hle]
 
 /-- Period consistency invariant:
     `currentPeriod = finalizedSlot / 8192` and any queued `nextPeriod` equals `currentPeriod + 1`. -/

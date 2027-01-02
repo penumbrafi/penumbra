@@ -204,18 +204,31 @@ fn decode_header_from_cursor(c: &mut ScaleCursor<'_>) -> Result<SubstrateHeader,
                 // GRANDPA engine = b"FRNK"
                 if engine == b"FRNK" {
                     if data.first() == Some(&1u8) {
-                        // ScheduledChange { next_authorities, delay }
-                        if let Ok(parsed) = decode_grandpa_scheduled_change(&data[1..]) {
-                            scheduled_change = Some(parsed);
-                            forced_change_median = None;
+                        if scheduled_change.is_some() {
+                            return Err(PolkadotLcError::Scale(
+                                "duplicate FRNK authority-change digest in header".into(),
+                            ));
                         }
-                    } else if data.first() == Some(&2u8) && data.len() > 5 {
+                        // ScheduledChange { next_authorities, delay }
+                        let parsed = decode_grandpa_scheduled_change(&data[1..])?;
+                        scheduled_change = Some(parsed);
+                        forced_change_median = None;
+                    } else if data.first() == Some(&2u8) {
+                        if data.len() <= 5 {
+                            return Err(PolkadotLcError::Scale(
+                                "truncated FRNK ForcedChange digest".into(),
+                            ));
+                        }
+                        if scheduled_change.is_some() {
+                            return Err(PolkadotLcError::Scale(
+                                "duplicate FRNK authority-change digest in header".into(),
+                            ));
+                        }
                         // ForcedChange(median_last_finalized: u32, ScheduledChange)
                         let median = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
-                        if let Ok(parsed) = decode_grandpa_scheduled_change(&data[5..]) {
-                            scheduled_change = Some(parsed);
-                            forced_change_median = Some(median);
-                        }
+                        let parsed = decode_grandpa_scheduled_change(&data[5..])?;
+                        scheduled_change = Some(parsed);
+                        forced_change_median = Some(median);
                     }
                 }
             }
@@ -291,6 +304,12 @@ fn decode_grandpa_scheduled_change(
         out.push((pk, weight));
     }
     let delay = c.u32_le()?;
+    if c.pos != bytes.len() {
+        return Err(PolkadotLcError::Scale(format!(
+            "trailing bytes in ScheduledChange ({})",
+            bytes.len() - c.pos
+        )));
+    }
     Ok((out, delay))
 }
 
@@ -307,6 +326,12 @@ pub fn decode_authority_list(bytes: &[u8]) -> Result<Vec<([u8; 32], u64)>, Polka
         let pk = c.h256()?;
         let weight = c.u64_le()?;
         out.push((pk, weight));
+    }
+    if c.pos != bytes.len() {
+        return Err(PolkadotLcError::Scale(format!(
+            "trailing bytes in authority_list ({})",
+            bytes.len() - c.pos
+        )));
     }
     Ok(out)
 }
@@ -385,6 +410,12 @@ pub fn decode_grandpa_finality_proof(
     let mut unknown_headers = Vec::with_capacity(hdr_count);
     for _ in 0..hdr_count {
         unknown_headers.push(decode_header_from_cursor(&mut c)?);
+    }
+    if c.pos != bytes.len() {
+        return Err(PolkadotLcError::Scale(format!(
+            "trailing bytes in FinalityProof ({})",
+            bytes.len() - c.pos
+        )));
     }
     Ok((block_hash, justification, unknown_headers))
 }
@@ -498,7 +529,10 @@ fn read_partial_key<'a>(c: &mut ScaleCursor<'a>, first_byte: u8, prefix_bits: u8
             }
         }
     }
-    let byte_len = (len + 1) / 2;
+    let byte_len = len
+        .checked_add(1)
+        .ok_or_else(|| PolkadotLcError::Trie("partial byte len overflow".into()))?
+        / 2;
     let raw = c.take(byte_len)?;
     let mut nibbles = Vec::with_capacity(len);
     if len % 2 == 1 {
@@ -804,6 +838,7 @@ impl Default for PolkadotLightClientStore {
 }
 
 impl PolkadotLightClientStore {
+    #[cfg(test)]
     pub fn load_or_default(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -882,9 +917,7 @@ impl PolkadotLightClientStore {
         };
 
         if let Some((ref next_auths, _)) = relay_hdr.scheduled_authority_change {
-            if next_auths.is_empty() {
-                return Err(PolkadotLcError::EmptyAuthoritySet);
-            }
+            validate_grandpa_authority_set(next_auths)?;
             let pending_clears = rotated_before_verify || delayed_rotation_auths.is_some();
             if self.pending_change.is_some()
                 && !pending_clears
@@ -948,7 +981,10 @@ impl PolkadotLightClientStore {
         if !self.policy.community_pool_spend_enabled {
             return 0;
         }
-        if epoch != self.current_budget_epoch {
+        if epoch < self.current_budget_epoch {
+            return 0;
+        }
+        if epoch > self.current_budget_epoch {
             self.current_budget_epoch = epoch;
             self.epoch_spent_uum = 0;
         }
@@ -973,7 +1009,10 @@ impl PolkadotLightClientStore {
         if !self.policy.community_pool_spend_enabled {
             return 0;
         }
-        if epoch != self.current_budget_epoch {
+        if epoch < self.current_budget_epoch {
+            return 0;
+        }
+        if epoch > self.current_budget_epoch {
             self.current_budget_epoch = epoch;
             self.epoch_spent_uum = 0;
         }
@@ -989,6 +1028,26 @@ impl PolkadotLightClientStore {
         self.policy.community_pool_balance_uum -= bounty;
         bounty
     }
+}
+
+fn validate_grandpa_authority_set(auths: &[([u8; 32], u64)]) -> Result<u128, PolkadotLcError> {
+    if auths.is_empty() {
+        return Err(PolkadotLcError::EmptyAuthoritySet);
+    }
+    let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let mut total_weight: u128 = 0;
+    for &(pk, w) in auths {
+        if !seen.insert(pk) {
+            return Err(PolkadotLcError::DuplicateAuthority);
+        }
+        total_weight = total_weight
+            .checked_add(w as u128)
+            .ok_or_else(|| PolkadotLcError::Scale("authority set total weight overflow".into()))?;
+    }
+    if total_weight == 0 {
+        return Err(PolkadotLcError::EmptyAuthoritySet);
+    }
+    Ok(total_weight)
 }
 
 fn decode_hex_authorities(items: &[(String, u64)]) -> Result<Vec<([u8; 32], u64)>, PolkadotLcError> {
@@ -1528,5 +1587,91 @@ mod tests {
             store.apply_verified_header(&parsed, &just, &[leaf_node], false),
             Err(PolkadotLcError::PendingAuthorityChangeExists)
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_frnk_trailing_bytes_bad_auths_and_stale_budget_epoch() {
+        fn encode_compact(n: u64) -> Vec<u8> {
+            if n < 64 {
+                vec![(n as u8) << 2]
+            } else if n < (1 << 14) {
+                (((n as u16) << 2) | 1).to_le_bytes().to_vec()
+            } else if n < (1 << 30) {
+                (((n as u32) << 2) | 2).to_le_bytes().to_vec()
+            } else {
+                let b = n.to_le_bytes();
+                let mut len = 8usize;
+                while len > 4 && b[len - 1] == 0 {
+                    len -= 1;
+                }
+                let mut out = Vec::with_capacity(1 + len);
+                out.push((((len - 4) as u8) << 2) | 3);
+                out.extend_from_slice(&b[..len]);
+                out
+            }
+        }
+        // 1. Trailing bytes rejected by decode_authority_list and decode_grandpa_finality_proof
+        let mut auths = Vec::new();
+        auths.extend_from_slice(&encode_compact(1));
+        auths.extend_from_slice(&[7u8; 32]);
+        auths.extend_from_slice(&1u64.to_le_bytes());
+        auths.push(0xff); // trailing byte
+        assert!(decode_authority_list(&auths).is_err());
+
+        // 2. Duplicate/zero-weight authority set rejected by validate_grandpa_authority_set
+        assert!(validate_grandpa_authority_set(&[([1u8; 32], 10), ([1u8; 32], 5)]).is_err());
+        assert!(validate_grandpa_authority_set(&[([1u8; 32], 0)]).is_err());
+        assert!(validate_grandpa_authority_set(&[([1u8; 32], u64::MAX), ([2u8; 32], 1)]).is_ok());
+
+        // 3. Malformed FRNK digest and duplicate FRNK digest fail closed (no silent skip)
+        let mut bad_frnk_digest = Vec::new();
+        bad_frnk_digest.extend_from_slice(&encode_compact(1));
+        bad_frnk_digest.push(4u8);
+        bad_frnk_digest.extend_from_slice(b"FRNK");
+        let bad_frnk = vec![1u8, 1u8, 0xaa]; // truncated ScheduledChange
+        bad_frnk_digest.extend_from_slice(&encode_compact(bad_frnk.len() as u64));
+        bad_frnk_digest.extend_from_slice(&bad_frnk);
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(&[0u8; 32]);
+        hdr.extend_from_slice(&encode_compact(10));
+        hdr.extend_from_slice(&[0u8; 32]);
+        hdr.extend_from_slice(&[0u8; 32]);
+        hdr.extend_from_slice(&bad_frnk_digest);
+        assert!(decode_substrate_header(&hdr).is_err());
+
+        let mut dup_frnk_digest = Vec::new();
+        dup_frnk_digest.extend_from_slice(&encode_compact(2));
+        for _ in 0..2 {
+            dup_frnk_digest.push(4u8);
+            dup_frnk_digest.extend_from_slice(b"FRNK");
+            let mut frnk = vec![1u8];
+            frnk.extend_from_slice(&encode_compact(1));
+            frnk.extend_from_slice(&[2u8; 32]);
+            frnk.extend_from_slice(&1u64.to_le_bytes());
+            frnk.extend_from_slice(&5u32.to_le_bytes());
+            dup_frnk_digest.extend_from_slice(&encode_compact(frnk.len() as u64));
+            dup_frnk_digest.extend_from_slice(&frnk);
+        }
+        let mut hdr2 = Vec::new();
+        hdr2.extend_from_slice(&[0u8; 32]);
+        hdr2.extend_from_slice(&encode_compact(10));
+        hdr2.extend_from_slice(&[0u8; 32]);
+        hdr2.extend_from_slice(&[0u8; 32]);
+        hdr2.extend_from_slice(&dup_frnk_digest);
+        assert!(decode_substrate_header(&hdr2).is_err());
+
+        // 4. Stale budget epoch (< current_budget_epoch) MUST return 0 without resetting spend
+        let mut store = PolkadotLightClientStore::default();
+        store.policy.community_pool_spend_enabled = true;
+        store.policy.community_pool_balance_uum = 10_000_000;
+        store.policy.epoch_budget_uum = 1_000_000;
+        store.policy.packet_bounty_uum = 100;
+        store.policy.header_bounty_uum = 100;
+        store.current_budget_epoch = 5;
+        store.epoch_spent_uum = 500;
+        assert_eq!(store.maybe_pay_packet_bounty(4), 0);
+        assert_eq!(store.maybe_pay_header_bounty(4, 1_000), 0);
+        assert_eq!(store.current_budget_epoch, 5);
+        assert_eq!(store.epoch_spent_uum, 500);
     }
 }

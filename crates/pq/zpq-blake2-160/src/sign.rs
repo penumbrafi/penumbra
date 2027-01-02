@@ -330,7 +330,7 @@ impl SigningKey {
         for counter in 0..=u32::MAX {
             let mut attempt = mac.clone();
             attempt.update(&counter.to_be_bytes());
-            let mut tag = [0; 64];
+            let mut tag = Zeroizing::new([0; 64]);
             attempt.finalize_into(&mut tag);
             let mut randomizer = [0; N];
             randomizer.copy_from_slice(&tag[..N]);
@@ -482,7 +482,7 @@ impl SigningKey {
             );
             mac.update(&key.tree_node(h as u32, 1));
             let pair = levels.last_mut().unwrap();
-            let mut tag = [0; 64];
+            let mut tag = Zeroizing::new([0; 64]);
             mac.finalize_into(&mut tag);
             pair.push(tag[..N].try_into().unwrap());
             let parent = self

@@ -33,12 +33,69 @@ structure AuthoritySet where
   id : Nat
   len : Nat
 
-/-- Abstract state of `penumbra-ibc-client-polkadot`. -/
+/-- Abstract state of `crates/util/ibc-client-polkadot` (BEEFY misbehaviour client, which carries
+    an explicit `frozen : Bool` field). For the `consensus-simplex` GRANDPA client (which has NO
+    `frozen` field), see `GrandpaState` and `grandpa_step_preserves_inv` below. -/
 structure PolkadotClientModel where
   latestRelayBlock : Nat
   currentSet : AuthoritySet
   nextSet : Option AuthoritySet
   frozen : Bool
+
+/-- Concrete GRANDPA light client state mirroring `crates/pq/consensus-simplex/src/polkadot_light_client.rs`
+    (no `frozen` field; enforces non-empty positive-weight authority sets, strict block advancement,
+    and monotonic relayer budget epochs). -/
+structure GrandpaState where
+  setId : Nat
+  totalWeight : Nat
+  authCount : Nat
+  pendingEffective : Option Nat
+  finalizedRelayBlock : Nat
+  budgetEpoch : Nat
+  epochSpent : Nat
+
+def GrandpaInv (s : GrandpaState) : Prop :=
+  s.authCount > 0 ∧ s.totalWeight > 0
+
+inductive GrandpaStep : GrandpaState → GrandpaState → Prop where
+  | advance (s : GrandpaState) (relayBlock : Nat)
+      (hadv : relayBlock > s.finalizedRelayBlock) :
+      GrandpaStep s { s with finalizedRelayBlock := relayBlock }
+  | scheduleAndRotate (s : GrandpaState) (relayBlock nextAuthCount nextTotalWeight : Nat)
+      (hadv : relayBlock > s.finalizedRelayBlock)
+      (hcnt : nextAuthCount > 0)
+      (hwt : nextTotalWeight > 0) :
+      GrandpaStep s { s with
+        setId := s.setId + 1
+        authCount := nextAuthCount
+        totalWeight := nextTotalWeight
+        pendingEffective := none
+        finalizedRelayBlock := relayBlock }
+
+theorem grandpa_step_preserves_inv {s s' : GrandpaState}
+    (hinv : GrandpaInv s) (hstep : GrandpaStep s s') :
+    GrandpaInv s' ∧ s'.finalizedRelayBlock > s.finalizedRelayBlock := by
+  cases hstep with
+  | advance relayBlock hadv => exact ⟨hinv, hadv⟩
+  | scheduleAndRotate relayBlock _ _ hadv hcnt hwt => exact ⟨⟨hcnt, hwt⟩, hadv⟩
+
+/-- Budget epoch transition matching `maybe_pay_header_bounty`/`maybe_pay_packet_bounty`:
+    stale epochs (`epoch < s.budgetEpoch`) return `0` without resetting `epochSpent`. -/
+def grandpaPayBounty (s : GrandpaState) (epoch bounty cap : Nat) : GrandpaState × Nat :=
+  if epoch < s.budgetEpoch then
+    (s, 0)
+  else
+    let base := if epoch > s.budgetEpoch then 0 else s.epochSpent
+    let nextEpoch := if epoch > s.budgetEpoch then epoch else s.budgetEpoch
+    if base + bounty ≤ cap then
+      ({ s with budgetEpoch := nextEpoch, epochSpent := base + bounty }, bounty)
+    else
+      ({ s with budgetEpoch := nextEpoch, epochSpent := base }, 0)
+
+theorem grandpa_stale_budget_epoch_noop (s : GrandpaState) (epoch bounty cap : Nat)
+    (hstale : epoch < s.budgetEpoch) :
+    grandpaPayBounty s epoch bounty cap = (s, 0) := by
+  simp [grandpaPayBounty, hstale]
 
 /-- State invariant enforced by our hardened `verify_update_inner` & `apply_update`:
     active authority set is non-empty, and any queued `nextSet` has strictly consecutive

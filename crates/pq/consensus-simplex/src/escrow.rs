@@ -59,6 +59,14 @@ pub const SEAT_ALICE: u32 = 1;
 pub const SEAT_BOB: u32 = 2;
 pub const SEAT_PENUMBRA: u32 = 3;
 
+/// High-bit view domain separator reserved exclusively for escrow dispute verdicts.
+/// Consensus block proposals/votes MUST reject views with this bit set, and
+/// [`verify_dispute_verdict`] requires this bit to be set.
+/// Reserved view-namespace bit separating escrow dispute verdicts from Simplex block views.
+/// Uses bit 62 (with bit 63 forbidden) so `ligerito_wots::consensus::notarize_slot(view) = view << 1`
+/// remains strictly injective and never overflows `u64` or collides with consensus view `0`.
+pub const ESCROW_VIEW_BIT: u64 = 1u64 << 62;
+
 #[derive(Debug, Error)]
 pub enum EscrowError {
     #[error("custody error: {0}")]
@@ -79,6 +87,8 @@ pub enum EscrowError {
     InvalidFeeBps(u16),
     #[error("insufficient PQ validator dispute verdict power: need {needed}, got {got}")]
     InsufficientVerdictPower { needed: u64, got: u64 },
+    #[error("dispute verdict view missing ESCROW_VIEW_BIT domain separator")]
+    InvalidVerdictView,
     #[error("invalid PQ validator dispute verdict signature")]
     InvalidVerdictSignature,
     #[error("insufficient stake-weighted inner signing shares: need {needed}, got {got}")]
@@ -135,6 +145,9 @@ pub fn verify_dispute_verdict(
     cert: &DisputeVerdictCert,
     validators: &[ValidatorIdentity],
 ) -> Result<(), EscrowError> {
+    if (cert.view & ESCROW_VIEW_BIT) == 0 || (cert.view & (1u64 << 63)) != 0 {
+        return Err(EscrowError::InvalidVerdictView);
+    }
     if cert.claim.escrow_fee_bps > 10_000 {
         return Err(EscrowError::InvalidFeeBps(cert.claim.escrow_fee_bps));
     }
@@ -1023,7 +1036,7 @@ mod tests {
         let alloc = StakeWeightedAllocation::from_stakes(&stake_pairs, 100).unwrap();
 
         let nodes: Vec<SimplexValidatorNode> = (0..7)
-            .map(|i| SimplexValidatorNode::new(i, [0x50u8 + i as u8; 32], 0, 2))
+            .map(|i| SimplexValidatorNode::new(i, [0x50u8 + i as u8; 32], ESCROW_VIEW_BIT, 2))
             .collect();
         let ids: Vec<ValidatorIdentity> = nodes
             .iter()
@@ -1069,15 +1082,29 @@ mod tests {
         // Coalition of 3 large validators [0, 1, 2] (68% stake) signs PQ WOTS+C DisputeVerdictCert!
         let zec_digest = zec_claim.verdict_digest();
         let mut nodes = nodes;
+        let zec_verdict_view = ESCROW_VIEW_BIT | 0;
         let zec_verdict_sigs: Vec<(usize, NotarizeVote)> = [0usize, 1, 2]
             .iter()
-            .map(|&i| (i, nodes[i].sign_notarize_digest(0, &zec_digest)))
+            .map(|&i| (i, nodes[i].sign_notarize_digest(zec_verdict_view, &zec_digest)))
             .collect();
         let zec_verdict = DisputeVerdictCert {
             claim: zec_claim,
-            view: 0,
+            view: zec_verdict_view,
             signatures: zec_verdict_sigs,
         };
+
+        // 3a. Dispute verdict missing ESCROW_VIEW_BIT or setting bit 63 MUST be rejected (InvalidVerdictView)!
+        let mut bad_view_verdict = zec_verdict.clone();
+        bad_view_verdict.view = 0;
+        assert!(matches!(
+            zec_room.settle_dispute(&bad_view_verdict, &ids, &[0, 1, 2], &zec_sighash),
+            Err(EscrowError::InvalidVerdictView)
+        ));
+        bad_view_verdict.view = 1u64 << 63;
+        assert!(matches!(
+            zec_room.settle_dispute(&bad_view_verdict, &ids, &[0, 1, 2], &zec_sighash),
+            Err(EscrowError::InvalidVerdictView)
+        ));
 
         // 3a. Malicious sighash swap MUST be rejected (Error::MessageMismatch)!
         assert!(matches!(
@@ -1112,13 +1139,14 @@ mod tests {
             payout_sighash: btc_sighash.clone(),
         };
         let btc_digest = btc_claim.verdict_digest();
+        let btc_verdict_view = ESCROW_VIEW_BIT | 1;
         let btc_verdict_sigs: Vec<(usize, NotarizeVote)> = [0usize, 1, 2]
             .iter()
-            .map(|&i| (i, nodes[i].sign_notarize_digest(1, &btc_digest)))
+            .map(|&i| (i, nodes[i].sign_notarize_digest(btc_verdict_view, &btc_digest)))
             .collect();
         let btc_verdict = DisputeVerdictCert {
             claim: btc_claim,
-            view: 1,
+            view: btc_verdict_view,
             signatures: btc_verdict_sigs,
         };
         let btc_disp = btc_room

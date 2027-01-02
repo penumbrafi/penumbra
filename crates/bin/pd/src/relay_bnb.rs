@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::relay_evm::{
     encode_execution_header_rlp, fetch_json, fetch_json_rpc, fetch_receipt_entries_for_block,
-    hex_to_bytes, hex_to_u64, DEFAULT_SEPOLIA_VAULT,
+    hex_to_bytes, hex_to_u64, load_scan_cursor, save_scan_cursor, DEFAULT_SEPOLIA_VAULT,
 };
 
 #[derive(Clone, Debug)]
@@ -249,7 +249,13 @@ async fn scan_and_relay_bsc_deposits(
     let vault_bytes: [u8; 20] = hex_to_bytes(&opts.vault_address)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("vault_address must be 20 bytes"))?;
-    let from_block = finalized_block.saturating_sub(opts.scan_blocks);
+    let from_block = match load_scan_cursor("bsc") {
+        Some(cursor) => cursor.saturating_add(1).min(finalized_block),
+        None => finalized_block.saturating_sub(opts.scan_blocks),
+    };
+    if from_block > finalized_block {
+        return Ok(());
+    }
     let topic0_hex = format!("0x{}", hex::encode(shielded_deposit_topic0()));
     let filter = json!({
         "fromBlock": format!("0x{from_block:x}"),
@@ -266,6 +272,9 @@ async fn scan_and_relay_bsc_deposits(
         }
     };
     if logs.is_empty() {
+        if let Err(e) = save_scan_cursor("bsc", finalized_block) {
+            tracing::warn!(error = %e, "failed to save BSC relay cursor");
+        }
         return Ok(());
     }
     let (anchor_blk, _) = fetch_bsc_header_rlp_by_hash(client, &opts.bsc_rpc, finalized_hash_hex).await?;
@@ -274,28 +283,74 @@ async fn scan_and_relay_bsc_deposits(
         .and_then(|v| v.as_str())
         .context("anchor block missing parentHash")?;
 
+    let mut receipt_cache: std::collections::HashMap<String, Vec<(Vec<u8>, Vec<u8>)>> =
+        std::collections::HashMap::new();
+    let mut all_ok = true;
     for log_val in logs {
         let block_num_hex = match log_val.get("blockNumber").and_then(|v| v.as_str()) {
             Some(s) => s,
             None => continue,
         };
-        let block_num = hex_to_u64(block_num_hex)?;
+        let block_num = match hex_to_u64(block_num_hex) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, block_num_hex, "skipping BSC log with invalid blockNumber");
+                all_ok = false;
+                continue;
+            }
+        };
         let tx_index = match log_val.get("transactionIndex").and_then(|v| v.as_str()) {
-            Some(s) => hex_to_u64(s)?,
+            Some(s) => match hex_to_u64(s) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    tracing::warn!(error = %e, block_num, "skipping BSC log with invalid transactionIndex");
+                    all_ok = false;
+                    continue;
+                }
+            },
             None => continue,
         };
-        let entries = fetch_receipt_entries_for_block(client, &opts.bsc_rpc, block_num_hex).await?;
+        let entries = if let Some(cached) = receipt_cache.get(block_num_hex) {
+            cached
+        } else {
+            match fetch_receipt_entries_for_block(client, &opts.bsc_rpc, block_num_hex).await {
+                Ok(fetched) => receipt_cache.entry(block_num_hex.to_string()).or_insert(fetched),
+                Err(e) => {
+                    tracing::warn!(error = %e, block_num, tx_index, "failed to fetch BSC block receipts; skipping log");
+                    all_ok = false;
+                    continue;
+                }
+            }
+        };
         let key = encode_rlp_u64(tx_index);
-        let (receipts_root, proof_nodes) = build_mpt_proof(&entries, &key)?;
-        let _verified = verify_receipt_deposit_proof(
+        let (receipts_root, proof_nodes) = match build_mpt_proof(entries, &key) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, block_num, tx_index, "failed to build BSC receipt MPT proof; skipping log");
+                all_ok = false;
+                continue;
+            }
+        };
+        if let Err(e) = verify_receipt_deposit_proof(
             receipts_root,
             tx_index,
             &proof_nodes,
             vault_bytes,
             BSC_TESTNET_CHAIN_ID,
-        )?;
+        ) {
+            tracing::warn!(error = %e, block_num, tx_index, "local BSC receipt proof verification failed; skipping log");
+            all_ok = false;
+            continue;
+        }
         let ancestors = if block_num < finalized_block {
-            walk_bsc_ancestors_desc(client, &opts.bsc_rpc, anchor_parent_hash, block_num).await?
+            match walk_bsc_ancestors_desc(client, &opts.bsc_rpc, anchor_parent_hash, block_num).await {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::warn!(error = %e, block_num, tx_index, "failed to walk BSC ancestor headers; skipping log");
+                    all_ok = false;
+                    continue;
+                }
+            }
         } else {
             Vec::new()
         };
@@ -307,12 +362,19 @@ async fn scan_and_relay_bsc_deposits(
             "receipt_proof_hex": proof_nodes.iter().map(|p| format!("0x{}", hex::encode(p))).collect::<Vec<_>>(),
             "relayer_pq_addr": opts.relayer_address,
         });
-        let post = client
+        let post = match client
             .post(format!("{pd}/bridge/bsc/prove-deposit"))
             .json(&payload)
             .send()
             .await
-            .context("POST /bridge/bsc/prove-deposit")?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, block_num, tx_index, "POST /bridge/bsc/prove-deposit failed; skipping log");
+                all_ok = false;
+                continue;
+            }
+        };
         let status = post.status();
         let body = post.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::CONFLICT {
@@ -322,6 +384,12 @@ async fn scan_and_relay_bsc_deposits(
             tracing::info!(block_num, tx_index, response = %body, "relayed verified BSC ShieldedDeposit receipt MPT proof");
         } else {
             tracing::warn!(block_num, tx_index, status = %status, body = %body, "BSC prove-deposit rejected");
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        if let Err(e) = save_scan_cursor("bsc", finalized_block) {
+            tracing::warn!(error = %e, "failed to save BSC relay cursor");
         }
     }
     Ok(())

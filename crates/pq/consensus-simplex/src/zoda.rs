@@ -730,12 +730,32 @@ pub struct ZodaVssCommitment {
 }
 
 /// One validator's private ZODA-VSS shard + Merkle inclusion proof against `vss_root`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` is redacted and secret/blind words are zeroized on `Drop`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZodaVssShard {
     pub index: usize, // 0..n (evaluated at nonzero field point x = index + 1)
     pub secret_words: Vec<u32>,
     pub blind_words: [u32; ZODA_VSS_CHECKS],
     pub merkle_proof: Vec<(Hash32, bool)>,
+}
+
+impl std::fmt::Debug for ZodaVssShard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZodaVssShard")
+            .field("index", &self.index)
+            .field("secret_len", &self.secret_words.len())
+            .field("secret_words", &"[REDACTED]")
+            .field("blind_words", &"[REDACTED]")
+            .field("merkle_proof_len", &self.merkle_proof.len())
+            .finish()
+    }
+}
+
+impl Drop for ZodaVssShard {
+    fn drop(&mut self) {
+        zeroize_u32s(&mut self.secret_words);
+        zeroize_u32s(&mut self.blind_words);
+    }
 }
 
 /// Output of `encode_vss`: public commitment + `n` private shards (one per validator).

@@ -12,10 +12,12 @@ use ligerito_wots::consensus::{
     verify_nullify_finalize_fault, VIEWS_PER_SUBTREE,
 };
 use ligerito_wots::Hash16;
+use penumbra_pq_pool::pool::TxApplyPolicy;
 use penumbra_pq_pool::{blake3_hash, Hash32, PqShieldedPool, PqTransaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::escrow::ESCROW_VIEW_BIT;
 use crate::zoda::{
     encode_block_da, verify_shard_for_config, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard,
 };
@@ -26,6 +28,8 @@ pub enum ConsensusError {
     Zoda(#[from] ZodaError),
     #[error("validator #{0} failed ZODA shard verification before notarizing")]
     InvalidZodaShard(usize),
+    #[error("invalid consensus view {0}: ESCROW_VIEW_BIT is reserved for escrow verdicts")]
+    ReservedEscrowView(u64),
     #[error("insufficient quorum: need {needed}, got {got}")]
     InsufficientQuorum { needed: usize, got: usize },
     #[error("invalid PQ WOTS+C notarization quorum")]
@@ -44,20 +48,37 @@ pub trait ConsensusApp {
     fn commit(&mut self) -> Result<Hash32, String>;
 }
 
+fn default_mainnet_policy() -> TxApplyPolicy {
+    TxApplyPolicy::mainnet()
+}
+
 /// In-process adapter connecting `penumbra-pq-pool` (`penumbra-2`) directly to Simplex BFT.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqPoolApp {
     pub pool: PqShieldedPool,
     pub blocks_per_epoch: u64,
     pub last_pruned_epoch_nfs: u64,
+    #[serde(skip, default = "default_mainnet_policy")]
+    pub policy: TxApplyPolicy,
 }
 
 impl PqPoolApp {
+    /// Construct a `PqPoolApp` defaulting to fail-closed [`TxApplyPolicy::mainnet()`].
     pub fn new(pool: PqShieldedPool, blocks_per_epoch: u64) -> Self {
+        Self::with_policy(pool, blocks_per_epoch, TxApplyPolicy::mainnet())
+    }
+
+    /// Construct a `PqPoolApp` with an explicit transaction admission policy.
+    pub fn with_policy(
+        pool: PqShieldedPool,
+        blocks_per_epoch: u64,
+        policy: TxApplyPolicy,
+    ) -> Self {
         Self {
             pool,
             blocks_per_epoch: blocks_per_epoch.max(1),
             last_pruned_epoch_nfs: 0,
+            policy,
         }
     }
 }
@@ -70,7 +91,9 @@ impl ConsensusApp for PqPoolApp {
     fn deliver_tx(&mut self, tx_bytes: &[u8]) -> Result<(), String> {
         let tx: PqTransaction =
             postcard::from_bytes(tx_bytes).map_err(|e| format!("decode tx: {e:?}"))?;
-        self.pool.apply_tx(&tx).map_err(|e| e.to_string())?;
+        self.pool
+            .apply_tx_with_policy(&tx, self.policy)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -258,34 +281,67 @@ impl SimplexValidatorNode {
     }
 
     /// ZODA-gated Notarize: verifies this validator's ZODA shard against `header.zoda_root`
-    /// and the validator set's `(k, n)` configuration BEFORE signing a stateless PQ `NotarizeVote`.
+    /// and the validator set's `(k, n)` configuration BEFORE signing a stateless PQ `NotarizeVote`
+    /// bound to `chain_id_hash`.
     pub fn verify_da_and_notarize(
         &mut self,
         header: &SimplexBlockHeader,
         my_shard: &ZodaShard,
         expected_cfg: ZodaConfig,
+        chain_id_hash: &Hash32,
     ) -> Result<NotarizeVote, ConsensusError> {
+        if header.view >= ESCROW_VIEW_BIT {
+            return Err(ConsensusError::ReservedEscrowView(header.view));
+        }
         if my_shard.index != self.index
             || my_shard.original_len as u64 != header.da_payload_bytes
             || !verify_shard_for_config(&header.zoda_root, my_shard, expected_cfg)
         {
             return Err(ConsensusError::InvalidZodaShard(self.index));
         }
-        let digest = header.digest();
+        let digest = header.digest_for_chain(chain_id_hash);
         Ok(self.signer.sign_notarize(header.view, &digest))
     }
 
     /// Sign a stateless PQ `NotarizeVote` for a header whose ZODA shard has already been verified
     /// by the caller via `verify_shard_for_config(&header.zoda_root, shard, expected_cfg)` (avoids
     /// running the 4 Fiat-Shamir RS consistency checks twice on the hot proposal path).
-    pub fn sign_notarize_verified_header(&mut self, header: &SimplexBlockHeader) -> NotarizeVote {
-        let digest = header.digest();
+    pub fn sign_notarize_verified_header(
+        &mut self,
+        header: &SimplexBlockHeader,
+        chain_id_hash: &Hash32,
+    ) -> NotarizeVote {
+        assert!(
+            header.view < ESCROW_VIEW_BIT,
+            "ESCROW_VIEW_BIT is reserved for escrow dispute verdicts"
+        );
+        let digest = header.digest_for_chain(chain_id_hash);
         self.signer.sign_notarize(header.view, &digest)
     }
 
-    /// Fast preimage-reveal Finalize vote (after observing 2f+1 notarizations).
-    pub fn sign_finalize_fast(&mut self, header: &SimplexBlockHeader) -> (FinalizeFastVote, FinalizeFullVote) {
-        let digest = header.digest();
+    /// Fast preimage-reveal Finalize vote for an explicit precomputed digest (e.g., bridge v1 interop tests).
+    pub fn sign_finalize_digest(
+        &mut self,
+        view: u64,
+        digest: &Hash32,
+    ) -> (FinalizeFastVote, FinalizeFullVote) {
+        let full = self.signer.sign_finalize(view, digest);
+        let nullify_for_pk = self.signer.sign_nullify(view);
+        let fast = full.to_fast(nullify_for_pk.k_fin);
+        (fast, full)
+    }
+
+    /// Fast preimage-reveal Finalize vote (after observing 2f+1 notarizations) bound to `chain_id_hash`.
+    pub fn sign_finalize_fast(
+        &mut self,
+        header: &SimplexBlockHeader,
+        chain_id_hash: &Hash32,
+    ) -> (FinalizeFastVote, FinalizeFullVote) {
+        assert!(
+            header.view < ESCROW_VIEW_BIT,
+            "ESCROW_VIEW_BIT is reserved for escrow dispute verdicts"
+        );
+        let digest = header.digest_for_chain(chain_id_hash);
         let full = self.signer.sign_finalize(header.view, &digest);
         let nullify_for_pk = self.signer.sign_nullify(header.view);
         let fast = full.to_fast(nullify_for_pk.k_fin);
@@ -332,14 +388,18 @@ impl SimplexFinalityCert {
 pub fn verify_finality_cert(
     cert: &SimplexFinalityCert,
     validators: &[ValidatorIdentity],
+    chain_id_hash: &Hash32,
 ) -> Result<(f64, f64), ConsensusError> {
+    let view = cert.header.view;
+    if view >= ESCROW_VIEW_BIT {
+        return Err(ConsensusError::ReservedEscrowView(view));
+    }
     let n = validators.len();
     let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
     if n == 0 || total_power == 0 {
         return Err(ConsensusError::InsufficientQuorum { needed: 1, got: 0 });
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
-    let view = cert.header.view;
 
     // 1. Validate uniqueness, bounds, epoch containment, and >2/3 stake quorum for NotarizeVotes
     let mut seen_not = std::collections::HashSet::with_capacity(cert.notarizations.len());
@@ -373,7 +433,7 @@ pub fn verify_finality_cert(
         });
     }
 
-    let digest = cert.header.digest();
+    let digest = cert.header.digest_for_chain(chain_id_hash);
 
     // 3. Batch-verify all NotarizeVotes (SIMD 16-way AVX-512 / 8-way AVX2 / 4-way NEON!)
     let t_not = Instant::now();
@@ -421,7 +481,9 @@ pub fn detect_equivocation(
 }
 
 /// Complete single-view Simplex block round (propose -> ZODA encode -> execute -> ZODA-gated
-/// Notarize -> Finalize) driving any `ConsensusApp` in-process!
+/// Notarize -> Finalize) driving any `ConsensusApp` in-process using legacy v1 `header.digest()`
+/// solely for `#![no_std]` `penumbra-pq-bridge-verifier` v1 wire compatibility.
+/// New callers MUST prefer [`run_simplex_block_round_for_chain`].
 pub fn run_simplex_block_round<A: ConsensusApp>(
     app: &mut A,
     nodes: &mut [SimplexValidatorNode],
@@ -432,6 +494,9 @@ pub fn run_simplex_block_round<A: ConsensusApp>(
     tx_blobs: &[Vec<u8>],
     zoda_cfg: ZodaConfig,
 ) -> Result<(SimplexFinalityCert, ZodaEncodedBlock), ConsensusError> {
+    if view >= ESCROW_VIEW_BIT {
+        return Err(ConsensusError::ReservedEscrowView(view));
+    }
     // 1. Execute block against ConsensusApp in-process (zero ABCI socket overhead!)
     app.begin_block(height, view).map_err(ConsensusError::AppError)?;
     for blob in tx_blobs {
@@ -464,16 +529,110 @@ pub fn run_simplex_block_round<A: ConsensusApp>(
             encoded_da.shards.len()
         )));
     }
+    let digest = header.digest();
     let mut notarizations = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter_mut().enumerate() {
-        let vote = node.verify_da_and_notarize(&header, &encoded_da.shards[i], zoda_cfg)?;
-        notarizations.push((i, vote));
+        if encoded_da.shards[i].index != node.index
+            || encoded_da.shards[i].original_len as u64 != header.da_payload_bytes
+            || !verify_shard_for_config(&header.zoda_root, &encoded_da.shards[i], zoda_cfg)
+        {
+            return Err(ConsensusError::InvalidZodaShard(node.index));
+        }
+        notarizations.push((i, node.signer.sign_notarize(header.view, &digest)));
     }
 
     // 4. Every validator emits a 144 B FinalizeFastVote
     let mut finalizations = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter_mut().enumerate() {
-        let (fast, _full) = node.sign_finalize_fast(&header);
+        let full = node.signer.sign_finalize(header.view, &digest);
+        let nullify_for_pk = node.signer.sign_nullify(header.view);
+        finalizations.push((i, full.to_fast(nullify_for_pk.k_fin)));
+    }
+
+    let t_not = Instant::now();
+    let items: Vec<(&EpochRegistration, &NotarizeVote)> = notarizations
+        .iter()
+        .map(|(idx, vote)| (&identities[*idx].registration, vote))
+        .collect();
+    if !verify_notarize_batch(view, &digest, &items) {
+        return Err(ConsensusError::InvalidNotarizationQuorum);
+    }
+    let not_ms = t_not.elapsed().as_secs_f64() * 1000.0;
+    let t_fin = Instant::now();
+    for (idx, fvote) in &finalizations {
+        if !verify_finalize_fast(&identities[*idx].registration, view, fvote) {
+            return Err(ConsensusError::InvalidFinalizationVote(*idx));
+        }
+    }
+    let fin_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+
+    Ok((
+        SimplexFinalityCert {
+            header,
+            notarizations,
+            finalizations,
+            notarize_verify_ms: not_ms,
+            finalize_verify_ms: fin_ms,
+        },
+        encoded_da,
+    ))
+}
+
+/// Complete single-view Simplex block round bound explicitly to `chain_id_hash`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_simplex_block_round_for_chain<A: ConsensusApp>(
+    app: &mut A,
+    nodes: &mut [SimplexValidatorNode],
+    identities: &[ValidatorIdentity],
+    chain_id_hash: &Hash32,
+    height: u64,
+    view: u64,
+    parent_hash: Hash32,
+    tx_blobs: &[Vec<u8>],
+    zoda_cfg: ZodaConfig,
+) -> Result<(SimplexFinalityCert, ZodaEncodedBlock), ConsensusError> {
+    if view >= ESCROW_VIEW_BIT {
+        return Err(ConsensusError::ReservedEscrowView(view));
+    }
+    app.begin_block(height, view).map_err(ConsensusError::AppError)?;
+    for blob in tx_blobs {
+        app.deliver_tx(blob).map_err(ConsensusError::AppError)?;
+    }
+    app.end_block(height).map_err(ConsensusError::AppError)?;
+    let app_state_root = app.commit().map_err(ConsensusError::AppError)?;
+
+    let da_payload = postcard::to_allocvec(tx_blobs)
+        .map_err(|e| ConsensusError::AppError(format!("serialize da: {e:?}")))?;
+    let encoded_da = encode_block_da(&da_payload, zoda_cfg)?;
+
+    let header = SimplexBlockHeader {
+        height,
+        view,
+        parent_hash,
+        app_state_root,
+        zoda_root: encoded_da.zoda_root,
+        da_payload_bytes: da_payload.len() as u64,
+        tx_count: tx_blobs.len() as u32,
+    };
+
+    if nodes.len() != identities.len() || nodes.len() > encoded_da.shards.len() {
+        return Err(ConsensusError::AppError(format!(
+            "validator/shard count mismatch: nodes={}, identities={}, shards={}",
+            nodes.len(),
+            identities.len(),
+            encoded_da.shards.len()
+        )));
+    }
+    let mut notarizations = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let vote =
+            node.verify_da_and_notarize(&header, &encoded_da.shards[i], zoda_cfg, chain_id_hash)?;
+        notarizations.push((i, vote));
+    }
+
+    let mut finalizations = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter_mut().enumerate() {
+        let (fast, _full) = node.sign_finalize_fast(&header, chain_id_hash);
         finalizations.push((i, fast));
     }
 
@@ -484,9 +643,129 @@ pub fn run_simplex_block_round<A: ConsensusApp>(
         notarize_verify_ms: 0.0,
         finalize_verify_ms: 0.0,
     };
-    let (not_ms, fin_ms) = verify_finality_cert(&cert, identities)?;
+    let (not_ms, fin_ms) = verify_finality_cert(&cert, identities, chain_id_hash)?;
     cert.notarize_verify_ms = not_ms;
     cert.finalize_verify_ms = fin_ms;
 
     Ok((cert, encoded_da))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use penumbra_pq_pool::{asset_id_from_denom, ExternalValueFlow, PqTransaction};
+
+    #[test]
+    fn test_pq_pool_app_defaults_to_mainnet_policy_and_rejects_undelegate_claim() {
+        let mut pool = PqShieldedPool::new();
+        pool.gov_registry.config.enable_staking_governance = false;
+        let um = asset_id_from_denom("upenumbra");
+        let validator_id = [0x11u8; 32];
+        let unb_asset = penumbra_pq_pool::unbonding_asset_id(&validator_id, 0);
+        let alice = penumbra_pq_pool::PqSpendKey::from_seed([0x77u8; 32]);
+        let unb_note = penumbra_pq_pool::PqNote::new(unb_asset, 10, alice.address(0), [1u8; 32]);
+        let pos = pool.state_tree.insert(unb_note.commitment());
+        pool.valid_anchors.insert(pool.state_tree.root());
+        let mut app = PqPoolApp::new(pool, 4);
+        assert_eq!(app.policy, TxApplyPolicy::mainnet());
+        assert!(!app.policy.allow_experimental_defi_flows);
+
+        let prover = penumbra_pq_pool::PqTxProver::with_profile(
+            penumbra_pq_pool::SecurityProfile::Qrom128,
+        );
+        let plan = penumbra_pq_pool::PqTransactionPlan {
+            epoch: 0,
+            spends: vec![penumbra_pq_pool::SpendPlan {
+                note: unb_note,
+                position: pos,
+            }],
+            outputs: vec![penumbra_pq_pool::PqNote::new(
+                um,
+                10,
+                alice.address(1),
+                [2u8; 32],
+            )],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                validator_id,
+                unbonding_asset_id: unb_asset,
+                unbonding_amount: 10,
+                um_asset_id: um,
+                penalty_bps: 0,
+                claimed_um: 10,
+            }],
+        };
+        let (tx, _) = prover
+            .prove_tx(&plan, &app.pool.state_tree, &alice)
+            .expect("prove claim");
+        let raw = postcard::to_allocvec(&tx).expect("encode");
+        let err = app
+            .deliver_tx(&raw)
+            .expect_err("mainnet default PqPoolApp::new must reject StakeUndelegateClaim");
+        assert!(
+            err.contains("privileged mint flow rejected"),
+            "unexpected error for StakeUndelegateClaim under mainnet policy: {err}"
+        );
+        assert!(postcard::from_bytes::<PqTransaction>(&raw).is_ok());
+    }
+
+    #[test]
+    fn test_simplex_chain_id_binding_and_escrow_view_bit_rejection() {
+        let mut nodes: Vec<SimplexValidatorNode> = (0..4)
+            .map(|i| SimplexValidatorNode::new(i, [0x20u8 + i as u8; 32], 0, 2))
+            .collect();
+        let ids: Vec<ValidatorIdentity> = nodes.iter().map(|n| n.public_identity()).collect();
+        let chain_a = blake3_hash(b"chain-id", b"penumbra-chain-A");
+        let chain_b = blake3_hash(b"chain-id", b"penumbra-chain-B");
+        let cfg = ZodaConfig { k: 2, n: 4 };
+        let da = encode_block_da(b"chain-bind-payload", cfg).unwrap();
+        let hdr = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: [1u8; 32],
+            zoda_root: da.zoda_root,
+            da_payload_bytes: 18,
+            tx_count: 1,
+        };
+        let notarizations: Vec<(usize, NotarizeVote)> = (0..4)
+            .map(|i| {
+                (
+                    i,
+                    nodes[i]
+                        .verify_da_and_notarize(&hdr, &da.shards[i], cfg, &chain_a)
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let finalizations: Vec<(usize, FinalizeFastVote)> = (0..4)
+            .map(|i| (i, nodes[i].sign_finalize_fast(&hdr, &chain_a).0))
+            .collect();
+        let cert = SimplexFinalityCert {
+            header: hdr.clone(),
+            notarizations,
+            finalizations,
+            notarize_verify_ms: 0.0,
+            finalize_verify_ms: 0.0,
+        };
+        assert!(verify_finality_cert(&cert, &ids, &chain_a).is_ok());
+        assert!(matches!(
+            verify_finality_cert(&cert, &ids, &chain_b),
+            Err(ConsensusError::InvalidNotarizationQuorum)
+        ));
+
+        // Views carrying ESCROW_VIEW_BIT MUST be rejected by consensus verify_da_and_notarize & verify_finality_cert.
+        let mut escrow_hdr = hdr;
+        escrow_hdr.view = ESCROW_VIEW_BIT | 1;
+        assert!(matches!(
+            nodes[0].verify_da_and_notarize(&escrow_hdr, &da.shards[0], cfg, &chain_a),
+            Err(ConsensusError::ReservedEscrowView(_))
+        ));
+        let mut escrow_cert = cert;
+        escrow_cert.header.view = ESCROW_VIEW_BIT | 1;
+        assert!(matches!(
+            verify_finality_cert(&escrow_cert, &ids, &chain_a),
+            Err(ConsensusError::ReservedEscrowView(_))
+        ));
+    }
 }

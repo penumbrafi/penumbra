@@ -15,7 +15,7 @@ use penumbra_consensus_simplex::eth_mpt::{
 };
 use serde_json::{json, Value};
 
-use crate::relay_evm::{fetch_json, fetch_json_rpc, hex_to_bytes, hex_to_u64};
+use crate::relay_evm::{fetch_json, fetch_json_rpc, hex_to_bytes, hex_to_u64, load_scan_cursor, save_scan_cursor};
 
 pub const DEFAULT_INJ_VAULT: &str = "0xe22b4d203b36729ab58686bcd648b85ded3e141b";
 
@@ -240,7 +240,13 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
         let topic0 = format!("0x{}", hex::encode(shielded_deposit_v2_topic0()));
         let latest_hex = fetch_json_rpc(client, &opts.evm_rpc, "eth_blockNumber", json!([])).await?;
         if let Some(latest) = latest_hex.as_str().and_then(|s| hex_to_u64(s).ok()) {
-            let from = latest.saturating_sub(200);
+            let from = match load_scan_cursor("inj") {
+                Some(cursor) => cursor.saturating_add(1).min(latest),
+                None => latest.saturating_sub(200),
+            };
+            if from > latest {
+                return Ok(());
+            }
             if let Ok(Value::Array(logs)) = fetch_json_rpc(
                 client,
                 &opts.evm_rpc,
@@ -254,6 +260,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
             )
             .await
             {
+                let mut all_ok = true;
                 for log in logs {
                     let Some(topics) = log.get("topics").and_then(|v| v.as_array()) else { continue };
                     if topics.len() != 4 { continue; }
@@ -271,18 +278,62 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
                     let recipient_sha256: [u8; 32] = data[64..96].try_into().unwrap_or([0; 32]);
                     let nonce = u64::from_be_bytes(data[120..128].try_into().unwrap_or([0; 8]));
                     let slot = deposit_commitment_storage_slot(nonce, VAULT_V2_DEPOSIT_COMMITMENTS_SLOT);
-                    let Ok((proof_h, _, ops)) = fetch_evm_slot_proof(client, &opts.tm_rpc, vault, slot, None).await else { continue };
-                    // Ensure pd has app_hash for proof_h + 1
-                    let (sh_n, vals_n, _) = fetch_commit_and_validators(client, &opts.tm_rpc, Some(proof_h + 1)).await?;
-                    let _ = client
+                    let (proof_h, _, ops) = match fetch_evm_slot_proof(client, &opts.tm_rpc, vault, slot, None).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(nonce, error = %e, "Injective slot proof fetch failed; skipping log");
+                            all_ok = false;
+                            continue;
+                        }
+                    };
+                    // Ensure pd has app_hash for proof_h + 1 (including next_validators).
+                    let (sh_n, vals_n, got_n) = match fetch_commit_and_validators(client, &opts.tm_rpc, Some(proof_h + 1)).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(nonce, proof_h, error = %e, "Injective commit/validators fetch failed; skipping log");
+                            all_ok = false;
+                            continue;
+                        }
+                    };
+                    let next_vals_n = match fetch_json(
+                        client,
+                        &format!(
+                            "{}/validators?height={}&per_page=100",
+                            opts.tm_rpc.trim_end_matches('/'),
+                            got_n + 1
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(nv) => nv.pointer("/result").map(|r| json!({ "validators": validators_json_for_tendermint(r) })),
+                        Err(e) => {
+                            tracing::warn!(nonce, height = got_n + 1, error = %e, "Injective next_validators fetch failed; skipping update");
+                            None
+                        }
+                    };
+                    match client
                         .post(format!("{pd}/bridge/inj/update"))
                         .json(&json!({
                             "signed_header": sh_n,
                             "validators": json!({"validators": validators_json_for_tendermint(&vals_n)}),
+                            "next_validators": next_vals_n,
                             "relayer_pq_addr": opts.relayer_address,
                         }))
                         .send()
-                        .await;
+                        .await
+                    {
+                        Ok(ur) if ur.status().is_success() => {}
+                        Ok(ur) => {
+                            let us = ur.status();
+                            let ut = ur.text().await.unwrap_or_default();
+                            tracing::warn!(nonce, height = got_n, %us, resp = %ut, "Injective /bridge/inj/update returned non-2xx");
+                        }
+                        Err(e) => {
+                            tracing::warn!(nonce, height = got_n, error = %e, "Injective /bridge/inj/update failed");
+                            all_ok = false;
+                            continue;
+                        }
+                    }
                     let dep = VerifiedShieldedDepositLog {
                         chain_id: INJECTIVE_EVM_CHAIN_ID,
                         token,
@@ -292,7 +343,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
                         recipient_sha256,
                         nonce,
                     };
-                    let presp = client
+                    let presp = match client
                         .post(format!("{pd}/bridge/inj/prove-deposit"))
                         .json(&json!({
                             "proof_height": proof_h,
@@ -301,13 +352,27 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
                             "relayer_pq_addr": opts.relayer_address,
                         }))
                         .send()
-                        .await?;
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!(nonce, error = %e, "Injective prove-deposit request failed; skipping log");
+                            all_ok = false;
+                            continue;
+                        }
+                    };
                     let ps = presp.status();
                     let pt = presp.text().await.unwrap_or_default();
                     if ps.is_success() {
                         tracing::info!(nonce, resp = %pt, "Injective deposit proven via ICS-23");
                     } else if ps.as_u16() != 409 {
                         tracing::warn!(nonce, %ps, resp = %pt, "Injective deposit proof rejected");
+                        all_ok = false;
+                    }
+                }
+                if all_ok {
+                    if let Err(e) = save_scan_cursor("inj", latest) {
+                        tracing::warn!(error = %e, "failed to save Injective relay cursor");
                     }
                 }
             }

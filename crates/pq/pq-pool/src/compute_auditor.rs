@@ -52,15 +52,19 @@ pub fn compute_drift_ppm(
     }
 
     let mut sum_abs_diff: u128 = 0;
+    let mut max_abs_diff: u32 = 0;
     let mut max_ref_abs: u32 = 0;
     for (observed, reference) in observed_logits_q16.iter().zip(reference_logits_q16.iter()) {
-        sum_abs_diff += u128::from(observed.abs_diff(*reference));
+        let diff = observed.abs_diff(*reference);
+        sum_abs_diff += u128::from(diff);
+        max_abs_diff = max_abs_diff.max(diff);
         max_ref_abs = max_ref_abs.max(reference.abs_diff(0));
     }
 
     let denom = u128::from(max_ref_abs.max(1));
-    let ppm = sum_abs_diff * 1_000_000 / (observed_logits_q16.len() as u128 * denom);
-    Ok(u32::try_from(ppm).unwrap_or(u32::MAX))
+    let mean_ppm = sum_abs_diff * 1_000_000 / (observed_logits_q16.len() as u128 * denom);
+    let max_ppm = u128::from(max_abs_diff) * 1_000_000 / denom;
+    Ok(u32::try_from(mean_ppm.max(max_ppm)).unwrap_or(u32::MAX))
 }
 
 pub fn evaluate_audit(
@@ -77,7 +81,7 @@ pub fn evaluate_audit(
 
     let capped_slash_bps = slash_bps.min(10_000);
     let slashed_um = ((bond_um as u128 * u128::from(capped_slash_bps)) / 10_000) as u64;
-    let bounty_bps = (cfg.compute_auditor_bounty_bps as u128).min(10_000);
+    let bounty_bps = (cfg.compute_auditor_bounty_bps as u128).min(5_000);
     let auditor_bounty_um = ((slashed_um as u128 * bounty_bps) / 10_000) as u64;
     let pool_recovery_um = slashed_um - auditor_bounty_um;
 
@@ -92,11 +96,7 @@ pub fn evaluate_audit(
 
 pub fn classify_speed_tier(tokens: u64, elapsed_ms: u64) -> SpeedTier {
     if elapsed_ms == 0 {
-        return if tokens == 0 {
-            SpeedTier::Slow
-        } else {
-            SpeedTier::Ultra
-        };
+        return SpeedTier::Slow;
     }
     // Integer tokens-per-second: tokens * 1000 / elapsed_ms.
     let tps = (tokens as u128 * 1_000) / elapsed_ms as u128;
@@ -171,5 +171,40 @@ mod tests {
         assert_eq!(classify_speed_tier(500, 10_000), SpeedTier::Standard); // 50 tps
         assert_eq!(classify_speed_tier(1_000, 10_000), SpeedTier::Fast); // 100 tps
         assert_eq!(classify_speed_tier(200, 1_000), SpeedTier::Ultra); // 200 tps
+        assert_eq!(classify_speed_tier(1_000, 0), SpeedTier::Slow);
+    }
+
+    #[test]
+    fn sparse_top1_logit_attack_not_diluted_by_vocab_size() {
+        let n = 128_000;
+        let reference = vec![1_000i32; n];
+        let mut observed = reference.clone();
+        observed[0] = 2_000; // 100% perturbation on single top-1 logit
+        let drift = compute_drift_ppm(&observed, &reference).unwrap();
+        assert_eq!(drift, 1_000_000);
+        let cfg = PqGovernanceConfig::default();
+        assert!(matches!(
+            evaluate_audit(QuantTier::Q4, drift, 1_000_000, 10_000, &cfg),
+            AuditVerdict::SlashableDrift { .. }
+        ));
+    }
+
+    #[test]
+    fn evaluate_audit_caps_bounty_bps_at_5000() {
+        let mut cfg = PqGovernanceConfig::default();
+        cfg.compute_auditor_bounty_bps = 9_500;
+        if let AuditVerdict::SlashableDrift {
+            slashed_um,
+            auditor_bounty_um,
+            pool_recovery_um,
+            ..
+        } = evaluate_audit(QuantTier::Bf16, cfg.compute_bf16_max_drift_ppm + 1, 1_000_000, 10_000, &cfg)
+        {
+            assert_eq!(slashed_um, 1_000_000);
+            assert_eq!(auditor_bounty_um, 500_000);
+            assert_eq!(pool_recovery_um, 500_000);
+        } else {
+            panic!("expected SlashableDrift");
+        }
     }
 }

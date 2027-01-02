@@ -145,18 +145,9 @@ impl Reputation {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
-    fn save(&self, p: &std::path::Path) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let tmp = p.with_extension("json.tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                if std::fs::rename(&tmp, p).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                    let _ = std::fs::write(p, &bytes);
-                }
-            } else {
-                let _ = std::fs::write(p, &bytes);
-            }
-        }
+    fn save(&self, p: &std::path::Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        super::atomic_write_private(p, &bytes)
     }
 }
 
@@ -279,22 +270,90 @@ async fn gateway_auth_middleware(
     next.run(req).await
 }
 
-fn validate_ipv4_not_link_local_or_metadata(ip: std::net::Ipv4Addr) -> Result<()> {
+fn allow_loopback_sku_endpoints() -> bool {
+    std::env::var("PENUMBRA_GATEWAY_ALLOW_LOOPBACK")
+        .ok()
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn validate_ipv4_for_ssrf(ip: std::net::Ipv4Addr, allow_loopback: bool) -> Result<()> {
+    let o = ip.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
     if ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_multicast()
         || ip.is_broadcast()
-        || ip.octets() == [100, 100, 100, 200]
+        || ip.is_private()
+        || is_cgnat
+        || o == [100, 100, 100, 200]
     {
         bail!("blocked SKU endpoint IPv4 literal {ip}");
+    }
+    if ip.is_loopback() && !allow_loopback {
+        bail!("blocked loopback SKU endpoint IPv4 literal {ip}");
     }
     Ok(())
 }
 
+fn validate_ip_for_ssrf(ip: std::net::IpAddr, allow_loopback: bool) -> Result<()> {
+    match ip {
+        std::net::IpAddr::V4(v4) => validate_ipv4_for_ssrf(v4, allow_loopback),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return validate_ipv4_for_ssrf(v4, allow_loopback);
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if v6.is_unspecified() || v6.is_multicast() || is_link_local || is_ula {
+                bail!("blocked SKU endpoint IPv6 literal {v6}");
+            }
+            if v6.is_loopback() && !allow_loopback {
+                bail!("blocked loopback SKU endpoint IPv6 literal {v6}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Custom `reqwest::dns::Resolve` wrapper validating every resolved `IpAddr` against the SSRF
+/// blocklist before connecting (prevents DNS rebinding / metadata pivot attacks).
+struct SsrfGuardedResolver {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for SsrfGuardedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0u16))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for {host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                validate_ip_for_ssrf(addr.ip(), allow_loopback).map_err(|e| {
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        e.to_string(),
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// Validate a provider SKU endpoint URL before sending paid requests.
-/// Allows `https://` (non-metadata/non-link-local) and plaintext `http://` only on explicit loopback
-/// literals (`127.0.0.1`, `[::1]`, `localhost`) for local tests.
-fn validate_sku_endpoint(endpoint: &str) -> Result<()> {
+/// Blocks private, CGNAT, link-local, metadata, IPv6 ULA, and (unless `allow_loopback`) loopback.
+fn validate_sku_endpoint_with_policy(endpoint: &str, allow_loopback: bool) -> Result<()> {
     let parsed = url::Url::parse(endpoint.trim())
         .map_err(|e| anyhow!("invalid SKU endpoint URL {endpoint:?}: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -309,29 +368,20 @@ fn validate_sku_endpoint(endpoint: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("SKU endpoint missing host"))?;
     match host {
         url::Host::Ipv4(ip) => {
-            validate_ipv4_not_link_local_or_metadata(ip)?;
+            validate_ipv4_for_ssrf(ip, allow_loopback)?;
             if scheme == "http" && !ip.is_loopback() {
                 bail!("plaintext http SKU endpoint only allowed on loopback");
             }
         }
         url::Host::Ipv6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                validate_ipv4_not_link_local_or_metadata(v4)?;
-                if scheme == "http" && !v4.is_loopback() {
-                    bail!("plaintext http SKU endpoint only allowed on loopback");
-                }
-            } else {
-                let seg0 = ip.segments()[0];
-                if ip.is_unspecified() || ip.is_multicast() || (seg0 & 0xffc0) == 0xfe80 {
-                    bail!("blocked SKU endpoint IPv6 literal {ip}");
-                }
-                if scheme == "http" && !ip.is_loopback() {
-                    bail!("plaintext http SKU endpoint only allowed on loopback");
-                }
+            validate_ip_for_ssrf(std::net::IpAddr::V6(ip), allow_loopback)?;
+            let is_lb = ip.is_loopback() || ip.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false);
+            if scheme == "http" && !is_lb {
+                bail!("plaintext http SKU endpoint only allowed on loopback");
             }
         }
         url::Host::Domain(domain) => {
-            let lower = domain.to_ascii_lowercase();
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
             if lower.is_empty()
                 || lower == "metadata.google.internal"
                 || lower == "metadata.goog"
@@ -339,12 +389,19 @@ fn validate_sku_endpoint(endpoint: &str) -> Result<()> {
             {
                 bail!("blocked SKU endpoint metadata host {domain:?}");
             }
+            if (lower == "localhost" || lower.ends_with(".localhost")) && !allow_loopback {
+                bail!("blocked loopback SKU endpoint host {domain:?}");
+            }
             if scheme == "http" && lower != "localhost" {
                 bail!("plaintext http SKU endpoint only allowed on loopback");
             }
         }
     }
     Ok(())
+}
+
+fn validate_sku_endpoint(endpoint: &str) -> Result<()> {
+    validate_sku_endpoint_with_policy(endpoint, allow_loopback_sku_endpoints())
 }
 
 fn count_json_utf8_bytes(v: &serde_json::Value) -> u64 {
@@ -583,11 +640,14 @@ fn estimate_tps_x10(completion_bytes: u64, reported_completion_tokens: Option<u6
     (est_tokens as u128 * 10_000 / elapsed_ms as u128).min(u64::MAX as u128) as u64
 }
 
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
 /// Incremental parser for OpenAI-compatible SSE streams that counts content delta bytes across
 /// arbitrary TCP chunk boundaries for byte-level BPE settlement caps.
 #[derive(Default, Debug)]
 struct SseByteCounter {
     line_buf: Vec<u8>,
+    dropping_oversized_line: bool,
     pub content_bytes: u64,
     pub reported_total_tokens: Option<u64>,
     pub reported_completion_tokens: Option<u64>,
@@ -599,13 +659,22 @@ impl SseByteCounter {
     /// Feed a raw chunk of SSE bytes. Returns `true` on the call that sees the first non-empty
     /// content delta (for TTFT measurement).
     fn push(&mut self, chunk: &[u8]) -> bool {
-        self.line_buf.extend_from_slice(chunk);
         let mut saw_first = false;
-        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.line_buf.drain(..=pos).collect();
-            if line.last() == Some(&b'\n') {
-                line.pop();
+        let mut remaining = chunk;
+        while let Some(pos) = remaining.iter().position(|&b| b == b'\n') {
+            let seg = &remaining[..pos];
+            remaining = &remaining[pos + 1..];
+            if self.dropping_oversized_line {
+                self.dropping_oversized_line = false;
+                self.line_buf.clear();
+                continue;
             }
+            if self.line_buf.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
+                self.line_buf.clear();
+                continue;
+            }
+            self.line_buf.extend_from_slice(seg);
+            let mut line = std::mem::take(&mut self.line_buf);
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
@@ -613,12 +682,22 @@ impl SseByteCounter {
                 saw_first = true;
             }
         }
+        if !remaining.is_empty() && !self.dropping_oversized_line {
+            if self.line_buf.len().saturating_add(remaining.len()) > MAX_SSE_LINE_BYTES {
+                self.line_buf.clear();
+                self.dropping_oversized_line = true;
+            } else {
+                self.line_buf.extend_from_slice(remaining);
+            }
+        }
         saw_first
     }
 
     /// Flush a trailing line that lacked a final newline.
     fn finish(&mut self) -> bool {
-        if self.line_buf.is_empty() {
+        if self.dropping_oversized_line || self.line_buf.is_empty() {
+            self.dropping_oversized_line = false;
+            self.line_buf.clear();
             return false;
         }
         let mut line = std::mem::take(&mut self.line_buf);
@@ -651,6 +730,16 @@ impl SseByteCounter {
                 }
                 if let Some(s) = c["delta"]["reasoning_content"].as_str() {
                     delta_bytes = delta_bytes.saturating_add(s.len() as u64);
+                }
+                if let Some(s) = c["delta"]["reasoning"].as_str() {
+                    delta_bytes = delta_bytes.saturating_add(s.len() as u64);
+                }
+                if let Some(tcs) = c["delta"]["tool_calls"].as_array() {
+                    for tc in tcs {
+                        if let Some(args) = tc["function"]["arguments"].as_str() {
+                            delta_bytes = delta_bytes.saturating_add(args.len() as u64);
+                        }
+                    }
                 }
             }
         }
@@ -943,9 +1032,16 @@ impl Gw {
             .await?;
             tracing::info!(sku = %s.sku_id, need, um_paid, "minted credits");
         }
-        let height = super::get_status(&self.client, &self.rpc).await?.height;
+        let status = super::get_status(&self.client, &self.rpc).await?;
+        let height = status.height;
+        let chain_id = status
+            .rest
+            .get("chain_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let cid = channel_id_from_nonce(&super::random_32());
-        let seed = super::random_32();
+        let master_seed = super::random_32();
+        let seed = super::derive_channel_payword_seed(&master_seed, &cid, chain_id);
         let nft = channel_nft_asset_id(&cid);
         cx.run(
             &[(&denom, n)],
@@ -1066,7 +1162,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("provider {} transport error: {e}", sku.provider_id);
                     tracing::warn!(attempt, sku = %sku.sku_id, error = %e, "provider transport error; failing over");
                     failed_skus.insert(sku.sku_id.clone());
@@ -1077,7 +1175,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("provider {} timed out waiting for headers", sku.provider_id);
                     tracing::warn!(attempt, sku = %sku.sku_id, "provider header timeout; failing over");
                     failed_skus.insert(sku.sku_id.clone());
@@ -1112,7 +1212,9 @@ impl Gw {
                 } else {
                     r.record_failure(now_epoch_s());
                 }
-                rep.save(&self.rep_path);
+                if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                 if let Some(c) = book.channels.get_mut(&cid) {
                     c.done = true;
                 }
@@ -1139,7 +1241,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("provider {} returned {status}: {text}", sku.provider_id);
                     tracing::warn!(attempt, sku = %sku.sku_id, %status, "retryable provider error; failing over");
                     failed_skus.insert(sku.sku_id.clone());
@@ -1224,7 +1328,9 @@ impl Gw {
                         tps_x10,
                     ) {
                         Ok((units, claimed, bound_units, final_pay)) => {
-                            rep.save(&rep_path);
+                            if let Err(e) = rep.save(&rep_path) {
+                                tracing::error!(error = %e, "failed to persist gateway reputation");
+                            }
                             if let Err(e) = book.save(&book_path) {
                                 tracing::error!(channel = %cid, error = %e, "failed to save compute book after SSE settlement");
                             }
@@ -1261,7 +1367,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("provider {} body read error: {e}", sku.provider_id);
                     failed_skus.insert(sku.sku_id.clone());
                     continue;
@@ -1271,7 +1379,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("provider {} timed out reading body", sku.provider_id);
                     failed_skus.insert(sku.sku_id.clone());
                     continue;
@@ -1309,7 +1419,9 @@ impl Gw {
                 elapsed_ms,
                 tps_x10,
             )?;
-            rep.save(&self.rep_path);
+            if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
             book.save(&self.book_path)?;
             if let Some((paid, token)) = final_pay {
                 send_final_pay(provider_client, &sku.endpoint, &cid, paid, token).await;
@@ -1405,7 +1517,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("embeddings transport error: {e}");
                     tracing::warn!(attempt, sku = %sku.sku_id, error = %e, "embeddings transport error; failing over");
                     failed_skus.insert(sku.sku_id.clone());
@@ -1416,7 +1530,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("embeddings provider {} timed out waiting for headers", sku.provider_id);
                     failed_skus.insert(sku.sku_id.clone());
                     continue;
@@ -1443,7 +1559,9 @@ impl Gw {
                 } else {
                     r.record_failure(now_epoch_s());
                 }
-                rep.save(&self.rep_path);
+                if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                 if let Some(c) = book.channels.get_mut(&cid) {
                     c.done = true;
                 }
@@ -1468,7 +1586,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("embeddings HTTP {status}: {text}");
                     failed_skus.insert(sku.sku_id.clone());
                     continue;
@@ -1486,7 +1606,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("embeddings body read error: {e}");
                     failed_skus.insert(sku.sku_id.clone());
                     continue;
@@ -1496,7 +1618,9 @@ impl Gw {
                         .entry(sku.provider_id.clone())
                         .or_default()
                         .record_failure(now_epoch_s());
-                    rep.save(&self.rep_path);
+                    if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
                     last_err = format!("embeddings provider {} timed out reading body", sku.provider_id);
                     failed_skus.insert(sku.sku_id.clone());
                     continue;
@@ -1517,7 +1641,9 @@ impl Gw {
                 elapsed_ms,
                 0,
             )?;
-            rep.save(&self.rep_path);
+            if let Err(e) = rep.save(&self.rep_path) {
+                tracing::error!(error = %e, "failed to persist gateway reputation");
+            }
             book.save(&self.book_path)?;
             if let Some((paid, token)) = final_pay {
                 send_final_pay(provider_client, &sku.endpoint, &cid, paid, token).await;
@@ -1644,11 +1770,22 @@ async fn embeddings(
 }
 
 fn build_provider_http_client() -> Result<reqwest::Client> {
+    let allow_loopback = allow_loopback_sku_endpoints();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfGuardedResolver { allow_loopback }))
         .timeout(PROVIDER_BODY_TIMEOUT)
         .build()
         .map_err(|e| anyhow!("build provider HTTP client: {e}"))
+}
+
+fn ensure_bind_auth(bind: SocketAddr, auth_token: Option<&str>) -> Result<()> {
+    if !bind.ip().is_loopback() && auth_token.is_none() {
+        bail!(
+            "refusing to bind compute gateway on non-loopback address {bind} without PENUMBRA_GATEWAY_TOKEN"
+        );
+    }
+    Ok(())
 }
 
 fn build_gateway_router(gw: Gw, auth_token: Option<String>) -> Result<Router> {
@@ -1680,6 +1817,7 @@ pub async fn serve(gw: Gw, bind: SocketAddr) -> Result<()> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    ensure_bind_auth(bind, auth_token.as_deref())?;
     println!("penumbra-2 compute gateway on http://{bind}/v1 (OpenAI/OpenRouter/Anthropic-compatible)");
     let app = build_gateway_router(gw, auth_token)?;
     axum::serve(tokio::net::TcpListener::bind(bind).await?, app).await?;
@@ -1974,26 +2112,103 @@ mod tests {
         let bytes = messages_prompt_bytes(&msgs);
         assert!(bytes > 30, "expected recursive byte sum, got {bytes}");
 
-        // Valid endpoints.
-        assert!(validate_sku_endpoint("https://provider.example").is_ok());
-        assert!(validate_sku_endpoint("http://127.0.0.1:8080").is_ok());
-        assert!(validate_sku_endpoint("http://localhost:8080").is_ok());
-        assert!(validate_sku_endpoint("http://[::1]:8080").is_ok());
+        // Valid endpoints (loopback explicitly enabled for local dev/test).
+        assert!(validate_sku_endpoint_with_policy("https://provider.example", false).is_ok());
+        assert!(validate_sku_endpoint_with_policy("http://127.0.0.1:8080", true).is_ok());
+        assert!(validate_sku_endpoint_with_policy("http://localhost:8080", true).is_ok());
+        assert!(validate_sku_endpoint_with_policy("http://[::1]:8080", true).is_ok());
 
-        // Rejected schemes, metadata/link-local literals, userinfo, and plaintext remote http.
+        // Loopback MUST be blocked when allow_loopback=false (default).
+        for lb in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://localhost.:8080",
+            "http://[::1]:8080",
+            "https://127.0.0.1:8443",
+        ] {
+            assert!(
+                validate_sku_endpoint_with_policy(lb, false).is_err(),
+                "expected loopback reject for {lb}"
+            );
+        }
+
+        // Rejected schemes, private/CGNAT/ULA/metadata/link-local literals, trailing dot, userinfo, and plaintext remote http.
         for bad in [
             "http://provider.example",
             "file:///etc/passwd",
             "https://169.254.169.254/latest/meta-data",
             "https://[::ffff:169.254.169.254]",
             "https://[fe80::1]:8080",
+            "https://[fc00::1]:8080",
+            "https://[fd12:3456::1]:8080",
+            "https://10.0.0.1",
+            "https://172.16.0.1",
+            "https://192.168.1.1",
+            "https://100.64.0.1",
             "https://metadata.google.internal",
+            "https://metadata.google.internal.",
             "https://user:pass@provider.example",
             "https://0.0.0.0:443",
             "https://100.100.100.200",
         ] {
-            assert!(validate_sku_endpoint(bad).is_err(), "expected reject for {bad}");
+            assert!(
+                validate_sku_endpoint_with_policy(bad, true).is_err(),
+                "expected reject for {bad}"
+            );
         }
+    }
+
+    #[test]
+    fn p3_r2_13_non_loopback_bind_requires_auth_token() {
+        let public: SocketAddr = "0.0.0.0:8787".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:8787".parse().unwrap();
+        assert!(ensure_bind_auth(public, None).is_err());
+        assert!(ensure_bind_auth(public, Some("secret-token")).is_ok());
+        assert!(ensure_bind_auth(loopback, None).is_ok());
+    }
+
+    #[test]
+    fn p3_r2_14_atomic_write_private_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compute_book.json");
+        let book = ComputeBook::default();
+        book.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0o600, got {:04o}", mode);
+        }
+    }
+
+    #[test]
+    fn p3_r2_15_channel_payword_seed_domain_separated() {
+        let master = [0x42u8; 32];
+        let c1 = [0x01u8; 32];
+        let c2 = [0x02u8; 32];
+        let s1a = super::super::derive_channel_payword_seed(&master, &c1, "penumbra-2-a");
+        let s1b = super::super::derive_channel_payword_seed(&master, &c1, "penumbra-2-b");
+        let s2a = super::super::derive_channel_payword_seed(&master, &c2, "penumbra-2-a");
+        assert_ne!(s1a, master);
+        assert_ne!(s1a, s1b);
+        assert_ne!(s1a, s2a);
+    }
+
+    #[test]
+    fn p3_r2_20_sse_line_cap_and_reasoning_tool_calls() {
+        let mut c = SseByteCounter::default();
+        // Oversized incomplete line (> 1 MiB) is dropped and subsequent line still parses.
+        let huge = vec![b'x'; MAX_SSE_LINE_BYTES + 128];
+        assert!(!c.push(&huge));
+        assert!(c.line_buf.is_empty());
+        assert!(c.dropping_oversized_line);
+        assert!(!c.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n"));
+        assert!(!c.dropping_oversized_line);
+
+        // Reasoning and tool_calls arguments count toward content_bytes.
+        let line = b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"think\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"a\\\":1}\"}}]}}]}\n";
+        assert!(c.push(line));
+        assert_eq!(c.content_bytes, ("think".len() + "{\"a\":1}".len()) as u64);
     }
 
     #[tokio::test]
@@ -2197,6 +2412,8 @@ mod tests {
             channel_credits: 20,
             channel_blocks: 100,
         };
+        let prev_allow = std::env::var("PENUMBRA_GATEWAY_ALLOW_LOOPBACK").ok();
+        std::env::set_var("PENUMBRA_GATEWAY_ALLOW_LOOPBACK", "1");
         let router = build_gateway_router(gw, None).unwrap();
         let gl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ga = gl.local_addr().unwrap();
@@ -2228,5 +2445,9 @@ mod tests {
         gt.abort();
         rt.abort();
         pt.abort();
+        match prev_allow {
+            Some(v) => std::env::set_var("PENUMBRA_GATEWAY_ALLOW_LOOPBACK", v),
+            None => std::env::remove_var("PENUMBRA_GATEWAY_ALLOW_LOOPBACK"),
+        }
     }
 }

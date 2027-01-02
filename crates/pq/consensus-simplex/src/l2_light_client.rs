@@ -238,6 +238,9 @@ pub fn parse_base_game_cwia(code: &[u8]) -> Result<([u8; 32], u64), L2LcError> {
 pub const BASE_SEPOLIA_DGF_FINALITY_DELAY_SECS: u64 = 12;
 
 /// Verify a Base Sepolia OP Stack update purely offline against a verified Sepolia L1 `state_root`.
+#[deprecated(
+    note = "passes (0, 0) for L1 timestamp and DGF finality delay; use verify_base_l2_update_with_l1_timestamp instead"
+)]
 pub fn verify_base_l2_update(
     l1_state_root: [u8; 32],
     update: &BaseL2Update,
@@ -514,6 +517,8 @@ pub fn decode_vault_v2_deposit_payload(
         )));
     }
     if payload[..24].iter().any(|&b| b != 0)
+        || payload[32..44].iter().any(|&b| b != 0)
+        || payload[64..76].iter().any(|&b| b != 0)
         || payload[96..112].iter().any(|&b| b != 0)
         || payload[128..159].iter().any(|&b| b != 0)
         || payload[192..216].iter().any(|&b| b != 0)
@@ -611,6 +616,7 @@ impl Default for BaseLightClientStore {
 }
 
 impl BaseLightClientStore {
+    #[cfg(test)]
     pub fn load_or_default(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -649,7 +655,10 @@ impl BaseLightClientStore {
         if !self.policy.community_pool_spend_enabled {
             return 0;
         }
-        if epoch != self.current_budget_epoch {
+        if epoch < self.current_budget_epoch {
+            return 0;
+        }
+        if epoch > self.current_budget_epoch {
             self.current_budget_epoch = epoch;
             self.epoch_spent_uum = 0;
         }
@@ -674,7 +683,10 @@ impl BaseLightClientStore {
         if !self.policy.community_pool_spend_enabled {
             return 0;
         }
-        if epoch != self.current_budget_epoch {
+        if epoch < self.current_budget_epoch {
+            return 0;
+        }
+        if epoch > self.current_budget_epoch {
             self.current_budget_epoch = epoch;
             self.epoch_spent_uum = 0;
         }
@@ -740,6 +752,7 @@ impl Default for ArbLightClientStore {
 }
 
 impl ArbLightClientStore {
+    #[cfg(test)]
     pub fn load_or_default(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
@@ -778,7 +791,10 @@ impl ArbLightClientStore {
         if !self.policy.community_pool_spend_enabled {
             return 0;
         }
-        if epoch != self.current_budget_epoch {
+        if epoch < self.current_budget_epoch {
+            return 0;
+        }
+        if epoch > self.current_budget_epoch {
             self.current_budget_epoch = epoch;
             self.epoch_spent_uum = 0;
         }
@@ -803,7 +819,10 @@ impl ArbLightClientStore {
         if !self.policy.community_pool_spend_enabled {
             return 0;
         }
-        if epoch != self.current_budget_epoch {
+        if epoch < self.current_budget_epoch {
+            return 0;
+        }
+        if epoch > self.current_budget_epoch {
             self.current_budget_epoch = epoch;
             self.epoch_spent_uum = 0;
         }
@@ -1204,5 +1223,49 @@ mod tests {
             verify_arb_assertion_confirmed_receipt(receipts_root, 0, &proof, [0x99; 20]),
             Err(L2LcError::MissingAssertionConfirmedLog)
         ));
+    }
+
+    #[test]
+    fn rejects_non_zero_abi_addr_padding_and_stale_budget_epoch() {
+        let mut payload = [0u8; 7 * 32];
+        payload[24..32].copy_from_slice(&421614u64.to_be_bytes());
+        payload[96 + 16..128].copy_from_slice(&1_000u128.to_be_bytes());
+        payload[159] = 6;
+        // Dirty token padding byte in [32..44]
+        payload[35] = 0x01;
+        assert!(decode_vault_v2_deposit_payload(&payload, 421614).is_err());
+        payload[35] = 0x00;
+        // Dirty sender padding byte in [64..76]
+        payload[70] = 0x02;
+        assert!(decode_vault_v2_deposit_payload(&payload, 421614).is_err());
+        payload[70] = 0x00;
+        assert!(decode_vault_v2_deposit_payload(&payload, 421614).is_ok());
+
+        // Stale budget epoch (< current_budget_epoch) MUST return 0 on both stores
+        let mut base = BaseLightClientStore::default();
+        base.policy.community_pool_spend_enabled = true;
+        base.policy.community_pool_balance_uum = 10_000_000;
+        base.policy.epoch_budget_uum = 1_000_000;
+        base.policy.header_bounty_uum = 100;
+        base.policy.packet_bounty_uum = 100;
+        base.current_budget_epoch = 3;
+        base.epoch_spent_uum = 200;
+        assert_eq!(base.maybe_pay_header_bounty(2, 10_000), 0);
+        assert_eq!(base.maybe_pay_packet_bounty(2), 0);
+        assert_eq!(base.current_budget_epoch, 3);
+        assert_eq!(base.epoch_spent_uum, 200);
+
+        let mut arb = ArbLightClientStore::default();
+        arb.policy.community_pool_spend_enabled = true;
+        arb.policy.community_pool_balance_uum = 10_000_000;
+        arb.policy.epoch_budget_uum = 1_000_000;
+        arb.policy.header_bounty_uum = 100;
+        arb.policy.packet_bounty_uum = 100;
+        arb.current_budget_epoch = 3;
+        arb.epoch_spent_uum = 200;
+        assert_eq!(arb.maybe_pay_header_bounty(2, 10_000), 0);
+        assert_eq!(arb.maybe_pay_packet_bounty(2), 0);
+        assert_eq!(arb.current_budget_epoch, 3);
+        assert_eq!(arb.epoch_spent_uum, 200);
     }
 }

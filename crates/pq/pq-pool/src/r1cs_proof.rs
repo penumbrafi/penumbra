@@ -1054,6 +1054,12 @@ pub(crate) fn prove_split_grinded_with_rate(
             (0..m0).position(|x| ta[x].mul(&tb[x]) != tc[x])
         };
         if let Some(i) = bad {
+            for buf in [&mut ta, &mut tb, &mut tc] {
+                for slot in buf.iter_mut() {
+                    *slot = F::zero();
+                }
+                core::hint::black_box(buf);
+            }
             return Err(R1csError::Unsatisfied(i));
         }
     }

@@ -176,20 +176,25 @@ pub fn compute_dex_intent_id(
     expiry_height: u64,
     nonce_hex: &str,
 ) -> String {
+    let maker = maker_pq_addr.trim().as_bytes();
+    let input_d = input_denom.trim().as_bytes();
+    let output_d = output_denom.trim().as_bytes();
+    let nonce = nonce_hex.trim().as_bytes();
     let mut preimage = Vec::with_capacity(
-        maker_pq_addr.len() + input_denom.len() + output_denom.len() + nonce_hex.len() + 32,
+        maker.len() + input_d.len() + output_d.len() + nonce.len() + 4 * 4 + 24,
     );
-    preimage.extend_from_slice(maker_pq_addr.trim().as_bytes());
-    preimage.push(0);
-    preimage.extend_from_slice(input_denom.trim().as_bytes());
-    preimage.push(0);
-    preimage.extend_from_slice(output_denom.trim().as_bytes());
-    preimage.push(0);
+    preimage.extend_from_slice(&(maker.len() as u32).to_le_bytes());
+    preimage.extend_from_slice(maker);
+    preimage.extend_from_slice(&(input_d.len() as u32).to_le_bytes());
+    preimage.extend_from_slice(input_d);
+    preimage.extend_from_slice(&(output_d.len() as u32).to_le_bytes());
+    preimage.extend_from_slice(output_d);
     preimage.extend_from_slice(&input_amount.to_le_bytes());
     preimage.extend_from_slice(&min_output_amount.to_le_bytes());
     preimage.extend_from_slice(&expiry_height.to_le_bytes());
-    preimage.extend_from_slice(nonce_hex.trim().as_bytes());
-    hex::encode(blake3_hash(b"penumbra2-dex-intent-id-v1", &preimage))
+    preimage.extend_from_slice(&(nonce.len() as u32).to_le_bytes());
+    preimage.extend_from_slice(nonce);
+    hex::encode(blake3_hash(b"penumbra2-dex-intent-id-v2", &preimage))
 }
 
 impl DexIntentStore {
@@ -1113,5 +1118,15 @@ mod tests {
         let raw = &store.intents[&it.intent_id];
         assert!(raw.maker_memo_ek_hex.is_some());
         assert_eq!(raw.cancel_auth_hash_hex.as_deref(), Some("bb".repeat(32).as_str()));
+    }
+
+    #[test]
+    fn dex_intent_id_length_prefixes_prevent_delimiter_collisions() {
+        let a = compute_dex_intent_id("m\0a", "b", "c", 10, 20, 30, "n");
+        let b = compute_dex_intent_id("m", "a\0b", "c", 10, 20, 30, "n");
+        assert_ne!(a, b);
+        let c = compute_dex_intent_id("m", "a", "b\0c", 10, 20, 30, "n");
+        let d = compute_dex_intent_id("m", "a\0b", "c", 10, 20, 30, "n");
+        assert_ne!(c, d);
     }
 }

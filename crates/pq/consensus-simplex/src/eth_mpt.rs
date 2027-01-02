@@ -68,6 +68,11 @@ pub fn decode_eip1186_storage_word(raw_rlp: &[u8]) -> Result<[u8; 32], EthMptErr
     if bytes.len() > 32 {
         return Err(EthMptError::InvalidProof("storage word exceeds 32 bytes".into()));
     }
+    if bytes.first() == Some(&0) {
+        return Err(EthMptError::InvalidProof(
+            "non-canonical leading zero in storage word".into(),
+        ));
+    }
     let mut out = [0u8; 32];
     out[32 - bytes.len()..].copy_from_slice(bytes);
     Ok(out)
@@ -1233,5 +1238,20 @@ mod tests {
         }
         let err = decode_rlp(&payload).expect_err("deep nesting must be rejected");
         assert!(matches!(err, EthMptError::InvalidRlp(_)));
+    }
+
+    #[test]
+    fn decode_eip1186_storage_word_rejects_leading_zero() {
+        let non_canon = encode_rlp_bytes(&[0x00, 0x01]);
+        assert!(matches!(
+            decode_eip1186_storage_word(&non_canon),
+            Err(EthMptError::InvalidProof(_))
+        ));
+        let zero_word = encode_rlp_bytes(&[]);
+        assert_eq!(decode_eip1186_storage_word(&zero_word).unwrap(), [0u8; 32]);
+        let canon = encode_rlp_bytes(&[0x01, 0x02]);
+        let mut expected = [0u8; 32];
+        expected[30..32].copy_from_slice(&[0x01, 0x02]);
+        assert_eq!(decode_eip1186_storage_word(&canon).unwrap(), expected);
     }
 }

@@ -448,8 +448,8 @@ impl CourtRuling {
     }
 }
 
-/// Canonical commit-reveal hash for a juror vote:
-/// `BLAKE3("penumbra2-juror-vote-v1", "{order_id}|{round}|{juror_id}|{ruling_code}|{salt}")`.
+/// Canonical commit-reveal hash for a juror vote using length-prefixed string fields
+/// to prevent delimiter-collision ambiguity across `(order_id, juror_id, salt)`.
 pub fn compute_juror_vote_commit(
     order_id: &str,
     round: u8,
@@ -457,8 +457,16 @@ pub fn compute_juror_vote_commit(
     ruling_code: u8,
     salt: &str,
 ) -> String {
-    let msg = format!("{order_id}|{round}|{juror_id}|{ruling_code}|{salt}");
-    hex::encode(blake3_hash(b"penumbra2-juror-vote-v1", msg.as_bytes()))
+    let mut pre = Vec::with_capacity(order_id.len() + juror_id.len() + salt.len() + 16);
+    pre.extend_from_slice(&(order_id.len() as u32).to_le_bytes());
+    pre.extend_from_slice(order_id.as_bytes());
+    pre.push(round);
+    pre.extend_from_slice(&(juror_id.len() as u32).to_le_bytes());
+    pre.extend_from_slice(juror_id.as_bytes());
+    pre.push(ruling_code);
+    pre.extend_from_slice(&(salt.len() as u32).to_le_bytes());
+    pre.extend_from_slice(salt.as_bytes());
+    hex::encode(blake3_hash(b"penumbra2-juror-vote-v2", &pre))
 }
 
 pub fn round_parameters(round: u8, price_um_micro: u64) -> (usize, u64, u64, u64) {
@@ -1943,8 +1951,9 @@ impl EncryptedMarketplace {
         Ok(order.clone())
     }
 
-    /// Stake-weighted sortition with replacement using a deterministic fallback beacon.
-    /// Consensus callers should invoke [`Self::draw_jurors_with_beacon`] with unpredictable randomness.
+    /// Stake-weighted sortition with replacement using a deterministic fallback beacon (tests only).
+    /// Consensus callers must invoke [`Self::draw_jurors_with_beacon`] with unpredictable randomness.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn draw_jurors(
         &mut self,
@@ -2082,13 +2091,18 @@ impl EncryptedMarketplace {
         let mut draw_idx = 0usize;
         let mut assigned = 0usize;
         while assigned < target_seats && !eligible.is_empty() && remaining_weight > 0 {
-            let mut seed_buf = Vec::with_capacity(96);
+            let mut seed_buf =
+                Vec::with_capacity(32 + 4 + order_id.len() + 4 + target_sc.len() + 1 + 8 + 8);
             seed_buf.extend_from_slice(&beacon);
-            seed_buf.extend_from_slice(
-                format!("|{order_id}|{target_sc}|{round}|{draw_idx}|{now_ms}").as_bytes(),
-            );
+            seed_buf.extend_from_slice(&(order_id.len() as u32).to_le_bytes());
+            seed_buf.extend_from_slice(order_id.as_bytes());
+            seed_buf.extend_from_slice(&(target_sc.len() as u32).to_le_bytes());
+            seed_buf.extend_from_slice(target_sc.as_bytes());
+            seed_buf.push(round);
+            seed_buf.extend_from_slice(&(draw_idx as u64).to_le_bytes());
+            seed_buf.extend_from_slice(&now_ms.to_le_bytes());
             draw_idx += 1;
-            let digest = blake3_hash(b"penumbra2-juror-draw-v2", &seed_buf);
+            let digest = blake3_hash(b"penumbra2-juror-draw-v3", &seed_buf);
             let mut pick_bytes = [0u8; 16];
             pick_bytes.copy_from_slice(&digest[..16]);
             let mut target = u128::from_le_bytes(pick_bytes) % remaining_weight;
@@ -2142,11 +2156,13 @@ impl EncryptedMarketplace {
         Ok(seats)
     }
 
-    /// Escalate a disputed order from P2P Negotiation into Round 1 Fast Panel (3 jurors, 3% fee).
+    /// Escalate a disputed order from P2P Negotiation into Round 1 Fast Panel (3 jurors, 3% fee)
+    /// using an explicit unpredictable 32-byte consensus `beacon`.
     pub fn escalate_to_court(
         &mut self,
         order_id: &str,
         now_ms: u64,
+        beacon: Hash32,
     ) -> Result<MarketOrder, MarketError> {
         let (subcourt_id, buyer_label, seller_label, excluded_guild_id, price_um) = {
             let order = self
@@ -2169,7 +2185,7 @@ impl EncryptedMarketplace {
         };
 
         let (target_jurors, fee_bps, fee_um, duration_ms) = round_parameters(1, price_um);
-        let seats = self.draw_jurors(
+        let seats = self.draw_jurors_with_beacon(
             order_id,
             &subcourt_id,
             1,
@@ -2178,6 +2194,7 @@ impl EncryptedMarketplace {
             &seller_label,
             excluded_guild_id.as_deref(),
             now_ms,
+            beacon,
         )?;
         let seat_len = seats.len();
 
@@ -2564,7 +2581,7 @@ impl EncryptedMarketplace {
 
     /// Kleros-style Crowdfundable Asymmetric Appeal Funding (`1×` winner vs `2×` loser).
     /// Anyone can fund either side. Once BOTH sides meet required stake, automatically draws
-    /// the next escalated panel (`R2: 9 jurors @ 8%` or `R3: 27 jurors @ 15%`)!
+    /// the next escalated panel (`R2: 9 jurors @ 8%` or `R3: 27 jurors @ 15%`) using `beacon`!
     pub fn fund_appeal(
         &mut self,
         order_id: &str,
@@ -2572,6 +2589,7 @@ impl EncryptedMarketplace {
         funder: String,
         amount_um_micro: u64,
         now_ms: u64,
+        beacon: Hash32,
     ) -> Result<MarketOrder, MarketError> {
         if amount_um_micro == 0 {
             return Err(MarketError::InvalidAppealAmount);
@@ -2654,7 +2672,7 @@ impl EncryptedMarketplace {
         {
             let (target_jurors, fee_bps, fee_um, duration_ms) =
                 round_parameters(next_round, price_um);
-            let seats = self.draw_jurors(
+            let seats = self.draw_jurors_with_beacon(
                 order_id,
                 &subcourt_id,
                 next_round,
@@ -2663,6 +2681,7 @@ impl EncryptedMarketplace {
                 &seller_label,
                 excluded_guild_id.as_deref(),
                 now_ms,
+                beacon,
             )?;
             Some((next_round, subcourt_id, target_jurors, fee_bps, fee_um, duration_ms, seats))
         } else {
@@ -3131,7 +3150,7 @@ mod tests {
             10_000_000 // 10% of 100 UM
         );
 
-        let r1 = mkt.escalate_to_court(&oid, t0 + 3_000).expect("escalate R1");
+        let r1 = mkt.escalate_to_court(&oid, t0 + 3_000, [0x11u8; 32]).expect("escalate R1");
         assert_eq!(r1.status, MarketOrderStatus::InCourtR1);
         let r1_seats = r1.dispute.as_ref().expect("dispute").rounds[0].seats.clone();
         assert!(!r1_seats.is_empty());
@@ -3170,10 +3189,24 @@ mod tests {
         assert_eq!(appeal.loser_required_um_micro, 50_000_000); // 2x R2 min fee
 
         // Crowdfund BOTH sides -> triggers Round 2 (9 jurors @ 8%, min 25 UM)!
-        mkt.fund_appeal(&oid, "loser", "seller-backer".to_string(), 50_000_000, t0 + 5_000)
-            .expect("fund loser");
+        mkt.fund_appeal(
+            &oid,
+            "loser",
+            "seller-backer".to_string(),
+            50_000_000,
+            t0 + 5_000,
+            [0x22u8; 32],
+        )
+        .expect("fund loser");
         let r2 = mkt
-            .fund_appeal(&oid, "winner", "crowdfunder-1".to_string(), 25_000_000, t0 + 6_000)
+            .fund_appeal(
+                &oid,
+                "winner",
+                "crowdfunder-1".to_string(),
+                25_000_000,
+                t0 + 6_000,
+                [0x22u8; 32],
+            )
             .expect("fund winner");
         assert_eq!(r2.status, MarketOrderStatus::InCourtR2);
         let r2_seats = r2.dispute.as_ref().expect("d").rounds[1].seats.clone();
@@ -3513,5 +3546,15 @@ mod tests {
             settled.settlement_path.as_deref(),
             Some("Tier0-AutoReleaseTimer-100bps")
         );
+    }
+
+    #[test]
+    fn juror_vote_commit_length_prefixes_prevent_delimiter_collisions() {
+        let a = compute_juror_vote_commit("ord|1", 1, "j", 1, "salt");
+        let b = compute_juror_vote_commit("ord", 1, "1|j", 1, "salt");
+        assert_ne!(a, b);
+        let c = compute_juror_vote_commit("ord", 1, "j|1", 2, "s");
+        let d = compute_juror_vote_commit("ord", 1, "j", 2, "1|s");
+        assert_ne!(c, d);
     }
 }

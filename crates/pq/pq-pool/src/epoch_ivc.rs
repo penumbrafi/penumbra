@@ -256,7 +256,10 @@ pub fn synthesize_epoch_chain(
     witnesses: Option<&[EpochNonMembershipWitness]>,
 ) {
     let depth = public.tree_depth;
-    assert!(depth > 0 && depth <= 32, "invalid epoch tree depth");
+    if !(1..=32).contains(&depth) {
+        cs.enforce_eq(Lc::constant(F::one()), Lc::zero());
+        return;
+    }
 
     let start_pub = public_digest(cs, public.start_chain_root);
     let end_pub = public_digest(cs, public.end_chain_root);
@@ -395,6 +398,9 @@ pub fn verify_epoch_nm(
     proof: &R1csProof,
     policy: AdmissionPolicy,
 ) -> bool {
+    if !(1..=32).contains(&public.tree_depth) {
+        return false;
+    }
     let mut cs = Cs::new_verifier();
     synthesize_epoch_chain(&mut cs, public, None);
     r1cs_proof::verify_with_policy(&cs, EPOCH_IVC_STATEMENT, context, proof, policy)
@@ -535,5 +541,40 @@ mod tests {
             .expect("prove r100");
         assert!(verify_epoch_nm(&pub_in, b"ctx", &p100, AdmissionPolicy::Release100));
         assert!(!verify_epoch_nm(&pub_in, b"ctx", &p100, AdmissionPolicy::Release128));
+    }
+
+    #[test]
+    fn test_invalid_tree_depth_fails_closed_without_panic() {
+        let dummy_proof = R1csProof {
+            log_size: 16,
+            queries: 1,
+            rounds: vec![],
+            a_r: 0,
+            b_r: 0,
+            c_r: 0,
+            eval_mask: 0,
+            grind_bits: 0,
+            grind_nonces: vec![],
+            log_inv_rate: 3,
+            pcs: vec![],
+        };
+        for bad_depth in [0usize, 33usize] {
+            let pub_bad = EpochChainPublic {
+                tree_depth: bad_depth,
+                num_epochs: 1,
+                start_chain_root: d(1, 2),
+                end_chain_root: d(3, 4),
+                nullifier: d(5, 6),
+            };
+            assert!(!verify_epoch_nm(
+                &pub_bad,
+                b"ctx",
+                &dummy_proof,
+                AdmissionPolicy::Release128
+            ));
+            let mut cs = Cs::new_verifier();
+            synthesize_epoch_chain(&mut cs, &pub_bad, None);
+            assert!(cs.first_unsatisfied(&[F::one()]).is_some());
+        }
     }
 }

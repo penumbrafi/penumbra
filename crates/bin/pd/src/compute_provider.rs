@@ -494,7 +494,7 @@ impl Prov {
             .channels
             .entry(cid.to_string())
             .or_insert_with(|| fetched.clone());
-        let est_units = tokens.div_ceil(ch.ai_tokens_per_credit).max(1);
+        let est_units = tokens.div_ceil(ch.ai_tokens_per_credit.max(1)).max(1);
         guard.settle_locked(ch, Some(est_units));
         if let Err((_, msg)) = self.save(&g.book) {
             tracing::error!(channel = %cid, error = %msg, "failed to persist settled streaming state");
@@ -721,7 +721,7 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
     let mut next_book = g.book.clone();
     let ch = next_book.channels.entry(cid.clone()).or_insert(fetched);
     let tokens = out["usage"]["total_tokens"].as_u64().unwrap_or(0);
-    let est_units = tokens.div_ceil(ch.ai_tokens_per_credit).max(1);
+    let est_units = tokens.div_ceil(ch.ai_tokens_per_credit.max(1)).max(1);
     let units = guard.settle_locked(ch, Some(est_units));
     let credits = ch.credits;
     let consumed = ch.consumed_units;

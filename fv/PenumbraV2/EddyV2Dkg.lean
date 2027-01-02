@@ -69,10 +69,12 @@ structure DkgEpochState where
   secretMod64 : Nat
   deriving DecidableEq, Repr
 
-/-- Guarded resharing transition advancing the epoch and adding zero-constant offsets mod `2^64`. -/
+/-- Guarded resharing transition advancing the epoch and adding a non-empty list of
+    zero-constant offsets mod `2^64`. -/
 inductive ReshareStep : DkgEpochState → DkgEpochState → Prop where
   | reshare {s : DkgEpochState} {newEpoch : Nat} {offsets : List ReshareOffset}
       (h_epoch : s.epoch < newEpoch)
+      (h_nonempty : offsets ≠ [])
       (h_zero : ∀ g ∈ offsets, g.constTerm = 0) :
       ReshareStep s
         ⟨newEpoch, (s.secretMod64 + (offsets.map (fun g => g.constTerm.toNat)).sum) % MOD64⟩
@@ -150,7 +152,7 @@ theorem reshare_epoch_strictly_advances {s s' : DkgEpochState}
     (hstep : ReshareStep s s') :
     s.epoch < s'.epoch ∧ s'.secretMod64 = s.secretMod64 % MOD64 := by
   cases hstep with
-  | reshare h_epoch h_zero =>
+  | reshare h_epoch _h_nonempty h_zero =>
     exact ⟨h_epoch, reshare_preserves_secret s.secretMod64 _ h_zero⟩
 
 /-- Abstract dealer deal carrying secret constant term and the constant terms of all
@@ -187,10 +189,11 @@ theorem spoofed_deal_does_not_block_honest_zero_offset
     honest ∈ filterZeroOffsetDeals [spoof, honest] := by
   simp [filterZeroOffsetDeals, hvalid]
 
-/-- When check-polynomial zero terms bind `secretCoord = 0`, applying filtered zero-offset deals
-    preserves the committee secret mod `2^64`. -/
+/-- When check-polynomial zero terms bind `secretCoord = 0` and at least one valid zero-offset
+    deal is accepted, applying filtered zero-offset deals preserves the committee secret mod `2^64`. -/
 theorem applyZeroOffsetDeals_preserves_secret
     (secret : Nat) (deals : List CheckedDeal)
+    (_h_nonempty : filterZeroOffsetDeals deals ≠ [])
     (hbind : ∀ d ∈ deals, (∀ q ∈ d.checkPolyZeroTerms, q = 0) → d.secretCoord = 0) :
     (secret + ((filterZeroOffsetDeals deals).map (fun d => d.secretCoord.toNat)).sum) % MOD64 =
       secret % MOD64 := by

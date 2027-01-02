@@ -170,6 +170,75 @@ struct BuyerChannel {
     done: bool,
 }
 
+/// Atomically write `bytes` to `path` with owner-only `0o600` permissions on Unix,
+/// using `create_new(true)` + `O_NOFOLLOW` + `sync_all()` + rename.
+pub(super) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const O_NOFOLLOW: i32 = 0o400000;
+            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+            const O_NOFOLLOW: i32 = 0x0100;
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            )))]
+            const O_NOFOLLOW: i32 = 0;
+            opts.mode(0o600).custom_flags(O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Derive a domain-separated per-channel PayWord seed from `(master_seed, channel_id, chain_id)`
+/// so seeds are never reused across channels or chains.
+pub(super) fn derive_channel_payword_seed(
+    master_seed: &[u8; 32],
+    channel_id: &[u8; 32],
+    chain_id: &str,
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("penumbra2-compute-payword-channel-seed-v1");
+    h.update(master_seed);
+    h.update(channel_id);
+    h.update(&(chain_id.len() as u64).to_le_bytes());
+    h.update(chain_id.as_bytes());
+    *h.finalize().as_bytes()
+}
+
 impl ComputeBook {
     fn load(p: &Path) -> Result<Self> {
         match std::fs::read(p) {
@@ -179,8 +248,8 @@ impl ComputeBook {
         }
     }
     fn save(&self, p: &Path) -> Result<()> {
-        std::fs::write(p, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(self)?;
+        atomic_write_private(p, &bytes)
     }
     fn provider(&self) -> Result<Hash32> {
         let h = self.provider_id.as_deref().ok_or_else(|| anyhow!("not a provider: run register-provider first"))?;
@@ -406,9 +475,16 @@ pub async fn exec(cmd: &ComputeCmd, client: &reqwest::Client, rpc: &str, wallet_
         ComputeCmd::Open { sku, credits, blocks } => {
             let sid = parse_id(sku)?;
             cx.sku(&sid).await?;
-            let height = get_status(client, rpc).await?.height;
+            let status = get_status(client, rpc).await?;
+            let height = status.height;
+            let chain_id = status
+                .rest
+                .get("chain_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let cid = channel_id_from_nonce(&random_32());
-            let seed = random_32();
+            let master_seed = random_32();
+            let seed = derive_channel_payword_seed(&master_seed, &cid, chain_id);
             let nft = channel_nft_asset_id(&cid);
             let denom = credit_denom(&sid);
             let expiry = height + blocks;

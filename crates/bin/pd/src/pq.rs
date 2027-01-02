@@ -263,7 +263,11 @@ impl DevnetState {
         );
 
         Ok(Self {
-            app: PqPoolApp::new(pool, blocks_per_epoch),
+            app: PqPoolApp::with_policy(
+                pool,
+                blocks_per_epoch,
+                penumbra_pq_pool::pool::TxApplyPolicy::devnet(),
+            ),
             nodes,
             identities,
             custody_info,
@@ -304,9 +308,9 @@ impl DevnetState {
             last_block_ms: self.last_block_ms,
             slot_ms: 0,
             empty_block_interval_ms: 0,
-            max_block_pq_txs: penumbra_consensus_simplex::effective_max_block_pq_txs(),
-            max_block_pq_bytes: penumbra_consensus_simplex::effective_max_block_pq_bytes(),
-            pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks(),
+            max_block_pq_txs: penumbra_consensus_simplex::replicated::effective_max_block_pq_txs_for_mode(false),
+            max_block_pq_bytes: penumbra_consensus_simplex::replicated::effective_max_block_pq_bytes_for_mode(false),
+            pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks_for_mode(false),
             last_block_time_ms: 0,
             last_block_tx_count: 1,
             nullified_slots: 0,
@@ -602,9 +606,9 @@ async fn handle_p2p_status(
         last_block_ms: snap.last_block_ms,
         slot_ms: snap.slot_ms,
         empty_block_interval_ms: 0,
-        max_block_pq_txs: penumbra_consensus_simplex::effective_max_block_pq_txs(),
-        max_block_pq_bytes: penumbra_consensus_simplex::effective_max_block_pq_bytes(),
-        pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks(),
+        max_block_pq_txs: penumbra_consensus_simplex::replicated::effective_max_block_pq_txs_for_mode(false),
+        max_block_pq_bytes: penumbra_consensus_simplex::replicated::effective_max_block_pq_bytes_for_mode(false),
+        pq_epoch_blocks: crate::simplex_node::effective_pq_epoch_blocks_for_mode(false),
         last_block_time_ms: snap.last_block_time_ms,
         last_block_tx_count: snap.last_block_tx_count,
         nullified_slots: snap.nullified_slots,
@@ -961,6 +965,14 @@ pub async fn run_pq_node(
         validator_bonsai_pks,
         mainnet_mode,
         compact_proposals: false,
+        chain_id_hash: blake3_hash(
+            b"penumbra2-chain-id-v1",
+            if mainnet_mode {
+                b"penumbra2-mainnet"
+            } else {
+                b"penumbra2-pq-p2p"
+            },
+        ),
     })
     .await
     .map_err(|e| anyhow!("{e}"))?;
@@ -1128,7 +1140,14 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
             let t = alloc.threshold;
 
             let nodes: Vec<SimplexValidatorNode> = (0..7)
-                .map(|i| SimplexValidatorNode::new(i, [0x60u8 + i as u8; 32], 0, 2))
+                .map(|i| {
+                    SimplexValidatorNode::new(
+                        i,
+                        [0x60u8 + i as u8; 32],
+                        penumbra_consensus_simplex::ESCROW_VIEW_BIT,
+                        2,
+                    )
+                })
                 .collect();
             let ids: Vec<ValidatorIdentity> = nodes
                 .iter()
@@ -1157,12 +1176,13 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
             };
             let zec_d = zec_claim.verdict_digest();
             let mut nodes = nodes;
+            let zec_view = penumbra_consensus_simplex::ESCROW_VIEW_BIT;
             let zec_verdict = DisputeVerdictCert {
                 claim: zec_claim,
-                view: 0,
+                view: zec_view,
                 signatures: [0usize, 1, 2]
                     .iter()
-                    .map(|&i| (i, nodes[i].sign_notarize_digest(0, &zec_d)))
+                    .map(|&i| (i, nodes[i].sign_notarize_digest(zec_view, &zec_d)))
                     .collect(),
             };
             let t1 = Instant::now();
@@ -1190,12 +1210,13 @@ pub async fn run_custody_signer(cmd: CustodySignerCommand) -> Result<()> {
                 payout_sighash: btc_sighash.clone(),
             };
             let btc_d = btc_claim.verdict_digest();
+            let btc_view = penumbra_consensus_simplex::ESCROW_VIEW_BIT | 1;
             let btc_verdict = DisputeVerdictCert {
                 claim: btc_claim,
-                view: 1,
+                view: btc_view,
                 signatures: [0usize, 1, 2]
                     .iter()
-                    .map(|&i| (i, nodes[i].sign_notarize_digest(1, &btc_d)))
+                    .map(|&i| (i, nodes[i].sign_notarize_digest(btc_view, &btc_d)))
                     .collect(),
             };
             let t3 = Instant::now();

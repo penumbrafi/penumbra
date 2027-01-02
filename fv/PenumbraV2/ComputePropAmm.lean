@@ -11,7 +11,7 @@
   5. `speed_cert_replay_impossibility`: any ZODA trace whose `batchSessionId ≠ promptSeed`
      is unconditionally rejected.
   6. `speed_tier_sound_threshold`: proven throughput tier implies its exact lower bound
-     (`turbo ≥ 80`, `fast ≥ 40`, `economy ≥ 15` tok/s).
+     (`ultra ≥ 150`, `fast ≥ 60`, `standard ≥ 20` tok/s).
 
   Uses zero `sorry`s and zero custom axioms.
 -/
@@ -186,16 +186,16 @@ theorem speed_cert_replay_impossibility
   simp [hbeq]
 
 def speedTier (milliTps : Nat) : Nat :=
-  if 80000 ≤ milliTps then 3
-  else if 40000 ≤ milliTps then 2
-  else if 15000 ≤ milliTps then 1
+  if 150000 ≤ milliTps then 3
+  else if 60000 ≤ milliTps then 2
+  else if 20000 ≤ milliTps then 1
   else 0
 
 /-- Every non-zero `speedTier` badge strictly guarantees its declared throughput floor. -/
 theorem speed_tier_sound_threshold (milliTps : Nat) :
-    (speedTier milliTps = 3 → 80000 ≤ milliTps) ∧
-    (speedTier milliTps = 2 → 40000 ≤ milliTps) ∧
-    (speedTier milliTps = 1 → 15000 ≤ milliTps) := by
+    (speedTier milliTps = 3 → 150000 ≤ milliTps) ∧
+    (speedTier milliTps = 2 → 60000 ≤ milliTps) ∧
+    (speedTier milliTps = 1 → 20000 ≤ milliTps) := by
   unfold speedTier
   refine ⟨?_, ?_, ?_⟩ <;> intro h <;> split at h <;> try omega
   · split at h <;> try omega

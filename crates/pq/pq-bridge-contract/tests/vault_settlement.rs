@@ -414,7 +414,7 @@ fn chunked_21_validator_quorum_settle_duplicate_rejection_and_rotation() {
     let mut fins = Vec::new();
     for (i, node) in nodes1.iter_mut().enumerate() {
         nots.push((i as u32, node.sign_notarize_digest(header.view, &digest).to_bytes()));
-        fins.push((i as u32, node.sign_finalize_fast(&header).0.to_bytes()));
+        fins.push((i as u32, node.sign_finalize_digest(header.view, &digest).0.to_bytes()));
     }
 
     let mut state = BridgeVaultState {

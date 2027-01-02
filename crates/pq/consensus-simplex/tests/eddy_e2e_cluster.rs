@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
+use penumbra_consensus_simplex::eddy_gr64_bridge::pre_decrypt_qc_gr64_checked;
 use penumbra_consensus_simplex::{
-    aggregate_committee, deal_secret_with_seed, decrypt_qc_gr64, pre_decrypt_qc_gr64,
+    aggregate_committee, deal_secret_with_seed, decrypt_qc_gr64,
     reconstruct_secret_from_shares, reshare_dealerless, BatchSwapTotals, CoordinatorError,
     DkgConfig, EddyEpochCoordinator, QcPreweightedPartial,
 };
@@ -60,7 +61,8 @@ fn eddy_v2_full_epoch_lifecycle_e2e() {
     let partials: Vec<QcPreweightedPartial> = quorum
         .iter()
         .map(|&idx| {
-            pre_decrypt_qc_gr64(0, idx, &comm0.shares[&idx], &ct, &quorum, 3, 1_000).unwrap()
+            pre_decrypt_qc_gr64_checked(&params, 0, idx, &comm0.shares[&idx], &ct, &quorum, 3, 1_000)
+                .unwrap()
         })
         .collect();
     let recovered = decrypt_qc_gr64(&params, &ct, &quorum, 3, &partials).unwrap();

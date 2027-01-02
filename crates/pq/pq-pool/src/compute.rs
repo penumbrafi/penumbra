@@ -560,7 +560,7 @@ impl ComputeMarket {
                     return Err(bad("refund exceeds outstanding"));
                 }
             }
-            F::ComputeChannelOpen { channel_id, sku_id, credit_asset_id: credit, credits, expiry_height, channel_nft_id, .. } => {
+            F::ComputeChannelOpen { channel_id, sku_id, credit_asset_id: credit, credits, hash_root, expiry_height, channel_nft_id, .. } => {
                 let s = self.skus.get(sku_id).ok_or(bad("unknown sku or asset mismatch"))?;
                 if *credit != credit_asset_id(sku_id) {
                     return Err(bad("unknown sku or asset mismatch"));
@@ -570,6 +570,9 @@ impl ComputeMarket {
                 }
                 if self.channels.contains_key(channel_id) || self.closed_channels.contains(channel_id) {
                     return Err(bad("channel id already used"));
+                }
+                if self.channels.values().any(|c| c.hash_root == *hash_root) {
+                    return Err(bad("channel hash_root already in use"));
                 }
                 if *channel_nft_id != channel_nft_asset_id(channel_id) {
                     return Err(bad("channel NFT id mismatch"));
@@ -2732,5 +2735,69 @@ mod tests {
                 }],
             )
             .is_err());
+    }
+
+    #[test]
+    fn duplicate_channel_hash_root_rejected() {
+        let mut m = ComputeMarket { height: 1, ..Default::default() };
+        let um = crate::keys::asset_id_from_denom("upenumbra");
+        let pid = [1u8; 32];
+        let sid = [2u8; 32];
+        let seed = [3u8; 32];
+        let root = chain_hash(&seed, 100);
+        m.providers.insert(pid, ComputeProvider {
+            provider_id: pid,
+            nft_seq: 0,
+            bond_um: MIN_PROVIDER_BOND_UM,
+            skus: vec![sid],
+            exited: false,
+            endpoint: None,
+            registered_height: 1,
+            settled_units: 0,
+            settled_um: 0,
+            channels_settled: 0,
+            channels_expired: 0,
+            exit_height: None,
+            bond_claimed: false,
+            slashed: false,
+            propamm_quote: None,
+            verified_milli_tps: 0,
+            verified_speed_tier: 0,
+            last_speed_slot: 0,
+            last_zoda_root: None,
+        });
+        m.skus.insert(sid, ComputeSku {
+            sku_id: sid,
+            provider_id: pid,
+            model_id: [9u8; 32],
+            ai_tokens_per_credit: 1,
+            price_um: 1,
+            capacity_per_epoch: 100,
+            outstanding: 0,
+            backing_um: 0,
+        });
+        let cid1 = [0xA1; 32];
+        let cid2 = [0xA2; 32];
+        let open1 = F::ComputeChannelOpen {
+            channel_id: cid1,
+            sku_id: sid,
+            credit_asset_id: credit_asset_id(&sid),
+            credits: 10,
+            hash_root: root,
+            expiry_height: 20,
+            channel_nft_id: channel_nft_asset_id(&cid1),
+        };
+        assert!(m.check(&open1, &um).is_ok());
+        m.apply(&open1);
+        let open2_dup_root = F::ComputeChannelOpen {
+            channel_id: cid2,
+            sku_id: sid,
+            credit_asset_id: credit_asset_id(&sid),
+            credits: 10,
+            hash_root: root,
+            expiry_height: 20,
+            channel_nft_id: channel_nft_asset_id(&cid2),
+        };
+        assert!(m.check(&open2_dup_root, &um).is_err());
     }
 }

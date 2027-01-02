@@ -21,6 +21,65 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_SEPOLIA_VAULT: &str = "0x982494c173b3482821d8b2e845f044704d24fb57";
 
+pub(crate) fn scan_cursor_path(chain_tag: &str) -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("PENUMBRA_RELAY_CURSOR_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed)
+                .join(format!("penumbra2-relay-cursor-{chain_tag}.json"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed)
+                .join(format!(".cache/penumbra2-relay-cursor-{chain_tag}.json"));
+        }
+    }
+    std::path::PathBuf::from(format!(".cache/penumbra2-relay-cursor-{chain_tag}.json"))
+}
+
+pub(crate) fn load_scan_cursor(chain_tag: &str) -> Option<u64> {
+    let path = scan_cursor_path(chain_tag);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("last_scanned_block").and_then(|v| v.as_u64())
+}
+
+pub(crate) fn save_scan_cursor(chain_tag: &str, block_num: u64) -> Result<()> {
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = scan_cursor_path(chain_tag);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let payload = serde_json::to_vec(&json!({ "last_scanned_block": block_num }))?;
+    let res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 #[derive(Clone, Debug)]
 pub struct RelayEvmOptions {
     pub beacon_rpc: String,
@@ -394,7 +453,13 @@ async fn scan_and_relay_deposits(
     let vault_bytes: [u8; 20] = hex_to_bytes(&opts.vault_address)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("vault_address must be 20 bytes"))?;
-    let from_block = tip_exec_block.saturating_sub(opts.scan_blocks);
+    let from_block = match load_scan_cursor("sepolia") {
+        Some(cursor) => cursor.saturating_add(1).min(tip_exec_block),
+        None => tip_exec_block.saturating_sub(opts.scan_blocks),
+    };
+    if from_block > tip_exec_block {
+        return Ok(());
+    }
     let topic0_hex = format!("0x{}", hex::encode(shielded_deposit_topic0()));
     let filter = json!({
         "fromBlock": format!("0x{from_block:x}"),
@@ -411,31 +476,79 @@ async fn scan_and_relay_deposits(
         }
     };
     if logs.is_empty() {
+        if let Err(e) = save_scan_cursor("sepolia", tip_exec_block) {
+            tracing::warn!(error = %e, "failed to save Sepolia relay cursor");
+        }
         return Ok(());
     }
+    let mut receipt_cache: std::collections::HashMap<String, Vec<(Vec<u8>, Vec<u8>)>> =
+        std::collections::HashMap::new();
+    let mut all_ok = true;
     for log_val in logs {
         let block_num_hex = match log_val.get("blockNumber").and_then(|v| v.as_str()) {
             Some(s) => s,
             None => continue,
         };
-        let block_num = hex_to_u64(block_num_hex)?;
+        let block_num = match hex_to_u64(block_num_hex) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, block_num_hex, "skipping Sepolia log with invalid blockNumber");
+                all_ok = false;
+                continue;
+            }
+        };
         let tx_index = match log_val.get("transactionIndex").and_then(|v| v.as_str()) {
-            Some(s) => hex_to_u64(s)?,
+            Some(s) => match hex_to_u64(s) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    tracing::warn!(error = %e, block_num, "skipping Sepolia log with invalid transactionIndex");
+                    all_ok = false;
+                    continue;
+                }
+            },
             None => continue,
         };
-        let entries = fetch_receipt_entries_for_block(client, &opts.eth_rpc, block_num_hex).await?;
+        let entries = if let Some(cached) = receipt_cache.get(block_num_hex) {
+            cached
+        } else {
+            match fetch_receipt_entries_for_block(client, &opts.eth_rpc, block_num_hex).await {
+                Ok(fetched) => receipt_cache.entry(block_num_hex.to_string()).or_insert(fetched),
+                Err(e) => {
+                    tracing::warn!(error = %e, block_num, tx_index, "failed to fetch Sepolia block receipts; skipping log");
+                    all_ok = false;
+                    continue;
+                }
+            }
+        };
         let key = encode_rlp_u64(tx_index);
-        let (receipts_root, proof_nodes) = build_mpt_proof(&entries, &key)?;
+        let (receipts_root, proof_nodes) = match build_mpt_proof(entries, &key) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, block_num, tx_index, "failed to build Sepolia receipt MPT proof; skipping log");
+                all_ok = false;
+                continue;
+            }
+        };
         // Verify locally before submitting so we never waste a request or submit malformed proofs.
-        let _verified = verify_receipt_deposit_proof(
+        if let Err(e) = verify_receipt_deposit_proof(
             receipts_root,
             tx_index,
             &proof_nodes,
             vault_bytes,
             SEPOLIA_CHAIN_ID,
-        )?;
-        let headers_rlp =
-            walk_headers_desc_to_block(client, &opts.eth_rpc, tip_exec_hash, block_num).await?;
+        ) {
+            tracing::warn!(error = %e, block_num, tx_index, "local Sepolia receipt proof verification failed; skipping log");
+            all_ok = false;
+            continue;
+        }
+        let headers_rlp = match walk_headers_desc_to_block(client, &opts.eth_rpc, tip_exec_hash, block_num).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(error = %e, block_num, tx_index, "failed to walk Sepolia ancestor headers; skipping log");
+                all_ok = false;
+                continue;
+            }
+        };
         let payload = json!({
             "beacon_slot": beacon_slot,
             "block_number": block_num,
@@ -444,12 +557,19 @@ async fn scan_and_relay_deposits(
             "receipt_proof_hex": proof_nodes.iter().map(|p| format!("0x{}", hex::encode(p))).collect::<Vec<_>>(),
             "relayer_pq_addr": opts.relayer_address,
         });
-        let post = client
+        let post = match client
             .post(format!("{pd}/bridge/eth/prove-deposit"))
             .json(&payload)
             .send()
             .await
-            .context("POST /bridge/eth/prove-deposit")?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, block_num, tx_index, "POST /bridge/eth/prove-deposit failed; skipping log");
+                all_ok = false;
+                continue;
+            }
+        };
         let status = post.status();
         let body = post.text().await.unwrap_or_default();
         if status == reqwest::StatusCode::CONFLICT {
@@ -459,6 +579,12 @@ async fn scan_and_relay_deposits(
             tracing::info!(block_num, tx_index, response = %body, "relayed verified Sepolia ShieldedDeposit receipt MPT proof");
         } else {
             tracing::warn!(block_num, tx_index, status = %status, body = %body, "prove-deposit rejected");
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        if let Err(e) = save_scan_cursor("sepolia", tip_exec_block) {
+            tracing::warn!(error = %e, "failed to save Sepolia relay cursor");
         }
     }
     Ok(())

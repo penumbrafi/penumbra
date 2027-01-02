@@ -206,13 +206,25 @@ structure AcUnifiedStatement where
 
 abbrev AccidentalComputerStatement := AcUnifiedStatement
 
+inductive AcPostStateMode where
+  | provisionalCommitment
+  | fullExecutionProof
+  deriving DecidableEq, Repr
+
+def verifyAcPostStateMode (actual required : AcPostStateMode) : Bool :=
+  match actual, required with
+  | .provisionalCommitment, .fullExecutionProof => false
+  | _, _ => true
+
 structure AccidentalComputerProof where
   statement : AccidentalComputerStatement
   zodaBinding : ZodaTranscriptBinding
+  postStateMode : AcPostStateMode
   proofValid : Bool
   deriving DecidableEq, Repr
 
 inductive AccidentalComputerError where
+  | postStateModeDowngrade
   | chainIdMismatch
   | daPayloadLengthMismatch
   | daPayloadDecodeFailed
@@ -285,10 +297,13 @@ def verifyAccidentalComputerFastPath
     (expectedPqTxsRoot : Hash32)
     (expectedBatchVisionRoot0 expectedBatchVisionRoot1 : Nat)
     (expectedTotalFees : Nat)
+    (requiredPostStateMode : AcPostStateMode)
     (skipDaReencode : Bool)
     (zodaPayloadDecodesTo : Bool) :
     Except AccidentalComputerError Hash32 :=
-  if proof.statement.chainIdHash != expectedChainIdHash then
+  if !verifyAcPostStateMode proof.postStateMode requiredPostStateMode then
+    .error .postStateModeDowngrade
+  else if proof.statement.chainIdHash != expectedChainIdHash then
     .error .chainIdMismatch
   else if shard.originalLen != header.daPayloadBytes then
     .error .daPayloadLengthMismatch
@@ -373,14 +388,17 @@ theorem ac_fast_path_requires_zoda_decode_when_skip_reencode
     (expectedSlotTimeMs expectedPqTxCount : Nat)
     (expectedPqTxsRoot : Hash32)
     (expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees : Nat)
+    (requiredPostStateMode : AcPostStateMode)
+    (h_mode : verifyAcPostStateMode proof.postStateMode requiredPostStateMode = true)
     (h_chain : proof.statement.chainIdHash = expectedChainIdHash)
     (h_len : shard.originalLen = header.daPayloadBytes) :
     verifyAccidentalComputerFastPath H verifyShard expectedChainIdHash header shard expectedCfg proof
       expectedPrevAppHash expectedParentHash expectedSlotTimeMs expectedPqTxCount expectedPqTxsRoot
-      expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees true false =
+      expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees requiredPostStateMode
+      true false =
       .error .daPayloadDecodeFailed := by
   unfold verifyAccidentalComputerFastPath
-  simp [h_chain, h_len]
+  simp [h_mode, h_chain, h_len]
 
 /-- **Theorem 3 (`ac_binding_rejects_codeword_swap`):**
     Under an injective `zodaDaRoot` hash model, pairing a shard committed to codeword A
@@ -400,6 +418,7 @@ theorem ac_binding_rejects_codeword_swap
     (expectedSlotTimeMs expectedPqTxCount : Nat)
     (expectedPqTxsRoot : Hash32)
     (expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees : Nat)
+    (requiredPostStateMode : AcPostStateMode)
     (skipDaReencode zodaPayloadDecodesTo : Bool)
     (metaA metaB : Hash32) (checkA checkB : List (List GF32))
     (h_shardA_meta : H.zodaMetaRoot shardA.k shardA.n shardA.originalLen shardA.merkleRoot = metaA)
@@ -408,7 +427,7 @@ theorem ac_binding_rejects_codeword_swap
     (h_cw_distinct : (metaA, checkA) ≠ (metaB, checkB)) :
     verifyAccidentalComputerFastPath H verifyShard expectedChainIdHash header shardA expectedCfg proofB
       expectedPrevAppHash expectedParentHash expectedSlotTimeMs expectedPqTxCount expectedPqTxsRoot
-      expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees
+      expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees requiredPostStateMode
       skipDaReencode zodaPayloadDecodesTo ≠ .ok proofB.statement.postAppHash := by
   intro hok
   have hroot_ne : H.zodaDaRoot metaA checkA ≠ H.zodaDaRoot metaB checkB := by
@@ -416,35 +435,38 @@ theorem ac_binding_rejects_codeword_swap
     obtain ⟨hm, hc⟩ := H.zodaDaRoot_injective metaA checkA metaB checkB heq
     exact h_cw_distinct (by rw [hm, hc])
   unfold verifyAccidentalComputerFastPath at hok
-  cases hc : (proofB.statement.chainIdHash != expectedChainIdHash)
-  · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hok
-    cases hl : (shardA.originalLen != header.daPayloadBytes)
-    · simp only [hl, Bool.false_eq_true, ↓reduceIte] at hok
-      cases hd : (skipDaReencode && !zodaPayloadDecodesTo)
-      · simp only [hd, Bool.false_eq_true, ↓reduceIte] at hok
-        cases hv : (!verifyShardForConfig verifyShard header.zodaRoot shardA expectedCfg)
-        · simp only [hv, Bool.false_eq_true, ↓reduceIte] at hok
-          cases hbind : bindingFromShard H shardA header.zodaRoot with
-          | error e => rw [hbind] at hok; cases hok
-          | ok binding =>
-            rw [hbind] at hok
-            dsimp only at hok
-            have ⟨hbr, hrecomp⟩ := bindingFromShard_ok_root H shardA header.zodaRoot binding hbind
-            rw [h_shardA_meta, h_shardA_check] at hrecomp
-            cases hbeq : (binding != proofB.zodaBinding)
-            · have hb_eq : binding = proofB.zodaBinding := by simpa using hbeq
-              have hzr : H.zodaDaRoot metaA checkA = H.zodaDaRoot metaB checkB := by
-                calc H.zodaDaRoot metaA checkA
-                    = header.zodaRoot := hrecomp
-                  _ = binding.zodaRoot := hbr.symm
-                  _ = proofB.zodaBinding.zodaRoot := by rw [hb_eq]
-                  _ = H.zodaDaRoot metaB checkB := h_proofB_root
-              exact hroot_ne hzr
-            · rw [hbeq] at hok; cases hok
-        · simp only [hv, ↓reduceIte] at hok; cases hok
-      · simp only [hd, ↓reduceIte] at hok; cases hok
-    · simp only [hl, ↓reduceIte] at hok; cases hok
-  · simp only [hc, ↓reduceIte] at hok; cases hok
+  cases hmd : (!verifyAcPostStateMode proofB.postStateMode requiredPostStateMode)
+  · simp only [hmd, Bool.false_eq_true, ↓reduceIte] at hok
+    cases hc : (proofB.statement.chainIdHash != expectedChainIdHash)
+    · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hok
+      cases hl : (shardA.originalLen != header.daPayloadBytes)
+      · simp only [hl, Bool.false_eq_true, ↓reduceIte] at hok
+        cases hd : (skipDaReencode && !zodaPayloadDecodesTo)
+        · simp only [hd, Bool.false_eq_true, ↓reduceIte] at hok
+          cases hv : (!verifyShardForConfig verifyShard header.zodaRoot shardA expectedCfg)
+          · simp only [hv, Bool.false_eq_true, ↓reduceIte] at hok
+            cases hbind : bindingFromShard H shardA header.zodaRoot with
+            | error e => rw [hbind] at hok; cases hok
+            | ok binding =>
+              rw [hbind] at hok
+              dsimp only at hok
+              have ⟨hbr, hrecomp⟩ := bindingFromShard_ok_root H shardA header.zodaRoot binding hbind
+              rw [h_shardA_meta, h_shardA_check] at hrecomp
+              cases hbeq : (binding != proofB.zodaBinding)
+              · have hb_eq : binding = proofB.zodaBinding := by simpa using hbeq
+                have hzr : H.zodaDaRoot metaA checkA = H.zodaDaRoot metaB checkB := by
+                  calc H.zodaDaRoot metaA checkA
+                      = header.zodaRoot := hrecomp
+                    _ = binding.zodaRoot := hbr.symm
+                    _ = proofB.zodaBinding.zodaRoot := by rw [hb_eq]
+                    _ = H.zodaDaRoot metaB checkB := h_proofB_root
+                exact hroot_ne hzr
+              · rw [hbeq] at hok; cases hok
+          · simp only [hv, ↓reduceIte] at hok; cases hok
+        · simp only [hd, ↓reduceIte] at hok; cases hok
+      · simp only [hl, ↓reduceIte] at hok; cases hok
+    · simp only [hc, ↓reduceIte] at hok; cases hok
+  · simp only [hmd, ↓reduceIte] at hok; cases hok
 
 -- ============================================================================
 -- 4. Forged / reordered tx IDs rejected even without sidecar (`replicated.rs`)
@@ -748,16 +770,6 @@ theorem ac_unified_statement_digest_binds_batch_fields
   subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; subst h7; subst h8
   subst h9; subst h10; subst h11; subst h12; subst h13; subst h14; subst h15; subst h16
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-
-inductive AcPostStateMode where
-  | provisionalCommitment
-  | fullExecutionProof
-  deriving DecidableEq, Repr
-
-def verifyAcPostStateMode (actual required : AcPostStateMode) : Bool :=
-  match actual, required with
-  | .provisionalCommitment, .fullExecutionProof => false
-  | _, _ => true
 
 /-- A provisional commitment can NEVER satisfy a verifier requiring full execution validity. -/
 theorem ac_post_state_mode_cannot_downgrade :

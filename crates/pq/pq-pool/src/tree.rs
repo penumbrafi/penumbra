@@ -714,6 +714,16 @@ impl IndexedNullifierTree {
         self.tree.root()
     }
 
+    /// Number of leaves in the underlying tree (includes sentinel leaf at index 0).
+    pub fn len(&self) -> u64 {
+        self.tree.len()
+    }
+
+    /// Returns `true` iff no non-sentinel nullifiers have been inserted.
+    pub fn is_empty(&self) -> bool {
+        self.entries.len() <= 1
+    }
+
     fn update_leaf(&mut self, pos: u64, new_hash: Hash32) {
         let mut idx = pos;
         let mut cur = new_hash;

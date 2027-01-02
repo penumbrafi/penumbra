@@ -651,27 +651,31 @@ pub async fn relay_wum_once(
                         w.sequence
                     )
                 })?;
-                if let Ok(vfile) = std::env::var("PENUMBRA_PASEO_VALIDATORS_FILE") {
-                    let vfile = vfile.trim();
-                    if !vfile.is_empty() {
-                        let raw = std::fs::read(vfile)
-                            .with_context(|| format!("read PENUMBRA_PASEO_VALIDATORS_FILE {vfile}"))?;
-                        let pinned_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> =
-                            postcard::from_bytes(&raw).map_err(|e| {
-                                anyhow!("decode PENUMBRA_PASEO_VALIDATORS_FILE {vfile}: {e:?}")
-                            })?;
-                        penumbra_pq_bridge_verifier::verify_bridge_packet_bytes(
-                            &packet_proof_bytes,
-                            &pinned_vals,
+                let vfile = std::env::var("PENUMBRA_PASEO_VALIDATORS_FILE")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "PENUMBRA_PASEO_VALIDATORS_FILE must be set for Paseo PolkaVM relay (fail-closed; refusing unpinned verification)"
                         )
-                        .map_err(|e| {
-                            anyhow!(
-                                "pinned validator set rejected Paseo BridgePacketProof #{}: {e:?}",
-                                w.sequence
-                            )
-                        })?;
-                    }
-                }
+                    })?;
+                let raw = std::fs::read(&vfile)
+                    .with_context(|| format!("read PENUMBRA_PASEO_VALIDATORS_FILE {vfile}"))?;
+                let pinned_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> =
+                    postcard::from_bytes(&raw).map_err(|e| {
+                        anyhow!("decode PENUMBRA_PASEO_VALIDATORS_FILE {vfile}: {e:?}")
+                    })?;
+                penumbra_pq_bridge_verifier::verify_bridge_packet_bytes(
+                    &packet_proof_bytes,
+                    &pinned_vals,
+                )
+                .map_err(|e| {
+                    anyhow!(
+                        "pinned validator set rejected Paseo BridgePacketProof #{}: {e:?}",
+                        w.sequence
+                    )
+                })?;
 
                 let info_bytes = eth_call_bytes(client, rpc_url, verifier_hex, &[0x04]).await?;
                 let (v_chain_id, mut verifier_epoch, _n_val, _processed, v_paused) =
@@ -781,7 +785,16 @@ pub async fn relay_wum_once(
                 h_bytes.copy_from_slice(&h_ret[24..32]);
             }
             let onchain_height = u64::from_be_bytes(h_bytes);
-            let next_height = w.penumbra_height.max(onchain_height);
+            if w.penumbra_height < onchain_height {
+                bail!(
+                    "refusing updateQmdbRoot regression for seq={} on chain {}: withdrawal height {} < on-chain height {}",
+                    w.sequence,
+                    w.chain_id,
+                    w.penumbra_height,
+                    onchain_height
+                );
+            }
+            let next_height = w.penumbra_height;
             let update_calldata = encode_update_qmdb_root_call(next_height, &qmdb_root);
             let tx_hash = send_contract_tx(
                 client,
@@ -802,6 +815,41 @@ pub async fn relay_wum_once(
                 tx = %tx_hash,
                 "committed monotonic QMDB root on wUM"
             );
+        }
+
+        let inflight_path = crate::relay_evm::scan_cursor_path(&format!("wum-inflight-{}", w.chain_id));
+        let mut inflight: std::collections::BTreeSet<u64> = match std::fs::read_to_string(&inflight_path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(_) => std::collections::BTreeSet::new(),
+        };
+        if inflight.contains(&w.sequence) {
+            tracing::info!(
+                seq = w.sequence,
+                chain_id = w.chain_id,
+                "withdrawal already recorded in inflight journal; skipping duplicate mint broadcast"
+            );
+            continue;
+        }
+        inflight.insert(w.sequence);
+        if let Some(parent) = inflight_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        {
+            use std::io::Write as _;
+            let tmp = inflight_path.with_extension("json.tmp");
+            let data = serde_json::to_vec(&inflight)?;
+            let mut opts_f = std::fs::OpenOptions::new();
+            opts_f.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts_f.mode(0o600);
+            }
+            let mut f = opts_f.open(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &inflight_path)?;
         }
 
         let mint_calldata =

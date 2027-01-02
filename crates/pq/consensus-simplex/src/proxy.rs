@@ -857,7 +857,9 @@ impl EscrowProxyRegistry {
 mod tests {
     use super::*;
     use crate::custody::{CustodyChain, StakeWeightedAllocation};
-    use crate::escrow::{DisputeClaim, DisputeVerdictCert, ZcashNestedEscrowRoom, SEAT_ALICE};
+    use crate::escrow::{
+        DisputeClaim, DisputeVerdictCert, ZcashNestedEscrowRoom, ESCROW_VIEW_BIT, SEAT_ALICE,
+    };
     use crate::simplex::SimplexValidatorNode;
 
     #[test]
@@ -874,7 +876,7 @@ mod tests {
             assert_eq!(vault_id, derive_keyless_vault_id(&root_id));
 
             let hot_seed = [0xB0u8 + i as u8; 32];
-            let hot_node = SimplexValidatorNode::new(i, hot_seed, 0, 2);
+            let hot_node = SimplexValidatorNode::new(i, hot_seed, ESCROW_VIEW_BIT, 2);
             // Validator 2 only gets DEPOSIT_WATCH (NOT DISPUTE_JUDGE!) to verify scope isolation.
             let scope = if i == 2 {
                 EscrowProxyScope::new(EscrowProxyScope::DEPOSIT_WATCH)
@@ -907,7 +909,7 @@ mod tests {
 
         // 2. Upgrade Validator 2 via Polkadot-style delayed proxy announcement (activates at epoch 2)
         let v2_new_seed = [0xC2u8; 32];
-        let v2_new_node = SimplexValidatorNode::new(2, v2_new_seed, 0, 2);
+        let v2_new_node = SimplexValidatorNode::new(2, v2_new_seed, ESCROW_VIEW_BIT, 2);
         let act_ep = reg
             .announce_delayed_rotation(
                 2,
@@ -960,13 +962,13 @@ mod tests {
         let mut proxy_nodes = proxy_nodes;
         let mut v2_new_node = v2_new_node;
         let sigs = vec![
-            (0, proxy_nodes[0].1.sign_notarize_digest(0, &digest)),
-            (1, proxy_nodes[1].1.sign_notarize_digest(0, &digest)),
-            (2, v2_new_node.sign_notarize_digest(0, &digest)),
+            (0, proxy_nodes[0].1.sign_notarize_digest(ESCROW_VIEW_BIT, &digest)),
+            (1, proxy_nodes[1].1.sign_notarize_digest(ESCROW_VIEW_BIT, &digest)),
+            (2, v2_new_node.sign_notarize_digest(ESCROW_VIEW_BIT, &digest)),
         ];
         let verdict = DisputeVerdictCert {
             claim,
-            view: 0,
+            view: ESCROW_VIEW_BIT,
             signatures: sigs,
         };
         let settled = room

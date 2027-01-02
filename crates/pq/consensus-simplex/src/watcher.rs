@@ -171,7 +171,6 @@ pub fn verify_deposit_quorum(
     cert: &DepositQuorumCert,
     validators: &[ValidatorIdentity],
 ) -> Result<(), WatcherError> {
-    let n = validators.len();
     let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
     if total_power == 0 {
         return Err(WatcherError::InsufficientQuorum { needed: 1, got: 0 });
@@ -180,10 +179,13 @@ pub fn verify_deposit_quorum(
     let mut seen = std::collections::HashSet::new();
     let mut signed_power: u128 = 0;
     for (idx, _) in &cert.signatures {
-        if *idx >= n || !seen.insert(*idx) || !validators[*idx].registration.contains(cert.view) {
+        let Some(v) = validators.get(*idx) else {
+            return Err(WatcherError::InvalidQuorumSignature);
+        };
+        if !seen.insert(*idx) || !v.registration.contains(cert.view) {
             return Err(WatcherError::InvalidQuorumSignature);
         }
-        signed_power += validators[*idx].voting_power as u128;
+        signed_power = signed_power.saturating_add(v.voting_power as u128);
     }
     if signed_power < quorum_power {
         return Err(WatcherError::InsufficientQuorum {
@@ -192,11 +194,14 @@ pub fn verify_deposit_quorum(
         });
     }
     let digest = cert.attestation.digest();
-    let items: Vec<(&EpochRegistration, &NotarizeVote)> = cert
-        .signatures
-        .iter()
-        .map(|(idx, vote)| (&validators[*idx].registration, vote))
-        .collect();
+    let mut items: Vec<(&EpochRegistration, &NotarizeVote)> =
+        Vec::with_capacity(cert.signatures.len());
+    for (idx, vote) in &cert.signatures {
+        let Some(v) = validators.get(*idx) else {
+            return Err(WatcherError::InvalidQuorumSignature);
+        };
+        items.push((&v.registration, vote));
+    }
     if !verify_notarize_batch(cert.view, &digest, &items) {
         return Err(WatcherError::InvalidQuorumSignature);
     }
@@ -255,40 +260,60 @@ pub fn parse_btc_value_to_sats(val: &Value) -> Option<u64> {
     if raw.is_empty() || raw.starts_with('-') {
         return None;
     }
-    // Handle scientific notation safely if bitcoind ever emits e.g. 1e-8
-    if raw.contains('e') || raw.contains('E') {
-        let f: f64 = raw.parse().ok()?;
-        if !f.is_finite() || f < 0.0 || f > 21_000_000.0 {
+    // Exact integer scientific-notation parsing (zero IEEE-754 f64 rounding error).
+    let (mantissa, exp10): (&str, i32) = if let Some(pos) = raw.find(['e', 'E']) {
+        let exp: i32 = raw[pos + 1..].parse().ok()?;
+        if !(-32..=32).contains(&exp) {
             return None;
         }
-        return Some((f * 100_000_000.0).round() as u64);
-    }
-    let mut parts = raw.split('.');
+        (&raw[..pos], exp)
+    } else {
+        (raw.as_str(), 0)
+    };
+    let mut parts = mantissa.split('.');
     let whole_str = parts.next()?;
     let frac_str = parts.next().unwrap_or("");
-    if parts.next().is_some() || frac_str.len() > 8 {
+    if parts.next().is_some()
+        || (whole_str.is_empty() && frac_str.is_empty())
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-    let whole: u64 = if whole_str.is_empty() {
+    // Combine digits and compute effective shift in satoshis (10^8).
+    let mut digits = format!("{whole_str}{frac_str}");
+    let scale = 8i32.checked_add(exp10)?.checked_sub(frac_str.len() as i32)?;
+    if scale < 0 {
+        let drop = (-scale) as usize;
+        if drop >= digits.len() {
+            if digits.bytes().any(|b| b != b'0') {
+                return None;
+            }
+            return Some(0);
+        }
+        let split_at = digits.len() - drop;
+        if digits[split_at..].bytes().any(|b| b != b'0') {
+            return None;
+        }
+        digits.truncate(split_at);
+    } else {
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(0);
+        }
+        let max_len = 16usize; // 2_100_000_000_000_000 has 16 digits
+        if trimmed.len().saturating_add(scale as usize) > max_len {
+            return None;
+        }
+        digits = format!("{trimmed}{}", "0".repeat(scale as usize));
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let sats: u64 = if trimmed.is_empty() {
         0
     } else {
-        whole_str.parse().ok()?
+        trimmed.parse().ok()?
     };
-    if whole > 21_000_000 {
-        return None;
-    }
-    let mut frac_sats: u64 = 0;
-    if !frac_str.is_empty() {
-        let mut padded = frac_str.to_string();
-        while padded.len() < 8 {
-            padded.push('0');
-        }
-        frac_sats = padded.parse().ok()?;
-    }
-    whole
-        .checked_mul(100_000_000)?
-        .checked_add(frac_sats)
-        .filter(|&s| s <= 2_100_000_000_000_000)
+    (sats <= 2_100_000_000_000_000).then_some(sats)
 }
 
 /// Canonicalize an L1 txid (exact 64 ASCII hex chars -> lowercase) so case/whitespace
@@ -493,16 +518,20 @@ pub async fn verify_zcash_deposit(
             got: tx_confs,
         });
     }
-    if let Some(tx_branch) = tx.get("consensusbranchid").and_then(|v| v.as_str()) {
-        if !spec
-            .allowed_branch_ids
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(tx_branch))
-        {
-            return Err(WatcherError::DisallowedBranchId {
-                got: tx_branch.to_string(),
-            });
-        }
+    let tx_branch = tx
+        .get("consensusbranchid")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| WatcherError::DisallowedBranchId {
+            got: "missing".to_string(),
+        })?;
+    if !spec
+        .allowed_branch_ids
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(tx_branch))
+    {
+        return Err(WatcherError::DisallowedBranchId {
+            got: tx_branch.to_string(),
+        });
     }
     let block_hash = tx
         .get("blockhash")
@@ -1163,7 +1192,7 @@ mod tests {
         let reorg_zec_rpc = spawn_mock_rpc(|m, _| match m {
             "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
             "getblockhash" => json!(ZCASH_MAINNET_GENESIS),
-            "getrawtransaction" => json!({"confirmations": 30, "blockhash": "0000stale"}),
+            "getrawtransaction" => json!({"confirmations": 30, "blockhash": "0000stale", "consensusbranchid": "42e13092"}),
             "getblockheader" => json!({"confirmations": -1}),
             _ => json!(null),
         })
@@ -1171,6 +1200,19 @@ mod tests {
         assert!(matches!(
             verify_zcash_deposit(&reorg_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &alice_orchard_target, 50_000, "penumbra2_alice").await,
             Err(WatcherError::InsufficientConfirmations { .. })
+        ));
+
+        // 4b. Missing consensusbranchid on getrawtransaction MUST fail closed!
+        let no_branch_zec_rpc = spawn_mock_rpc(|m, _| match m {
+            "getblockchaininfo" => json!({"chain": "main", "initialblockdownload": false, "consensus": {"chaintip": "42e13092"}}),
+            "getblockhash" => json!(ZCASH_MAINNET_GENESIS),
+            "getrawtransaction" => json!({"confirmations": 30, "blockhash": "0000aa"}),
+            _ => json!(null),
+        })
+        .await;
+        assert!(matches!(
+            verify_zcash_deposit(&no_branch_zec_rpc, None, &zec_spec, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &alice_orchard_target, 50_000, "penumbra2_alice").await,
+            Err(WatcherError::DisallowedBranchId { .. })
         ));
 
         // 5. Valid Bitcoin mainnet Taproot P2TR deposit (6 confs, exact 5120... scriptPubKey + OP_RETURN recipient)
@@ -1274,5 +1316,15 @@ mod tests {
             .await,
             Err(WatcherError::OutputMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn parse_btc_value_to_sats_uses_exact_integer_sci_notation() {
+        assert_eq!(parse_btc_value_to_sats(&json!("1e-8")), Some(1));
+        assert_eq!(parse_btc_value_to_sats(&json!("2.5e-7")), Some(25));
+        assert_eq!(parse_btc_value_to_sats(&json!("1.23e2")), Some(12_300_000_000));
+        assert_eq!(parse_btc_value_to_sats(&json!("1e-9")), None);
+        assert_eq!(parse_btc_value_to_sats(&json!("2.1e7")), Some(2_100_000_000_000_000));
+        assert_eq!(parse_btc_value_to_sats(&json!("2.10000001e7")), None);
     }
 }
