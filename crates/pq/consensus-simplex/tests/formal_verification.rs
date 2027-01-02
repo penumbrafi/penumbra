@@ -769,3 +769,141 @@ fn fv_exhaustive_weighted_bonsai_subset_quorum_matches_script_evaluator() {
         "fv_exhaustive_weighted_bonsai_subset_quorum: subsets=32, accepted={accepted}, rejected={rejected}, mismatches=0"
     );
 }
+
+#[test]
+fn fv_exhaustive_ac_epoch_mode_and_state_diff_binding() {
+    use penumbra_consensus_simplex::accidental_computer::{
+        decide_propose_mode, state_diff_root, verify_state_diff_sidecar,
+        AccidentalComputerEpochConfig, AccidentalComputerError, ProposeFallbackOutcome,
+    };
+
+    // 1. Exhaustive grid check of `is_active_at_epoch`, `should_prove_block`, and `decide_propose_mode`.
+    let activation_epochs = [None, Some(0u64), Some(1), Some(3), Some(5)];
+    let epochs = [0u64, 1, 2, 3, 4, 5, 6];
+    let pq_tx_counts = [0usize, 1, 4, 5, 16, 17, 64, 65];
+    let max_pq_txs_vals = [0usize, 4, 16, 64];
+    let elapsed_vals = [0u64, 1, 399, 400, 799, 800, 1200];
+    let budget_vals = [0u64, 400, 800];
+
+    let mut grid_checked = 0usize;
+    let mut use_ac_count = 0usize;
+    let mut fallback_inactive = 0usize;
+    let mut fallback_oversize = 0usize;
+    let mut fallback_budget = 0usize;
+
+    for &activation_epoch in &activation_epochs {
+        for &max_pq_txs in &max_pq_txs_vals {
+            for &prove_budget_ms in &budget_vals {
+                let cfg = AccidentalComputerEpochConfig {
+                    activation_epoch,
+                    prove_budget_ms,
+                    max_pq_txs,
+                };
+                for &epoch in &epochs {
+                    let expected_active = match activation_epoch {
+                        None => false,
+                        Some(act) => epoch >= act,
+                    };
+                    assert_eq!(
+                        cfg.is_active_at_epoch(epoch),
+                        expected_active,
+                        "is_active_at_epoch mismatch for cfg={cfg:?}, epoch={epoch}"
+                    );
+                    for &pq_tx_count in &pq_tx_counts {
+                        let expected_should = expected_active && pq_tx_count <= max_pq_txs;
+                        assert_eq!(
+                            cfg.should_prove_block(epoch, pq_tx_count),
+                            expected_should,
+                            "should_prove_block mismatch for cfg={cfg:?}, epoch={epoch}, pq_tx_count={pq_tx_count}"
+                        );
+                        for &elapsed_ms in &elapsed_vals {
+                            let outcome = decide_propose_mode(&cfg, epoch, pq_tx_count, elapsed_ms);
+                            if !expected_active {
+                                assert_eq!(
+                                    outcome,
+                                    ProposeFallbackOutcome::FallbackCompact {
+                                        reason: "accidental_computer_inactive_for_epoch",
+                                    }
+                                );
+                                fallback_inactive += 1;
+                            } else if pq_tx_count > max_pq_txs {
+                                assert_eq!(
+                                    outcome,
+                                    ProposeFallbackOutcome::FallbackCompact {
+                                        reason: "block_pq_tx_count_exceeds_limit",
+                                    }
+                                );
+                                fallback_oversize += 1;
+                            } else if elapsed_ms >= prove_budget_ms {
+                                assert_eq!(
+                                    outcome,
+                                    ProposeFallbackOutcome::FallbackCompact {
+                                        reason: "prove_budget_exceeded",
+                                    }
+                                );
+                                fallback_budget += 1;
+                            } else {
+                                assert_eq!(outcome, ProposeFallbackOutcome::UseAccidentalComputer);
+                                use_ac_count += 1;
+                            }
+                            grid_checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        grid_checked,
+        activation_epochs.len()
+            * epochs.len()
+            * pq_tx_counts.len()
+            * max_pq_txs_vals.len()
+            * elapsed_vals.len()
+            * budget_vals.len()
+    );
+    assert!(use_ac_count > 0);
+    assert!(fallback_inactive > 0);
+    assert!(fallback_oversize > 0);
+    assert!(fallback_budget > 0);
+
+    // 2. `state_diff_root` empty vs non-empty behavior and `verify_state_diff_sidecar` single-byte flips.
+    let empty_root = state_diff_root(&[]);
+    assert_eq!(empty_root, [0u8; 32], "empty slice must commit to all-zero root");
+    assert!(verify_state_diff_sidecar(&empty_root, Some(&[])).is_ok());
+    assert!(verify_state_diff_sidecar(&empty_root, None).is_ok());
+
+    let sidecar: Vec<u8> = (0u8..128).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
+    let root = state_diff_root(&sidecar);
+    assert_ne!(root, [0u8; 32], "non-empty sidecar must not commit to zero root");
+    assert_ne!(root, empty_root);
+    assert!(verify_state_diff_sidecar(&root, Some(&sidecar)).is_ok());
+    assert!(
+        verify_state_diff_sidecar(&root, None).is_ok(),
+        "None sidecar must be allowed (falls back to k-shard ZODA reconstruction)"
+    );
+    assert_eq!(
+        verify_state_diff_sidecar(&root, Some(&[])),
+        Err(AccidentalComputerError::StateDiffRootMismatch),
+        "empty sidecar must not match non-empty root"
+    );
+
+    let mut flips_rejected = 0usize;
+    for byte_idx in 0..sidecar.len() {
+        for bit_mask in [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80] {
+            let mut tampered = sidecar.clone();
+            tampered[byte_idx] ^= bit_mask;
+            assert_eq!(
+                verify_state_diff_sidecar(&root, Some(&tampered)),
+                Err(AccidentalComputerError::StateDiffRootMismatch),
+                "single-bit flip at byte {byte_idx}, mask {bit_mask:#x} was not rejected"
+            );
+            flips_rejected += 1;
+        }
+    }
+    assert_eq!(flips_rejected, sidecar.len() * 8);
+
+    eprintln!(
+        "fv_exhaustive_ac_epoch_mode_and_state_diff_binding: grid={grid_checked}, use_ac={use_ac_count}, fallback_inactive={fallback_inactive}, fallback_oversize={fallback_oversize}, fallback_budget={fallback_budget}, sidecar_flips_rejected={flips_rejected}"
+    );
+}

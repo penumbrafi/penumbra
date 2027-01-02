@@ -20,5 +20,6 @@ import PenumbraV2.SecurityLockdown
 import PenumbraV2.TransportAndReplicated
 import PenumbraV2.JoinAndMpc
 import PenumbraV2.SimplexBft
+import PenumbraV2.AccidentalComputer
 import PenumbraV2.PoolTurnstile
 import PenumbraV2.CrossCheck
