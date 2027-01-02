@@ -358,6 +358,28 @@ Key deltas (`3e187bf1c` → Milestone 1): `zoda_encode_ms` @ `n = 64` dropped
 75% Go threshold of `1,125 ms`)**. Peak RSS rose (`370.2 → 733.0 MiB` at
 `n = 64`) due to pre-allocation and parallel `A/B/C` working sets.
 
+### Milestone A `--release` Benchmark (`9f2472934` — `tx_count = 64` GO @ `1500 ms`)
+
+Adding branchless constant-time inverse-basis `decompose()`, parallel witness
+limb packing, char-2 1-mul parallel `eq_table()`, single-pass `ta/tb/tc`
+satisfaction checking, parallel sumcheck + 4-way concurrent fold, 4-chunk
+parallel `matrix_weights()`, verifier `Cs` skeleton caching, and bounded
+`(pq_count, total_fees) -> shape_digest` caching (`atomman`, load
+`17.10, 13.12, 11.99`, 100% bit-identical proofs & `Release128` transcript):
+
+| `tx_count` | `zoda_encode_ms` | `prove_ms_p50` | `prove_ms_p95` | `verify_ms` | `proof_bytes` | `peak_rss_mb` | `est_total_ms` | `% of 1200ms` | `% of 1500ms` | `verdict@1500` |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 1 | **2.23** | 15.35 | **16.16** | **4.11** | 98,173 | 69.6 | **272.50** | 22.7% | 18.2% | **GO** |
+| 4 | **5.41** | 37.56 | **40.29** | **8.31** | 111,639 | 78.1 | **304.01** | 25.3% | 20.3% | **GO** |
+| 16 | **21.50** | 110.28 | **115.63** | **23.47** | 131,763 | 203.2 | **410.60** | 34.2% | 27.4% | **GO** |
+| 64 | **63.00** | 562.53 | **613.17** | **116.30** | 185,562 | 738.8 | **1,042.47** | 86.9% | **69.5%** | **GO** |
+
+Cumulative delta (`3e187bf1c` → `9f2472934` @ `n = 64`): `zoda_encode_ms`
+`728.92 → 63.00 ms` (**11.6×**), `prove_ms_p95` `962.65 → 613.17 ms`
+(**−36.3%**), `verify_ms` `315.85 → 116.30 ms` (**2.7×**), and `est_total_ms`
+`2,257.42 → 1,042.47 ms` (**−1,215 ms**, **GO** @ `1500 ms` with `82.5 ms`
+headroom below the `1,125 ms` 75% threshold).
+
 ## Epoch-Gated Accidental Computer Critical-Path Mode (#52)
 
 `ReplicatedWireMsg::ProposeAccidentalComputer` (appended after existing wire
@@ -397,13 +419,23 @@ Computer flow (`crates/pq/consensus-simplex/src/accidental_computer.rs`,
   whenever the epoch is inactive, `pq_tx_count > max_pq_txs`, proving fails, or
   `elapsed_ms >= prove_budget_ms`. Missing tx bodies reuse bounded
   `RequestProposalTxs` / `ProposalTxs` pulls with `skip_da_reencode: true`.
-- **Current Go/No-Go status (`activation_epoch: None`):** Async post-finality
-  proving (#51) is **GO** for all `tx_count <= 64`. Critical-path Accidental
-  Computer mode stays **disabled by default (`activation_epoch: None`)** until
-  (1) the remaining **`141 ms`** gap at `n = 64` is closed (or `max_pq_txs` is
-  capped to `<= 32..48` with automatic compact fallback) and (2) the
-  shared-codeword Ligerito PCS column-opening proof against `zoda_root` plus
-  full in-circuit execution trace replace today's Vision-4 binding.
+- **Current Go/No-Go status (`9f2472934` + `99d9e3d52`):**
+  - Async post-finality proving (#51) is **GO** for all `tx_count <= 64`.
+  - Critical-path Accidental Computer mode (#52) now unifies
+    `ZodaTranscriptBinding` with real `LigeritoPqBatchV1` balance/fee/Vision-4
+    batch proving (`prove_accidental_computer_with_pq_txs`, statement tag
+    `penumbra2-ac-statement-v2` committing `pq_tx_count`, `pq_txs_root`,
+    `batch_vision_root`, and `total_fees`) inside one `Release128` proof, and
+    **passes GO at `nullify_timeout_ms = 1500 ms` up to `tx_count = 64`
+    (`1,042.47 ms`, 69.5%)**. Only the active slot leader proves inside
+    `lead_proposal()`; the other `n - 1` validators only verify.
+  - Default remains `activation_epoch: None` until governance schedules an
+    epoch boundary. Burst blocks exceeding `max_pq_txs` (e.g. `256 tx/blk` /
+    `105+ TPS` on EPYC) fall back immediately (`0 ms` prove attempt) to `#49`
+    compact proposals. Zero-copy shared Merkle tree (`ligero_commit` SHA-256
+    non-systematic vs ZODA BLAKE3 systematic) awaits upstream
+    `ligerito v0.11+`, and full recursive tx/DEX/QMDB zkVM execution proving
+    remains a separate v3 milestone.
 
 ## Formal Verification Coverage
 

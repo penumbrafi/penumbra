@@ -645,4 +645,57 @@ theorem block_fee_sum_72bit_no_overflow (fees : List Nat)
     simp only [↓reduceIte, Nat.mul_one] at hsound
     omega
 
+/-- Unified Accidental Computer statement (matching `AccidentalComputerStatement` in
+    `accidental_computer.rs`, including the 4 `LigeritoPqBatchV1` batch commitment fields). -/
+structure AcUnifiedStatement where
+  chainIdHash : Nat
+  parentHash : Nat
+  headerDigest : Nat
+  zodaRoot : Nat
+  prevAppHash : Nat
+  postAppHash : Nat
+  stateDiffRoot : Nat
+  pqTxsRoot : Nat
+  height : Nat
+  view : Nat
+  slotTimeMs : Nat
+  txCount : Nat
+  pqTxCount : Nat
+  batchVisionRoot0 : Nat
+  batchVisionRoot1 : Nat
+  totalFees : Nat
+  deriving DecidableEq, Repr
+
+/-- Canonical tuple projection committed by `penumbra2-ac-statement-v2`. -/
+def acStatementFields (s : AcUnifiedStatement) : List Nat :=
+  [ s.chainIdHash, s.parentHash, s.headerDigest, s.zodaRoot
+  , s.prevAppHash, s.postAppHash, s.stateDiffRoot, s.pqTxsRoot
+  , s.height, s.view, s.slotTimeMs, s.txCount
+  , s.pqTxCount, s.batchVisionRoot0, s.batchVisionRoot1, s.totalFees ]
+
+def acStatementDigest (hash : List Nat → Nat) (s : AcUnifiedStatement) : Nat :=
+  hash (acStatementFields s)
+
+/-- Under a collision-resistant (injective) digest function, mutating any unified
+    `LigeritoPqBatchV1` field (`pqTxCount`, `pqTxsRoot`, `batchVisionRoot0/1`, `totalFees`)
+    or any consensus header/state field strictly changes `acStatementDigest`. -/
+theorem ac_unified_statement_digest_binds_batch_fields
+    (hash : List Nat → Nat)
+    (hinj : Function.Injective hash)
+    (s1 s2 : AcUnifiedStatement)
+    (hdigest : acStatementDigest hash s1 = acStatementDigest hash s2) :
+    s1.pqTxCount = s2.pqTxCount ∧
+    s1.pqTxsRoot = s2.pqTxsRoot ∧
+    s1.batchVisionRoot0 = s2.batchVisionRoot0 ∧
+    s1.batchVisionRoot1 = s2.batchVisionRoot1 ∧
+    s1.totalFees = s2.totalFees ∧
+    s1 = s2 := by
+  have hfields : acStatementFields s1 = acStatementFields s2 := hinj hdigest
+  cases s1; cases s2
+  simp only [acStatementFields, List.cons.injEq, and_true] at hfields
+  rcases hfields with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16⟩
+  subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; subst h7; subst h8
+  subst h9; subst h10; subst h11; subst h12; subst h13; subst h14; subst h15; subst h16
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end PenumbraV2.AccidentalComputer

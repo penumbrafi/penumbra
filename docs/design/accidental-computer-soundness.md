@@ -145,14 +145,16 @@ Because compact (Issue 1) proposals remain valid at every epoch, fallback preser
   6. `verify_state_diff_sidecar(&proof.statement.state_diff_root, state_diff_bytes.as_deref())`.
   Missing tx bodies reuse bounded `RequestProposalTxs` / `ProposalTxs` pull with `skip_da_reencode: true` and retain `state_diff_bytes` on `StagedReplicatedProposal` for next-leader handoff.
 
-### 6.2 Go/No-Go Status (Milestone 1 Optimizations)
+### 6.2 Unified AC + `LigeritoPqBatchV1` Proving & Go/No-Go Status (Milestones A–B)
 
-**Runtime activation remains strictly gated (`activation_epoch: None`) on the `--release` benchmark Go/No-Go gate (`docs/benchmarks/zoda-block-proof-bench.md`):**
-
-1. Milestone 1 (`3f7a53bf9`) parallelized ZODA DA encoding/verification and optimized `r1cs.rs`/`r1cs_proof.rs` (100% bit-identical protocol & proofs):
-   - `zoda_encode_ms` @ `tx_count = 64` (13.0 MiB): **`728.92 ms` → `64.29 ms` (11.3× faster)**.
-   - `est_total_ms` @ `tx_count = 16`: **`770.93 ms` → `479.93 ms` (32.0% of 1500 ms, GO)**.
-   - `est_total_ms` @ `tx_count = 64`: **`2257.42 ms` → `1266.16 ms` (84.4% of 1500 ms, still 141 ms above the 75% Go threshold of `1125 ms`)**.
-2. Remaining gates before scheduling any `activation_epoch: Some(E)`:
-   - Close the remaining `~141 ms` gap at `tx_count = 64` (or cap synchronous AC mode to `tx_count <= 32..48` via `max_pq_txs` with automatic compact fallback).
-   - Implement and independently audit the shared-codeword Ligerito opening proof (Section 3) + full in-circuit execution trace before treating proofs as zero-trust replacements for re-execution.
+- **Unified proof (`99d9e3d52`):** `AccidentalComputerStatement` (`penumbra2-ac-statement-v2`) now commits `(pq_tx_count, pq_txs_root, batch_vision_root, total_fees)`, and `prove_accidental_computer_with_pq_txs` proves BOTH `ZodaTranscriptBinding` AND the shared `LigeritoPqBatchV1` Vision-4 + 65-bit balance + 72-bit fee-sum constraints inside ONE `Release128` Ligerito proof (wired directly into `replicated.rs::lead_proposal()` with cached verifier `Cs` skeleton & `shape_digest`).
+- **Benchmark Go/No-Go status (`9f2472934`, `docs/benchmarks/zoda-block-proof-bench.md`, `atomman`):**
+  - `zoda_encode_ms` @ `tx_count = 64` (13.0 MiB): **`728.92 ms` → `63.00 ms` (11.6× faster)**.
+  - `prove_ms_p95` @ `tx_count = 64`: **`962.65 ms` → `613.17 ms` (−36.3%)**.
+  - `verify_ms` @ `tx_count = 64`: **`315.85 ms` → `116.30 ms` (2.7× faster)**.
+  - `est_total_ms` @ `tx_count = 16`: **`770.93 ms` → `410.60 ms` (27.4% of `1500 ms`, GO)**.
+  - `est_total_ms` @ `tx_count = 64`: **`2257.42 ms` → `1042.47 ms` (69.5% of `1500 ms`, GO — `82.5 ms` headroom below the 75% `1125 ms` threshold even under host load `17.1`!)**.
+- **Activation & follow-up roadmap:**
+  - Runtime activation remains conservatively defaulted to `activation_epoch: None` until governance schedules `activation_epoch: Some(E)` at an epoch boundary.
+  - High-TPS burst blocks (`pq_tx_count > max_pq_txs`, e.g. `256 tx/blk` / `105+ TPS` on EPYC) automatically bypass proving via `FallbackCompact` to `#49` compact proposals with zero slowdown.
+  - Zero-copy shared Merkle tree (`ligero_commit` SHA-256 non-systematic vs ZODA BLAKE3 systematic) awaits upstream `ligerito v0.11+`, and full recursive tx/DEX/QMDB zkVM execution proving (replacing provisional `ac_pending_post_app_hash`) remains a separate v3 milestone.
