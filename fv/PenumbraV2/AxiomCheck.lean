@@ -214,6 +214,13 @@ import PenumbraV2
 #print axioms PenumbraV2.RollupPacing.on_activity_no_empty_blocks
 #print axioms PenumbraV2.RollupPacing.on_activity_bounded_latency
 #print axioms PenumbraV2.RollupPacing.on_activity_fee_defer_only_below_idle
+#print axioms PenumbraV2.EddyV2Dkg.disqualify_preserves_valid_dealers
+#print axioms PenumbraV2.EddyV2Dkg.disqualify_removes_invalid_dealers
+#print axioms PenumbraV2.EddyV2Dkg.committee_size_bounded
+#print axioms PenumbraV2.EddyV2Dkg.sumU64_toNat
+#print axioms PenumbraV2.EddyV2Dkg.committee_secret_eq_sum_valid_mod64
+#print axioms PenumbraV2.EddyV2Dkg.reshare_preserves_secret
+#print axioms PenumbraV2.EddyV2Dkg.reshare_epoch_strictly_advances
 #print axioms PenumbraV2.EddyV2Mlwe.qMod_pos
 #print axioms PenumbraV2.EddyV2Mlwe.ciphertext_size_eq
 #print axioms PenumbraV2.EddyV2Mlwe.ciphertext_size_independent_of_n

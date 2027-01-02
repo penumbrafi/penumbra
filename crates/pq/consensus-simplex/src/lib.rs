@@ -40,6 +40,7 @@ pub use syndicate_rollup::{
 pub mod watcher;
 pub mod zcash_pq_custody;
 pub mod zoda;
+pub mod zoda_dkg;
 
 pub use block_proof::{
     tx_list_root, BlockProofBackend, BlockProofEnvelope, BlockProofError, BlockProofKind,
@@ -174,6 +175,14 @@ pub use zoda::{
     reconstruct_and_verify_for_config, reconstruct_vss, verify_shard, verify_shard_for_config,
     verify_vss_shard, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard, ZodaVssCommitment,
     ZodaVssDeal, ZodaVssShard, ZODA_VSS_CHECKS,
+};
+pub use zoda_dkg::{
+    aggregate_committee, apply_zero_offset_refresh, deal_ring_secret_with_seed, deal_secret,
+    deal_secret_with_seed, deal_zero_offset, decode_dkg_deal, decode_dkg_shard,
+    eval_lagrange_at_zero, inv_odd_u64, reconstruct_secret_from_shares, reshare_dealerless,
+    verify_deal, verify_dkg_shard, CommitteeKeyShares, DkgCommitment, DkgConfig, DkgDeal,
+    DkgError, DkgShard, Gr64, CHECK_POLY_COUNT, MAX_DKG_COMMITTEE, MAX_DKG_DEAL_BYTES,
+    MAX_DKG_SECRET_DIM, MAX_DKG_SHARD_BYTES,
 };
 
 /// Crash-safe atomic file write using a unique `create_new(true)` temp file (`0o600` on Unix),
