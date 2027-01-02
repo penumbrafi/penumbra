@@ -114,11 +114,29 @@ impl CustodyEpochInfo {
 }
 
 /// Compact Simplex block header (ephemeral user proofs live in ZODA DA, NOT permanently here!).
+///
+/// ## Wire compatibility invariant
+/// Fields MUST NOT be added, removed, or reordered (`penumbra2-simplex-header-v1` postcard
+/// layout is mirrored field-for-field by `#![no_std]` `penumbra-pq-bridge-verifier::SimplexHeader`).
+///
+/// ## Dual semantics of `app_state_root`
+/// - **`p2p.rs` (`PqPoolApp`):** Post-execution state root of block `height` (execution runs
+///   synchronously before proposing/signing the header).
+/// - **`replicated.rs` (`pd simplex-start`):** Pre-execution `prev_app_hash` (the committed state
+///   root after block `height - 1`), because Penumbra v1 + `penumbra-2` PQ execution runs
+///   post-finality. Block `height`'s `post_app_hash` is returned via
+///   [`crate::replicated::ReplicatedFinalizedBlock::commit_ack`] and committed inside block
+///   `height + 1`'s header (`header.app_state_root`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimplexBlockHeader {
     pub height: u64,
     pub view: u64,
     pub parent_hash: Hash32,
+    /// State root commitment with mode-dependent timing:
+    /// - In `p2p.rs` (`PqPoolApp`): **post-execution** state root of block `height`.
+    /// - In `replicated.rs` (`pd simplex-start`): **pre-execution** `prev_app_hash` (root after
+    ///   block `height - 1`), because v1+v2 execution runs post-finality; block `height`'s
+    ///   `post_app_hash` is delivered on `commit_ack` and committed in block `height + 1`'s header.
     pub app_state_root: Hash32,
     pub zoda_root: Hash32,
     pub da_payload_bytes: u64,
