@@ -1,6 +1,7 @@
 //! `penumbra-pq-pool`: the `penumbra-2` coexisting post-quantum shielded pool & DEX tx engine.
 
 pub mod compute;
+pub mod eddy_v2;
 pub mod epoch_ivc;
 pub mod faucet_pow;
 pub mod fee_market;
@@ -30,6 +31,15 @@ pub use keys::{
     Nullifier, PqAddress, PqFullViewingKey, PqNote, PqSpendKey,
 };
 pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
+pub use eddy_v2::{
+    aggregate, aggregate_two, combine_linear_shares, combine_weighted_partials, decrypt,
+    decrypt_weighted, decrypt_with_commitments, encrypt, encrypt_with_noise,
+    keygen_simulated_for_tests, lagrange_weights_mod_q, pre_decrypt, pre_decrypt_deterministic,
+    pre_decrypt_weighted, pre_decrypt_weighted_with_rng, pre_decrypt_with_rng, round_decrypt,
+    verify_share, EddyV2Ciphertext, EddyV2DecryptShare, EddyV2Error, EddyV2Params,
+    EddyV2PublicKey, EddyV2SecretKeyShare, DEFAULT_EDDY_DELTA, DEFAULT_EDDY_DIM,
+    MAX_EDDY_CT_BYTES, MAX_EDDY_DIM, MAX_EDDY_PK_BYTES, MAX_EDDY_SHARE_BYTES, MAX_EDDY_VALIDATORS,
+};
 pub use fee_market::{
     da_kib, pq_tx_fee_um, step_axis_price, FeeMarket2dConfig, FeeMarket2dState, PqFeeTier,
 };
