@@ -249,6 +249,181 @@ in RocksDB:
   dedicated FIFO background thread so redundant disk `fsync` calls do not sit on
   the block finality reply path.
 
+## Compact Shard-Only Proposals (#49)
+
+Full-payload proposals multiply leader egress by $n - 1$ whenever validators
+already hold most transactions in their mempool. With opt-in compact proposals
+(`--compact-proposals` / `PENUMBRA_COMPACT_PROPOSALS`, default `false` for
+rolling upgrades), the leader unicasts only each peer's assigned ZODA shard
+($\sim 1/k$ of the block) plus ordered transaction IDs.
+
+- **Append-only wire variants:** `ProposeCompact`, `RequestProposalTxs`,
+  `ProposalTxs`, `RequestShard`, and `ShardResponse` are appended at the end of
+  `ReplicatedWireMsg` and `P2pMessage`, preserving all existing `postcard` enum
+  discriminants while leaving `SimplexBlockHeader` unchanged.
+- **Mempool-diff pull & shard recovery:** Validators assemble blocks locally on
+  mempool hits (`0 RTT`). On misses, they issue bounded `RequestProposalTxs`
+  pulls (served from mempools and bounded recent-tx caches, matched by
+  `tx_dedup_key`, under per-peer rate limits). If the leader stalls past
+  `150 ms`, peers escalate to `RequestShard` / `ShardResponse` and recover the
+  payload via `reconstruct_and_verify_for_config`, enforcing the expected
+  $(k, n)$ ZODA parameters and rejecting mismatched shards.
+- **Single-pass DA binding:** Validators verify their assigned shard once
+  (`verify_shard_for_config`), bind the assembled payload against
+  `header.zoda_root`, and `fsync` the monotonic HWM strictly before calling
+  `sign_notarize_verified_header` to emit a `NotarizeVote`. Bandwidth and pull
+  activity are exported via `CompactProposalMetrics`.
+
+## Unified `app_state_root` Semantics & Block-Proof Sidecar (#50)
+
+To keep `SimplexBlockHeader` wire-frozen (`penumbra2-simplex-header-v1`) while
+giving provers and cross-chain bridges an unambiguous state transition statement,
+pre- and post-execution roots are separated between the header and a versioned
+sidecar (`crates/pq/consensus-simplex/src/block_proof.rs`):
+
+- **Pre-execution header root (`replicated.rs`):**
+  `SimplexBlockHeader.app_state_root` commits the pre-execution `prev_app_hash`
+  (i.e. `JMT(H - 1)`). Once post-finality execution commits the atomic RocksDB
+  `WriteBatch`, it surfaces the resulting `post_app_hash` on `commit_ack`.
+- **Versioned sidecar statement (`BlockProofStatement`):** Binds 14 fields in
+  exact order — `chain_id_hash`, `height`, `view`, `parent_hash`,
+  `header_digest`, `zoda_root`, `slot_time_ms`, `prev_app_hash`,
+  `post_app_hash`, `v1_tx_count`, `pq_tx_count`, `v1_txs_root`, `pq_txs_root`,
+  and `proof_kind` — under domain tag `penumbra2-block-proof-stmt-v1`.
+  `v1_txs_root` and `pq_txs_root` use length-prefixed, order-sensitive BLAKE3
+  commitments (`tx_list_root`), so `[]`, `[b""]`, `[a, b]`, and `[b, a]` hash
+  distinctly.
+- **Bounded envelope & proof kinds:** `BlockProofEnvelope` pairs a
+  `BlockProofStatement` with raw `proof_bytes` capped at
+  `MAX_BLOCK_PROOF_BYTES` (`1 MiB`, plus a `4096 B` pre-decode envelope margin
+  in `from_bytes_bounded`) and versioned `BlockProofKind` (`None`,
+  `LigeritoPqBatchV1`, `LigeritoFullBlockV1`).
+- **`#![no_std]` bridge parity:** `BlockProofKind`, `BlockProofStatement`,
+  `BlockProofEnvelope`, and `decode_block_proof_envelope_bytes` are mirrored
+  field-for-field in `crates/pq/pq-bridge-verifier/src/consensus.rs` for
+  Arbitrum Stylus and Polkadot Asset Hub (PolkaVM) verifiers.
+
+## Async Post-Finality Block Prover & Milestone 1 Benchmarks (#51)
+
+When enabled via `--block-prover` / `PENUMBRA_BLOCK_PROVER` (default `false`),
+`AsyncBlockProver` runs a non-blocking, single-slot coalescing worker outside
+both consensus and `app.commit()` so block proving adds zero finality latency.
+
+- **Circuit & policy:** `LigeritoPqBatchV1Backend` proves under
+  `ligerito::AdmissionPolicy::Release128` (`log_inv_rate = 3`,
+  `grind_bits = 0`, `queries = 155`). It proves a Vision-4 hash-chain batch
+  commitment over `statement_digest`, `zoda_root`, `prev_app_hash`,
+  `post_app_hash`, `pq_txs_root`, and every PQ tx slot (capped at
+  `MAX_BLOCK_PQ_TXS = 64`), per-transaction 64-bit carry-checked balance
+  accounting (`outflow + fee == inflow`), a 72-bit block `total_fees` sum, and
+  Fiat-Shamir transcript binding (`penumbra2-block-proof-ctx-v1`). It does
+  **not** recursively verify individual tx R1CS/Groth16 proofs, DEX batch
+  clearing, or QMDB updates inside the circuit.
+- **Read-only serving:** Finished envelopes are kept in `BlockProofStore`
+  (`DEFAULT_RETAIN_BLOCKS = 256`) and exposed via read-only
+  `GET /block_proof/:height` and `GET /block_proof/latest`.
+
+### Milestone 1 `--release` Benchmark (`atomman`, Ryzen 9 7945HX, `ZodaConfig::validators_7()`)
+
+Measured via `cargo run --release -p penumbra-pq-bench -- --block-proof` using
+real `PqTransaction`s (1 spend, 1 output, `Release128`, 1 warmup + 5 timed
+iterations). Estimated critical-path total is
+`est_total_ms = zoda_encode_ms + prove_ms_p95 + 250.0 + verify_ms`; the Go
+threshold is `<= 0.75 * nullify_timeout_ms` (`900.0 ms` @ `1200 ms`;
+`1125.0 ms` @ `1500 ms`). Full tables (including the earlier PR #51 run at
+`602.32 ms` ZODA / `1763.16 ms` est. total for `n = 64`) live in
+`docs/benchmarks/zoda-block-proof-bench.md`.
+
+Milestone 1 optimizations (100% bit-identical protocol and proofs) tiled ZODA
+parity/check-poly generation and shard verification (`zoda.rs`), pre-allocated
+`shape_digest` with a `c == 1` fast path (`r1cs.rs`), and added 3-thread
+`A/B/C` parallelism plus parallel `linear_claims` (`r1cs_proof.rs`):
+
+| Cohort | `tx_count` | `payload_bytes` | `zoda_encode_ms` | `prove_ms_p50` | `prove_ms_p95` | `verify_ms` | `proof_bytes` | `peak_rss_mb` | `est_total_ms` | `% of 1200ms` | `% of 1500ms` | Verdict @ 1500 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| Baseline (`3e187bf1c`) | 1 | 204,186 | 13.48 | 35.08 | 40.42 | 8.84 | 98,701 | 45.4 | 312.73 | 26.1% | 20.8% | GO |
+| Baseline (`3e187bf1c`) | 4 | 812,682 | 47.22 | 76.03 | 83.22 | 24.78 | 113,386 | 46.3 | 405.22 | 33.8% | 27.0% | GO |
+| Baseline (`3e187bf1c`) | 16 | 3,253,767 | 204.62 | 190.06 | 241.75 | 74.57 | 132,121 | 116.6 | 770.93 | 64.2% | 51.4% | GO |
+| Baseline (`3e187bf1c`) | 64 | 13,007,436 | 728.92 | 814.50 | 962.65 | 315.85 | 185,393 | 370.2 | 2,257.42 | 188.1% | 150.5% | NO-GO |
+| **Milestone 1** | 1 | 203,704 | **2.06** | 15.53 | 16.16 | 5.73 | 98,823 | 88.2 | **273.94** | 22.8% | 18.3% | **GO** |
+| **Milestone 1** | 4 | 812,448 | **4.50** | 43.27 | 49.21 | 14.38 | 113,162 | 89.3 | **318.09** | 26.5% | 21.2% | **GO** |
+| **Milestone 1** | 16 | 3,256,880 | **24.34** | 144.86 | 155.83 | 49.76 | 132,845 | 207.1 | **479.93** | 40.0% | 32.0% | **GO** |
+| **Milestone 1** | 64 | 13,019,915 | **64.29** | 608.31 | 714.62 | 237.26 | 185,187 | 733.0 | **1,266.16** | 105.5% | 84.4% | **NO-GO** |
+
+Key deltas (`3e187bf1c` → Milestone 1): `zoda_encode_ms` @ `n = 64` dropped
+`728.92 → 64.29 ms` (**11.3× faster**); `prove_ms_p95` @ `n = 64` dropped
+`962.65 → 714.62 ms` (**−25.8%**); `verify_ms` @ `n = 64` dropped
+`315.85 → 237.26 ms` (**−24.9%**); `est_total_ms` is **`479.93 ms` @ `n = 16`
+(GO)** and **`1,266.16 ms` @ `n = 64` (84.4% of `1500 ms`, `141 ms` above the
+75% Go threshold of `1,125 ms`)**. Peak RSS rose (`370.2 → 733.0 MiB` at
+`n = 64`) due to pre-allocation and parallel `A/B/C` working sets.
+
+## Epoch-Gated Accidental Computer Critical-Path Mode (#52)
+
+`ReplicatedWireMsg::ProposeAccidentalComputer` (appended after existing wire
+tags to preserve `postcard` compatibility) wires the critical-path Accidental
+Computer flow (`crates/pq/consensus-simplex/src/accidental_computer.rs`,
+`docs/design/accidental-computer-soundness.md`) without changing
+`SimplexBlockHeader`.
+
+- **Deterministic epoch gating:** Activation is governed solely by
+  `AccidentalComputerEpochConfig { activation_epoch, prove_budget_ms, max_pq_txs }`
+  (never per-node env flags). Default is `activation_epoch: None` and
+  `prove_budget_ms: 800`. All validators switch on the same epoch boundary.
+- **Triple-layer codeword & chain binding:** After
+  `verify_shard_for_config`, validators derive `ZodaTranscriptBinding`
+  (`k, n, original_len, merkle_root, meta_root, check_polys_digest, zoda_root`)
+  and enforce structural equality with `proof.zoda_binding`, domain-separated
+  Fiat-Shamir context (`penumbra2-accidental-computer-v1`), and Vision-4
+  in-circuit linkage — closing codeword-A vs codeword-B swaps.
+  `handle_propose_accidental_computer` also asserts
+  `proof.statement.chain_id_hash == self.chain_id_hash`.
+- **Ordered tx-ID & `state_diff_root` sidecar binding:** Before accepting the
+  fast path or skipping DA re-encoding, validators recompute
+  `state_diff_root(build_ac_state_diff_bytes(...))` over
+  `(height, view, zoda_root, v1_tx_ids, pq_tx_ids)` and require equality with
+  `proof.statement.state_diff_root`, then verify any attached
+  `state_diff_bytes` sidecar (`<= MAX_SINGLE_TX_BYTES`). This prevents a
+  Byzantine leader from stripping `state_diff_bytes: None` and swapping forged
+  tx IDs when `skip_da_reencode == true`.
+- **Provisional `ac_pending_post_app_hash`:** Because `replicated.rs` proposes
+  before `pd simplex-start` executes the block, `lead_proposal` currently binds
+  a deterministic pre-execution commitment
+  `ac_pending_post_app_hash(prev_app_hash, zoda_root, slot_time_ms, state_diff_root)`.
+  Once full in-circuit execution proving lands, this slot will bind the proved
+  post-execution JMT root directly.
+- **Graceful fallback to compact proposals:** `decide_propose_mode` returns
+  `FallbackCompact` (incrementing `AccidentalComputerMetrics::ac_fallbacks`)
+  whenever the epoch is inactive, `pq_tx_count > max_pq_txs`, proving fails, or
+  `elapsed_ms >= prove_budget_ms`. Missing tx bodies reuse bounded
+  `RequestProposalTxs` / `ProposalTxs` pulls with `skip_da_reencode: true`.
+- **Current Go/No-Go status (`activation_epoch: None`):** Async post-finality
+  proving (#51) is **GO** for all `tx_count <= 64`. Critical-path Accidental
+  Computer mode stays **disabled by default (`activation_epoch: None`)** until
+  (1) the remaining **`141 ms`** gap at `n = 64` is closed (or `max_pq_txs` is
+  capped to `<= 32..48` with automatic compact fallback) and (2) the
+  shared-codeword Ligerito PCS column-opening proof against `zoda_root` plus
+  full in-circuit execution trace replace today's Vision-4 binding.
+
+## Formal Verification Coverage
+
+- **Lean 4 proofs (`fv/PenumbraV2/`):** Core Simplex BFT and replicated PQ
+  transport invariants are proved without `sorry` or custom axioms in
+  `fv/PenumbraV2/SimplexBft.lean` (stake-weighted `> 2/3` quorum intersection)
+  and `fv/PenumbraV2/TransportAndReplicated.lean` (PQ3 transcript binding,
+  strictly monotonic nonces, fail-closed HWM anti-equivocation, leader-only
+  proposals, commit-requires-NQC+FQC, bounded epoch-announce window), checked
+  via `fv/PenumbraV2/AxiomCheck.lean`. Accidental Computer mode invariants
+  (`ZodaTranscriptBinding` soundness, `chain_id_hash` / `state_diff_root`
+  binding, and epoch-gated fallback) are tracked in
+  `fv/PenumbraV2/AccidentalComputer.lean`.
+- **Rust exhaustive & property tests
+  (`crates/pq/consensus-simplex/tests/formal_verification.rs`):** Exhaustive
+  BFS exploration of replicated HWM anti-equivocation and pruning-floor
+  monotonicity; quorum-intersection checks for `n = 4, 7, 10`; weighted
+  Bonsai subset quorum equivalence against the script evaluator; and
+  single-payout / atomic light-client header update checks.
+
 ## Block Caps, Execution Pipeline & Measured Performance
 
 ### Protocol Block Caps & Congestion Handling
