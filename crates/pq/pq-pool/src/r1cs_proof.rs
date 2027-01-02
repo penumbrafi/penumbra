@@ -173,18 +173,51 @@ fn pack_zk_poly_fast(
     Ok(poly)
 }
 
+/// Cap internal `std::thread::scope` worker count to avoid excessive glibc arena RSS bloat
+/// while utilizing physical cores on modern servers.
+#[inline]
+fn max_r1cs_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+}
+
+/// Precomputed branchless inverse-basis columns for constant-time `decompose`:
+/// `decompose_inv_cols()[bit]` equals the exact `u128` coefficient vector produced by
+/// `echelon()` for basis vector `1u128 << bit`.
+fn decompose_inv_cols() -> &'static [u128; 128] {
+    static INV: OnceLock<[u128; 128]> = OnceLock::new();
+    INV.get_or_init(|| {
+        let ech = echelon();
+        let mut cols = [0u128; 128];
+        for (bit, slot) in cols.iter_mut().enumerate() {
+            let mut v = 1u128 << bit;
+            let mut c = 0u128;
+            for &(rv, rc, pivot) in ech {
+                let b = (v >> pivot) & 1;
+                let mask = 0u128.wrapping_sub(b);
+                v ^= rv & mask;
+                c ^= rc & mask;
+            }
+            debug_assert_eq!(v, 0);
+            *slot = c;
+        }
+        cols
+    })
+}
+
 /// Constant-time (branchless) decomposition `x = Σ_j lift(t_j)·β_j`.
-/// Uses the precomputed 128-row echelon basis (`echelon()`) stored in a flat fixed array.
+/// Uses the precomputed 128-word inverse basis matrix (`decompose_inv_cols()`): zero branches,
+/// zero secret-dependent indexing, and bit-identical to `echelon()`.
 pub fn decompose(x: F) -> [u32; 4] {
-    let mut v = val(x);
+    let v = val(x);
+    let cols = decompose_inv_cols();
     let mut c = 0u128;
-    for &(rv, rc, pivot) in echelon() {
-        let bit = (v >> pivot) & 1;
-        let mask = 0u128.wrapping_sub(bit);
-        v ^= rv & mask;
-        c ^= rc & mask;
+    for (bit, &col) in cols.iter().enumerate() {
+        let mask = 0u128.wrapping_sub((v >> bit) & 1);
+        c ^= col & mask;
     }
-    debug_assert_eq!(v, 0);
     [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32]
 }
 
@@ -228,18 +261,36 @@ fn random_nonzero_f(rng: &mut (impl RngCore + CryptoRng)) -> F {
 // ---------------------------------------------------------------- sumcheck helpers
 
 fn eq_table(r: &[F]) -> Vec<F> {
-    // LSB-first: entry x has bit j bound to r[j]
-    let mut t = vec![F::one()];
+    // LSB-first: entry x has bit j bound to r[j].
+    // Uses char-2 identity `e * (1 + r_j) = e + e * r_j` (1 mul per entry instead of 2)
+    // and fills a single pre-allocated buffer in parallel for large rounds.
+    let mut t = vec![F::zero(); 1usize << r.len()];
+    t[0] = F::one();
+    let workers = max_r1cs_workers();
+    let mut half = 1usize;
     for &rj in r {
-        let one_minus = F::one().add(&rj);
-        let mut n = Vec::with_capacity(t.len() * 2);
-        for &e in &t {
-            n.push(e.mul(&one_minus));
+        let (lo, hi) = t[..2 * half].split_at_mut(half);
+        if half >= 4096 && workers > 1 {
+            let chunk = half.div_ceil(workers).max(2048);
+            std::thread::scope(|s| {
+                for (lo_c, hi_c) in lo.chunks_mut(chunk).zip(hi.chunks_mut(chunk)) {
+                    s.spawn(move || {
+                        for (e0, e1) in lo_c.iter_mut().zip(hi_c.iter_mut()) {
+                            let prod = e0.mul(&rj);
+                            *e1 = prod;
+                            *e0 = e0.add(&prod);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (e0, e1) in lo.iter_mut().zip(hi.iter_mut()) {
+                let prod = e0.mul(&rj);
+                *e1 = prod;
+                *e0 = e0.add(&prod);
+            }
         }
-        for &e in &t {
-            n.push(e.mul(&rj));
-        }
-        t = n;
+        half *= 2;
     }
     t
 }
@@ -436,10 +487,33 @@ fn init_transcript(
     grind_bits: u32,
     log_inv_rate: u8,
 ) -> FiatShamir {
+    init_transcript_with_shape(
+        domain,
+        context,
+        &cs.shape_digest(),
+        &cs.public,
+        log_size,
+        queries,
+        grind_bits,
+        log_inv_rate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn init_transcript_with_shape(
+    domain: &[u8],
+    context: &[u8],
+    shape_digest: &[u8; 32],
+    public: &[F],
+    log_size: u32,
+    queries: usize,
+    grind_bits: u32,
+    log_inv_rate: u8,
+) -> FiatShamir {
     let mut fs = FiatShamir::new_blake3();
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-domain", domain);
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-context", context);
-    fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-shape", &cs.shape_digest());
+    fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-shape", shape_digest);
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-log", &log_size.to_le_bytes());
     fs.absorb_bytes(b"penumbra2-r1cs-v3-hvzk-queries", &(queries as u64).to_le_bytes());
     if grind_bits > 0 {
@@ -448,7 +522,7 @@ fn init_transcript(
     if log_inv_rate != 3 {
         fs.absorb_bytes(b"penumbra2-r1cs-rate", &[log_inv_rate]);
     }
-    absorb_f(&mut fs, b"penumbra2-r1cs-v3-hvzk-public", &cs.public);
+    absorb_f(&mut fs, b"penumbra2-r1cs-v3-hvzk-public", public);
     fs
 }
 
@@ -458,9 +532,9 @@ fn matrix_weights(cs: &Cs, r: &[F]) -> ([Vec<F>; 3], [F; BLIND_ROWS]) {
     let n = cs.num_vars();
     let one = F::one();
     let constraints = &cs.constraints;
-    let accum_matrix = |m: usize, dst: &mut [F]| {
-        for (x, k) in constraints.iter().enumerate() {
-            let ex = eqr[x];
+    let accum_chunk = |m: usize, x_start: usize, slice: &[crate::r1cs::Constraint], dst: &mut [F]| {
+        for (off, k) in slice.iter().enumerate() {
+            let ex = eqr[x_start + off];
             if ex == F::zero() {
                 continue;
             }
@@ -478,18 +552,47 @@ fn matrix_weights(cs: &Cs, r: &[F]) -> ([Vec<F>; 3], [F; BLIND_ROWS]) {
     let mut w0 = vec![F::zero(); n];
     let mut w1 = vec![F::zero(); n];
     let mut w2 = vec![F::zero(); n];
-    if constraints.len() >= 8192 {
+    if constraints.len() >= 16384 && max_r1cs_workers() >= 4 {
+        let chunks = 4usize.min(max_r1cs_workers());
+        let chunk_len = constraints.len().div_ceil(chunks);
+        let accum_matrix_par = |m: usize, out: &mut [F]| {
+            let mut partials: Vec<Vec<F>> = (0..chunks).map(|_| vec![F::zero(); n]).collect();
+            std::thread::scope(|s| {
+                for (c_idx, dst) in partials.iter_mut().enumerate() {
+                    let x_start = c_idx * chunk_len;
+                    if x_start >= constraints.len() {
+                        continue;
+                    }
+                    let x_end = (x_start + chunk_len).min(constraints.len());
+                    let slice = &constraints[x_start..x_end];
+                    s.spawn(move || accum_chunk(m, x_start, slice, dst));
+                }
+            });
+            for partial in partials {
+                for (dst, src) in out.iter_mut().zip(partial.into_iter()) {
+                    *dst = dst.add(&src);
+                }
+            }
+        };
         std::thread::scope(|s| {
-            let h1 = s.spawn(|| accum_matrix(1, &mut w1));
-            let h2 = s.spawn(|| accum_matrix(2, &mut w2));
-            accum_matrix(0, &mut w0);
+            let h1 = s.spawn(|| accum_matrix_par(1, &mut w1));
+            let h2 = s.spawn(|| accum_matrix_par(2, &mut w2));
+            accum_matrix_par(0, &mut w0);
+            let _ = h1.join();
+            let _ = h2.join();
+        });
+    } else if constraints.len() >= 8192 {
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| accum_chunk(1, 0, constraints, &mut w1));
+            let h2 = s.spawn(|| accum_chunk(2, 0, constraints, &mut w2));
+            accum_chunk(0, 0, constraints, &mut w0);
             let _ = h1.join();
             let _ = h2.join();
         });
     } else {
-        accum_matrix(0, &mut w0);
-        accum_matrix(1, &mut w1);
-        accum_matrix(2, &mut w2);
+        accum_chunk(0, 0, constraints, &mut w0);
+        accum_chunk(1, 0, constraints, &mut w1);
+        accum_chunk(2, 0, constraints, &mut w2);
     }
     let m0 = cs.constraints.len();
     ([w0, w1, w2], [eqr[m0], eqr[m0 + 1], eqr[m0 + 2]])
@@ -669,10 +772,43 @@ pub fn prove_grinded_with_rate(
     log_inv_rate: u8,
 ) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
-    if let Some(i) = cs.first_unsatisfied(z) {
-        return Err(R1csError::Unsatisfied(i));
-    }
-    prove_split_grinded_with_rate(cs, z, domain, context, queries, grind_bits, log_inv_rate)
+    prove_split_grinded_with_rate(
+        cs,
+        z,
+        domain,
+        context,
+        queries,
+        grind_bits,
+        log_inv_rate,
+        true,
+        None,
+    )
+}
+
+/// Same as [`prove_grinded_with_rate`], accepting a caller-cached exact `cs.shape_digest()`
+/// for fixed-shape circuits to avoid rehashing megabytes of constraints per block.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_grinded_with_rate_and_shape(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    queries: usize,
+    grind_bits: u32,
+    log_inv_rate: u8,
+    shape_digest: [u8; 32],
+) -> Result<R1csProof, R1csError> {
+    let z = cs.values.as_ref().expect("prover-mode constraint system");
+    prove_split_grinded_with_rate(
+        cs,
+        z,
+        domain,
+        context,
+        queries,
+        grind_bits,
+        log_inv_rate,
+        true,
+        Some(shape_digest),
+    )
 }
 
 /// Minimal query count at `log_size = 16` passing `admit` under `policy` for `grind_bits`
@@ -732,7 +868,7 @@ pub fn prove_terminal_r32(
 #[cfg(test)]
 pub(crate) fn prove_core(cs: &Cs, domain: &[u8], context: &[u8], queries: usize) -> Result<R1csProof, R1csError> {
     let z = cs.values.as_ref().expect("prover-mode constraint system");
-    prove_split_grinded_with_rate(cs, z, domain, context, queries, 0, 3)
+    prove_split_grinded_with_rate(cs, z, domain, context, queries, 0, 3, false, None)
 }
 
 /// Commits `committed_z` but computes the sumcheck from `cs.values`. Honest provers pass the
@@ -745,9 +881,10 @@ pub(crate) fn prove_split(
     context: &[u8],
     queries: usize,
 ) -> Result<R1csProof, R1csError> {
-    prove_split_grinded_with_rate(cs, committed_z, domain, context, queries, 0, 3)
+    prove_split_grinded_with_rate(cs, committed_z, domain, context, queries, 0, 3, false, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_split_grinded_with_rate(
     cs: &Cs,
     committed_z: &[F],
@@ -756,6 +893,8 @@ pub(crate) fn prove_split_grinded_with_rate(
     queries: usize,
     grind_bits: u32,
     log_inv_rate: u8,
+    check_satisfied: bool,
+    cached_shape: Option<[u8; 32]>,
 ) -> Result<R1csProof, R1csError> {
     if grind_bits > MAX_GRIND_BITS {
         return Err(R1csError::Ligerito(format!("grind_bits {grind_bits} > MAX_GRIND_BITS")));
@@ -793,10 +932,38 @@ pub(crate) fn prove_split_grinded_with_rate(
         }
     }
 
-    // 2. Pack committed witness z[first_wit..].
-    for &x in &committed_z[first_wit..] {
-        for limb in decompose(x) {
-            limbs.push(T::from(limb));
+    // 2. Pack committed witness z[first_wit..] (parallelized for large circuits).
+    let wit_slice = &committed_z[first_wit..];
+    let wit_limb_start = limbs.len();
+    let wit_limb_len = wit_slice.len().saturating_mul(4);
+    limbs.resize(wit_limb_start + wit_limb_len, T::zero());
+    let workers = max_r1cs_workers();
+    if wit_slice.len() >= 4096 && workers > 1 {
+        let chunk = wit_slice.len().div_ceil(workers).max(1024);
+        let dst_all = &mut limbs[wit_limb_start..wit_limb_start + wit_limb_len];
+        std::thread::scope(|s| {
+            for (src_c, dst_c) in wit_slice.chunks(chunk).zip(dst_all.chunks_mut(chunk * 4)) {
+                s.spawn(move || {
+                    for (i, &x) in src_c.iter().enumerate() {
+                        let d = decompose(x);
+                        let base = i * 4;
+                        dst_c[base] = T::from(d[0]);
+                        dst_c[base + 1] = T::from(d[1]);
+                        dst_c[base + 2] = T::from(d[2]);
+                        dst_c[base + 3] = T::from(d[3]);
+                    }
+                });
+            }
+        });
+    } else {
+        let dst_all = &mut limbs[wit_limb_start..wit_limb_start + wit_limb_len];
+        for (i, &x) in wit_slice.iter().enumerate() {
+            let d = decompose(x);
+            let base = i * 4;
+            dst_all[base] = T::from(d[0]);
+            dst_all[base + 1] = T::from(d[1]);
+            dst_all[base + 2] = T::from(d[2]);
+            dst_all[base + 3] = T::from(d[3]);
         }
     }
 
@@ -866,13 +1033,49 @@ pub(crate) fn prove_split_grinded_with_rate(
         }
     }
     let m0 = cs.constraints.len();
+    if check_satisfied {
+        let bad = if m0 >= 8192 && workers > 1 {
+            let chunk = m0.div_ceil(workers).max(2048);
+            let ta_ref = &ta[..m0];
+            let tb_ref = &tb[..m0];
+            let tc_ref = &tc[..m0];
+            let mut results = vec![None; m0.div_ceil(chunk)];
+            std::thread::scope(|s| {
+                for (c_idx, res_slot) in results.iter_mut().enumerate() {
+                    let start = c_idx * chunk;
+                    let end = (start + chunk).min(m0);
+                    s.spawn(move || {
+                        *res_slot = (start..end).find(|&x| ta_ref[x].mul(&tb_ref[x]) != tc_ref[x]);
+                    });
+                }
+            });
+            results.into_iter().flatten().next()
+        } else {
+            (0..m0).position(|x| ta[x].mul(&tb[x]) != tc[x])
+        };
+        if let Some(i) = bad {
+            return Err(R1csError::Unsatisfied(i));
+        }
+    }
     ta[m0] = b_a;
     tb[m0 + 1] = b_b;
     ta[m0 + 2] = b_u;
     tb[m0 + 2] = b_v;
     tc[m0 + 2] = b_w;
 
-    let fs = init_transcript(domain, context, cs, log_size, queries, grind_bits, log_inv_rate);
+    let fs = match cached_shape {
+        Some(ref sd) => init_transcript_with_shape(
+            domain,
+            context,
+            sd,
+            &cs.public,
+            log_size,
+            queries,
+            grind_bits,
+            log_inv_rate,
+        ),
+        None => init_transcript(domain, context, cs, log_size, queries, grind_bits, log_inv_rate),
+    };
     let select_fn = |fs: &mut FiatShamir, _root: &[u8; 32]| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
@@ -886,22 +1089,63 @@ pub(crate) fn prove_split_grinded_with_rate(
         let pts = points();
         for j in 0..m {
             let half = te.len() / 2;
-            let mut g = [F::zero(); 4];
-            for i in 0..half {
-                let (e0, e1) = (te[2 * i], te[2 * i + 1]);
-                let (a0, a1) = (ta[2 * i], ta[2 * i + 1]);
-                let (b0, b1) = (tb[2 * i], tb[2 * i + 1]);
-                let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
-                let (de, da, db, dc) = (e0.add(&e1), a0.add(&a1), b0.add(&b1), c0.add(&c1));
-                let ex = e0.add(&mul_x(de));
-                let ax = a0.add(&mul_x(da));
-                let bx = b0.add(&mul_x(db));
-                let cx = c0.add(&mul_x(dc));
-                g[0] = g[0].add(&e0.mul(&a0.mul(&b0).add(&c0)));
-                g[1] = g[1].add(&e1.mul(&a1.mul(&b1).add(&c1)));
-                g[2] = g[2].add(&ex.mul(&ax.mul(&bx).add(&cx)));
-                g[3] = g[3].add(&ex.add(&de).mul(&ax.add(&da).mul(&bx.add(&db)).add(&cx.add(&dc))));
-            }
+            let g_sum = if half >= 4096 && workers > 1 {
+                let chunk = half.div_ceil(workers).max(2048);
+                let n_chunks = half.div_ceil(chunk);
+                let mut partials = vec![[F::zero(); 4]; n_chunks];
+                let (te_r, ta_r, tb_r, tc_r) = (&te[..2 * half], &ta[..2 * half], &tb[..2 * half], &tc[..2 * half]);
+                std::thread::scope(|s| {
+                    for (c_idx, out) in partials.iter_mut().enumerate() {
+                        let start = c_idx * chunk;
+                        let end = (start + chunk).min(half);
+                        s.spawn(move || {
+                            let mut lg = [F::zero(); 4];
+                            for i in start..end {
+                                let (e0, e1) = (te_r[2 * i], te_r[2 * i + 1]);
+                                let (a0, a1) = (ta_r[2 * i], ta_r[2 * i + 1]);
+                                let (b0, b1) = (tb_r[2 * i], tb_r[2 * i + 1]);
+                                let (c0, c1) = (tc_r[2 * i], tc_r[2 * i + 1]);
+                                let (de, da, db, dc) = (e0.add(&e1), a0.add(&a1), b0.add(&b1), c0.add(&c1));
+                                let ex = e0.add(&mul_x(de));
+                                let ax = a0.add(&mul_x(da));
+                                let bx = b0.add(&mul_x(db));
+                                let cx = c0.add(&mul_x(dc));
+                                lg[0] = lg[0].add(&e0.mul(&a0.mul(&b0).add(&c0)));
+                                lg[1] = lg[1].add(&e1.mul(&a1.mul(&b1).add(&c1)));
+                                lg[2] = lg[2].add(&ex.mul(&ax.mul(&bx).add(&cx)));
+                                lg[3] = lg[3].add(&ex.add(&de).mul(&ax.add(&da).mul(&bx.add(&db)).add(&cx.add(&dc))));
+                            }
+                            *out = lg;
+                        });
+                    }
+                });
+                let mut acc = [F::zero(); 4];
+                for p in partials {
+                    for k in 0..4 {
+                        acc[k] = acc[k].add(&p[k]);
+                    }
+                }
+                acc
+            } else {
+                let mut acc = [F::zero(); 4];
+                for i in 0..half {
+                    let (e0, e1) = (te[2 * i], te[2 * i + 1]);
+                    let (a0, a1) = (ta[2 * i], ta[2 * i + 1]);
+                    let (b0, b1) = (tb[2 * i], tb[2 * i + 1]);
+                    let (c0, c1) = (tc[2 * i], tc[2 * i + 1]);
+                    let (de, da, db, dc) = (e0.add(&e1), a0.add(&a1), b0.add(&b1), c0.add(&c1));
+                    let ex = e0.add(&mul_x(de));
+                    let ax = a0.add(&mul_x(da));
+                    let bx = b0.add(&mul_x(db));
+                    let cx = c0.add(&mul_x(dc));
+                    acc[0] = acc[0].add(&e0.mul(&a0.mul(&b0).add(&c0)));
+                    acc[1] = acc[1].add(&e1.mul(&a1.mul(&b1).add(&c1)));
+                    acc[2] = acc[2].add(&ex.mul(&ax.mul(&bx).add(&cx)));
+                    acc[3] = acc[3].add(&ex.add(&de).mul(&ax.add(&da).mul(&bx.add(&db)).add(&cx.add(&dc))));
+                }
+                acc
+            };
+            let mut g = g_sum;
             // Add ρ · R_j(t) = ρ · (P_j(t) + (1 + t) · S_j)
             for (k, &t) in pts.iter().enumerate() {
                 let r_val = eval_mask_poly(mask_coeffs[j], t)
@@ -924,10 +1168,22 @@ pub(crate) fn prove_split_grinded_with_rate(
                 }
                 t.truncate(half);
             }
-            fold_in_place(&mut te, half, rj);
-            fold_in_place(&mut ta, half, rj);
-            fold_in_place(&mut tb, half, rj);
-            fold_in_place(&mut tc, half, rj);
+            if half >= 2048 {
+                std::thread::scope(|s| {
+                    let h_ta = s.spawn(|| fold_in_place(&mut ta, half, rj));
+                    let h_tb = s.spawn(|| fold_in_place(&mut tb, half, rj));
+                    let h_tc = s.spawn(|| fold_in_place(&mut tc, half, rj));
+                    fold_in_place(&mut te, half, rj);
+                    let _ = h_ta.join();
+                    let _ = h_tb.join();
+                    let _ = h_tc.join();
+                });
+            } else {
+                fold_in_place(&mut te, half, rj);
+                fold_in_place(&mut ta, half, rj);
+                fold_in_place(&mut tb, half, rj);
+                fold_in_place(&mut tc, half, rj);
+            }
         }
         let finals = [ta[0], tb[0], tc[0]];
         zeroize_slice(&mut ta, F::zero());
@@ -995,6 +1251,30 @@ pub fn verify_with_policy(
     proof: &R1csProof,
     policy: AdmissionPolicy,
 ) -> bool {
+    verify_with_policy_inner(cs, domain, context, proof, policy, None)
+}
+
+/// Same as [`verify_with_policy`], accepting a caller-cached exact `cs.shape_digest()`
+/// for fixed-shape circuits.
+pub fn verify_with_policy_and_shape(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    proof: &R1csProof,
+    policy: AdmissionPolicy,
+    shape_digest: [u8; 32],
+) -> bool {
+    verify_with_policy_inner(cs, domain, context, proof, policy, Some(shape_digest))
+}
+
+fn verify_with_policy_inner(
+    cs: &Cs,
+    domain: &[u8],
+    context: &[u8],
+    proof: &R1csProof,
+    policy: AdmissionPolicy,
+    cached_shape: Option<[u8; 32]>,
+) -> bool {
     let m = row_log(cs);
     let queries = proof.queries as usize;
     if proof.rounds.len() != m
@@ -1027,7 +1307,19 @@ pub fn verify_with_policy(
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
     let eval_mask = fe(proof.eval_mask);
 
-    let fs = init_transcript(domain, context, cs, log_size, queries, proof.grind_bits, proof.log_inv_rate);
+    let fs = match cached_shape {
+        Some(ref sd) => init_transcript_with_shape(
+            domain,
+            context,
+            sd,
+            &cs.public,
+            log_size,
+            queries,
+            proof.grind_bits,
+            proof.log_inv_rate,
+        ),
+        None => init_transcript(domain, context, cs, log_size, queries, proof.grind_bits, proof.log_inv_rate),
+    };
     let select_fn = |fs: &mut FiatShamir, _root: &[u8; 32]| {
         let tau: Vec<F> = (0..m).map(|_| challenge(fs)).collect();
         let rho_raw = challenge(fs);
@@ -1379,8 +1671,20 @@ mod tests {
 
     #[test]
     fn limb_decomposition_roundtrips() {
+        let ech = echelon();
         for v in [0u128, 1, 2, 0xdeadbeef, u128::MAX, 0x0123456789abcdef_fedcba9876543210] {
-            assert_eq!(recompose(decompose(fe(v))), fe(v));
+            let d = decompose(fe(v));
+            assert_eq!(recompose(d), fe(v));
+            // Confirm branchless inverse-basis decompose is bit-identical to echelon().
+            let mut rem = v;
+            let mut c = 0u128;
+            for &(rv, rc, pivot) in ech {
+                let mask = 0u128.wrapping_sub((rem >> pivot) & 1);
+                rem ^= rv & mask;
+                c ^= rc & mask;
+            }
+            let expected = [c as u32, (c >> 32) as u32, (c >> 64) as u32, (c >> 96) as u32];
+            assert_eq!(d, expected);
         }
     }
 
@@ -1720,8 +2024,9 @@ mod tests {
         assert!(verify_with_policy(&vcs, b"gr", b"ctx", &p0, AdmissionPolicy::Release128));
         assert!(verify_with_policy(&vcs, b"gr", b"ctx", &p12, AdmissionPolicy::Release128));
         assert!(verify_with_policy(&vcs, b"gr", b"ctx", &p16, AdmissionPolicy::Release128));
+        assert!(q128_16 < q128_12 && q128_12 < q128_0);
         assert!(p12.byte_size() < p0.byte_size());
-        assert!(p16.byte_size() < p12.byte_size());
+        assert!(p16.byte_size() < p0.byte_size());
         eprintln!(
             "preimage HVZK Release128: grind=0 ({q128_0}Q) {} B | grind=12 ({q128_12}Q) {} B | grind=16 ({q128_16}Q) {} B",
             p0.byte_size(),

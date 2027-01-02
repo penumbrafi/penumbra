@@ -86,6 +86,28 @@ Measured on `penumbra2-pq-upgrade` (`3e187bf1c` baseline vs ZODA column-parallel
 - **`est_total_ms` @ 64 txs:** `2257.42 ms` → **`1266.16 ms`** (**−991 ms**, **84.4%** of `1500 ms` — **141 ms** above the 75% Go threshold of `1125 ms`)
 - **Trade-off note:** Peak RSS increased (`370 MiB` → `733 MiB` at `n=64`) due to `shape_digest` pre-allocation and parallel `A/B/C` working sets; still modest for validator nodes.
 
+### After Milestone A R1CS Prover/Verifier Optimizations (load average `17.10, 13.12, 11.99`)
+
+Applied on top of Milestone 1 (100% bit-identical proofs & `Release128` transcript):
+- Branchless constant-time inverse-basis `decompose()` (`OnceLock<[u128; 128]>`) + parallel witness limb packing in `crates/pq/pq-pool/src/r1cs_proof.rs`.
+- Char-2 1-mul in-place parallel `eq_table()`, single-pass `ta/tb/tc` satisfaction check (removed redundant `first_unsatisfied()` passes), parallel sumcheck round loop + 4-way concurrent `fold_in_place()`, and 4-chunk parallel `matrix_weights()`.
+- Verifier `Cs` skeleton cache keyed by `pq_tx_count` + bounded `(pq_count, total_fees) -> shape_digest` cache in `crates/pq/consensus-simplex/src/block_proof_prover.rs` (via `prove_grinded_with_rate_and_shape` / `verify_with_policy_and_shape`).
+
+| tx_count | constraints | wit_vars | payload_bytes | zoda_encode_ms | prove_ms_p50 | prove_ms_p95 | verify_ms | proof_bytes | peak_rss_mb | est_total_ms | % of 1200ms | % of 1500ms | verdict@1200 | verdict@1500 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 1 | 5181 | 4218 | 202766 | 2.23 | 15.35 | 16.16 | 4.11 | 98173 | 69.6 | 272.50 | 22.7% | 18.2% | GO | GO |
+| 4 | 15219 | 12552 | 812231 | 5.41 | 37.56 | 40.29 | 8.31 | 111639 | 78.1 | 304.01 | 25.3% | 20.3% | GO | GO |
+| 16 | 55371 | 45888 | 3251846 | 21.50 | 110.28 | 115.63 | 23.47 | 131763 | 203.2 | 410.60 | 34.2% | 27.4% | GO | GO |
+| 64 | 215979 | 179232 | 13012291 | 63.00 | 562.53 | 613.17 | 116.30 | 185562 | 738.8 | 1042.47 | 86.9% | 69.5% | NO-GO | GO |
+
+### Cumulative Delta (`3e187bf1c` → Milestone A, `tx_count = 64`)
+- **`zoda_encode_ms`:** `728.92 ms` → **`63.00 ms`** (**11.6× faster**)
+- **`prove_ms_p95`:** `962.65 ms` → **`613.17 ms`** (**−36.3%**)
+- **`verify_ms`:** `315.85 ms` → **`116.30 ms`** (**2.7× faster**)
+- **`est_total_ms`:** `2257.42 ms` → **`1042.47 ms`** (**−1,215 ms**, **69.5%** of `1500 ms` — **GO** with `82.5 ms` headroom below the 75% `1125 ms` threshold even under host load `17.1`!)
+
+*(Note: A single-run instrumented profile under load showed `cs.shape_digest()` takes ~98–105 ms on cold uncached shapes while `verify_pcs_total` — including `matrix_weights` at ~10.5 ms and all Ligerito crypto verification — is only ~43 ms.)*
+
 ## Go / No-Go Recommendation for Issue #52
 
 - **Async post-finality proving (Issue #51 design): GO for all `tx_count <= 64`.** `AsyncBlockProver` uses a non-blocking 1-slot coalescing worker outside consensus and `app.commit()`, so even `n=64` (~662 ms prove, ~249 ms verify, 368 MiB RSS) has zero impact on finality latency.

@@ -15,9 +15,9 @@
 //! It does **NOT** recursively verify individual transaction R1CS proofs, v1 Groth16 proofs,
 //! DEX batch clearing, or QMDB state transitions inside the circuit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use ligerito::AdmissionPolicy;
 use penumbra_pq_pool::gadgets::{self, DigestLc};
@@ -271,11 +271,6 @@ fn proof_context(stmt_digest: &Hash32, batch_vision_root: &[u128; 2], total_fees
     blake3_hash(b"penumbra2-block-proof-ctx-v1", &buf)
 }
 
-fn alloc_pub_digest(cs: &mut Cs, bytes: &Hash32) -> DigestLc {
-    let d = vision::digest_from_bytes(bytes);
-    [Lc::var(cs.public_input(d[0])), Lc::var(cs.public_input(d[1]))]
-}
-
 fn alloc_wit_digest(cs: &mut Cs, bytes: &Hash32) -> DigestLc {
     let d = vision::digest_from_bytes(bytes);
     [
@@ -284,30 +279,49 @@ fn alloc_wit_digest(cs: &mut Cs, bytes: &Hash32) -> DigestLc {
     ]
 }
 
-/// Synthesize the `LigeritoPqBatchV1` R1CS circuit identically in both prover and verifier modes.
-///
-/// Critical invariant: ALL `cs.public_input(...)` calls are allocated BEFORE any `cs.witness(...)`
-/// calls (`stmt_digest`, `zoda_root`, `prev_app_hash`, `post_app_hash`, `pq_txs_root`,
-/// `pq_tx_count`, `batch_vision_root`, `total_fees`).
-fn synthesize_batch_circuit(
-    cs: &mut Cs,
+fn batch_pub_values(
     stmt: &BlockProofStatement,
     batch_vision_root: [u128; 2],
     total_fees: u64,
+) -> [ligerito_binary_fields::BinaryElem128; 14] {
+    let sd = vision::digest_from_bytes(&stmt.statement_digest());
+    let zr = vision::digest_from_bytes(&stmt.zoda_root);
+    let pa = vision::digest_from_bytes(&stmt.prev_app_hash);
+    let po = vision::digest_from_bytes(&stmt.post_app_hash);
+    let pq = vision::digest_from_bytes(&stmt.pq_txs_root);
+    [
+        sd[0],
+        sd[1],
+        zr[0],
+        zr[1],
+        pa[0],
+        pa[1],
+        po[0],
+        po[1],
+        pq[0],
+        pq[1],
+        fe(stmt.pq_tx_count as u128),
+        fe(batch_vision_root[0]),
+        fe(batch_vision_root[1]),
+        fe(total_fees as u128),
+    ]
+}
+
+fn synthesize_batch_prefix(
+    cs: &mut Cs,
+    pq_tx_count: usize,
+    pub_vals: [ligerito_binary_fields::BinaryElem128; 14],
     rows: Option<&[TxBatchWitnessRow]>,
-) {
+) -> (Vec<Lc>, Lc) {
     // 1. Public inputs ONLY (all allocated before any witness variable!).
-    let stmt_digest_pub = alloc_pub_digest(cs, &stmt.statement_digest());
-    let zoda_root_pub = alloc_pub_digest(cs, &stmt.zoda_root);
-    let prev_app_pub = alloc_pub_digest(cs, &stmt.prev_app_hash);
-    let post_app_pub = alloc_pub_digest(cs, &stmt.post_app_hash);
-    let pq_txs_root_pub = alloc_pub_digest(cs, &stmt.pq_txs_root);
-    let _pq_tx_count_pub = cs.public_input(fe(stmt.pq_tx_count as u128));
-    let batch_root_pub: DigestLc = [
-        Lc::var(cs.public_input(fe(batch_vision_root[0]))),
-        Lc::var(cs.public_input(fe(batch_vision_root[1]))),
-    ];
-    let total_fees_pub = Lc::var(cs.public_input(fe(total_fees as u128)));
+    let pubs: [Lc; 14] = core::array::from_fn(|i| Lc::var(cs.public_input(pub_vals[i])));
+    let stmt_digest_pub: DigestLc = [pubs[0].clone(), pubs[1].clone()];
+    let zoda_root_pub: DigestLc = [pubs[2].clone(), pubs[3].clone()];
+    let prev_app_pub: DigestLc = [pubs[4].clone(), pubs[5].clone()];
+    let post_app_pub: DigestLc = [pubs[6].clone(), pubs[7].clone()];
+    let pq_txs_root_pub: DigestLc = [pubs[8].clone(), pubs[9].clone()];
+    let batch_root_pub: DigestLc = [pubs[11].clone(), pubs[12].clone()];
+    let total_fees_pub = pubs[13].clone();
 
     // 2. Initialize Vision-4 accumulator over block statement commitments.
     let mut acc = gadgets::hash_elems(
@@ -329,11 +343,9 @@ fn synthesize_batch_circuit(
 
     // 3. Running 72-bit fee accumulator (64 * u64::MAX < 2^70 < 2^72).
     let mut fee_sum_bits: Vec<Lc> = gadgets::const_bits(0, 72);
-
-    let count = stmt.pq_tx_count as usize;
     let fallback_zero = TxBatchWitnessRow::zero();
 
-    for i in 0..count {
+    for i in 0..pq_tx_count {
         let row = rows
             .and_then(|rs| rs.get(i))
             .unwrap_or(&fallback_zero);
@@ -386,16 +398,104 @@ fn synthesize_batch_circuit(
     cs.enforce_eq(acc[0].clone(), batch_root_pub[0].clone());
     cs.enforce_eq(acc[1].clone(), batch_root_pub[1].clone());
 
+    (fee_sum_bits, total_fees_pub)
+}
+
+fn finish_batch_circuit(cs: &mut Cs, fee_sum_bits: &[Lc], total_fees_pub: Lc, total_fees: u64) {
     // 5. Enforce 72-bit `fee_sum` matches public `total_fees` bitwise and as packed field element.
     // Note: pack from the integer-adder output bits (never XOR field elements directly in GF(2^128)).
     let total_fees_bits = gadgets::const_bits(total_fees as u128, 72);
-    gadgets::enforce_bits_eq(cs, &fee_sum_bits, &total_fees_bits);
+    gadgets::enforce_bits_eq(cs, fee_sum_bits, &total_fees_bits);
     let fee_sum_packed = fee_sum_bits
         .iter()
         .enumerate()
         .take(64)
         .fold(Lc::zero(), |acc, (i, b)| acc.add(&b.clone().scale(gadgets::bit_weight(i))));
     cs.enforce_eq(fee_sum_packed, total_fees_pub);
+}
+
+fn cached_verifier_cs_and_shape(
+    pq_count: usize,
+    pub_vals: [ligerito_binary_fields::BinaryElem128; 14],
+    total_fees: u64,
+) -> (Cs, [u8; 32]) {
+    type Skeleton = (Cs, Vec<Lc>, Lc);
+    static SKEL_CACHE: OnceLock<RwLock<HashMap<usize, Arc<Skeleton>>>> = OnceLock::new();
+    static SHAPE_CACHE: OnceLock<RwLock<HashMap<(usize, u64), [u8; 32]>>> = OnceLock::new();
+    let skel_cache = SKEL_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let skel = if let Some(hit) = skel_cache.read().ok().and_then(|g| g.get(&pq_count).cloned()) {
+        hit
+    } else {
+        let mut skel_cs = Cs::new_verifier();
+        let (fee_bits, fee_pub) =
+            synthesize_batch_prefix(&mut skel_cs, pq_count, [fe(0); 14], None);
+        let built = Arc::new((skel_cs, fee_bits, fee_pub));
+        if let Ok(mut g) = skel_cache.write() {
+            if g.len() <= MAX_BLOCK_PQ_TXS {
+                g.insert(pq_count, built.clone());
+            }
+        }
+        built
+    };
+    let mut vcs = skel.0.clone();
+    assert_eq!(vcs.public.len(), 14);
+    vcs.public.copy_from_slice(&pub_vals);
+    finish_batch_circuit(&mut vcs, &skel.1, skel.2.clone(), total_fees);
+
+    let shape_cache = SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let shape = if let Some(sd) = shape_cache
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(pq_count, total_fees)).copied())
+    {
+        sd
+    } else {
+        let sd = vcs.shape_digest();
+        if let Ok(mut g) = shape_cache.write() {
+            if g.len() < 1024 {
+                g.insert((pq_count, total_fees), sd);
+            }
+        }
+        sd
+    };
+    (vcs, shape)
+}
+
+fn cached_shape_digest_for_prover(pq_count: usize, total_fees: u64, pcs: &Cs) -> [u8; 32] {
+    static SHAPE_CACHE: OnceLock<RwLock<HashMap<(usize, u64), [u8; 32]>>> = OnceLock::new();
+    let shape_cache = SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(sd) = shape_cache
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(pq_count, total_fees)).copied())
+    {
+        return sd;
+    }
+    let sd = pcs.shape_digest();
+    if let Ok(mut g) = shape_cache.write() {
+        if g.len() < 1024 {
+            g.insert((pq_count, total_fees), sd);
+        }
+    }
+    sd
+}
+
+/// Synthesize the `LigeritoPqBatchV1` R1CS circuit identically in both prover and verifier modes.
+///
+/// Critical invariant: ALL `cs.public_input(...)` calls are allocated BEFORE any `cs.witness(...)`
+/// calls (`stmt_digest`, `zoda_root`, `prev_app_hash`, `post_app_hash`, `pq_txs_root`,
+/// `pq_tx_count`, `batch_vision_root`, `total_fees`).
+fn synthesize_batch_circuit(
+    cs: &mut Cs,
+    stmt: &BlockProofStatement,
+    batch_vision_root: [u128; 2],
+    total_fees: u64,
+    rows: Option<&[TxBatchWitnessRow]>,
+) {
+    let pub_vals = batch_pub_values(stmt, batch_vision_root, total_fees);
+    let (fee_sum_bits, total_fees_pub) =
+        synthesize_batch_prefix(cs, stmt.pq_tx_count as usize, pub_vals, rows);
+    finish_batch_circuit(cs, &fee_sum_bits, total_fees_pub, total_fees);
 }
 
 /// Post-finality Ligerito R1CS batch prover/verifier running strictly under
@@ -490,24 +590,17 @@ impl BlockProofBackend for LigeritoPqBatchV1Backend {
 
         let mut pcs = Cs::new_prover();
         synthesize_batch_circuit(&mut pcs, stmt, batch_vision_root, total_fees, Some(&rows));
-        if let Some(bad_row) = pcs
-            .values
-            .as_ref()
-            .and_then(|z| pcs.first_unsatisfied(z))
-        {
-            return Err(BlockProofError::ProvingFailed(format!(
-                "R1CS unsatisfied at constraint {bad_row}"
-            )));
-        }
 
         let queries = Self::release128_queries()?;
-        let r1cs = r1cs_proof::prove_grinded_with_rate(
+        let shape = cached_shape_digest_for_prover(pq_count, total_fees, &pcs);
+        let r1cs = r1cs_proof::prove_grinded_with_rate_and_shape(
             &pcs,
             LIGERITO_PQ_BATCH_V1_DOMAIN,
             &ctx,
             queries,
             BLOCK_PROOF_GRIND_BITS,
             BLOCK_PROOF_LOG_INV_RATE,
+            shape,
         )
         .map_err(|e| BlockProofError::ProvingFailed(format!("{e:?}")))?;
 
@@ -565,21 +658,16 @@ impl BlockProofBackend for LigeritoPqBatchV1Backend {
             payload.total_fees,
         );
 
-        let mut vcs = Cs::new_verifier();
-        synthesize_batch_circuit(
-            &mut vcs,
-            &env.statement,
-            payload.batch_vision_root,
-            payload.total_fees,
-            None,
-        );
+        let pub_vals = batch_pub_values(&env.statement, payload.batch_vision_root, payload.total_fees);
+        let (vcs, shape) = cached_verifier_cs_and_shape(pq_count, pub_vals, payload.total_fees);
 
-        if !r1cs_proof::verify_with_policy(
+        if !r1cs_proof::verify_with_policy_and_shape(
             &vcs,
             LIGERITO_PQ_BATCH_V1_DOMAIN,
             &ctx,
             &payload.r1cs_proof,
             AdmissionPolicy::Release128,
+            shape,
         ) {
             return Err(BlockProofError::VerificationFailed(
                 "LigeritoPqBatchV1 Release128 verification failed".into(),
@@ -1078,5 +1166,30 @@ mod tests {
         assert!(store.get(4).is_some());
         assert!(store.get(5).is_some());
         assert_eq!(store.latest().unwrap().statement.height, 5);
+    }
+
+    #[test]
+    fn cached_verifier_skeleton_matches_fresh_synthesis() {
+        let (stmt, _) = make_stmt_and_witness(7, vec![vec![0x01; 4], vec![0x02; 4]]);
+        let batch_root = [0x1111_2222_3333_4444u128, 0x5555_6666_7777_8888u128];
+        let total_fees = 12_345u64;
+
+        let mut fresh = Cs::new_verifier();
+        synthesize_batch_circuit(&mut fresh, &stmt, batch_root, total_fees, None);
+
+        let pub_vals = batch_pub_values(&stmt, batch_root, total_fees);
+        let (cached_cold, sd_cold) =
+            cached_verifier_cs_and_shape(stmt.pq_tx_count as usize, pub_vals, total_fees);
+        let (cached_warm, sd_warm) =
+            cached_verifier_cs_and_shape(stmt.pq_tx_count as usize, pub_vals, total_fees);
+        let fresh_sd = fresh.shape_digest();
+
+        for (cached, sd) in [(cached_cold, sd_cold), (cached_warm, sd_warm)] {
+            assert_eq!(cached.n_pub, fresh.n_pub);
+            assert_eq!(cached.n_wit, fresh.n_wit);
+            assert_eq!(cached.public, fresh.public);
+            assert_eq!(cached.constraints.len(), fresh.constraints.len());
+            assert_eq!(sd, fresh_sd);
+        }
     }
 }
