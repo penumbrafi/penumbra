@@ -317,6 +317,20 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 ```
 
 The response includes standard OpenAI JSON plus a `penumbra_gateway` summary
-(`provider`, `paid_units`, `claimed_units`, `bound_units`). *(Proposed selector
-syntax such as `"model": "llama:cheapest"`, `"model": "llama:fastest"`, or
-`"models": ["llama", "qwen"]` is not yet parsed by `gateway.rs`.)*
+(`provider`, `paid_units`, `claimed_units`, `bound_units`).
+
+### 7.4 Implemented Extensions (C1, C2, Z6, Z7)
+
+- **`pcli pq compute gateway` (`gateway.rs`, `anthropic.rs`, `prepay.rs`):**
+  `:cheapest` / `:fastest` routing modifiers, `models: [...]` fallback lists,
+  private local EWMA telemetry, automatic failover (`MAX_FAILOVER_ATTEMPTS = 4`),
+  client-side SSE streaming (`SseByteCounter` + `OwnedMutexGuard`), upfront
+  PayWord prepayment helper (`prepay.rs`), `POST /v1/messages` Anthropic adapter,
+  `POST /v1/embeddings`, `GET /v1/models` pricing, `GET /v1/providers`, `GET /health`.
+- **`pd compute-provider` (`compute_provider.rs`):**
+  RAII `InFlightGuard` (disconnect/panic-safe release & settlement), provider-side
+  SSE streaming with `stream_options.include_usage` injection + delta-byte fallback,
+  `GET /health`.
+- **Verifiable Auditor Engine (`compute_auditor.rs`, `ComputeAuditor.lean`):**
+  Pure-integer `compute_drift_ppm`, `QuantTier::{Bf16, Fp8, Q4}` governance caps,
+  exact 20%/80% slash/recovery conservation, and `SpeedTier` classification.

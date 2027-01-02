@@ -45,6 +45,16 @@ pub const DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 100;
 pub const MAX_RECENT_DA_BATCHES: usize = 256;
 /// Default L1 idle window before anyone can advance a ZK rollup permissionlessly.
 pub const DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 16;
+/// Minimum mandatory exit-window delay (30 days at 2 s slots) for Ethereum Stage-2 program upgrades.
+pub const STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS: u64 = 1_296_000;
+
+/// Queued guest program upgrade waiting for its exit-window timelock to mature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingProgramUpgrade {
+    pub next_program_id_hex: String,
+    pub proposed_at_l1_height: u64,
+    pub activates_at_l1_height: u64,
+}
 /// Default minimum L1 block spacing between `OnActivity` rollup settlements (`stitches-rsi`).
 pub const DEFAULT_ON_ACTIVITY_MIN_INTERVAL_BLOCKS: u64 = 3;
 /// Default maximum L1 idle blocks before an `OnActivity` heartbeat overrides fee deferral (`stitches-rsi`).
@@ -898,6 +908,17 @@ pub struct SyndicateRollupRecord {
     pub bond_denom: Option<String>,
     #[serde(default)]
     pub bond_asset_id_hex: Option<String>,
+    /// Mandatory L1 block delay before a governance-proposed `next_program_id_hex` activates.
+    /// `0` keeps legacy immediate upgrade; `>= STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS` satisfies Stage-2.
+    #[serde(default)]
+    pub program_upgrade_delay_blocks: u64,
+    /// Queued guest program upgrade awaiting timelock maturity.
+    #[serde(default)]
+    pub pending_program_upgrade: Option<PendingProgramUpgrade>,
+    /// Dedicated L1 DA/proving fee tank in micro-UM (`uUM`), strictly disjoint from
+    /// `pending_inbox_escrow_micro` and `settled_vault_balances_micro`.
+    #[serde(default)]
+    pub fee_tank_um: u64,
 }
 
 impl SyndicateRollupRecord {
@@ -1005,6 +1026,15 @@ impl SyndicateRollupRecord {
         let delay = self.effective_permissionless_fallback_blocks();
         l1_height >= self.last_l1_height.saturating_add(delay)
             || self.overdue_inbox_seq(l1_height).is_some()
+    }
+
+    /// Returns `true` iff this rollup satisfies Ethereum L2BEAT Stage-2 governance invariants:
+    /// mandatory >= 30-day program upgrade exit window, positive `ForceExit` delay, and
+    /// positive permissionless ZK fallback delay (plus mandatory `Release128` ZK proofs on every block).
+    pub fn is_stage2_compliant(&self) -> bool {
+        self.program_upgrade_delay_blocks >= STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS
+            && self.effective_escape_hatch_delay_blocks() > 0
+            && self.effective_permissionless_fallback_blocks() > 0
     }
 
     fn header_key(rollup_height: u64, collator_id: &str) -> String {
@@ -1355,8 +1385,26 @@ fn apply_sovereign_governance_outputs(
     blk: &RollupBlockHeader,
     authoritative_l1_height: u64,
 ) {
+    // First activate any matured timelocked guest program upgrade.
+    if let Some(ref pending) = rec.pending_program_upgrade {
+        if authoritative_l1_height >= pending.activates_at_l1_height {
+            rec.program_id_hex = pending.next_program_id_hex.trim().to_ascii_lowercase();
+            rec.pending_program_upgrade = None;
+        }
+    }
     if let Some(ref next_prog) = blk.next_program_id_hex {
-        rec.program_id_hex = next_prog.trim().to_ascii_lowercase();
+        let normalized = next_prog.trim().to_ascii_lowercase();
+        if rec.program_upgrade_delay_blocks == 0 {
+            rec.program_id_hex = normalized;
+            rec.pending_program_upgrade = None;
+        } else {
+            rec.pending_program_upgrade = Some(PendingProgramUpgrade {
+                next_program_id_hex: normalized,
+                proposed_at_l1_height: authoritative_l1_height,
+                activates_at_l1_height: authoritative_l1_height
+                    .saturating_add(rec.program_upgrade_delay_blocks),
+            });
+        }
     }
     if let Some(ref next_cols) = blk.next_collators {
         let prev_map: BTreeMap<String, CollatorEntry> = rec
@@ -1540,6 +1588,9 @@ impl SyndicateRollupStore {
                         authored_headers_by_height: r.authored_headers_by_height,
                         bond_denom: None,
                         bond_asset_id_hex: None,
+                        program_upgrade_delay_blocks: 0,
+                        pending_program_upgrade: None,
+                        fee_tank_um: 0,
                     },
                 );
             }
@@ -1647,6 +1698,9 @@ impl SyndicateRollupStore {
                     authored_headers_by_height: r.authored_headers_by_height,
                     bond_denom: None,
                     bond_asset_id_hex: None,
+                    program_upgrade_delay_blocks: 0,
+                    pending_program_upgrade: None,
+                    fee_tank_um: 0,
                 },
             );
         }
@@ -1813,6 +1867,9 @@ impl SyndicateRollupStore {
             authored_headers_by_height: BTreeMap::new(),
             bond_denom: None,
             bond_asset_id_hex: None,
+            program_upgrade_delay_blocks: 0,
+            pending_program_upgrade: None,
+            fee_tank_um: 0,
         };
         self.rollups.insert(id, rec.clone());
         Ok(rec)
@@ -2321,6 +2378,46 @@ impl SyndicateRollupStore {
             rec.finalized_blocks.drain(0..drop_n);
         }
         Ok(header)
+    }
+
+    /// Credit a rollup's dedicated L1 DA/proving fee tank (`uUM`), strictly disjoint from
+    /// `pending_inbox_escrow_micro` and `settled_vault_balances_micro`.
+    pub fn fund_fee_tank(
+        &mut self,
+        rollup_id: &str,
+        amount_um: u64,
+    ) -> Result<u64, SyndicateRollupError> {
+        let rec = self
+            .rollups
+            .get_mut(rollup_id)
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
+        rec.fee_tank_um = rec.fee_tank_um.saturating_add(amount_um);
+        Ok(rec.fee_tank_um)
+    }
+
+    /// Atomically debit a `SubmitBlock`'s 2D L1 fee (`prove_slot` + `da_kib`) from the rollup's
+    /// dedicated fee tank. Returns `Err` with zero state mutation when underfunded.
+    /// Never touches `pending_inbox_escrow_micro` or `settled_vault_balances_micro`.
+    pub fn debit_submit_block_fee(
+        &mut self,
+        rollup_id: &str,
+        l1_da_bytes: usize,
+        fee_market: &penumbra_pq_pool::FeeMarket2dState,
+    ) -> Result<u64, SyndicateRollupError> {
+        let rec = self
+            .rollups
+            .get_mut(rollup_id)
+            .ok_or_else(|| SyndicateRollupError::NotFound(rollup_id.to_string()))?;
+        let fee = fee_market.base_fee_um(1, l1_da_bytes);
+        if fee > rec.fee_tank_um {
+            return Err(SyndicateRollupError::VaultBalanceInsufficient {
+                denom: "upenumbra-fee-tank".to_string(),
+                requested: fee,
+                available: rec.fee_tank_um,
+            });
+        }
+        rec.fee_tank_um -= fee;
+        Ok(fee)
     }
 
     /// Record a verified L1→Rollup deposit in the monotonic inbox and credit the disjoint
@@ -4747,5 +4844,142 @@ mod tests {
             let j = serde_json::to_string(&d).unwrap();
             assert_eq!(serde_json::from_str::<SettlementDecision>(&j).unwrap(), d);
         }
+    }
+
+    #[test]
+    fn stage2_program_upgrade_timelock_and_da_fee_tank() {
+        use penumbra_pq_pool::{FeeMarket2dConfig, FeeMarket2dState};
+
+        let mut store = SyndicateRollupStore::default();
+        let (col0, _kp) = mk_collator("col-0", 0x42, 1, 100);
+        let prog_v1 = "aa".repeat(32);
+        let prog_v2 = "bb".repeat(32);
+        let genesis = "11".repeat(32);
+        let mut rec = store
+            .register_rollup(RegisterRollupInput {
+                rollup_id: "stitches-stage2".into(),
+                slug: "stitches-stage2".into(),
+                share_token_id: "tok".into(),
+                program_id_hex: prog_v1.clone(),
+                genesis_state_root_hex: genesis.clone(),
+                min_collator_bond_micro: 100,
+                treasury_escrow_cap_micro: 1_000_000,
+                treasury_pq_addr: "penumbra2_vault".into(),
+                require_funded_vault: true,
+                escape_hatch_delay_blocks: 100,
+                permissionless_fallback_blocks: 16,
+                initial_collators: vec![col0],
+                l1_height: 10,
+                genesis_state_words: None,
+            })
+            .unwrap();
+        assert!(!rec.is_stage2_compliant());
+        rec.program_upgrade_delay_blocks = STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS;
+        assert!(rec.is_stage2_compliant());
+        store.rollups.insert(rec.rollup_id.clone(), rec.clone());
+
+        // Deposit inbox funds that MUST stay strictly untouched by fee tank debits.
+        store
+            .deposit_inbox(
+                "stitches-stage2",
+                "penumbra2_alice".into(),
+                "upenumbra".into(),
+                50_000,
+                "memo".into(),
+                "22".repeat(32),
+                11,
+            )
+            .unwrap();
+        let escrow_before = store.rollups["stitches-stage2"]
+            .pending_inbox_escrow_micro
+            .clone();
+
+        // Schedule Stage-2 upgrade at L1 height 20 -> must NOT mutate program_id_hex immediately.
+        let mut hdr = RollupBlockHeader {
+            rollup_id: "stitches-stage2".into(),
+            rollup_height: 1,
+            l1_height: 20,
+            prev_state_root_hex: genesis.clone(),
+            new_state_root_hex: "33".repeat(32),
+            da_blob_hash_hex: "44".repeat(32),
+            program_id_hex: prog_v1.clone(),
+            collator_id: "col-0".into(),
+            settlement_deltas: vec![],
+            header_hash_hex: "55".repeat(32),
+            sig: CollatorBlockSig {
+                slot_idx: 0,
+                wots_pk_hex: String::new(),
+                wots_sig_hex: String::new(),
+                merkle_siblings_hex: vec![],
+            },
+            zk_proof_verified: true,
+            zk_proof_mode: Some("release128".into()),
+            zk_proof_bytes: Some(1),
+            next_program_id_hex: Some(prog_v2.clone()),
+            next_collators: None,
+            consumed_inbox_seq: 0,
+            permissionless_fallback: false,
+            zoda_root_hex: None,
+            disbursed_settlements: vec![],
+            finalized: true,
+        };
+        apply_sovereign_governance_outputs(
+            store.rollups.get_mut("stitches-stage2").unwrap(),
+            &hdr,
+            20,
+        );
+        assert_eq!(store.rollups["stitches-stage2"].program_id_hex, prog_v1);
+        assert_eq!(
+            store.rollups["stitches-stage2"]
+                .pending_program_upgrade
+                .as_ref()
+                .unwrap()
+                .activates_at_l1_height,
+            20 + STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS
+        );
+
+        // One block before maturity: still prog_v1!
+        hdr.next_program_id_hex = None;
+        apply_sovereign_governance_outputs(
+            store.rollups.get_mut("stitches-stage2").unwrap(),
+            &hdr,
+            20 + STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS - 1,
+        );
+        assert_eq!(store.rollups["stitches-stage2"].program_id_hex, prog_v1);
+
+        // At maturity: activates cleanly to prog_v2!
+        apply_sovereign_governance_outputs(
+            store.rollups.get_mut("stitches-stage2").unwrap(),
+            &hdr,
+            20 + STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS,
+        );
+        assert_eq!(store.rollups["stitches-stage2"].program_id_hex, prog_v2);
+        assert!(store.rollups["stitches-stage2"].pending_program_upgrade.is_none());
+
+        // DA Fee tank economics: underfunded debit fails atomically; funded debit leaves escrow untouched.
+        let fm = FeeMarket2dState::new_enabled(FeeMarket2dConfig::mainnet_default()).unwrap();
+        let expected_fee = fm.base_fee_um(1, 65_536); // 1000 + 64 * 100 = 7400
+        assert!(store
+            .debit_submit_block_fee("stitches-stage2", 65_536, &fm)
+            .is_err());
+        assert_eq!(store.rollups["stitches-stage2"].fee_tank_um, 0);
+        assert_eq!(
+            store.fund_fee_tank("stitches-stage2", 10_000).unwrap(),
+            10_000
+        );
+        assert_eq!(
+            store
+                .debit_submit_block_fee("stitches-stage2", 65_536, &fm)
+                .unwrap(),
+            expected_fee
+        );
+        assert_eq!(
+            store.rollups["stitches-stage2"].fee_tank_um,
+            10_000 - expected_fee
+        );
+        assert_eq!(
+            store.rollups["stitches-stage2"].pending_inbox_escrow_micro,
+            escrow_before
+        );
     }
 }

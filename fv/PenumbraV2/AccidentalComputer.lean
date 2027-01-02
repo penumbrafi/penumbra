@@ -698,4 +698,33 @@ theorem ac_unified_statement_digest_binds_batch_fields
   subst h9; subst h10; subst h11; subst h12; subst h13; subst h14; subst h15; subst h16
   exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+inductive AcPostStateMode where
+  | provisionalCommitment
+  | fullExecutionProof
+  deriving DecidableEq, Repr
+
+def verifyAcPostStateMode (actual required : AcPostStateMode) : Bool :=
+  match actual, required with
+  | .provisionalCommitment, .fullExecutionProof => false
+  | _, _ => true
+
+/-- A provisional commitment can NEVER satisfy a verifier requiring full execution validity. -/
+theorem ac_post_state_mode_cannot_downgrade :
+    verifyAcPostStateMode .provisionalCommitment .fullExecutionProof = false := by
+  rfl
+
+/-- Distinct chain ID or height always yields distinct unified statement digests under injective hash. -/
+theorem ac_statement_replay_resistance
+    (hash : List Nat → Nat)
+    (hinj : Function.Injective hash)
+    (s1 s2 : AcUnifiedStatement)
+    (hdiff : s1.chainIdHash ≠ s2.chainIdHash ∨ s1.height ≠ s2.height) :
+    acStatementDigest hash s1 ≠ acStatementDigest hash s2 := by
+  intro heq
+  have h := (ac_unified_statement_digest_binds_batch_fields hash hinj s1 s2 heq).2.2.2.2.2
+  cases h
+  cases hdiff with
+  | inl hc => exact hc rfl
+  | inr hh => exact hh rfl
+
 end PenumbraV2.AccidentalComputer

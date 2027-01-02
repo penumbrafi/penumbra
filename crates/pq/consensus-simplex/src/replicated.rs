@@ -97,6 +97,22 @@ pub fn effective_max_block_pq_bytes() -> usize {
         .unwrap_or(MAX_BLOCK_PQ_BYTES)
         .clamp(512 * 1024, MAX_REPLICATED_FRAME_BYTES)
 }
+
+/// Effective `(max_pq_txs, max_pq_bytes)` caps: prefers active on-chain governance config
+/// (`config_version > 0`) over process env vars to prevent consensus splits.
+pub fn effective_caps_with_gov(
+    gov_cfg: Option<&penumbra_pq_pool::pool::PqGovernanceConfig>,
+) -> (usize, usize) {
+    if let Some(gov) = gov_cfg {
+        if gov.config_version > 0 {
+            return (
+                gov.max_block_pq_txs as usize,
+                gov.max_block_pq_bytes as usize,
+            );
+        }
+    }
+    (effective_max_block_pq_txs(), effective_max_block_pq_bytes())
+}
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 const MAX_SYNC_BATCH_BLOCKS: usize = 32;
 const MAX_INMEM_ARCHIVE_BLOCKS: usize = 512;
@@ -694,6 +710,8 @@ pub struct ReplicatedConsensusHandle {
     ac_metrics: Arc<AccidentalComputerCounters>,
     eddy_metrics: Arc<EddyRevealCounters>,
     shared_eddy_results: Arc<RwLock<BTreeMap<(u64, u64, Hash32), u64>>>,
+    shared_fee_market: Arc<RwLock<Option<penumbra_pq_pool::FeeMarket2dState>>>,
+    shared_gov_config: Arc<RwLock<Option<penumbra_pq_pool::pool::PqGovernanceConfig>>>,
     zoda_cfg: ZodaConfig,
 }
 
@@ -874,6 +892,20 @@ impl ReplicatedConsensusHandle {
     /// Snapshot post-finality `eddy-v2` `FlowDecryptShare` counters (`nullify_timeout_overhead_ms = 0`).
     pub fn eddy_reveal_metrics(&self) -> EddyRevealMetrics {
         self.eddy_metrics.snapshot()
+    }
+
+    /// Sync committed 2D fee market state and governance config into the proposal builder.
+    pub fn update_fee_market_and_gov(
+        &self,
+        fee_market: Option<penumbra_pq_pool::FeeMarket2dState>,
+        gov_cfg: Option<penumbra_pq_pool::pool::PqGovernanceConfig>,
+    ) {
+        if let Ok(mut g) = self.shared_fee_market.write() {
+            *g = fee_market;
+        }
+        if let Ok(mut g) = self.shared_gov_config.write() {
+            *g = gov_cfg;
+        }
     }
 
     /// Register a post-finality aggregate ciphertext reveal session for `(epoch, height, pair_digest)`.
@@ -2054,6 +2086,10 @@ pub async fn spawn_replicated_simplex_driver(
     let ac_metrics = Arc::new(AccidentalComputerCounters::default());
     let eddy_metrics = Arc::new(EddyRevealCounters::default());
     let shared_eddy_results = Arc::new(RwLock::new(BTreeMap::new()));
+    let shared_fee_market: Arc<RwLock<Option<penumbra_pq_pool::FeeMarket2dState>>> =
+        Arc::new(RwLock::new(None));
+    let shared_gov_config: Arc<RwLock<Option<penumbra_pq_pool::pool::PqGovernanceConfig>>> =
+        Arc::new(RwLock::new(None));
     let pull_limiters = (0..n)
         .map(|_| PeerRateLimiter::new(MAX_PULL_REQS_PER_SEC_PER_PEER, MAX_PULL_BYTES_PER_SEC_PER_PEER))
         .collect();
@@ -2074,6 +2110,8 @@ pub async fn spawn_replicated_simplex_driver(
         eddy_v2_collector: FlowDecryptCollector::new(cfg.eddy_v2),
         eddy_metrics: eddy_metrics.clone(),
         shared_eddy_results: shared_eddy_results.clone(),
+        shared_fee_market: shared_fee_market.clone(),
+        shared_gov_config: shared_gov_config.clone(),
         quorum,
         voting_powers: initial_voting_powers,
         shared_voting_powers: shared_voting_powers.clone(),
@@ -2184,6 +2222,8 @@ pub async fn spawn_replicated_simplex_driver(
             ac_metrics,
             eddy_metrics,
             shared_eddy_results,
+            shared_fee_market,
+            shared_gov_config,
             zoda_cfg,
         },
         block_rx,
@@ -2232,6 +2272,8 @@ struct ReplicatedSimplexActor {
     eddy_v2_collector: FlowDecryptCollector,
     eddy_metrics: Arc<EddyRevealCounters>,
     shared_eddy_results: Arc<RwLock<BTreeMap<(u64, u64, Hash32), u64>>>,
+    shared_fee_market: Arc<RwLock<Option<penumbra_pq_pool::FeeMarket2dState>>>,
+    shared_gov_config: Arc<RwLock<Option<penumbra_pq_pool::pool::PqGovernanceConfig>>>,
     quorum: usize,
     voting_powers: Vec<u64>,
     shared_voting_powers: Arc<RwLock<Vec<u64>>>,
@@ -4262,15 +4304,16 @@ impl ReplicatedSimplexActor {
             combined_bytes = combined_bytes.saturating_add(b.len());
             v1_txs.push(b.clone());
         }
-        let max_pq_txs = effective_max_block_pq_txs();
-        let max_pq_bytes = effective_max_block_pq_bytes();
+        let live_gov_cfg = self.shared_gov_config.read().ok().and_then(|g| g.clone());
+        let live_fee_market = self.shared_fee_market.read().ok().and_then(|g| g.clone());
+        let (max_pq_txs, max_pq_bytes) = effective_caps_with_gov(live_gov_cfg.as_ref());
         let (mut pq_txs, _combined_bytes) = select_pq_mempool_batch(
             &self.pq_mempool,
             max_pq_txs,
             max_pq_bytes,
             max_combined_bytes,
             combined_bytes,
-            None,
+            live_fee_market.as_ref(),
         );
         // Track proposal inclusion attempts so txs that stall in repeated uncommitted proposals
         // are dropped from the local mempool without permanently quarantining valid txs in
@@ -6933,6 +6976,8 @@ mod tests {
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             eddy_metrics: Arc::new(EddyRevealCounters::default()),
             shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_fee_market: Arc::new(RwLock::new(None)),
+            shared_gov_config: Arc::new(RwLock::new(None)),
             quorum: 3,
             voting_powers: vec![1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1])),
@@ -7241,6 +7286,8 @@ mod tests {
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             eddy_metrics: Arc::new(EddyRevealCounters::default()),
             shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_fee_market: Arc::new(RwLock::new(None)),
+            shared_gov_config: Arc::new(RwLock::new(None)),
             quorum: 3,
             voting_powers: vec![1, 1, 1, 1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
@@ -7419,6 +7466,8 @@ mod tests {
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             eddy_metrics: Arc::new(EddyRevealCounters::default()),
             shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_fee_market: Arc::new(RwLock::new(None)),
+            shared_gov_config: Arc::new(RwLock::new(None)),
             quorum: 3,
             voting_powers: vec![1, 1, 1, 1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
@@ -7583,6 +7632,8 @@ mod tests {
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             eddy_metrics: Arc::new(EddyRevealCounters::default()),
             shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_fee_market: Arc::new(RwLock::new(None)),
+            shared_gov_config: Arc::new(RwLock::new(None)),
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
         };
         let mut sub = handle.subscribe_committed_blocks();
@@ -7629,6 +7680,8 @@ mod tests {
             ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             eddy_metrics: Arc::new(EddyRevealCounters::default()),
             shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_fee_market: Arc::new(RwLock::new(None)),
+            shared_gov_config: Arc::new(RwLock::new(None)),
             quorum: 3,
             voting_powers: vec![1; 4],
             shared_voting_powers: Arc::new(RwLock::new(vec![1; 4])),
@@ -7796,6 +7849,8 @@ mod tests {
             eddy_v2_collector: FlowDecryptCollector::new(EddyV2EpochConfig::default()),
             eddy_metrics: Arc::new(EddyRevealCounters::default()),
             shared_eddy_results: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_fee_market: Arc::new(RwLock::new(None)),
+            shared_gov_config: Arc::new(RwLock::new(None)),
             quorum: 3,
             voting_powers: vec![1; 4],
             shared_voting_powers: Arc::new(RwLock::new(vec![1; 4])),

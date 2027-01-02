@@ -21650,8 +21650,17 @@ pub async fn run_simplex_node(
                                         }
                                     }
                                 }
+                                // Consensus-level 2D fee check prevents 0-fee Byzantine-leader bypasses.
+                                let fee_err = if reserve_err.is_none() {
+                                    g.pool
+                                        .check_tx_fee_2d(&pq_tx, pq_tx_bytes.len())
+                                        .err()
+                                        .map(|e| e.to_string())
+                                } else {
+                                    None
+                                };
                                 // Height is already synced on both `gov_registry` and `compute` via `set_block_height`.
-                                let commit_res = match reserve_err {
+                                let commit_res = match reserve_err.or(fee_err) {
                                     Some(e) => Err(penumbra_pq_pool::PqPoolError::ConstraintUnsatisfied(e)),
                                     None => g.pool.apply_tx_preverified_deferred(&pq_tx, apply_policy, verify_metrics),
                                 };
@@ -22407,6 +22416,12 @@ pub async fn run_simplex_node(
                         used_da_bytes,
                         fees_burned_um,
                     );
+                    if let Some((ref p2p_handle, _)) = replicated_driver {
+                        p2p_handle.update_fee_market_and_gov(
+                            Some(bg.pool.fee_market.clone()),
+                            Some(bg.pool.gov_registry.config.clone()),
+                        );
+                    }
                 }
                 let pq_root = bg.pool.state_commitment();
                 let mut pending_pq_root: Option<Hash32> = None;

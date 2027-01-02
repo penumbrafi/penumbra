@@ -409,6 +409,11 @@ pub(crate) fn finish_batch_circuit(cs: &mut Cs, fee_sum_bits: &[Lc], total_fees_
     cs.enforce_eq(fee_sum_packed, total_fees_pub);
 }
 
+/// Maximum number of cached verifier `Cs` skeletons (bounded by valid `0..=MAX_BLOCK_PQ_TXS`).
+pub const MAX_VERIFIER_SKELETON_CACHE_ENTRIES: usize = MAX_BLOCK_PQ_TXS + 1;
+/// Maximum number of cached `(pq_count, total_fees) -> shape_digest` entries (prevents cache DoS).
+pub const MAX_SHAPE_CACHE_ENTRIES: usize = 256;
+
 fn cached_verifier_cs_and_shape(
     pq_count: usize,
     pub_vals: [ligerito_binary_fields::BinaryElem128; 14],
@@ -426,7 +431,7 @@ fn cached_verifier_cs_and_shape(
             synthesize_batch_prefix(&mut skel_cs, pq_count, [fe(0); 14], None);
         let built = Arc::new((skel_cs, fee_bits, fee_pub));
         if let Ok(mut g) = skel_cache.write() {
-            if g.len() <= MAX_BLOCK_PQ_TXS {
+            if g.len() < MAX_VERIFIER_SKELETON_CACHE_ENTRIES {
                 g.insert(pq_count, built.clone());
             }
         }
@@ -447,7 +452,7 @@ fn cached_verifier_cs_and_shape(
     } else {
         let sd = vcs.shape_digest();
         if let Ok(mut g) = shape_cache.write() {
-            if g.len() < 1024 {
+            if g.len() < MAX_SHAPE_CACHE_ENTRIES {
                 g.insert((pq_count, total_fees), sd);
             }
         }
@@ -468,7 +473,7 @@ fn cached_shape_digest_for_prover(pq_count: usize, total_fees: u64, pcs: &Cs) ->
     }
     let sd = pcs.shape_digest();
     if let Ok(mut g) = shape_cache.write() {
-        if g.len() < 1024 {
+        if g.len() < MAX_SHAPE_CACHE_ENTRIES {
             g.insert((pq_count, total_fees), sd);
         }
     }
@@ -1186,5 +1191,11 @@ mod tests {
             assert_eq!(cached.constraints.len(), fresh.constraints.len());
             assert_eq!(sd, fresh_sd);
         }
+    }
+
+    #[test]
+    fn shape_cache_bounds_are_explicit_and_finite() {
+        assert_eq!(MAX_VERIFIER_SKELETON_CACHE_ENTRIES, MAX_BLOCK_PQ_TXS + 1);
+        assert!(MAX_SHAPE_CACHE_ENTRIES > 0 && MAX_SHAPE_CACHE_ENTRIES <= 256);
     }
 }

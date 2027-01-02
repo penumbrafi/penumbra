@@ -158,3 +158,10 @@ Because compact (Issue 1) proposals remain valid at every epoch, fallback preser
   - Runtime activation remains conservatively defaulted to `activation_epoch: None` until governance schedules `activation_epoch: Some(E)` at an epoch boundary.
   - High-TPS burst blocks (`pq_tx_count > max_pq_txs`, e.g. `256 tx/blk` / `105+ TPS` on EPYC) automatically bypass proving via `FallbackCompact` to `#49` compact proposals with zero slowdown.
   - Zero-copy shared Merkle tree (`ligero_commit` SHA-256 non-systematic vs ZODA BLAKE3 systematic) awaits upstream `ligerito v0.11+`, and full recursive tx/DEX/QMDB zkVM execution proving (replacing provisional `ac_pending_post_app_hash`) remains a separate v3 milestone.
+
+### 6.3 Security Review & Hardening Checklist (Z3)
+
+- **Post-state mode downgrade guard:** `AcPostStateMode::{ProvisionalCommitment, FullExecutionProof}` and `verify_ac_post_state_mode` reject provisional commitments whenever full execution validity is required (`ac_post_state_mode_cannot_downgrade` in `fv/PenumbraV2/AccidentalComputer.lean`).
+- **Bounded verifier/shape caches:** `MAX_VERIFIER_SKELETON_CACHE_ENTRIES = MAX_BLOCK_PQ_TXS + 1` and `MAX_SHAPE_CACHE_ENTRIES = 256` prevent adversarial `(pq_count, total_fees)` pairs from growing prover/verifier caches unboundedly.
+- **Replay resistance:** `chain_id_hash`, `height`, `view`, `parent_hash`, `prev_app_hash`, `slot_time_ms`, and `pq_txs_root` are all bound inside `penumbra2-ac-statement-v2` (`ac_statement_replay_resistance`).
+- **Pre-decode DoS cap:** `MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES = 1 MiB` enforced strictly before deserialization.

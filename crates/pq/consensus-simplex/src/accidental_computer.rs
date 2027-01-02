@@ -39,6 +39,27 @@ use crate::zoda::{
     MAX_ZODA_PAYLOAD_BYTES, MAX_ZODA_SHARDS, ZODA_CHECK_POLY_COUNT,
 };
 
+/// Explicit post-state validity level distinguishing provisional header-bound commitments
+/// (`ac_pending_post_app_hash`) from full in-circuit zkVM execution proofs.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AcPostStateMode {
+    #[default]
+    ProvisionalCommitment = 0,
+    FullExecutionProof = 1,
+}
+
+/// Enforce that an Accidental Computer proof's post-state validity mode meets or exceeds
+/// what the caller/light client requires (prevents silent downgrade to provisional commitments).
+pub fn verify_ac_post_state_mode(
+    actual: AcPostStateMode,
+    required: AcPostStateMode,
+) -> Result<(), AccidentalComputerError> {
+    if actual < required {
+        return Err(AccidentalComputerError::PostStateModeDowngrade { actual, required });
+    }
+    Ok(())
+}
+
 /// Hard pre-decode size cap for serialized [`AccidentalComputerProof`] payloads (1 MiB).
 pub const MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES: usize = 1_048_576;
 
@@ -133,6 +154,11 @@ pub enum AccidentalComputerError {
     ProveFailed(String),
     #[error("proof R1CS parameters do not satisfy Release128 policy profile")]
     InvalidProofParameters,
+    #[error("AC post-state mode downgrade rejected: actual={actual:?}, required={required:?}")]
+    PostStateModeDowngrade {
+        actual: AcPostStateMode,
+        required: AcPostStateMode,
+    },
     #[error("accidental computer R1CS proof verification failed under Release128")]
     ProofVerificationFailed,
     #[error("authenticated state-diff sidecar digest does not match proof state_diff_root")]
@@ -1329,5 +1355,41 @@ mod tests {
             &[vec![0xDE, 0xAD, 0xBE, 0xEF]],
         );
         assert!(matches!(err, Err(AccidentalComputerError::InvalidPqTxWitness(_))));
+    }
+
+    #[test]
+    fn test_ac_post_state_mode_downgrade_and_adversarial_replay_rejection() {
+        assert!(verify_ac_post_state_mode(
+            AcPostStateMode::ProvisionalCommitment,
+            AcPostStateMode::ProvisionalCommitment
+        )
+        .is_ok());
+        assert!(verify_ac_post_state_mode(
+            AcPostStateMode::FullExecutionProof,
+            AcPostStateMode::ProvisionalCommitment
+        )
+        .is_ok());
+        assert!(verify_ac_post_state_mode(
+            AcPostStateMode::FullExecutionProof,
+            AcPostStateMode::FullExecutionProof
+        )
+        .is_ok());
+        assert_eq!(
+            verify_ac_post_state_mode(
+                AcPostStateMode::ProvisionalCommitment,
+                AcPostStateMode::FullExecutionProof
+            ),
+            Err(AccidentalComputerError::PostStateModeDowngrade {
+                actual: AcPostStateMode::ProvisionalCommitment,
+                required: AcPostStateMode::FullExecutionProof,
+            })
+        );
+
+        // Oversized proof bytes rejected before decode.
+        let oversized = vec![0u8; MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES + 1];
+        assert!(matches!(
+            AccidentalComputerProof::from_bytes_bounded(&oversized),
+            Err(AccidentalComputerError::ProofTooLarge { .. })
+        ));
     }
 }

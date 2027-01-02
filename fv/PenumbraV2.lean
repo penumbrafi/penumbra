@@ -24,11 +24,15 @@ import PenumbraV2.JoinAndMpc
 import PenumbraV2.SimplexBft
 import PenumbraV2.AccidentalComputer
 import PenumbraV2.FeeMarket2d
+import PenumbraV2.ConsensusFeeEnforce
 import PenumbraV2.GovRuntimeCaps
 import PenumbraV2.RollupPacing
+import PenumbraV2.Stage2Rollup
 import PenumbraV2.PoolTurnstile
 import PenumbraV2.EddyV2Dkg
 import PenumbraV2.EddyV2Mlwe
 import PenumbraV2.EddyV2Circuit
 import PenumbraV2.EddyV2Reveal
+import PenumbraV2.EddyV2QcBridge
+import PenumbraV2.EddyV2EpochLifecycle
 import PenumbraV2.CrossCheck

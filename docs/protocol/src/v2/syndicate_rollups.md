@@ -309,7 +309,25 @@ The pacing state machine is mirrored in Lean 4 at `fv/PenumbraV2/RollupPacing.le
 
 ---
 
-## 11. HTTP API Reference
+## 11. Ethereum Stage-2 Compliance & DA Fee Tank
+
+| L2BEAT Stage-2 Criterion | Status in Penumbra v2 |
+| :--- | :--- |
+| Mandatory ZK validity proof on every block | **Satisfied** (`!zk_proof_verified -> Err`) |
+| Censorship-resistant `ForceExit` escape hatch | **Satisfied** (disjoint `pending_inbox_escrow_micro`) |
+| Permissionless ZK continuation fallback | **Satisfied** (`DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS = 16`) |
+| Mandatory >= 30-day program upgrade exit window | **Satisfied when configured** (`program_upgrade_delay_blocks >= STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS = 1_296_000`; `is_stage2_compliant()`) |
+| Zero external multisig backdoor | **Satisfied** |
+
+Each rollup carries a dedicated `fee_tank_um` ledger (strictly disjoint from
+`pending_inbox_escrow_micro` and `settled_vault_balances_micro`) charged via
+`debit_submit_block_fee(rollup_id, l1_da_bytes, &fee_market)` so `SubmitBlock`
+pays the full 2D L1 fee (`prove_slots` + `da_kib`) without ever endangering
+user `ForceExit` solvency.
+
+---
+
+## 12. HTTP API Reference
 
 All routes are served exclusively under `/syndicates/rollups/*`:
 

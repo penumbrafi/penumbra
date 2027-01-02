@@ -139,3 +139,24 @@ flowchart LR
 4. Launch **E4** to wire `eddy-v2` behind `activation_epoch: None`, benchmark
    end-to-end swap throughput and reveal latency, and only then schedule
    governance/epoch activation.
+
+---
+
+## QC-Indexed `GR(2^64, 8)` Pre-Weighted Reveal (`n = 21..255`)
+
+Scaling threshold decryption beyond tiny committees (`n > 7`) cannot multiply
+scalar smudging noise by integer Lagrange denominators (`O(n!)` growth).
+`crates/pq/consensus-simplex/src/eddy_gr64_bridge.rs` eliminates denominator
+blowup entirely by piggybacking on the finalized Simplex `FinalizeQC` signer
+set `S`:
+
+1. Each signer `j ∈ S` evaluates `λ_j(S) ∈ GR(2^64, 8)` via
+   `zoda_dkg::eval_lagrange_at_zero`.
+2. Signer `j` multiplies `weighted_j = λ_j(S) · s_j` inside `GR(2^64, 8)`.
+3. Signer `j` projects the constant term `u_j = ⟨c1, coeff0(weighted_j)⟩ mod 2^64`.
+4. Only **after** projection does signer `j` add scalar smudging noise
+   `e_smudge,j ∈ [-B, B]`.
+
+All higher `GR(2^64, 8)` cross-terms cancel on summation, leaving strictly
+linear noise `|S| · B < Δ / 2` up to `n = 255` validators (proved in
+`fv/PenumbraV2/EddyV2QcBridge.lean`).

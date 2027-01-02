@@ -8,6 +8,8 @@ pub mod bsc_light_client;
 pub mod chat;
 pub mod cometbft_light_client;
 pub mod custody;
+pub mod eddy_epoch_coordinator;
+pub mod eddy_gr64_bridge;
 pub mod eddy_reveal;
 pub mod escrow;
 pub mod eth_light_client;
@@ -35,8 +37,9 @@ pub mod tournament;
 pub mod syndicate_rollup;
 pub mod syndicate_rollup_zk;
 pub use syndicate_rollup::{
-    evaluate_settlement_policy, SettlementDecision, SettlementPolicy,
+    evaluate_settlement_policy, PendingProgramUpgrade, SettlementDecision, SettlementPolicy,
     DEFAULT_ON_ACTIVITY_MAX_IDLE_BLOCKS, DEFAULT_ON_ACTIVITY_MIN_INTERVAL_BLOCKS,
+    STAGE2_PROGRAM_UPGRADE_DELAY_BLOCKS,
 };
 pub mod watcher;
 pub mod zcash_pq_custody;
@@ -55,12 +58,13 @@ pub use block_proof_prover::{
 };
 pub use accidental_computer::{
     accidental_computer_queries, decide_propose_mode, prove_accidental_computer,
-    prove_accidental_computer_with_pq_txs, state_diff_root, verify_accidental_computer,
-    verify_accidental_computer_fast_path, verify_state_diff_sidecar, AccidentalComputerEpochConfig,
-    AccidentalComputerError, AccidentalComputerProof, AccidentalComputerStatement,
-    ProposeFallbackOutcome, ZodaTranscriptBinding, ACCIDENTAL_COMPUTER_DOMAIN,
-    ACCIDENTAL_COMPUTER_GRIND_BITS, ACCIDENTAL_COMPUTER_LOG_INV_RATE,
-    ACCIDENTAL_COMPUTER_STATE_DIFF_DOMAIN, MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
+    prove_accidental_computer_with_pq_txs, state_diff_root, verify_ac_post_state_mode,
+    verify_accidental_computer, verify_accidental_computer_fast_path, verify_state_diff_sidecar,
+    AcPostStateMode, AccidentalComputerEpochConfig, AccidentalComputerError,
+    AccidentalComputerProof, AccidentalComputerStatement, ProposeFallbackOutcome,
+    ZodaTranscriptBinding, ACCIDENTAL_COMPUTER_DOMAIN, ACCIDENTAL_COMPUTER_GRIND_BITS,
+    ACCIDENTAL_COMPUTER_LOG_INV_RATE, ACCIDENTAL_COMPUTER_STATE_DIFF_DOMAIN,
+    MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
 };
 pub use chat::{
     ChannelSnapshot, ChatError, ChatMessageView, OwnershipTierProof, TieredSyndicateChat,
@@ -72,6 +76,13 @@ pub use custody::{
     BitcoinTaprootCommittee, CustodyChain, CustodyError, FrostCustodySignature,
     FrostRound1Commitment, FrostRound1Secret, OperatorCryptoShare, OrchardThresholdSplit,
     StakeWeightedAllocation, ZcashFrostCommittee,
+};
+pub use eddy_epoch_coordinator::{
+    BatchSwapTotals, CoordinatorError, EddyEpochCoordinator, MAX_COORDINATOR_RETAINED_HEIGHTS,
+};
+pub use eddy_gr64_bridge::{
+    decrypt_qc_gr64, pre_decrypt_qc_gr64, select_fallback_quorum, QcBridgeError,
+    QcPreweightedPartial,
 };
 pub use eddy_reveal::{
     flow_pair_digest, EddyRevealMetrics, EddyV2EpochConfig, FlowDecryptCollector, RevealError,
@@ -126,7 +137,7 @@ pub use replicated::{
     verify_observer_block_qc, ArchivedReplicatedBlock, CompactProposalMetrics,
     ConsensusFaultEvidence, EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec,
     PersistedReplicatedHwm, ReplicatedConsensusHandle, ReplicatedFinalizedBlock,
-    ReplicatedP2pConfig, ReplicatedWireMsg, effective_max_block_pq_bytes,
+    ReplicatedP2pConfig, ReplicatedWireMsg, effective_caps_with_gov, effective_max_block_pq_bytes,
     effective_max_block_pq_txs, DEFAULT_ACTIVE_VALIDATOR_LIMIT, MAX_BLOCK_PQ_BYTES,
     MAX_BLOCK_PQ_TXS,
 };

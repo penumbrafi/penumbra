@@ -41,6 +41,11 @@ use tokio::sync::{mpsc, Mutex};
 
 use super::{parse_id, BuyerChannel, ComputeBook, Ctx, UM};
 
+#[path = "anthropic.rs"]
+pub mod anthropic;
+#[path = "prepay.rs"]
+pub mod prepay;
+
 /// Unknown providers get channels of at most this many credits ...
 const PROBATION_CREDITS: u64 = 10;
 /// ... lasting at most this many blocks, until this many good requests.
@@ -1152,10 +1157,124 @@ async fn health(State(s): State<Arc<Shared>>) -> impl IntoResponse {
     )
 }
 
+async fn anthropic_messages(
+    State(s): State<Arc<Shared>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let want_stream = body["stream"].as_bool().unwrap_or(false);
+    let model = body["model"].as_str().unwrap_or("").to_string();
+    let mut oai_req = anthropic::anthropic_to_openai_request(&body);
+    oai_req["stream"] = serde_json::json!(false);
+    let _g = s.lock.clone().lock_owned().await;
+    match s.gw.chat(oai_req, _g).await {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                return resp;
+            }
+            let bytes = match axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024).await {
+                Ok(b) => b,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({ "error": { "message": e.to_string() } })),
+                    )
+                        .into_response();
+                }
+            };
+            let oai_json: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or_default();
+            let ant = anthropic::openai_to_anthropic_response(&oai_json, &model);
+            if want_stream {
+                let payload = anthropic::anthropic_sse_events_from_response(&ant).join("");
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from(payload))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            } else {
+                (StatusCode::OK, Json(ant)).into_response()
+            }
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": { "message": format!("{e:#}") } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn embeddings(
+    State(s): State<Arc<Shared>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let model = body["model"].as_str().unwrap_or("");
+    let bound_bytes = prepay::embeddings_prompt_bytes(&body["input"]);
+    let _g = s.lock.clone().lock_owned().await;
+    let specs = match extract_model_specs(&body) {
+        Ok(sp) if !sp.is_empty() => sp,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": { "message": format!("invalid embeddings model {model:?}") } })),
+            )
+                .into_response();
+        }
+    };
+    let candidates = match s.gw.candidates(&specs).await {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": { "message": "no providers available for embeddings model" } })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": { "message": e.to_string() } })),
+            )
+                .into_response();
+        }
+    };
+    let mut rep = Reputation::load(&s.gw.rep_path);
+    let mut last_err = String::from("all embeddings providers failed");
+    for sku in candidates.into_iter().take(MAX_FAILOVER_ATTEMPTS) {
+        let mut fwd = body.clone();
+        fwd["model"] = serde_json::json!(sku.model_id);
+        let url = format!("{}/v1/embeddings", sku.endpoint);
+        match s.gw.client.post(&url).json(&fwd).send().await {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(mut v) = r.json::<serde_json::Value>().await {
+                    let units = prepay::embeddings_bound_units(&body["input"], sku.tokens_per_credit);
+                    v["penumbra_gateway"] = serde_json::json!({
+                        "provider": sku.provider_id,
+                        "bound_bytes": bound_bytes,
+                        "bound_units": units,
+                    });
+                    rep.providers.entry(sku.provider_id).or_default().ok += 1;
+                    rep.save(&s.gw.rep_path);
+                    return (StatusCode::OK, Json(v)).into_response();
+                }
+            }
+            Ok(r) => last_err = format!("embeddings HTTP {}", r.status()),
+            Err(e) => last_err = format!("embeddings transport error: {e}"),
+        }
+    }
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({ "error": { "message": last_err } })),
+    )
+        .into_response()
+}
+
 pub async fn serve(gw: Gw, bind: SocketAddr) -> Result<()> {
-    println!("penumbra-2 compute gateway on http://{bind}/v1 (OpenAI/OpenRouter-compatible)");
+    println!("penumbra-2 compute gateway on http://{bind}/v1 (OpenAI/OpenRouter/Anthropic-compatible)");
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/embeddings", post(embeddings))
         .route("/v1/models", get(models))
         .route("/v1/providers", get(providers))
         .route("/health", get(health))
