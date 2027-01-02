@@ -248,6 +248,14 @@ impl SimplexValidatorNode {
         Ok(self.signer.sign_notarize(header.view, &digest))
     }
 
+    /// Sign a stateless PQ `NotarizeVote` for a header whose ZODA shard has already been verified
+    /// by the caller via `verify_shard_for_config(&header.zoda_root, shard, expected_cfg)` (avoids
+    /// running the 4 Fiat-Shamir RS consistency checks twice on the hot proposal path).
+    pub fn sign_notarize_verified_header(&mut self, header: &SimplexBlockHeader) -> NotarizeVote {
+        let digest = header.digest();
+        self.signer.sign_notarize(header.view, &digest)
+    }
+
     /// Fast preimage-reveal Finalize vote (after observing 2f+1 notarizations).
     pub fn sign_finalize_fast(&mut self, header: &SimplexBlockHeader) -> (FinalizeFastVote, FinalizeFullVote) {
         let digest = header.digest();

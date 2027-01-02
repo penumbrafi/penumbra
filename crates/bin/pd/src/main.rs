@@ -869,6 +869,7 @@ async fn main() -> anyhow::Result<()> {
             archive,
             jmt_keep_versions,
             jmt_in_place,
+            compact_proposals,
         } => {
             let file_cfg = match home.as_deref() {
                 Some(dir) => pd::simplex_join::SimplexNodeConfig::load_from_home(dir)?,
@@ -970,6 +971,7 @@ async fn main() -> anyhow::Result<()> {
                         validator_seed_file: eff_validator_seed_file,
                         validators_public_file: eff_validators_public_file,
                         epoch_upper_depth: eff_epoch_upper_depth,
+                        compact_proposals,
                     }),
                     None,
                 )

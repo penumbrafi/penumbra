@@ -389,6 +389,10 @@ pub enum RootCommand {
         /// Must be enabled on a fresh DB; mutually exclusive with `--archive`.
         #[clap(long, env = "PENUMBRA_JMT_IN_PLACE", conflicts_with = "archive")]
         jmt_in_place: bool,
+        /// Send compact shard-only `ProposeCompact` proposals (ordered tx IDs + ZODA shard)
+        /// instead of full block payloads on every peer unicast. Default `false` for rolling upgrades.
+        #[clap(long, env = "PENUMBRA_COMPACT_PROPOSALS", default_value_t = false)]
+        compact_proposals: bool,
     },
     /// Run an isolated operator threshold custody signer holding ONLY this operator's OsRng share.
     CustodyNode {

@@ -960,6 +960,7 @@ pub async fn run_pq_node(
         validator_identities,
         validator_bonsai_pks,
         mainnet_mode,
+        compact_proposals: false,
     })
     .await
     .map_err(|e| anyhow!("{e}"))?;

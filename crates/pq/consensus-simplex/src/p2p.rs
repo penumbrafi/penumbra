@@ -13,7 +13,7 @@
 //! - `Nullify`: if a slot leader is offline/slow past `nullify_timeout_ms`, validators broadcast
 //!   a `144 B` `NullifyVote(view)` + upper path; `>= 2f + 1` advances to `view + 1` cleanly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -39,9 +39,14 @@ use crate::simplex::{
     ConsensusApp, CustodyEpochInfo, PqPoolApp, SimplexBlockHeader, SimplexValidatorNode,
     ValidatorIdentity,
 };
-use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
+use crate::zoda::{
+    encode_block_da, reconstruct_and_verify_for_config, verify_shard_for_config, ZodaConfig,
+    ZodaShard,
+};
 
 const MAX_MEMPOOL_TXS: usize = 1024;
+const P2P_RECENT_TX_CACHE_CAP: usize = 256;
+const P2P_COMPACT_RECONSTRUCT_AFTER_MS: u64 = 150;
 pub const EPOCH_UPPER_DEPTH: usize = 4; // 16 subtrees * 32 views = 512 views per epoch
 const MAX_CLOCK_SKEW_MS: u64 = 250;
 
@@ -80,6 +85,36 @@ pub enum P2pMessage {
         subtree_root: Hash16,
         upper_path: Vec<Hash16>,
     },
+    /// Compact leader proposal: ordered tx IDs + peer's unique ZODA shard.
+    /// Appended at the end of `P2pMessage` to preserve `postcard` enum tags mid-rollout.
+    ProposeCompact {
+        header: SimplexBlockHeader,
+        tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+    },
+    /// Pull missing tx bodies referenced by an active compact proposal.
+    RequestProposalTxs {
+        view: u64,
+        header_digest: Hash32,
+        tx_ids: Vec<Hash32>,
+    },
+    /// Response carrying requested tx bodies (matched by `tx_waiter_key` on receipt).
+    ProposalTxs {
+        view: u64,
+        header_digest: Hash32,
+        tx_blobs: Vec<Vec<u8>>,
+    },
+    /// Pull a peer's stored ZODA shard for `(view, header_digest)` when reconstructing DA.
+    RequestShard {
+        view: u64,
+        header_digest: Hash32,
+    },
+    /// Response carrying one peer's stored ZODA shard for `(view, header_digest)`.
+    ShardResponse {
+        view: u64,
+        header_digest: Hash32,
+        shard: ZodaShard,
+    },
 }
 
 /// Configuration for one independent multi-process `pd pq-node` validator.
@@ -112,6 +147,9 @@ pub struct P2pNodeConfig {
     /// Mainnet lockdown: forbids default devnet seeds, requires explicit `validator_seed` +
     /// `validator_identities` + `validator_bonsai_pks`, and enforces `SecurityProfile::Qrom128` + 10% turnstile breaker.
     pub mainnet_mode: bool,
+    /// When `true`, leader sends `ProposeCompact` (ordered tx IDs + unique ZODA shard) instead
+    /// of full `Propose`. Defaults to `false` during rolling upgrades.
+    pub compact_proposals: bool,
 }
 
 /// Result returned to RPC callers once a submitted transaction finalizes across `>= 2f + 1` peers.
@@ -689,6 +727,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         peers: cfg.peers,
         peer_outboxes,
         zoda_cfg,
+        compact_proposals: cfg.compact_proposals,
         quorum,
         quorum_power,
         slot_ms: cfg.slot_ms,
@@ -716,6 +755,9 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         view_tx_pending_since_ms: None,
         proposals: BTreeMap::new(),
         buffered_proposals: BTreeMap::new(),
+        pending_compact: BTreeMap::new(),
+        recent_txs: VecDeque::new(),
+        received_shards: BTreeMap::new(),
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
         nullifies: BTreeMap::new(),
@@ -736,11 +778,36 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
     })
 }
 
+enum BufferedP2pProposal {
+    Full {
+        header: SimplexBlockHeader,
+        tx_blobs: Vec<Vec<u8>>,
+        shard: ZodaShard,
+    },
+    Compact {
+        header: SimplexBlockHeader,
+        tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+    },
+}
+
+struct PendingP2pCompactAssembly {
+    header: SimplexBlockHeader,
+    header_digest: Hash32,
+    tx_ids: Vec<Hash32>,
+    my_shard: ZodaShard,
+    resolved: BTreeMap<Hash32, Vec<u8>>,
+    shards: BTreeMap<usize, ZodaShard>,
+    started_ms: u64,
+    requested_reconstruct: bool,
+}
+
 struct SimplexP2pActor {
     my_index: usize,
     peers: Vec<SocketAddr>,
     peer_outboxes: Vec<Option<mpsc::Sender<Arc<Vec<u8>>>>>,
     zoda_cfg: ZodaConfig,
+    compact_proposals: bool,
     #[allow(dead_code)]
     quorum: usize,
     quorum_power: u128,
@@ -770,7 +837,10 @@ struct SimplexP2pActor {
     /// Wall-clock ms when the current view first had a pending tx (drives offline-leader timeout).
     view_tx_pending_since_ms: Option<u64>,
     proposals: BTreeMap<u64, StagedProposal>,
-    buffered_proposals: BTreeMap<u64, (SimplexBlockHeader, Vec<Vec<u8>>, ZodaShard)>,
+    buffered_proposals: BTreeMap<u64, BufferedP2pProposal>,
+    pending_compact: BTreeMap<u64, PendingP2pCompactAssembly>,
+    recent_txs: VecDeque<(Hash32, Vec<u8>)>,
+    received_shards: BTreeMap<(u64, Hash32), ZodaShard>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
     finalizes: BTreeMap<u64, BTreeMap<usize, FinalizeFastVote>>,
     nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
@@ -931,9 +1001,187 @@ impl SimplexP2pActor {
                 {
                     self.buffered_proposals
                         .entry(header.view)
-                        .or_insert((header, tx_blobs, shard));
+                        .or_insert(BufferedP2pProposal::Full {
+                            header,
+                            tx_blobs,
+                            shard,
+                        });
                 } else {
                     self.handle_propose(from_peer, header, tx_blobs, shard);
+                }
+            }
+            P2pMessage::ProposeCompact {
+                header,
+                tx_ids,
+                shard,
+            } => {
+                let expected_leader = (header.view as usize) % self.peers.len();
+                if from_peer.is_some_and(|p| p != expected_leader) {
+                    return;
+                }
+                if tx_ids.len() > MAX_MEMPOOL_TXS
+                    || header.da_payload_bytes as usize > MAX_P2P_FRAME_BYTES
+                {
+                    return;
+                }
+                if header.view > self.view
+                    && header.view <= self.view.saturating_add(4)
+                    && header.height == self.height + 1
+                {
+                    self.buffered_proposals
+                        .entry(header.view)
+                        .or_insert(BufferedP2pProposal::Compact {
+                            header,
+                            tx_ids,
+                            shard,
+                        });
+                } else {
+                    self.handle_propose_compact(from_peer, header, tx_ids, shard);
+                }
+            }
+            P2pMessage::RequestProposalTxs {
+                view,
+                header_digest,
+                tx_ids,
+            } => {
+                if tx_ids.len() > MAX_MEMPOOL_TXS
+                    || view < self.view.saturating_sub(2)
+                    || view > self.view.saturating_add(4)
+                {
+                    return;
+                }
+                let Some(reply_peer) = from_peer else {
+                    return;
+                };
+                if reply_peer >= self.peers.len() || reply_peer == self.my_index {
+                    return;
+                }
+                let known = self
+                    .proposals
+                    .get(&view)
+                    .is_some_and(|p| p.header_digest == header_digest)
+                    || self.received_shards.contains_key(&(view, header_digest));
+                if !known {
+                    return;
+                }
+                let mut tx_blobs = Vec::new();
+                let mut total_bytes = 0usize;
+                for id in &tx_ids {
+                    if let Some(b) = self.lookup_tx(id) {
+                        if total_bytes.saturating_add(b.len()) > MAX_P2P_FRAME_BYTES - 4096 {
+                            break;
+                        }
+                        total_bytes = total_bytes.saturating_add(b.len());
+                        tx_blobs.push(b);
+                    }
+                }
+                if !tx_blobs.is_empty() {
+                    send_msg_outbox(
+                        &self.peer_outboxes,
+                        reply_peer,
+                        &P2pMessage::ProposalTxs {
+                            view,
+                            header_digest,
+                            tx_blobs,
+                        },
+                    );
+                }
+            }
+            P2pMessage::ProposalTxs {
+                view,
+                header_digest,
+                tx_blobs,
+            } => {
+                if tx_blobs.len() > MAX_MEMPOOL_TXS {
+                    return;
+                }
+                let ready = {
+                    let Some(a) = self.pending_compact.get_mut(&view) else {
+                        return;
+                    };
+                    if a.header_digest != header_digest {
+                        return;
+                    }
+                    for b in tx_blobs {
+                        let k = tx_waiter_key(&b);
+                        if a.tx_ids.contains(&k) {
+                            a.resolved.insert(k, b);
+                        }
+                    }
+                    a.tx_ids.iter().all(|id| a.resolved.contains_key(id))
+                };
+                if !ready {
+                    return;
+                }
+                if let Some(a) = self.pending_compact.remove(&view) {
+                    let ordered: Vec<Vec<u8>> = a
+                        .tx_ids
+                        .iter()
+                        .filter_map(|id| a.resolved.get(id).cloned())
+                        .collect();
+                    self.finish_assembled_proposal(a.header, ordered, a.my_shard, Instant::now());
+                }
+            }
+            P2pMessage::RequestShard {
+                view,
+                header_digest,
+            } => {
+                if view < self.view.saturating_sub(2) || view > self.view.saturating_add(4) {
+                    return;
+                }
+                let Some(reply_peer) = from_peer else {
+                    return;
+                };
+                if let Some(shard) = self.received_shards.get(&(view, header_digest)).cloned() {
+                    send_msg_outbox(
+                        &self.peer_outboxes,
+                        reply_peer,
+                        &P2pMessage::ShardResponse {
+                            view,
+                            header_digest,
+                            shard,
+                        },
+                    );
+                }
+            }
+            P2pMessage::ShardResponse {
+                view,
+                header_digest,
+                shard,
+            } => {
+                let zoda_cfg = self.zoda_cfg;
+                let ready = {
+                    let Some(a) = self.pending_compact.get_mut(&view) else {
+                        return;
+                    };
+                    if a.header_digest != header_digest
+                        || shard.original_len as u64 != a.header.da_payload_bytes
+                        || !verify_shard_for_config(&a.header.zoda_root, &shard, zoda_cfg)
+                    {
+                        return;
+                    }
+                    a.shards.entry(shard.index).or_insert(shard);
+                    a.shards.len() >= zoda_cfg.k
+                };
+                if !ready {
+                    return;
+                }
+                if let Some(a) = self.pending_compact.remove(&view) {
+                    let shards: Vec<ZodaShard> = a.shards.values().cloned().collect();
+                    if let Ok(payload) =
+                        reconstruct_and_verify_for_config(&a.header.zoda_root, &shards, zoda_cfg)
+                    {
+                        if let Ok(blobs) = postcard::from_bytes::<Vec<Vec<u8>>>(&payload) {
+                            if blobs.len() as u32 == a.header.tx_count {
+                                self.finish_assembled_proposal(
+                                    a.header,
+                                    blobs,
+                                    a.my_shard,
+                                    Instant::now(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             P2pMessage::Notarize {
@@ -978,11 +1226,72 @@ impl SimplexP2pActor {
     ///    snapshot the entire mempool batch into ONE ZODA-encoded Simplex block!
     /// 2. If `now >= deadline(view)` with pending txs and no proposal/finality from the leader,
     ///    emit our `144 B` `NullifyVote(view)` so `>= 2f+1` peers cleanly skip the offline leader!
+    fn cache_recent_tx(&mut self, key: Hash32, bytes: Vec<u8>) {
+        if self.recent_txs.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        while self.recent_txs.len() >= P2P_RECENT_TX_CACHE_CAP {
+            self.recent_txs.pop_front();
+        }
+        self.recent_txs.push_back((key, bytes));
+    }
+
+    fn lookup_tx(&self, key: &Hash32) -> Option<Vec<u8>> {
+        self.mempool
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, b)| b.clone())
+            .or_else(|| {
+                self.recent_txs
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, b)| b.clone())
+            })
+    }
+
+    fn replay_buffered_proposal(&mut self) {
+        if let Some(buf) = self.buffered_proposals.remove(&self.view) {
+            match buf {
+                BufferedP2pProposal::Full {
+                    header,
+                    tx_blobs,
+                    shard,
+                } => {
+                    let leader = (header.view as usize) % self.peers.len();
+                    self.handle_propose(Some(leader), header, tx_blobs, shard);
+                }
+                BufferedP2pProposal::Compact {
+                    header,
+                    tx_ids,
+                    shard,
+                } => {
+                    let leader = (header.view as usize) % self.peers.len();
+                    self.handle_propose_compact(Some(leader), header, tx_ids, shard);
+                }
+            }
+        }
+    }
+
     fn on_clock_tick(&mut self) {
+        let now = now_unix_ms();
+        if let Some(a) = self.pending_compact.get_mut(&self.view) {
+            if !a.requested_reconstruct
+                && now.saturating_sub(a.started_ms) >= P2P_COMPACT_RECONSTRUCT_AFTER_MS
+            {
+                a.requested_reconstruct = true;
+                let digest = a.header_digest;
+                broadcast_msg_outbox(
+                    &self.peer_outboxes,
+                    &P2pMessage::RequestShard {
+                        view: self.view,
+                        header_digest: digest,
+                    },
+                );
+            }
+        }
         if self.mempool.is_empty() {
             return;
         }
-        let now = now_unix_ms();
         let slot_open = self.slot_open_ms(self.view);
 
         // 1. Leader proposes the entire batched mempool once the JAM slot opens.
@@ -1137,14 +1446,30 @@ impl SimplexP2pActor {
             return;
         }
 
+        let header_digest = header.digest();
+        let tx_ids: Vec<Hash32> = valid_blobs.iter().map(|b| tx_waiter_key(b)).collect();
+        for (k, b) in tx_ids.iter().zip(valid_blobs.iter()) {
+            self.cache_recent_tx(*k, b.clone());
+        }
+        self.received_shards
+            .insert((view, header_digest), encoded_da.shards[self.my_index].clone());
+
         for (i, &peer_addr) in self.peers.iter().enumerate() {
             if i == self.my_index {
                 continue;
             }
-            let msg = P2pMessage::Propose {
-                header: header.clone(),
-                tx_blobs: valid_blobs.clone(),
-                shard: encoded_da.shards[i].clone(),
+            let msg = if self.compact_proposals {
+                P2pMessage::ProposeCompact {
+                    header: header.clone(),
+                    tx_ids: tx_ids.clone(),
+                    shard: encoded_da.shards[i].clone(),
+                }
+            } else {
+                P2pMessage::Propose {
+                    header: header.clone(),
+                    tx_blobs: valid_blobs.clone(),
+                    shard: encoded_da.shards[i].clone(),
+                }
             };
             let _ = peer_addr;
             send_msg_outbox(&self.peer_outboxes, i, &msg);
@@ -1167,22 +1492,21 @@ impl SimplexP2pActor {
         }
     }
 
-    fn handle_propose(
-        &mut self,
+    fn validate_header_and_shard(
+        &self,
         from_peer: Option<usize>,
-        header: SimplexBlockHeader,
-        tx_blobs: Vec<Vec<u8>>,
-        shard: ZodaShard,
-    ) {
+        header: &SimplexBlockHeader,
+        shard: &ZodaShard,
+    ) -> bool {
         let expected_leader = (header.view as usize) % self.peers.len();
         if from_peer.is_some_and(|p| p != expected_leader) {
-            return;
+            return false;
         }
         if !self.node.epoch_tree().registration().contains(header.view) {
-            return;
+            return false;
         }
         if header.view != self.view || header.height != self.height + 1 {
-            return;
+            return false;
         }
         if header.parent_hash != self.last_header_digest {
             tracing::warn!(
@@ -1190,10 +1514,10 @@ impl SimplexP2pActor {
                 view = header.view,
                 "ignoring proposal with mismatched parent_hash"
             );
-            return;
+            return false;
         }
         if self.proposals.contains_key(&header.view) {
-            return;
+            return false;
         }
         // JAM deterministic clock guard: reject proposals arriving early beyond MAX_CLOCK_SKEW_MS!
         if self.slot_ms > 0 {
@@ -1204,29 +1528,43 @@ impl SimplexP2pActor {
                     view = header.view,
                     "rejecting early proposal before JAM slot open"
                 );
-                return;
+                return false;
             }
         }
-
-        let t0 = Instant::now();
-
-        // 1. Validate header fields & ZODA-gated verification: verify OUR unique shard FIRST!
-        if tx_blobs.is_empty()
-            || header.tx_count as usize != tx_blobs.len()
-            || shard.k != self.zoda_cfg.k
-            || shard.n != self.zoda_cfg.n
-            || shard.index != self.my_index
-            || !verify_shard(&header.zoda_root, &shard)
+        // Single upfront ZODA shard verification (includes exact config, index, and original_len).
+        if shard.index != self.my_index
+            || shard.original_len as u64 != header.da_payload_bytes
+            || !verify_shard_for_config(&header.zoda_root, shard, self.zoda_cfg)
         {
             tracing::warn!(
                 validator = self.my_index,
                 view = header.view,
-                "rejecting proposal: invalid header counts or ZODA DA shard"
+                "rejecting proposal: invalid ZODA DA shard"
+            );
+            return false;
+        }
+        true
+    }
+
+    fn finish_assembled_proposal(
+        &mut self,
+        header: SimplexBlockHeader,
+        tx_blobs: Vec<Vec<u8>>,
+        shard: ZodaShard,
+        t0: Instant,
+    ) {
+        if tx_blobs.is_empty() || header.tx_count as usize != tx_blobs.len() {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                "rejecting proposal: invalid header counts"
             );
             return;
         }
 
-        // 2. Verify payload matches ZODA commitment & header.da_payload_bytes.
+        // Verify payload matches ZODA commitment & header.da_payload_bytes.
+        // (`verify_shard_for_config` checks RS consistency; re-encoding binds the systematic tx
+        // bytes we execute to `header.zoda_root`.)
         let Ok(da_payload) = postcard::to_allocvec(&tx_blobs) else {
             return;
         };
@@ -1250,7 +1588,7 @@ impl SimplexP2pActor {
             return;
         }
 
-        // 3. Deterministically stage & verify all Ligerito HVZK + WOTS+C transactions in the batch!
+        // Deterministically stage & verify all Ligerito HVZK + WOTS+C transactions in the batch!
         let mut tx_placements = Vec::with_capacity(tx_blobs.len());
         let mut staged = self.app.clone();
         if staged.begin_block(header.height, header.view).is_err() {
@@ -1286,14 +1624,8 @@ impl SimplexP2pActor {
             return;
         }
 
-        // 4. Verify DA shard strictly BEFORE persisting vote WAL & signing NotarizeVote!
+        // Persist vote WAL & sign NotarizeVote (shard already verified once in validate_header_and_shard).
         if self.notarized_views.contains_key(&header.view) {
-            return;
-        }
-        if !crate::zoda::verify_shard_for_config(&header.zoda_root, &shard, self.zoda_cfg)
-            || shard.index != self.my_index
-        {
-            tracing::warn!(validator = self.my_index, "rejecting proposal: invalid ZODA shard before WAL");
             return;
         }
         self.notarized_views.insert(header.view, true);
@@ -1301,20 +1633,15 @@ impl SimplexP2pActor {
             self.notarized_views.remove(&header.view);
             return;
         }
-        let vote = match self.node.verify_da_and_notarize(&header, &shard, self.zoda_cfg) {
-            Ok(v) => v,
-            Err(e) => {
-                self.notarized_views.remove(&header.view);
-                let _ = self.persist_vote_wal();
-                tracing::warn!(validator = self.my_index, "notarize failed: {e}");
-                return;
-            }
-        };
+        let vote = self.node.sign_notarize_verified_header(&header);
         let header_digest = header.digest();
         let vote_bytes = vote.to_bytes();
         let subtree_root = self.identities[self.my_index].epoch_root;
         let upper_path = self.node.upper_path_for_view(header.view);
 
+        self.received_shards
+            .insert((header.view, header_digest), shard.clone());
+        self.pending_compact.remove(&header.view);
         self.proposals.insert(
             header.view,
             StagedProposal {
@@ -1345,6 +1672,84 @@ impl SimplexP2pActor {
         );
 
         self.try_advance_view(header.view);
+    }
+
+    fn handle_propose(
+        &mut self,
+        from_peer: Option<usize>,
+        header: SimplexBlockHeader,
+        tx_blobs: Vec<Vec<u8>>,
+        shard: ZodaShard,
+    ) {
+        if !self.validate_header_and_shard(from_peer, &header, &shard) {
+            return;
+        }
+        let header_digest = header.digest();
+        self.received_shards
+            .insert((header.view, header_digest), shard.clone());
+        self.finish_assembled_proposal(header, tx_blobs, shard, Instant::now());
+    }
+
+    fn handle_propose_compact(
+        &mut self,
+        from_peer: Option<usize>,
+        header: SimplexBlockHeader,
+        tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+    ) {
+        if tx_ids.is_empty() || tx_ids.len() as u32 != header.tx_count {
+            return;
+        }
+        if !self.validate_header_and_shard(from_peer, &header, &shard) {
+            return;
+        }
+        let header_digest = header.digest();
+        self.received_shards
+            .insert((header.view, header_digest), shard.clone());
+
+        let mut resolved = BTreeMap::new();
+        let mut missing = Vec::new();
+        for id in &tx_ids {
+            if let Some(b) = self.lookup_tx(id) {
+                resolved.insert(*id, b);
+            } else {
+                missing.push(*id);
+            }
+        }
+        if missing.is_empty() {
+            let ordered: Vec<Vec<u8>> = tx_ids
+                .iter()
+                .filter_map(|id| resolved.get(id).cloned())
+                .collect();
+            self.finish_assembled_proposal(header, ordered, shard, Instant::now());
+            return;
+        }
+        let mut shards = BTreeMap::new();
+        shards.insert(shard.index, shard.clone());
+        let view = header.view;
+        self.pending_compact.insert(
+            view,
+            PendingP2pCompactAssembly {
+                header,
+                header_digest,
+                tx_ids,
+                my_shard: shard,
+                resolved,
+                shards,
+                started_ms: now_unix_ms(),
+                requested_reconstruct: false,
+            },
+        );
+        let expected_leader = (view as usize) % self.peers.len();
+        send_msg_outbox(
+            &self.peer_outboxes,
+            expected_leader,
+            &P2pMessage::RequestProposalTxs {
+                view,
+                header_digest,
+                tx_ids: missing,
+            },
+        );
     }
 
     fn handle_notarize(
@@ -1488,10 +1893,7 @@ impl SimplexP2pActor {
             };
             self.prune_old_views();
             self.refresh_snapshot();
-            if let Some((hdr, blobs, sh)) = self.buffered_proposals.remove(&self.view) {
-                let leader = (hdr.view as usize) % self.peers.len();
-                self.handle_propose(Some(leader), hdr, blobs, sh);
-            }
+            self.replay_buffered_proposal();
             tracing::info!(
                 validator = self.my_index,
                 nullified_view = view,
@@ -1507,6 +1909,9 @@ impl SimplexP2pActor {
     fn prune_old_views(&mut self) {
         self.proposals.retain(|&v, _| v >= self.view);
         self.buffered_proposals.retain(|&v, _| v >= self.view);
+        self.pending_compact.retain(|&v, _| v >= self.view);
+        self.received_shards
+            .retain(|&(v, _), _| v >= self.view.saturating_sub(4));
         self.notarizes.retain(|&v, _| v >= self.view);
         self.finalizes.retain(|&v, _| v >= self.view);
         self.nullifies.retain(|&v, _| v >= self.view);
@@ -1725,10 +2130,7 @@ impl SimplexP2pActor {
 
                 self.prune_old_views();
                 self.refresh_snapshot();
-                if let Some((hdr, blobs, sh)) = self.buffered_proposals.remove(&self.view) {
-                    let leader = (hdr.view as usize) % self.peers.len();
-                    self.handle_propose(Some(leader), hdr, blobs, sh);
-                }
+                self.replay_buffered_proposal();
 
                 tracing::info!(
                     validator = self.my_index,
@@ -1801,6 +2203,7 @@ mod tests {
                 validator_identities: None,
                 validator_bonsai_pks: None,
                 mainnet_mode: false,
+                compact_proposals: false,
             })
             .await
             .expect("spawn p2p node");
@@ -1938,6 +2341,7 @@ mod tests {
                 validator_identities: None,
                 validator_bonsai_pks: None,
                 mainnet_mode: false,
+                compact_proposals: false,
             })
             .await
             .expect("spawn p2p node");
@@ -1994,6 +2398,7 @@ mod tests {
             validator_identities: None,
             validator_bonsai_pks: None,
             mainnet_mode: true,
+            compact_proposals: false,
         })
         .await;
         assert!(fail_res.is_err(), "mainnet_mode must fail closed without explicit seed/identities");
@@ -2039,6 +2444,7 @@ mod tests {
                 validator_identities: Some(public_ids.clone()),
                 validator_bonsai_pks: Some(public_bonsai_pks.clone()),
                 mainnet_mode: true,
+                compact_proposals: false,
             })
             .await
             .expect("spawn isolated-secret mainnet validator");
