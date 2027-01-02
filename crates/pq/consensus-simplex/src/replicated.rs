@@ -42,6 +42,12 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
+use crate::accidental_computer::{
+    decide_propose_mode, prove_accidental_computer, state_diff_root,
+    verify_accidental_computer_fast_path, verify_state_diff_sidecar,
+    AccidentalComputerEpochConfig, AccidentalComputerProof, AccidentalComputerStatement,
+    ProposeFallbackOutcome, ZodaTranscriptBinding, MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
+};
 use crate::block_proof::{BlockProofKind, BlockProofStatement};
 use crate::p2p::EPOCH_UPPER_DEPTH;
 use crate::pq_transport::{PeerRateLimiter, PqAuthSession};
@@ -375,6 +381,43 @@ pub enum ReplicatedWireMsg {
         header_digest: Hash32,
         shard: ZodaShard,
     },
+    /// Critical-path Accidental Computer proposal: ordered tx IDs + peer's unique ZODA shard
+    /// + `Release128` proof binding `zoda_root` + optional authenticated state-diff sidecar.
+    /// Appended at the end of `ReplicatedWireMsg` to preserve all existing `postcard` tags.
+    ProposeAccidentalComputer {
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+        proof: Box<AccidentalComputerProof>,
+        state_diff_bytes: Option<Vec<u8>>,
+    },
+}
+
+/// Snapshot of epoch-gated Accidental Computer proposal/verification counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccidentalComputerMetrics {
+    pub ac_proposals_sent: u64,
+    pub ac_proposals_verified: u64,
+    pub ac_fallbacks: u64,
+}
+
+#[derive(Default)]
+struct AccidentalComputerCounters {
+    ac_proposals_sent: AtomicU64,
+    ac_proposals_verified: AtomicU64,
+    ac_fallbacks: AtomicU64,
+}
+
+impl AccidentalComputerCounters {
+    fn snapshot(&self) -> AccidentalComputerMetrics {
+        AccidentalComputerMetrics {
+            ac_proposals_sent: self.ac_proposals_sent.load(Ordering::Relaxed),
+            ac_proposals_verified: self.ac_proposals_verified.load(Ordering::Relaxed),
+            ac_fallbacks: self.ac_fallbacks.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Snapshot of compact-proposal bandwidth & mempool-diff counters.
@@ -436,6 +479,11 @@ pub struct ReplicatedP2pConfig {
     /// When `true`, leader sends `ProposeCompact` (ordered tx IDs + unique ZODA shard) instead
     /// of full `Propose`. Defaults to `false` during rolling upgrades.
     pub compact_proposals: bool,
+    /// Domain-separated chain ID hash bound into Accidental Computer proof statements.
+    pub chain_id_hash: Hash32,
+    /// Deterministic epoch-boundary activation config for Accidental Computer mode.
+    /// Defaults to disabled (`activation_epoch: None`).
+    pub accidental_computer: AccidentalComputerEpochConfig,
 }
 
 /// One finalized block delivered in lock-step to `pd simplex-start`'s v1+v2 execution loop.
@@ -607,6 +655,7 @@ pub struct ReplicatedConsensusHandle {
     shared_epoch_announces: Arc<RwLock<Vec<EpochAnnouncePayload>>>,
     shared_pending_schedules: Arc<RwLock<Vec<EpochValidatorSetSchedule>>>,
     compact_metrics: Arc<CompactProposalCounters>,
+    ac_metrics: Arc<AccidentalComputerCounters>,
     zoda_cfg: ZodaConfig,
 }
 
@@ -777,6 +826,11 @@ impl ReplicatedConsensusHandle {
     /// Snapshot compact-proposal counters (hits, misses, reconstructions, wire bytes, pull counts).
     pub fn compact_proposal_metrics(&self) -> CompactProposalMetrics {
         self.compact_metrics.snapshot()
+    }
+
+    /// Snapshot epoch-gated Accidental Computer counters (sent, verified, fallbacks).
+    pub fn ac_proposal_metrics(&self) -> AccidentalComputerMetrics {
+        self.ac_metrics.snapshot()
     }
 
     /// Inject a raw wire message (used by adversarial fault-detection tests).
@@ -1040,6 +1094,15 @@ enum BufferedReplicatedProposal {
         pq_tx_ids: Vec<Hash32>,
         shard: ZodaShard,
     },
+    AccidentalComputer {
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+        proof: Box<AccidentalComputerProof>,
+        state_diff_bytes: Option<Vec<u8>>,
+    },
 }
 
 #[derive(Clone)]
@@ -1055,6 +1118,10 @@ struct PendingCompactAssembly {
     shards: BTreeMap<usize, ZodaShard>,
     started_ms: u64,
     requested_reconstruct: bool,
+    /// When `true`, `verify_accidental_computer_fast_path` already verified the shard and
+    /// bound `zoda_root` to the `Release128` proof, so completion skips full DA re-encoding.
+    skip_da_reencode: bool,
+    state_diff_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -1065,10 +1132,49 @@ struct StagedReplicatedProposal {
     v1_txs: Vec<Vec<u8>>,
     pq_txs: Vec<Vec<u8>>,
     my_shard: ZodaShard,
+    /// Retained for next-leader authenticated state-diff handoff.
+    #[allow(dead_code)]
+    state_diff_bytes: Option<Vec<u8>>,
 }
 
 fn default_replicated_seed(index: usize) -> Hash32 {
     [0x10u8.wrapping_add(index as u8); 32]
+}
+
+fn build_ac_state_diff_bytes(
+    height: u64,
+    view: u64,
+    zoda_root: &Hash32,
+    v1_tx_ids: &[Hash32],
+    pq_tx_ids: &[Hash32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + 32 + 8 + (v1_tx_ids.len() + pq_tx_ids.len()) * 32);
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&view.to_le_bytes());
+    out.extend_from_slice(zoda_root);
+    out.extend_from_slice(&(v1_tx_ids.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(pq_tx_ids.len() as u32).to_le_bytes());
+    for id in v1_tx_ids {
+        out.extend_from_slice(id);
+    }
+    for id in pq_tx_ids {
+        out.extend_from_slice(id);
+    }
+    out
+}
+
+fn ac_pending_post_app_hash(
+    prev_app_hash: &Hash32,
+    zoda_root: &Hash32,
+    slot_time_ms: u64,
+    sd_root: &Hash32,
+) -> Hash32 {
+    let mut buf = [0u8; 32 * 3 + 8];
+    buf[0..32].copy_from_slice(prev_app_hash);
+    buf[32..64].copy_from_slice(zoda_root);
+    buf[64..96].copy_from_slice(sd_root);
+    buf[96..104].copy_from_slice(&slot_time_ms.to_le_bytes());
+    blake3_hash(b"penumbra2-ac-pending-post-app-v1", &buf)
 }
 
 pub fn tx_dedup_key(kind: u8, bytes: &[u8]) -> Hash32 {
@@ -1792,6 +1898,7 @@ pub async fn spawn_replicated_simplex_driver(
         }
     }
     let compact_metrics = Arc::new(CompactProposalCounters::default());
+    let ac_metrics = Arc::new(AccidentalComputerCounters::default());
     let pull_limiters = (0..n)
         .map(|_| PeerRateLimiter::new(MAX_PULL_REQS_PER_SEC_PER_PEER, MAX_PULL_BYTES_PER_SEC_PER_PEER))
         .collect();
@@ -1805,6 +1912,9 @@ pub async fn spawn_replicated_simplex_driver(
         zoda_cfg,
         compact_proposals: cfg.compact_proposals,
         compact_metrics: compact_metrics.clone(),
+        chain_id_hash: cfg.chain_id_hash,
+        accidental_computer: cfg.accidental_computer,
+        ac_metrics: ac_metrics.clone(),
         quorum,
         voting_powers: initial_voting_powers,
         shared_voting_powers: shared_voting_powers.clone(),
@@ -1912,6 +2022,7 @@ pub async fn spawn_replicated_simplex_driver(
             shared_epoch_announces,
             shared_pending_schedules,
             compact_metrics,
+            ac_metrics,
             zoda_cfg,
         },
         block_rx,
@@ -1953,6 +2064,9 @@ struct ReplicatedSimplexActor {
     zoda_cfg: ZodaConfig,
     compact_proposals: bool,
     compact_metrics: Arc<CompactProposalCounters>,
+    chain_id_hash: Hash32,
+    accidental_computer: AccidentalComputerEpochConfig,
+    ac_metrics: Arc<AccidentalComputerCounters>,
     quorum: usize,
     voting_powers: Vec<u64>,
     shared_voting_powers: Arc<RwLock<Vec<u64>>>,
@@ -2333,6 +2447,26 @@ impl ReplicatedSimplexActor {
                         v1_tx_ids,
                         pq_tx_ids,
                         shard,
+                    );
+                }
+                BufferedReplicatedProposal::AccidentalComputer {
+                    header,
+                    slot_time_ms,
+                    v1_tx_ids,
+                    pq_tx_ids,
+                    shard,
+                    proof,
+                    state_diff_bytes,
+                } => {
+                    self.handle_propose_accidental_computer(
+                        None,
+                        header,
+                        slot_time_ms,
+                        v1_tx_ids,
+                        pq_tx_ids,
+                        shard,
+                        proof,
+                        state_diff_bytes,
                     );
                 }
             }
@@ -3422,6 +3556,70 @@ impl ReplicatedSimplexActor {
             } => {
                 self.handle_shard_response(from_peer, view, header_digest, shard);
             }
+            ReplicatedWireMsg::ProposeAccidentalComputer {
+                header,
+                slot_time_ms,
+                v1_tx_ids,
+                pq_tx_ids,
+                shard,
+                proof,
+                state_diff_bytes,
+            } => {
+                let expected_leader = (header.view as usize) % self.peers.len();
+                if from_peer.is_some_and(|p| p != expected_leader) {
+                    tracing::warn!(
+                        validator = self.my_index,
+                        ?from_peer,
+                        expected_leader,
+                        view = header.view,
+                        "dropping non-leader ProposeAccidentalComputer from authenticated peer"
+                    );
+                    return;
+                }
+                if v1_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+                    || pq_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+                    || header.da_payload_bytes as usize > MAX_REPLICATED_FRAME_BYTES
+                    || proof.r1cs_proof.pcs.len() > MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES
+                {
+                    return;
+                }
+                if header.height > self.height + 1 {
+                    self.request_sync_from_peers();
+                    return;
+                }
+                if header.view > self.view
+                    || (self.pending_commit.is_some() && header.view >= self.view)
+                {
+                    if header.view <= self.view.saturating_add(4)
+                        && header.height <= self.height.saturating_add(2)
+                    {
+                        self.buffered_proposals.entry(header.view).or_insert(
+                            BufferedReplicatedProposal::AccidentalComputer {
+                                header,
+                                slot_time_ms,
+                                v1_tx_ids,
+                                pq_tx_ids,
+                                shard,
+                                proof,
+                                state_diff_bytes,
+                            },
+                        );
+                    } else {
+                        self.request_sync_from_peers();
+                    }
+                    return;
+                }
+                self.handle_propose_accidental_computer(
+                    from_peer,
+                    header,
+                    slot_time_ms,
+                    v1_tx_ids,
+                    pq_tx_ids,
+                    shard,
+                    proof,
+                    state_diff_bytes,
+                );
+            }
             ReplicatedWireMsg::RelayNotarizedProposal {
                 header,
                 slot_time_ms,
@@ -3891,11 +4089,108 @@ impl ReplicatedSimplexActor {
         self.received_shards
             .insert((view, header_digest), da.shards[self.my_index].clone());
 
+        let current_epoch = view / self.views_per_epoch;
+        let mut ac_bundle: Option<(Box<AccidentalComputerProof>, Vec<u8>)> = None;
+        if self.accidental_computer.is_active_at_epoch(current_epoch) {
+            match decide_propose_mode(&self.accidental_computer, current_epoch, pq_txs.len(), 0) {
+                ProposeFallbackOutcome::UseAccidentalComputer => {
+                    let prove_start = std::time::Instant::now();
+                    let state_diff_bytes = build_ac_state_diff_bytes(
+                        header.height,
+                        header.view,
+                        &header.zoda_root,
+                        &v1_tx_ids,
+                        &pq_tx_ids,
+                    );
+                    let sd_root = state_diff_root(&state_diff_bytes);
+                    let post_app_hash = ac_pending_post_app_hash(
+                        &self.last_app_hash,
+                        &header.zoda_root,
+                        slot_time_ms,
+                        &sd_root,
+                    );
+                    let proved = ZodaTranscriptBinding::from_shard(
+                        &da.shards[self.my_index],
+                        header.zoda_root,
+                    )
+                    .and_then(|binding| {
+                        let stmt = AccidentalComputerStatement {
+                            chain_id_hash: self.chain_id_hash,
+                            height: header.height,
+                            view: header.view,
+                            parent_hash: header.parent_hash,
+                            header_digest,
+                            zoda_root: header.zoda_root,
+                            slot_time_ms,
+                            prev_app_hash: self.last_app_hash,
+                            post_app_hash,
+                            tx_count: header.tx_count,
+                            state_diff_root: sd_root,
+                        };
+                        prove_accidental_computer(stmt, binding)
+                    });
+                    let elapsed_ms = prove_start.elapsed().as_millis() as u64;
+                    let decision = decide_propose_mode(
+                        &self.accidental_computer,
+                        current_epoch,
+                        pq_txs.len(),
+                        elapsed_ms,
+                    );
+                    match (proved, decision) {
+                        (Ok(proof), ProposeFallbackOutcome::UseAccidentalComputer) => {
+                            ac_bundle = Some((Box::new(proof), state_diff_bytes));
+                        }
+                        (_, ProposeFallbackOutcome::FallbackCompact { reason }) => {
+                            self.ac_metrics.ac_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                validator = self.my_index,
+                                view,
+                                elapsed_ms,
+                                reason,
+                                "Accidental Computer prove exceeded budget; falling back"
+                            );
+                        }
+                        (Err(e), _) => {
+                            self.ac_metrics.ac_fallbacks.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                validator = self.my_index,
+                                view,
+                                error = %e,
+                                "Accidental Computer prove failed; falling back"
+                            );
+                        }
+                    }
+                }
+                ProposeFallbackOutcome::FallbackCompact { reason } => {
+                    self.ac_metrics.ac_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        validator = self.my_index,
+                        view,
+                        pq_tx_count = pq_txs.len(),
+                        reason,
+                        "Accidental Computer skipped; falling back to compact/full proposal"
+                    );
+                }
+            }
+        }
+
+        let used_ac = ac_bundle.is_some();
+        let ac_state_diff_for_self = ac_bundle.as_ref().map(|(_, sd)| sd.clone());
         for i in 0..self.peers.len() {
             if i == self.my_index {
                 continue;
             }
-            let msg = if self.compact_proposals {
+            let msg = if let Some((ref proof, ref sd_bytes)) = ac_bundle {
+                ReplicatedWireMsg::ProposeAccidentalComputer {
+                    header: header.clone(),
+                    slot_time_ms,
+                    v1_tx_ids: v1_tx_ids.clone(),
+                    pq_tx_ids: pq_tx_ids.clone(),
+                    shard: da.shards[i].clone(),
+                    proof: proof.clone(),
+                    state_diff_bytes: Some(sd_bytes.clone()),
+                }
+            } else if self.compact_proposals {
                 ReplicatedWireMsg::ProposeCompact {
                     header: header.clone(),
                     slot_time_ms,
@@ -3919,6 +4214,11 @@ impl ReplicatedSimplexActor {
             }
             self.peer_pool.send_to(i, &msg);
         }
+        if used_ac {
+            self.ac_metrics
+                .ac_proposals_sent
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         // Process our own shard locally.
         self.handle_propose(
@@ -3929,14 +4229,16 @@ impl ReplicatedSimplexActor {
             pq_txs,
             da.shards[self.my_index].clone(),
         );
+        if let (Some(sd), Some(staged)) = (ac_state_diff_for_self, self.proposals.get_mut(&view)) {
+            staged.state_diff_bytes = Some(sd);
+        }
     }
 
-    fn validate_proposal_header_and_shard(
+    fn validate_proposal_header_common(
         &self,
         from_peer: Option<usize>,
         header: &SimplexBlockHeader,
         slot_time_ms: u64,
-        shard: &ZodaShard,
     ) -> bool {
         if self.pending_commit.is_some() || !self.sync_queue.is_empty() {
             return false;
@@ -3989,6 +4291,19 @@ impl ReplicatedSimplexActor {
         {
             return false;
         }
+        true
+    }
+
+    fn validate_proposal_header_and_shard(
+        &self,
+        from_peer: Option<usize>,
+        header: &SimplexBlockHeader,
+        slot_time_ms: u64,
+        shard: &ZodaShard,
+    ) -> bool {
+        if !self.validate_proposal_header_common(from_peer, header, slot_time_ms) {
+            return false;
+        }
         // Single upfront ZODA shard verification (includes exact config, index, and original_len
         // checks). We do NOT re-verify this shard a second time before writing HWM.
         if shard.index != self.my_index
@@ -4016,6 +4331,28 @@ impl ReplicatedSimplexActor {
         pq_txs: Vec<Vec<u8>>,
         shard: ZodaShard,
     ) {
+        self.finish_assembled_proposal_with_mode(
+            header,
+            slot_time_ms,
+            v1_txs,
+            pq_txs,
+            shard,
+            false,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_assembled_proposal_with_mode(
+        &mut self,
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_txs: Vec<Vec<u8>>,
+        pq_txs: Vec<Vec<u8>>,
+        shard: ZodaShard,
+        skip_da_reencode: bool,
+        state_diff_bytes: Option<Vec<u8>>,
+    ) {
         if (v1_txs.len() + pq_txs.len()) as u32 != header.tx_count {
             tracing::warn!(
                 validator = self.my_index,
@@ -4024,27 +4361,27 @@ impl ReplicatedSimplexActor {
             );
             return;
         }
-        // NOTE: `verify_shard_for_config` checks the 4 Fiat-Shamir RS consistency polynomials
-        // (proving the codeword is RS-consistent), NOT that the systematic bytes we are about to
-        // execute match `header.zoda_root`. Re-encoding `(slot_time_ms, v1_txs, pq_txs)` binds the
-        // executed payload and `slot_time_ms` to `header.zoda_root` until Issues 2/3 introduce a
-        // verifiable block-proof commitment.
-        let Ok(da_payload) = encode_replicated_da_payload(slot_time_ms, &v1_txs, &pq_txs) else {
-            return;
-        };
-        if da_payload.len() as u64 != header.da_payload_bytes {
-            return;
-        }
-        let Ok(re_encoded) = encode_block_da(&da_payload, self.zoda_cfg) else {
-            return;
-        };
-        if re_encoded.zoda_root != header.zoda_root {
-            tracing::warn!(
-                validator = self.my_index,
-                view = header.view,
-                "rejecting replicated proposal: assembled payload zoda_root mismatch"
-            );
-            return;
+        // On non-AC proposals, re-encode `(slot_time_ms, v1_txs, pq_txs)` to bind the executed
+        // payload to `header.zoda_root`. On AC proposals, `verify_accidental_computer_fast_path`
+        // already verified the shard and `Release128` transcript binding with zero re-encoding.
+        if !skip_da_reencode {
+            let Ok(da_payload) = encode_replicated_da_payload(slot_time_ms, &v1_txs, &pq_txs) else {
+                return;
+            };
+            if da_payload.len() as u64 != header.da_payload_bytes {
+                return;
+            }
+            let Ok(re_encoded) = encode_block_da(&da_payload, self.zoda_cfg) else {
+                return;
+            };
+            if re_encoded.zoda_root != header.zoda_root {
+                tracing::warn!(
+                    validator = self.my_index,
+                    view = header.view,
+                    "rejecting replicated proposal: assembled payload zoda_root mismatch"
+                );
+                return;
+            }
         }
 
         let header_digest = header.digest();
@@ -4087,6 +4424,7 @@ impl ReplicatedSimplexActor {
                 v1_txs,
                 pq_txs,
                 my_shard: shard,
+                state_diff_bytes,
             },
         );
         self.notarized_views.insert(header.view, true);
@@ -4199,6 +4537,8 @@ impl ReplicatedSimplexActor {
                 shards,
                 started_ms: now_unix_ms(),
                 requested_reconstruct: false,
+                skip_da_reencode: false,
+                state_diff_bytes: None,
             },
         );
 
@@ -4222,6 +4562,186 @@ impl ReplicatedSimplexActor {
                 }
             }
         }
+        self.compact_metrics
+            .request_proposal_txs_sent
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_propose_accidental_computer(
+        &mut self,
+        from_peer: Option<usize>,
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+        proof: Box<AccidentalComputerProof>,
+        state_diff_bytes: Option<Vec<u8>>,
+    ) {
+        let proposal_epoch = header.view / self.views_per_epoch;
+        if !self.accidental_computer.is_active_at_epoch(proposal_epoch) {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                epoch = proposal_epoch,
+                "rejecting ProposeAccidentalComputer before activation epoch"
+            );
+            return;
+        }
+        if v1_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+            || pq_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+            || (v1_tx_ids.len() + pq_tx_ids.len()) as u32 != header.tx_count
+            || state_diff_bytes
+                .as_ref()
+                .is_some_and(|b| b.len() > MAX_SINGLE_TX_BYTES)
+        {
+            return;
+        }
+        // Always bind the ordered `(height, view, zoda_root, v1_tx_ids, pq_tx_ids)` list to
+        // `proof.statement.state_diff_root` so a Byzantine leader cannot strip `state_diff_bytes`
+        // (`None`) and substitute forged tx IDs when `skip_da_reencode == true`.
+        let expected_sd = build_ac_state_diff_bytes(
+            header.height,
+            header.view,
+            &header.zoda_root,
+            &v1_tx_ids,
+            &pq_tx_ids,
+        );
+        if state_diff_root(&expected_sd) != proof.statement.state_diff_root {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                "rejecting ProposeAccidentalComputer: ordered tx-ID state_diff_root mismatch"
+            );
+            return;
+        }
+        if proof.statement.chain_id_hash != self.chain_id_hash {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                "rejecting ProposeAccidentalComputer: chain_id_hash mismatch"
+            );
+            return;
+        }
+        if shard.index != self.my_index
+            || !self.validate_proposal_header_common(from_peer, &header, slot_time_ms)
+        {
+            return;
+        }
+        if let Err(e) = verify_accidental_computer_fast_path(
+            &header,
+            &shard,
+            self.zoda_cfg,
+            &proof,
+            self.last_app_hash,
+            self.last_header_digest,
+            slot_time_ms,
+        ) {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                error = %e,
+                "rejecting ProposeAccidentalComputer: fast-path verification failed"
+            );
+            return;
+        }
+        if let Err(e) = verify_state_diff_sidecar(
+            &proof.statement.state_diff_root,
+            state_diff_bytes.as_deref(),
+        ) {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                error = %e,
+                "rejecting ProposeAccidentalComputer: state_diff sidecar mismatch"
+            );
+            return;
+        }
+
+        self.ac_metrics
+            .ac_proposals_verified
+            .fetch_add(1, Ordering::Relaxed);
+        let header_digest = header.digest();
+        self.received_shards
+            .insert((header.view, header_digest), shard.clone());
+
+        let mut resolved_v1: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
+        let mut missing_v1: Vec<Hash32> = Vec::new();
+        for id in &v1_tx_ids {
+            if let Some(body) = self.lookup_tx_by_key(1, id) {
+                resolved_v1.insert(*id, body);
+            } else {
+                missing_v1.push(*id);
+            }
+        }
+        let mut resolved_pq: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
+        let mut missing_pq: Vec<Hash32> = Vec::new();
+        for id in &pq_tx_ids {
+            if let Some(body) = self.lookup_tx_by_key(2, id) {
+                resolved_pq.insert(*id, body);
+            } else {
+                missing_pq.push(*id);
+            }
+        }
+
+        if missing_v1.is_empty() && missing_pq.is_empty() {
+            self.compact_metrics
+                .compact_propose_tx_hit
+                .fetch_add(1, Ordering::Relaxed);
+            let v1_txs: Vec<Vec<u8>> = v1_tx_ids
+                .iter()
+                .filter_map(|id| resolved_v1.get(id).cloned())
+                .collect();
+            let pq_txs: Vec<Vec<u8>> = pq_tx_ids
+                .iter()
+                .filter_map(|id| resolved_pq.get(id).cloned())
+                .collect();
+            self.finish_assembled_proposal_with_mode(
+                header,
+                slot_time_ms,
+                v1_txs,
+                pq_txs,
+                shard,
+                true,
+                state_diff_bytes,
+            );
+            return;
+        }
+
+        self.compact_metrics
+            .compact_propose_tx_miss
+            .fetch_add(1, Ordering::Relaxed);
+        let mut shards = BTreeMap::new();
+        shards.insert(shard.index, shard.clone());
+        let view = header.view;
+        self.pending_compact.insert(
+            view,
+            PendingCompactAssembly {
+                header,
+                header_digest,
+                slot_time_ms,
+                v1_tx_ids,
+                pq_tx_ids,
+                my_shard: shard,
+                resolved_v1,
+                resolved_pq,
+                shards,
+                started_ms: now_unix_ms(),
+                requested_reconstruct: false,
+                skip_da_reencode: true,
+                state_diff_bytes,
+            },
+        );
+
+        let req = ReplicatedWireMsg::RequestProposalTxs {
+            view,
+            header_digest,
+            v1_tx_ids: missing_v1,
+            pq_tx_ids: missing_pq,
+        };
+        let expected_leader = (view as usize) % self.peers.len();
+        self.peer_pool.send_to(expected_leader, &req);
         self.compact_metrics
             .request_proposal_txs_sent
             .fetch_add(1, Ordering::Relaxed);
@@ -4372,12 +4892,14 @@ impl ReplicatedSimplexActor {
             .iter()
             .filter_map(|id| assembly.resolved_pq.get(id).cloned())
             .collect();
-        self.finish_assembled_proposal(
+        self.finish_assembled_proposal_with_mode(
             assembly.header,
             assembly.slot_time_ms,
             ordered_v1,
             ordered_pq,
             assembly.my_shard,
+            assembly.skip_da_reencode,
+            assembly.state_diff_bytes,
         );
     }
 
@@ -5182,6 +5704,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: false,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn replicated validator");
@@ -5270,6 +5794,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: false,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -5336,6 +5862,8 @@ mod tests {
             initial_height: 2,
             initial_app_hash: val0_root,
             compact_proposals: false,
+            chain_id_hash: [0u8; 32],
+            accidental_computer: AccidentalComputerEpochConfig::default(),
         })
         .await
         .expect("restart val 0");
@@ -5398,6 +5926,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: false,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -5529,6 +6059,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: false,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -5600,6 +6132,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: false,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -5689,6 +6223,8 @@ mod tests {
             initial_height: 0,
             initial_app_hash: [0u8; 32],
             compact_proposals: false,
+            chain_id_hash: [0u8; 32],
+            accidental_computer: AccidentalComputerEpochConfig::default(),
         })
         .await;
         assert!(
@@ -5737,6 +6273,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: false,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -5952,6 +6490,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: false,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn validator");
@@ -6100,6 +6640,9 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: false,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            chain_id_hash: [0u8; 32],
+            accidental_computer: AccidentalComputerEpochConfig::default(),
+            ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             quorum: 3,
             voting_powers: vec![1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1])),
@@ -6241,6 +6784,8 @@ mod tests {
                     initial_height: 0,
                     initial_app_hash: initial_root,
                     compact_proposals: compact,
+                    chain_id_hash: [0u8; 32],
+                    accidental_computer: AccidentalComputerEpochConfig::default(),
                 })
                 .await
                 .expect("spawn");
@@ -6332,6 +6877,8 @@ mod tests {
                 initial_height: 0,
                 initial_app_hash: initial_root,
                 compact_proposals: true,
+                chain_id_hash: [0u8; 32],
+                accidental_computer: AccidentalComputerEpochConfig::default(),
             })
             .await
             .expect("spawn");
@@ -6395,6 +6942,9 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: true,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            chain_id_hash: [0u8; 32],
+            accidental_computer: AccidentalComputerEpochConfig::default(),
+            ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             quorum: 3,
             voting_powers: vec![1, 1, 1, 1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
@@ -6566,6 +7116,9 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: true,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            chain_id_hash: [0u8; 32],
+            accidental_computer: AccidentalComputerEpochConfig::default(),
+            ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             quorum: 3,
             voting_powers: vec![1, 1, 1, 1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
@@ -6727,6 +7280,7 @@ mod tests {
             shared_epoch_announces: Arc::new(RwLock::new(Vec::new())),
             shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
         };
         let mut sub = handle.subscribe_committed_blocks();
@@ -6766,6 +7320,9 @@ mod tests {
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
             compact_proposals: false,
             compact_metrics: Arc::new(CompactProposalCounters::default()),
+            chain_id_hash: [0u8; 32],
+            accidental_computer: AccidentalComputerEpochConfig::default(),
+            ac_metrics: Arc::new(AccidentalComputerCounters::default()),
             quorum: 3,
             voting_powers: vec![1; 4],
             shared_voting_powers: Arc::new(RwLock::new(vec![1; 4])),
@@ -6897,5 +7454,494 @@ mod tests {
                 BlockProofKind::LigeritoPqBatchV1
             )
         );
+    }
+
+    fn mk_ac_test_actor(
+        my_index: usize,
+        chain_id_hash: Hash32,
+        accidental_computer: AccidentalComputerEpochConfig,
+    ) -> (ReplicatedSimplexActor, Vec<ValidatorIdentity>, Hash32) {
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let my_seed = seeds[my_index];
+        let my_bonsai_kp = validator_bonsai_keypair_from_seed(&my_seed);
+        let node = SimplexValidatorNode::new(my_index, my_seed, 0, EPOCH_UPPER_DEPTH);
+        let last_app_hash = blake3_hash(b"ac-test-app", b"v1");
+        let last_header_digest = [0x42u8; 32];
+        let slot_ms = 500u64;
+        let genesis_unix_ms = now_unix_ms().saturating_sub(1_000);
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (block_tx, _block_rx) = mpsc::channel(8);
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let peer_pool = PeerOutboxPool::spawn(my_index, &[], &my_bonsai_kp, &bonsai_pks, &cmd_tx);
+        let actor = ReplicatedSimplexActor {
+            my_index,
+            my_seed,
+            my_bonsai_kp,
+            peers: vec!["127.0.0.1:0".parse().unwrap(); 4],
+            peer_pool,
+            bonsai_pks,
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: true,
+            compact_metrics: Arc::new(CompactProposalCounters::default()),
+            chain_id_hash,
+            accidental_computer,
+            ac_metrics: Arc::new(AccidentalComputerCounters::default()),
+            quorum: 3,
+            voting_powers: vec![1; 4],
+            shared_voting_powers: Arc::new(RwLock::new(vec![1; 4])),
+            slot_ms,
+            genesis_unix_ms,
+            nullify_timeout_ms: 1500,
+            upper_depth: EPOCH_UPPER_DEPTH,
+            views_per_epoch: (VIEWS_PER_SUBTREE as u64) << EPOCH_UPPER_DEPTH,
+            epoch_index: 0,
+            node,
+            next_epoch_node: None,
+            next_epoch_announce: None,
+            next_epoch_preparing: None,
+            self_cmd_tx: cmd_tx,
+            identities: public_ids.clone(),
+            shared_current_identities: Arc::new(RwLock::new(public_ids.clone())),
+            epoch_registrations: BTreeMap::new(),
+            verified_epoch_announces: BTreeMap::new(),
+            shared_epoch_announces: Arc::new(RwLock::new(Vec::new())),
+            pending_epoch_schedules: BTreeMap::new(),
+            shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
+            hwm_path: None,
+            blocks_dir: None,
+            hwm: PersistedReplicatedHwm::default(),
+            height: 0,
+            view: 0,
+            view_entered_at_ms: now_unix_ms(),
+            last_header_digest,
+            last_app_hash,
+            last_slot_time_ms: 0,
+            last_persisted_block: None,
+            nullified_slots: 0,
+            nullified_counter: Arc::new(AtomicU64::new(0)),
+            epoch_counter: Arc::new(AtomicU64::new(0)),
+            detected_faults: Arc::new(RwLock::new(Vec::new())),
+            seen_fault_keys: HashSet::new(),
+            pending_block_faults: Vec::new(),
+            v1_mempool: Vec::new(),
+            v1_mempool_bytes: 0,
+            v1_seen: HashSet::new(),
+            pq_mempool: Vec::new(),
+            pq_mempool_bytes: 0,
+            pq_seen: HashSet::new(),
+            rejected_seen: HashSet::new(),
+            rejected_order: std::collections::VecDeque::new(),
+            proposal_attempts: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_v1_txs: VecDeque::new(),
+            recent_pq_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            pull_limiters: (0..4)
+                .map(|_| {
+                    PeerRateLimiter::new(
+                        MAX_PULL_REQS_PER_SEC_PER_PEER,
+                        MAX_PULL_BYTES_PER_SEC_PER_PEER,
+                    )
+                })
+                .collect(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            nullify_certs: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            block_archive: BTreeMap::new(),
+            shared_archive: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_post_app_hashes: Arc::new(RwLock::new(BTreeMap::new())),
+            committed_block_tx: tokio::sync::broadcast::channel(COMMITTED_BLOCK_BROADCAST_CAP).0,
+            sync_queue: VecDeque::new(),
+            peer_verified_views: BTreeMap::new(),
+            sync_grace_until_ms: 0,
+            last_sync_request_ms: 0,
+            last_stall_rebroadcast_ms: 0,
+            last_epoch_broadcast_ms: 0,
+            pending_commit: None,
+            block_tx,
+            shutdown_listener: Some(shutdown_tx),
+        };
+        (actor, public_ids, last_app_hash)
+    }
+
+    fn mk_ac_proposal_bundle(
+        actor: &ReplicatedSimplexActor,
+        payload_tag: &[u8],
+        height: u64,
+        view: u64,
+        chain_id_hash: Hash32,
+        prev_app_hash: Hash32,
+    ) -> (SimplexBlockHeader, u64, Vec<Hash32>, Vec<Hash32>, ZodaShard, AccidentalComputerProof, Vec<u8>) {
+        let slot_time_ms = actor.slot_open_ms(view).max(actor.last_slot_time_ms + 1);
+        let v1_txs = vec![payload_tag.to_vec()];
+        let pq_txs: Vec<Vec<u8>> = Vec::new();
+        let v1_tx_ids: Vec<Hash32> = v1_txs.iter().map(|b| tx_dedup_key(1, b)).collect();
+        let pq_tx_ids: Vec<Hash32> = Vec::new();
+        let da_payload = encode_replicated_da_payload(slot_time_ms, &v1_txs, &pq_txs).unwrap();
+        let da = encode_block_da(&da_payload, actor.zoda_cfg).unwrap();
+        let header = SimplexBlockHeader {
+            height,
+            view,
+            parent_hash: actor.last_header_digest,
+            app_state_root: prev_app_hash,
+            zoda_root: da.zoda_root,
+            da_payload_bytes: da_payload.len() as u64,
+            tx_count: 1,
+        };
+        let state_diff_bytes =
+            build_ac_state_diff_bytes(height, view, &header.zoda_root, &v1_tx_ids, &pq_tx_ids);
+        let sd_root = state_diff_root(&state_diff_bytes);
+        let post_app_hash =
+            ac_pending_post_app_hash(&prev_app_hash, &header.zoda_root, slot_time_ms, &sd_root);
+        let binding = ZodaTranscriptBinding::from_shard(&da.shards[actor.my_index], header.zoda_root)
+            .expect("binding");
+        let stmt = AccidentalComputerStatement {
+            chain_id_hash,
+            height,
+            view,
+            parent_hash: actor.last_header_digest,
+            header_digest: header.digest(),
+            zoda_root: header.zoda_root,
+            slot_time_ms,
+            prev_app_hash,
+            post_app_hash,
+            tx_count: 1,
+            state_diff_root: sd_root,
+        };
+        let proof = prove_accidental_computer(stmt, binding).expect("prove AC");
+        (
+            header,
+            slot_time_ms,
+            v1_tx_ids,
+            pq_tx_ids,
+            da.shards[actor.my_index].clone(),
+            proof,
+            state_diff_bytes,
+        )
+    }
+
+    #[test]
+    fn test_ac_adversarial_codeword_mismatch_rejected_before_hwm() {
+        let chain_id = blake3_hash(b"ac-chain-id", b"test");
+        let cfg = AccidentalComputerEpochConfig {
+            activation_epoch: Some(0),
+            prove_budget_ms: 800,
+            max_pq_txs: 64,
+        };
+        let (mut actor, _ids, prev_app_hash) = mk_ac_test_actor(0, chain_id, cfg);
+        let (hdr_a, slot_a, v1_ids_a, pq_ids_a, shard_a, _proof_a, sd_a) =
+            mk_ac_proposal_bundle(&actor, b"codeword-A-tx", 1, 0, chain_id, prev_app_hash);
+        let (_hdr_b, _slot_b, _v1_ids_b, _pq_ids_b, _shard_b, proof_b, _sd_b) =
+            mk_ac_proposal_bundle(&actor, b"codeword-B-tx", 1, 0, chain_id, prev_app_hash);
+
+        actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr_a,
+            slot_a,
+            v1_ids_a,
+            pq_ids_a,
+            shard_a,
+            Box::new(proof_b),
+            Some(sd_a),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty(), "HWM must not be written on codeword mismatch");
+        assert!(actor.proposals.is_empty(), "proposal must not be staged");
+        assert_eq!(actor.ac_metrics.ac_proposals_verified.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_ac_adversarial_header_state_chain_and_epoch_mismatches_rejected_before_hwm() {
+        let chain_id = blake3_hash(b"ac-chain-id", b"test");
+        let cfg_active = AccidentalComputerEpochConfig {
+            activation_epoch: Some(0),
+            prove_budget_ms: 800,
+            max_pq_txs: 64,
+        };
+        // 1. Pre-activation epoch rejected before HWM write.
+        let cfg_inactive = AccidentalComputerEpochConfig {
+            activation_epoch: Some(1),
+            prove_budget_ms: 800,
+            max_pq_txs: 64,
+        };
+        let (mut inactive_actor, _, prev_app) = mk_ac_test_actor(0, chain_id, cfg_inactive);
+        let (hdr, slot, v1_ids, pq_ids, shard, proof, sd) =
+            mk_ac_proposal_bundle(&inactive_actor, b"tx-epoch-gate", 1, 0, chain_id, prev_app);
+        inactive_actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr.clone(),
+            slot,
+            v1_ids.clone(),
+            pq_ids.clone(),
+            shard.clone(),
+            Box::new(proof.clone()),
+            Some(sd.clone()),
+        );
+        assert!(inactive_actor.hwm.signed_notarizes.is_empty());
+
+        // 2. Wrong chain_id_hash rejected before HWM write.
+        let (mut actor, _, prev_app) = mk_ac_test_actor(0, chain_id, cfg_active);
+        let wrong_chain = [0x99u8; 32];
+        let (hdr_c, slot_c, v1_c, pq_c, shard_c, proof_c, sd_c) =
+            mk_ac_proposal_bundle(&actor, b"tx-wrong-chain", 1, 0, wrong_chain, prev_app);
+        actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr_c,
+            slot_c,
+            v1_c,
+            pq_c,
+            shard_c,
+            Box::new(proof_c),
+            Some(sd_c),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty());
+
+        // 3. Wrong prev_app_hash rejected before HWM write.
+        let wrong_app = [0x77u8; 32];
+        let (hdr_a, slot_a, v1_a, pq_a, shard_a, proof_a, sd_a) =
+            mk_ac_proposal_bundle(&actor, b"tx-wrong-app", 1, 0, chain_id, wrong_app);
+        actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr_a,
+            slot_a,
+            v1_a,
+            pq_a,
+            shard_a,
+            Box::new(proof_a),
+            Some(sd_a),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty());
+
+        // 4. Wrong height rejected before HWM write.
+        let (hdr_h, slot_h, v1_h, pq_h, shard_h, proof_h, sd_h) =
+            mk_ac_proposal_bundle(&actor, b"tx-wrong-height", 2, 0, chain_id, prev_app);
+        actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr_h,
+            slot_h,
+            v1_h,
+            pq_h,
+            shard_h,
+            Box::new(proof_h),
+            Some(sd_h),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty());
+
+        // 5. Tampered state_diff sidecar rejected before HWM write.
+        let (hdr_s, slot_s, v1_s, pq_s, shard_s, proof_s, mut sd_s) =
+            mk_ac_proposal_bundle(&actor, b"tx-bad-sidecar", 1, 0, chain_id, prev_app);
+        sd_s[0] ^= 0xFF;
+        actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr_s,
+            slot_s,
+            v1_s,
+            pq_s,
+            shard_s,
+            Box::new(proof_s),
+            Some(sd_s),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty());
+        assert_eq!(actor.ac_metrics.ac_proposals_verified.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn test_4_node_ac_graceful_fallback_under_oversize() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            ports.push(l.local_addr().unwrap());
+            drop(l);
+        }
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let chain_id = blake3_hash(b"ac-fallback-chain", b"v1");
+        let initial_root = blake3_hash(b"ac-fallback-genesis", b"v1");
+        let genesis = now_unix_ms() + 600;
+        let ac_cfg = AccidentalComputerEpochConfig {
+            activation_epoch: Some(0),
+            prove_budget_ms: 800,
+            max_pq_txs: 0, // force fallback whenever any PQ tx is present
+        };
+
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..4 {
+            let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                slot_ms: 200,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 600,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(bonsai_pks.clone()),
+                epoch_upper_depth: Some(EPOCH_UPPER_DEPTH),
+                data_dir: None,
+                mainnet_mode: true,
+                initial_height: 0,
+                initial_app_hash: initial_root,
+                compact_proposals: true,
+                chain_id_hash: chain_id,
+                accidental_computer: ac_cfg,
+            })
+            .await
+            .expect("spawn");
+            handles.push(h);
+            rxs.push(rx);
+        }
+
+        let pq_tx = crate::syndicate_rollup::encode_rollup_consensus_tx(
+            &crate::syndicate_rollup::RollupConsensusTx::ClaimUnbond {
+                rollup_id: "ac-fallback-rollup".into(),
+                collator_id: "col-0".into(),
+            },
+        )
+        .expect("encode pq tx");
+        for h in &handles {
+            h.gossip_pq_tx(pq_tx.clone());
+        }
+
+        let mut prev_root = initial_root;
+        let mut saw_pq_commit = false;
+        for expected_h in 1..=3u64 {
+            for rx in rxs.iter_mut() {
+                let blk = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+                    .await
+                    .expect("fallback block timeout")
+                    .expect("channel open");
+                assert_eq!(blk.height, expected_h);
+                assert_eq!(blk.prev_app_hash, prev_root);
+                if !blk.pq_txs.is_empty() {
+                    saw_pq_commit = true;
+                }
+                let next_root = blake3_hash(b"ac-fallback-step", &expected_h.to_le_bytes());
+                let _ = blk.commit_ack.send(next_root);
+            }
+            prev_root = blake3_hash(b"ac-fallback-step", &expected_h.to_le_bytes());
+        }
+        assert!(saw_pq_commit, "PQ tx must finalize via compact fallback");
+        let total_fallbacks: u64 = handles.iter().map(|h| h.ac_proposal_metrics().ac_fallbacks).sum();
+        assert!(total_fallbacks > 0, "expected graceful AC->compact fallback counter > 0");
+        assert_eq!(
+            handles.iter().map(|h| h.nullified_slots()).sum::<u64>(),
+            0,
+            "graceful fallback must not cause view nullifications"
+        );
+        for h in handles {
+            h.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_4_node_ac_epoch_rotation_soak_and_handoff() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            ports.push(l.local_addr().unwrap());
+            drop(l);
+        }
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(0);
+        let chain_id = blake3_hash(b"ac-soak-chain", b"v1");
+        let initial_root = blake3_hash(b"ac-soak-genesis", b"v1");
+        let genesis = now_unix_ms() + 700;
+        let ac_cfg = AccidentalComputerEpochConfig {
+            activation_epoch: Some(1),
+            prove_budget_ms: 800,
+            max_pq_txs: 64,
+        };
+
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..4 {
+            let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                slot_ms: 180,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 1200,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(bonsai_pks.clone()),
+                epoch_upper_depth: Some(0), // 32 views per epoch -> epoch 1 starts at view 32
+                data_dir: None,
+                mainnet_mode: true,
+                initial_height: 0,
+                initial_app_hash: initial_root,
+                compact_proposals: true,
+                chain_id_hash: chain_id,
+                accidental_computer: ac_cfg,
+            })
+            .await
+            .expect("spawn");
+            handles.push(h);
+            rxs.push(rx);
+        }
+
+        // Drive 36 blocks: epoch 0 (views 0..31, compact) -> epoch 1 (views 32..35, AC mode).
+        let mut prev_root = initial_root;
+        let mut saw_epoch_1_blocks = 0u64;
+        for expected_h in 1..=36u64 {
+            if expected_h == 32 {
+                // Confirm epoch 0 used zero AC proposals before crossing the boundary.
+                let ep0_sent: u64 = handles
+                    .iter()
+                    .map(|h| h.ac_proposal_metrics().ac_proposals_sent)
+                    .sum();
+                assert_eq!(ep0_sent, 0, "epoch 0 must not send AC proposals before activation_epoch=1");
+            }
+            if expected_h >= 32 {
+                let pq_tx = crate::syndicate_rollup::encode_rollup_consensus_tx(
+                    &crate::syndicate_rollup::RollupConsensusTx::ClaimUnbond {
+                        rollup_id: format!("ac-soak-{expected_h}"),
+                        collator_id: "col-0".into(),
+                    },
+                )
+                .expect("encode pq tx");
+                for h in &handles {
+                    h.gossip_pq_tx(pq_tx.clone());
+                }
+            }
+            let next_root = blake3_hash(b"ac-soak-step", &expected_h.to_le_bytes());
+            for rx in rxs.iter_mut() {
+                let blk = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+                    .await
+                    .expect("soak block timeout")
+                    .expect("channel open");
+                assert_eq!(blk.height, expected_h);
+                assert_eq!(blk.prev_app_hash, prev_root);
+                if blk.epoch_index >= 1 {
+                    saw_epoch_1_blocks += 1;
+                }
+                let _ = blk.commit_ack.send(next_root);
+            }
+            prev_root = next_root;
+        }
+
+        assert!(saw_epoch_1_blocks >= 4, "expected >=4 finalized blocks in epoch 1");
+        let total_sent: u64 = handles
+            .iter()
+            .map(|h| h.ac_proposal_metrics().ac_proposals_sent)
+            .sum();
+        let total_verified: u64 = handles
+            .iter()
+            .map(|h| h.ac_proposal_metrics().ac_proposals_verified)
+            .sum();
+        let total_nullified: u64 = handles.iter().map(|h| h.nullified_slots()).sum();
+        assert!(total_sent > 0, "expected AC proposals sent in epoch 1");
+        assert!(total_verified > 0, "expected AC proposals verified in epoch 1");
+        assert_eq!(total_nullified, 0, "expected zero unintended nullifications across epoch rotation");
+        for h in handles {
+            h.shutdown();
+        }
     }
 }

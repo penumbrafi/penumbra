@@ -128,13 +128,31 @@ Because compact (Issue 1) proposals remain valid at every epoch, fallback preser
 
 ---
 
-## 6. Runtime Activation Gate (PR #51 Go/No-Go)
+## 6. Runtime Activation Gate & Wired Wire Protocol (Issue #52)
 
-**Runtime activation remains strictly gated (`activation_epoch: None`) on PR #51's `--release` benchmark Go/No-Go gate:**
+### 6.1 Wired `ProposeAccidentalComputer` Flow (`replicated.rs`)
 
-1. PR #51 must land `BlockProofStatement` and produce real `--release` timings for block proving and verification under `AdmissionPolicy::Release128`.
-2. Go criteria before scheduling any `activation_epoch: Some(E)`:
-   - Proving time p99 at `max_pq_txs` fits comfortably within `prove_budget_ms` (leaving margin below `nullify_timeout_ms`).
-   - Fast-path validator verify time (single shard + `Release128` proof) is strictly faster than full-block re-execution on target validator hardware.
-   - Measured average validator ingress (`shard + proof + header`) is strictly lower than full-block broadcast at realistic block sizes.
-   - Shared-codeword Ligerito opening proof (Section 3) is implemented and audited before treating proofs as zero-trust replacements for re-execution.
+- Appended `ReplicatedWireMsg::ProposeAccidentalComputer` (preserving all existing `postcard` enum tags) carrying `(header, slot_time_ms, v1_tx_ids, pq_tx_ids, shard, proof, state_diff_bytes)` plus `BufferedReplicatedProposal::AccidentalComputer` for early views `1..=4`.
+- `ReplicatedP2pConfig` now takes explicit `chain_id_hash: Hash32` and `accidental_computer: AccidentalComputerEpochConfig` (defaulting to `activation_epoch: None` in `pd simplex-start`; never controlled by per-node env flags).
+- **Leader path (`lead_proposal`):** Only runs when `decide_propose_mode` returns `UseAccidentalComputer` for `current_epoch`. Builds the deterministic `state_diff_bytes` over `(height, view, zoda_root, v1_tx_ids, pq_tx_ids)`, commits its digest via `state_diff_root`, derives `ZodaTranscriptBinding::from_shard`, proves under `AdmissionPolicy::Release128`, and re-checks `prove_budget_ms` — falling back cleanly to `ProposeCompact` (or `Propose`) and incrementing `ac_fallbacks` on oversize blocks, errors, or budget overrun.
+- **Provisional `post_app_hash` note:** Because `replicated.rs` proposes before `pd simplex-start` executes the block, `lead_proposal()` currently binds a deterministic pre-execution commitment `ac_pending_post_app_hash(prev_app_hash, zoda_root, slot_time_ms, state_diff_root)`. Once full in-circuit execution proving lands, this slot will bind the proved post-execution JMT root directly.
+- **Validator fast path (`handle_propose_accidental_computer`):** Enforces (before touching persistent HWM or signing `NotarizeVote`):
+  1. `self.accidental_computer.is_active_at_epoch(header.view / self.views_per_epoch)` (strict epoch gate),
+  2. bounded `v1_tx_ids`, `pq_tx_ids`, `header.da_payload_bytes`, `proof.r1cs_proof.pcs.len()`, and `state_diff_bytes` (`<= MAX_SINGLE_TX_BYTES`),
+  3. ordered tx-ID binding: `state_diff_root(build_ac_state_diff_bytes(...)) == proof.statement.state_diff_root` (prevents a Byzantine leader from stripping `state_diff_bytes: None` and substituting forged tx IDs when `skip_da_reencode == true`),
+  4. `proof.statement.chain_id_hash == self.chain_id_hash`,
+  5. `verify_accidental_computer_fast_path(...)` (single ZODA shard check + `ZodaTranscriptBinding` + all header/state/time checks + `Release128` R1CS verification — **zero full-block DA re-encoding**),
+  6. `verify_state_diff_sidecar(&proof.statement.state_diff_root, state_diff_bytes.as_deref())`.
+  Missing tx bodies reuse bounded `RequestProposalTxs` / `ProposalTxs` pull with `skip_da_reencode: true` and retain `state_diff_bytes` on `StagedReplicatedProposal` for next-leader handoff.
+
+### 6.2 Go/No-Go Status (Milestone 1 Optimizations)
+
+**Runtime activation remains strictly gated (`activation_epoch: None`) on the `--release` benchmark Go/No-Go gate (`docs/benchmarks/zoda-block-proof-bench.md`):**
+
+1. Milestone 1 (`3f7a53bf9`) parallelized ZODA DA encoding/verification and optimized `r1cs.rs`/`r1cs_proof.rs` (100% bit-identical protocol & proofs):
+   - `zoda_encode_ms` @ `tx_count = 64` (13.0 MiB): **`728.92 ms` → `64.29 ms` (11.3× faster)**.
+   - `est_total_ms` @ `tx_count = 16`: **`770.93 ms` → `479.93 ms` (32.0% of 1500 ms, GO)**.
+   - `est_total_ms` @ `tx_count = 64`: **`2257.42 ms` → `1266.16 ms` (84.4% of 1500 ms, still 141 ms above the 75% Go threshold of `1125 ms`)**.
+2. Remaining gates before scheduling any `activation_epoch: Some(E)`:
+   - Close the remaining `~141 ms` gap at `tx_count = 64` (or cap synchronous AC mode to `tx_count <= 32..48` via `max_pq_txs` with automatic compact fallback).
+   - Implement and independently audit the shared-codeword Ligerito opening proof (Section 3) + full in-circuit execution trace before treating proofs as zero-trust replacements for re-execution.

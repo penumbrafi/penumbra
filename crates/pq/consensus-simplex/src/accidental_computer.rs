@@ -48,6 +48,35 @@ const AC_ZODA_LINK_VISION_DOMAIN: u128 = 0x5045_4e32_4143_5a4c_0000_0000_0000_00
 /// state diff root, and `zoda_link` into `codeword_digest`.
 const AC_CODEWORD_VISION_DOMAIN: u128 = 0x5045_4e32_4143_4357_0000_0000_0000_0002;
 
+/// Domain tag for committing authenticated state-diff sidecars inside Accidental Computer proofs.
+pub const ACCIDENTAL_COMPUTER_STATE_DIFF_DOMAIN: &[u8] = b"penumbra2-ac-state-diff-v1";
+
+/// Compute the canonical commitment over an optional authenticated state-diff sidecar.
+/// Empty slices commit to `[0u8; 32]`; non-empty slices commit via domain-separated BLAKE3.
+pub fn state_diff_root(state_diff_bytes: &[u8]) -> Hash32 {
+    if state_diff_bytes.is_empty() {
+        [0u8; 32]
+    } else {
+        blake3_hash(ACCIDENTAL_COMPUTER_STATE_DIFF_DOMAIN, state_diff_bytes)
+    }
+}
+
+/// Verify an optional authenticated state-diff sidecar against `expected_root`.
+///
+/// If `Some(bytes)` is supplied, its [`state_diff_root`] MUST match `expected_root`.
+/// If `None`, the caller falls back to `k`-shard ZODA reconstruction for next-leader continuity.
+pub fn verify_state_diff_sidecar(
+    expected_root: &Hash32,
+    sidecar: Option<&[u8]>,
+) -> Result<(), AccidentalComputerError> {
+    if let Some(bytes) = sidecar {
+        if state_diff_root(bytes) != *expected_root {
+            return Err(AccidentalComputerError::StateDiffRootMismatch);
+        }
+    }
+    Ok(())
+}
+
 /// Errors returned by Accidental Computer binding, decoding, proving, or fast-path verification.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AccidentalComputerError {
@@ -96,6 +125,8 @@ pub enum AccidentalComputerError {
     InvalidProofParameters,
     #[error("accidental computer R1CS proof verification failed under Release128")]
     ProofVerificationFailed,
+    #[error("authenticated state-diff sidecar digest does not match proof state_diff_root")]
+    StateDiffRootMismatch,
 }
 
 /// Deterministic epoch-boundary activation configuration for Accidental Computer mode.
