@@ -926,6 +926,7 @@ pub struct SimplexP2pOptions {
     pub validator_seed_file: Option<PathBuf>,
     pub validators_public_file: Option<PathBuf>,
     pub epoch_upper_depth: Option<usize>,
+    pub compact_proposals: bool,
 }
 
 /// Detect whether `pd` is running in strict Penumbra Mainnet lockdown mode.
@@ -17146,6 +17147,7 @@ pub async fn run_simplex_node(
             mainnet_mode,
             initial_height: current_height,
             initial_app_hash: initial_replicated_app_hash,
+            compact_proposals: opts.compact_proposals,
         })
         .await
         .map_err(|e| anyhow!("start replicated Simplex P2P driver: {e}"))?;

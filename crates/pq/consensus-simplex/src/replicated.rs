@@ -45,7 +45,10 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use crate::p2p::EPOCH_UPPER_DEPTH;
 use crate::pq_transport::{PeerRateLimiter, PqAuthSession};
 use crate::simplex::{SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity};
-use crate::zoda::{encode_block_da, verify_shard, ZodaConfig, ZodaShard};
+use crate::zoda::{
+    encode_block_da, reconstruct_and_verify_for_config, verify_shard_for_config, ZodaConfig,
+    ZodaShard,
+};
 
 const MAX_REPLICATED_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SINGLE_TX_BYTES: usize = 1024 * 1024; // 1 MiB per tx
@@ -53,6 +56,13 @@ const MAX_MEMPOOL_BYTES_PER_KIND: usize = 16 * 1024 * 1024; // 16 MiB total per 
 const MAX_MEMPOOL_TXS_PER_KIND: usize = 1024;
 const MAX_CONCURRENT_CONNS_PER_PEER: usize = 2;
 const ACTOR_CMD_QUEUE_CAP: usize = 4096;
+/// Bounded recent-tx cache for serving `RequestProposalTxs` after proposal/commit eviction.
+const RECENT_TX_CACHE_CAP: usize = 256;
+/// Delay before escalating a stalled compact proposal pull to ZODA shard reconstruction.
+const COMPACT_RECONSTRUCT_AFTER_MS: u64 = 150;
+/// Per-peer rate limit for compact proposal pull requests (`RequestProposalTxs` / `RequestShard`).
+const MAX_PULL_REQS_PER_SEC_PER_PEER: u32 = 64;
+const MAX_PULL_BYTES_PER_SEC_PER_PEER: usize = 32 * 1024 * 1024;
 /// Hard protocol cap on PQ transactions per proposed block so congestion spills cleanly
 /// into subsequent blocks instead of triggering view-nullification death spirals.
 /// Conservative default for low-resource (4–8 vCPU) validators; override via `PENUMBRA_MAX_BLOCK_PQ_TXS`.
@@ -328,6 +338,74 @@ pub enum ReplicatedWireMsg {
     },
     /// Gossiped slashable equivocation evidence (`DoubleNotarize` or `NullifyAndFinalize`).
     FaultEvidence(ConsensusFaultEvidence),
+    /// Compact leader proposal: ordered tx dedup keys + peer's unique ZODA shard.
+    /// Appended at the end of `ReplicatedWireMsg` to preserve `postcard` enum tags mid-rollout.
+    ProposeCompact {
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+    },
+    /// Pull missing tx bodies referenced by an active compact proposal.
+    RequestProposalTxs {
+        view: u64,
+        header_digest: Hash32,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+    },
+    /// Response carrying the requested tx bodies (matched by `tx_dedup_key` on receipt).
+    ProposalTxs {
+        view: u64,
+        header_digest: Hash32,
+        v1_txs: Vec<Vec<u8>>,
+        pq_txs: Vec<Vec<u8>>,
+    },
+    /// Pull a peer's stored ZODA shard for `(view, header_digest)` when reconstructing DA.
+    RequestShard {
+        view: u64,
+        header_digest: Hash32,
+    },
+    /// Response carrying one peer's stored ZODA shard for `(view, header_digest)`.
+    ShardResponse {
+        view: u64,
+        header_digest: Hash32,
+        shard: ZodaShard,
+    },
+}
+
+/// Snapshot of compact-proposal bandwidth & mempool-diff counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactProposalMetrics {
+    pub compact_propose_tx_hit: u64,
+    pub compact_propose_tx_miss: u64,
+    pub compact_propose_reconstruct: u64,
+    pub propose_wire_bytes: u64,
+    pub request_proposal_txs_sent: u64,
+    pub request_shard_sent: u64,
+}
+
+#[derive(Default)]
+struct CompactProposalCounters {
+    compact_propose_tx_hit: AtomicU64,
+    compact_propose_tx_miss: AtomicU64,
+    compact_propose_reconstruct: AtomicU64,
+    propose_wire_bytes: AtomicU64,
+    request_proposal_txs_sent: AtomicU64,
+    request_shard_sent: AtomicU64,
+}
+
+impl CompactProposalCounters {
+    fn snapshot(&self) -> CompactProposalMetrics {
+        CompactProposalMetrics {
+            compact_propose_tx_hit: self.compact_propose_tx_hit.load(Ordering::Relaxed),
+            compact_propose_tx_miss: self.compact_propose_tx_miss.load(Ordering::Relaxed),
+            compact_propose_reconstruct: self.compact_propose_reconstruct.load(Ordering::Relaxed),
+            propose_wire_bytes: self.propose_wire_bytes.load(Ordering::Relaxed),
+            request_proposal_txs_sent: self.request_proposal_txs_sent.load(Ordering::Relaxed),
+            request_shard_sent: self.request_shard_sent.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Configuration for one isolated-secret validator running full replicated `pd simplex-start`.
@@ -352,6 +430,9 @@ pub struct ReplicatedP2pConfig {
     pub mainnet_mode: bool,
     pub initial_height: u64,
     pub initial_app_hash: Hash32,
+    /// When `true`, leader sends `ProposeCompact` (ordered tx IDs + unique ZODA shard) instead
+    /// of full `Propose`. Defaults to `false` during rolling upgrades.
+    pub compact_proposals: bool,
 }
 
 /// One finalized block delivered in lock-step to `pd simplex-start`'s v1+v2 execution loop.
@@ -520,6 +601,7 @@ pub struct ReplicatedConsensusHandle {
     shared_archive: Arc<RwLock<BTreeMap<u64, ArchivedReplicatedBlock>>>,
     shared_epoch_announces: Arc<RwLock<Vec<EpochAnnouncePayload>>>,
     shared_pending_schedules: Arc<RwLock<Vec<EpochValidatorSetSchedule>>>,
+    compact_metrics: Arc<CompactProposalCounters>,
     zoda_cfg: ZodaConfig,
 }
 
@@ -651,6 +733,11 @@ impl ReplicatedConsensusHandle {
 
     pub fn zoda_cfg(&self) -> ZodaConfig {
         self.zoda_cfg
+    }
+
+    /// Snapshot compact-proposal counters (hits, misses, reconstructions, wire bytes, pull counts).
+    pub fn compact_proposal_metrics(&self) -> CompactProposalMetrics {
+        self.compact_metrics.snapshot()
     }
 
     /// Inject a raw wire message (used by adversarial fault-detection tests).
@@ -896,6 +983,39 @@ impl PersistedReplicatedHwm {
         self.signed_finalizes.retain(|&v, _| v >= floor);
         self.signed_nullifies.retain(|&v, _| v >= floor);
     }
+}
+
+#[derive(Clone)]
+enum BufferedReplicatedProposal {
+    Full {
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_txs: Vec<Vec<u8>>,
+        pq_txs: Vec<Vec<u8>>,
+        shard: ZodaShard,
+    },
+    Compact {
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+    },
+}
+
+#[derive(Clone)]
+struct PendingCompactAssembly {
+    header: SimplexBlockHeader,
+    header_digest: Hash32,
+    slot_time_ms: u64,
+    v1_tx_ids: Vec<Hash32>,
+    pq_tx_ids: Vec<Hash32>,
+    my_shard: ZodaShard,
+    resolved_v1: BTreeMap<Hash32, Vec<u8>>,
+    resolved_pq: BTreeMap<Hash32, Vec<u8>>,
+    shards: BTreeMap<usize, ZodaShard>,
+    started_ms: u64,
+    requested_reconstruct: bool,
 }
 
 #[derive(Clone)]
@@ -1630,6 +1750,10 @@ pub async fn spawn_replicated_simplex_driver(
             restored_proposed_views.insert(v, true);
         }
     }
+    let compact_metrics = Arc::new(CompactProposalCounters::default());
+    let pull_limiters = (0..n)
+        .map(|_| PeerRateLimiter::new(MAX_PULL_REQS_PER_SEC_PER_PEER, MAX_PULL_BYTES_PER_SEC_PER_PEER))
+        .collect();
     let mut actor = ReplicatedSimplexActor {
         my_index: cfg.validator_index,
         my_seed,
@@ -1638,6 +1762,8 @@ pub async fn spawn_replicated_simplex_driver(
         peer_pool,
         bonsai_pks,
         zoda_cfg,
+        compact_proposals: cfg.compact_proposals,
+        compact_metrics: compact_metrics.clone(),
         quorum,
         voting_powers: initial_voting_powers,
         shared_voting_powers: shared_voting_powers.clone(),
@@ -1686,6 +1812,11 @@ pub async fn spawn_replicated_simplex_driver(
         proposal_attempts: BTreeMap::new(),
         proposals: BTreeMap::new(),
         buffered_proposals: BTreeMap::new(),
+        pending_compact: BTreeMap::new(),
+        recent_v1_txs: VecDeque::new(),
+        recent_pq_txs: VecDeque::new(),
+        received_shards: BTreeMap::new(),
+        pull_limiters,
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
         nullifies: BTreeMap::new(),
@@ -1735,6 +1866,7 @@ pub async fn spawn_replicated_simplex_driver(
             shared_archive,
             shared_epoch_announces,
             shared_pending_schedules,
+            compact_metrics,
             zoda_cfg,
         },
         block_rx,
@@ -1774,6 +1906,8 @@ struct ReplicatedSimplexActor {
     peer_pool: PeerOutboxPool,
     bonsai_pks: Vec<[u8; BONSAI_PK_BYTES]>,
     zoda_cfg: ZodaConfig,
+    compact_proposals: bool,
+    compact_metrics: Arc<CompactProposalCounters>,
     quorum: usize,
     voting_powers: Vec<u64>,
     shared_voting_powers: Arc<RwLock<Vec<u64>>>,
@@ -1823,7 +1957,16 @@ struct ReplicatedSimplexActor {
     proposals: BTreeMap<u64, StagedReplicatedProposal>,
     /// Early proposals arriving 1..=4 views ahead of our local view (e.g. while our 3rd Nullify
     /// vote is still in flight) are buffered and replayed the instant `self.view` advances!
-    buffered_proposals: BTreeMap<u64, (SimplexBlockHeader, u64, Vec<Vec<u8>>, Vec<Vec<u8>>, ZodaShard)>,
+    buffered_proposals: BTreeMap<u64, BufferedReplicatedProposal>,
+    /// Active compact-proposal assemblies waiting on `ProposalTxs` or `ShardResponse` (<= 1 per view).
+    pending_compact: BTreeMap<u64, PendingCompactAssembly>,
+    /// Bounded cache of recently proposed/committed tx bodies to serve `RequestProposalTxs`.
+    recent_v1_txs: VecDeque<(Hash32, Vec<u8>)>,
+    recent_pq_txs: VecDeque<(Hash32, Vec<u8>)>,
+    /// Verified local ZODA shards keyed by `(view, header_digest)` to serve `RequestShard`.
+    received_shards: BTreeMap<(u64, Hash32), ZodaShard>,
+    /// Per-peer rate limiters for `RequestProposalTxs` / `RequestShard` pull requests.
+    pull_limiters: Vec<PeerRateLimiter>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
     finalizes: BTreeMap<u64, BTreeMap<usize, FinalizeFastVote>>,
     nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
@@ -2104,9 +2247,88 @@ impl ReplicatedSimplexActor {
     }
 
     fn replay_buffered_proposal_for_current_view(&mut self) {
-        if let Some((hdr, st, v1, pq, sh)) = self.buffered_proposals.remove(&self.view) {
-            self.handle_propose(None, hdr, st, v1, pq, sh);
+        if let Some(buf) = self.buffered_proposals.remove(&self.view) {
+            match buf {
+                BufferedReplicatedProposal::Full {
+                    header,
+                    slot_time_ms,
+                    v1_txs,
+                    pq_txs,
+                    shard,
+                } => {
+                    self.handle_propose(None, header, slot_time_ms, v1_txs, pq_txs, shard);
+                }
+                BufferedReplicatedProposal::Compact {
+                    header,
+                    slot_time_ms,
+                    v1_tx_ids,
+                    pq_tx_ids,
+                    shard,
+                } => {
+                    self.handle_propose_compact(
+                        None,
+                        header,
+                        slot_time_ms,
+                        v1_tx_ids,
+                        pq_tx_ids,
+                        shard,
+                    );
+                }
+            }
         }
+    }
+
+    fn cache_recent_tx(&mut self, kind: u8, key: Hash32, bytes: Vec<u8>) {
+        let cache = match kind {
+            1 => &mut self.recent_v1_txs,
+            2 => &mut self.recent_pq_txs,
+            _ => return,
+        };
+        if cache.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        while cache.len() >= RECENT_TX_CACHE_CAP {
+            cache.pop_front();
+        }
+        cache.push_back((key, bytes));
+    }
+
+    fn lookup_tx_by_key(&self, kind: u8, key: &Hash32) -> Option<Vec<u8>> {
+        match kind {
+            1 => self
+                .v1_mempool
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, b)| b.clone())
+                .or_else(|| {
+                    self.recent_v1_txs
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, b)| b.clone())
+                }),
+            2 => self
+                .pq_mempool
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, b)| b.clone())
+                .or_else(|| {
+                    self.recent_pq_txs
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, b)| b.clone())
+                }),
+            _ => None,
+        }
+    }
+
+    fn allow_pull_from_peer(&mut self, from_peer: Option<usize>, approx_bytes: usize) -> bool {
+        let Some(p) = from_peer else {
+            return true;
+        };
+        let Some(limiter) = self.pull_limiters.get_mut(p) else {
+            return false;
+        };
+        limiter.allow(approx_bytes)
     }
 
     fn total_voting_power_u128(&self) -> u128 {
@@ -3031,15 +3253,113 @@ impl ReplicatedSimplexActor {
                     if header.view <= self.view.saturating_add(4)
                         && header.height <= self.height.saturating_add(2)
                     {
-                        self.buffered_proposals
-                            .entry(header.view)
-                            .or_insert((header, slot_time_ms, v1_txs, pq_txs, shard));
+                        self.buffered_proposals.entry(header.view).or_insert(
+                            BufferedReplicatedProposal::Full {
+                                header,
+                                slot_time_ms,
+                                v1_txs,
+                                pq_txs,
+                                shard,
+                            },
+                        );
                     } else {
                         self.request_sync_from_peers();
                     }
                     return;
                 }
                 self.handle_propose(from_peer, header, slot_time_ms, v1_txs, pq_txs, shard);
+            }
+            ReplicatedWireMsg::ProposeCompact {
+                header,
+                slot_time_ms,
+                v1_tx_ids,
+                pq_tx_ids,
+                shard,
+            } => {
+                let expected_leader = (header.view as usize) % self.peers.len();
+                if from_peer.is_some_and(|p| p != expected_leader) {
+                    tracing::warn!(
+                        validator = self.my_index,
+                        ?from_peer,
+                        expected_leader,
+                        view = header.view,
+                        "dropping non-leader ProposeCompact from authenticated peer"
+                    );
+                    return;
+                }
+                if v1_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+                    || pq_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+                    || header.da_payload_bytes as usize > MAX_REPLICATED_FRAME_BYTES
+                {
+                    return;
+                }
+                if header.height > self.height + 1 {
+                    self.request_sync_from_peers();
+                    return;
+                }
+                if header.view > self.view
+                    || (self.pending_commit.is_some() && header.view >= self.view)
+                {
+                    if header.view <= self.view.saturating_add(4)
+                        && header.height <= self.height.saturating_add(2)
+                    {
+                        self.buffered_proposals.entry(header.view).or_insert(
+                            BufferedReplicatedProposal::Compact {
+                                header,
+                                slot_time_ms,
+                                v1_tx_ids,
+                                pq_tx_ids,
+                                shard,
+                            },
+                        );
+                    } else {
+                        self.request_sync_from_peers();
+                    }
+                    return;
+                }
+                self.handle_propose_compact(
+                    from_peer,
+                    header,
+                    slot_time_ms,
+                    v1_tx_ids,
+                    pq_tx_ids,
+                    shard,
+                );
+            }
+            ReplicatedWireMsg::RequestProposalTxs {
+                view,
+                header_digest,
+                v1_tx_ids,
+                pq_tx_ids,
+            } => {
+                self.handle_request_proposal_txs(
+                    from_peer,
+                    view,
+                    header_digest,
+                    v1_tx_ids,
+                    pq_tx_ids,
+                );
+            }
+            ReplicatedWireMsg::ProposalTxs {
+                view,
+                header_digest,
+                v1_txs,
+                pq_txs,
+            } => {
+                self.handle_proposal_txs(from_peer, view, header_digest, v1_txs, pq_txs);
+            }
+            ReplicatedWireMsg::RequestShard {
+                view,
+                header_digest,
+            } => {
+                self.handle_request_shard(from_peer, view, header_digest);
+            }
+            ReplicatedWireMsg::ShardResponse {
+                view,
+                header_digest,
+                shard,
+            } => {
+                self.handle_shard_response(from_peer, view, header_digest, shard);
             }
             ReplicatedWireMsg::RelayNotarizedProposal {
                 header,
@@ -3232,6 +3552,24 @@ impl ReplicatedSimplexActor {
             return;
         }
 
+        // If an active compact proposal for the current view is still missing txs after
+        // COMPACT_RECONSTRUCT_AFTER_MS, escalate to ZODA shard reconstruction across peers.
+        if let Some(assembly) = self.pending_compact.get_mut(&self.view) {
+            if !assembly.requested_reconstruct
+                && now.saturating_sub(assembly.started_ms) >= COMPACT_RECONSTRUCT_AFTER_MS
+            {
+                assembly.requested_reconstruct = true;
+                let req = ReplicatedWireMsg::RequestShard {
+                    view: self.view,
+                    header_digest: assembly.header_digest,
+                };
+                self.compact_metrics
+                    .request_shard_sent
+                    .fetch_add(1, Ordering::Relaxed);
+                self.peer_pool.broadcast(&req);
+            }
+        }
+
         // 1. Slot leader proposes a replicated v1+v2 block at `slot_open_ms(view)`.
         if self.current_leader() == self.my_index
             && !self.proposed_views.contains_key(&self.view)
@@ -3310,16 +3648,36 @@ impl ReplicatedSimplexActor {
                             &staged.pq_txs,
                         ) {
                             if let Ok(da) = encode_block_da(&da_payload, self.zoda_cfg) {
+                                let v1_tx_ids: Vec<Hash32> = staged
+                                    .v1_txs
+                                    .iter()
+                                    .map(|b| tx_dedup_key(1, b))
+                                    .collect();
+                                let pq_tx_ids: Vec<Hash32> = staged
+                                    .pq_txs
+                                    .iter()
+                                    .map(|b| tx_dedup_key(2, b))
+                                    .collect();
                                 for i in 0..self.peers.len() {
                                     if i == self.my_index {
                                         continue;
                                     }
-                                    let msg = ReplicatedWireMsg::Propose {
-                                        header: staged.header.clone(),
-                                        slot_time_ms: staged.slot_time_ms,
-                                        v1_txs: staged.v1_txs.clone(),
-                                        pq_txs: staged.pq_txs.clone(),
-                                        shard: da.shards[i].clone(),
+                                    let msg = if self.compact_proposals {
+                                        ReplicatedWireMsg::ProposeCompact {
+                                            header: staged.header.clone(),
+                                            slot_time_ms: staged.slot_time_ms,
+                                            v1_tx_ids: v1_tx_ids.clone(),
+                                            pq_tx_ids: pq_tx_ids.clone(),
+                                            shard: da.shards[i].clone(),
+                                        }
+                                    } else {
+                                        ReplicatedWireMsg::Propose {
+                                            header: staged.header.clone(),
+                                            slot_time_ms: staged.slot_time_ms,
+                                            v1_txs: staged.v1_txs.clone(),
+                                            pq_txs: staged.pq_txs.clone(),
+                                            shard: da.shards[i].clone(),
+                                        }
                                     };
                                     self.peer_pool.send_to(i, &msg);
                                 }
@@ -3460,17 +3818,44 @@ impl ReplicatedSimplexActor {
             return;
         }
 
+        let header_digest = header.digest();
+        let v1_tx_ids: Vec<Hash32> = v1_txs.iter().map(|b| tx_dedup_key(1, b)).collect();
+        let pq_tx_ids: Vec<Hash32> = pq_txs.iter().map(|b| tx_dedup_key(2, b)).collect();
+        for (id, body) in v1_tx_ids.iter().zip(v1_txs.iter()) {
+            self.cache_recent_tx(1, *id, body.clone());
+        }
+        for (id, body) in pq_tx_ids.iter().zip(pq_txs.iter()) {
+            self.cache_recent_tx(2, *id, body.clone());
+        }
+        self.received_shards
+            .insert((view, header_digest), da.shards[self.my_index].clone());
+
         for i in 0..self.peers.len() {
             if i == self.my_index {
                 continue;
             }
-            let msg = ReplicatedWireMsg::Propose {
-                header: header.clone(),
-                slot_time_ms,
-                v1_txs: v1_txs.clone(),
-                pq_txs: pq_txs.clone(),
-                shard: da.shards[i].clone(),
+            let msg = if self.compact_proposals {
+                ReplicatedWireMsg::ProposeCompact {
+                    header: header.clone(),
+                    slot_time_ms,
+                    v1_tx_ids: v1_tx_ids.clone(),
+                    pq_tx_ids: pq_tx_ids.clone(),
+                    shard: da.shards[i].clone(),
+                }
+            } else {
+                ReplicatedWireMsg::Propose {
+                    header: header.clone(),
+                    slot_time_ms,
+                    v1_txs: v1_txs.clone(),
+                    pq_txs: pq_txs.clone(),
+                    shard: da.shards[i].clone(),
+                }
             };
+            if let Ok(encoded_msg) = postcard::to_allocvec(&msg) {
+                self.compact_metrics
+                    .propose_wire_bytes
+                    .fetch_add(encoded_msg.len() as u64, Ordering::Relaxed);
+            }
             self.peer_pool.send_to(i, &msg);
         }
 
@@ -3485,36 +3870,34 @@ impl ReplicatedSimplexActor {
         );
     }
 
-    fn handle_propose(
-        &mut self,
+    fn validate_proposal_header_and_shard(
+        &self,
         from_peer: Option<usize>,
-        header: SimplexBlockHeader,
+        header: &SimplexBlockHeader,
         slot_time_ms: u64,
-        v1_txs: Vec<Vec<u8>>,
-        pq_txs: Vec<Vec<u8>>,
-        shard: ZodaShard,
-    ) {
+        shard: &ZodaShard,
+    ) -> bool {
         if self.pending_commit.is_some() || !self.sync_queue.is_empty() {
-            return;
+            return false;
         }
         if !self.node.epoch_tree().registration().contains(header.view) {
-            return;
+            return false;
         }
         let expected_leader = (header.view as usize) % self.peers.len();
         if from_peer.is_some_and(|p| p != expected_leader) {
-            return;
+            return false;
         }
         if header.view != self.view || header.height != self.height + 1 {
-            return;
+            return false;
         }
         if self.proposals.contains_key(&header.view) {
-            return;
+            return false;
         }
         let f_threshold = self.total_voting_power_u128() / 3;
         if self.nullified_views.contains_key(&header.view)
             || self.observed_nullify_power(header.view) > f_threshold
         {
-            return;
+            return false;
         }
         if header.parent_hash != self.last_header_digest {
             tracing::warn!(
@@ -3522,7 +3905,7 @@ impl ReplicatedSimplexActor {
                 view = header.view,
                 "rejecting replicated proposal: parent_hash mismatch"
             );
-            return;
+            return false;
         }
         if header.app_state_root != self.last_app_hash {
             tracing::warn!(
@@ -3532,32 +3915,59 @@ impl ReplicatedSimplexActor {
                 got = %hex::encode(header.app_state_root),
                 "rejecting replicated proposal: v1+v2 app_state_root mismatch (state divergence)"
             );
-            return;
+            return false;
         }
         let open_ms = self.slot_open_ms(header.view);
         if now_unix_ms().saturating_add(MAX_CLOCK_SKEW_MS) < open_ms {
-            return;
+            return false;
         }
         let expected_slot_time = open_ms.max(self.last_slot_time_ms.saturating_add(1));
         if slot_time_ms < expected_slot_time
             || slot_time_ms > expected_slot_time.saturating_add(MAX_CLOCK_SKEW_MS)
             || slot_time_ms >= u64::MAX - 10_000
         {
-            return;
+            return false;
         }
-        if (v1_txs.len() + pq_txs.len()) as u32 != header.tx_count
-            || shard.k != self.zoda_cfg.k
-            || shard.n != self.zoda_cfg.n
-            || shard.index != self.my_index
-            || !verify_shard(&header.zoda_root, &shard)
+        // Single upfront ZODA shard verification (includes exact config, index, and original_len
+        // checks). We do NOT re-verify this shard a second time before writing HWM.
+        if shard.index != self.my_index
+            || shard.original_len as u64 != header.da_payload_bytes
+            || !verify_shard_for_config(&header.zoda_root, shard, self.zoda_cfg)
         {
             tracing::warn!(
                 validator = self.my_index,
                 view = header.view,
-                "rejecting replicated proposal: invalid ZODA shard or tx_count"
+                "rejecting replicated proposal: invalid ZODA shard"
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Complete verification of an assembled proposal (binding the systematic `(slot_time_ms,
+    /// v1_txs, pq_txs)` bytes to `header.zoda_root`), persist HWM, and emit `NotarizeVote`.
+    /// Caller MUST already have verified `shard` via `validate_proposal_header_and_shard`.
+    fn finish_assembled_proposal(
+        &mut self,
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_txs: Vec<Vec<u8>>,
+        pq_txs: Vec<Vec<u8>>,
+        shard: ZodaShard,
+    ) {
+        if (v1_txs.len() + pq_txs.len()) as u32 != header.tx_count {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                "rejecting replicated proposal: tx_count mismatch"
             );
             return;
         }
+        // NOTE: `verify_shard_for_config` checks the 4 Fiat-Shamir RS consistency polynomials
+        // (proving the codeword is RS-consistent), NOT that the systematic bytes we are about to
+        // execute match `header.zoda_root`. Re-encoding `(slot_time_ms, v1_txs, pq_txs)` binds the
+        // executed payload and `slot_time_ms` to `header.zoda_root` until Issues 2/3 introduce a
+        // verifiable block-proof commitment.
         let Ok(da_payload) = encode_replicated_da_payload(slot_time_ms, &v1_txs, &pq_txs) else {
             return;
         };
@@ -3568,12 +3978,11 @@ impl ReplicatedSimplexActor {
             return;
         };
         if re_encoded.zoda_root != header.zoda_root {
-            return;
-        }
-        if !crate::zoda::verify_shard_for_config(&header.zoda_root, &shard, self.zoda_cfg)
-            || shard.index != self.my_index
-        {
-            tracing::warn!(validator = self.my_index, "rejecting proposal: invalid ZODA shard before HWM");
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                "rejecting replicated proposal: assembled payload zoda_root mismatch"
+            );
             return;
         }
 
@@ -3602,15 +4011,12 @@ impl ReplicatedSimplexActor {
             return;
         }
 
-        let vote = match self.node.verify_da_and_notarize(&header, &shard, self.zoda_cfg) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(validator = self.my_index, "notarize failed: {e}");
-                return;
-            }
-        };
+        let vote = self.node.sign_notarize_verified_header(&header);
         let vote_bytes = vote.to_bytes();
 
+        self.received_shards
+            .insert((header.view, header_digest), shard.clone());
+        self.pending_compact.remove(&header.view);
         self.proposals.insert(
             header.view,
             StagedReplicatedProposal {
@@ -3635,6 +4041,369 @@ impl ReplicatedSimplexActor {
             vote_bytes,
         });
         self.try_advance_view(header.view);
+    }
+
+    fn handle_propose(
+        &mut self,
+        from_peer: Option<usize>,
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_txs: Vec<Vec<u8>>,
+        pq_txs: Vec<Vec<u8>>,
+        shard: ZodaShard,
+    ) {
+        if !self.validate_proposal_header_and_shard(from_peer, &header, slot_time_ms, &shard) {
+            return;
+        }
+        let header_digest = header.digest();
+        self.received_shards
+            .insert((header.view, header_digest), shard.clone());
+        self.finish_assembled_proposal(header, slot_time_ms, v1_txs, pq_txs, shard);
+    }
+
+    fn handle_propose_compact(
+        &mut self,
+        from_peer: Option<usize>,
+        header: SimplexBlockHeader,
+        slot_time_ms: u64,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+        shard: ZodaShard,
+    ) {
+        if v1_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+            || pq_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+            || (v1_tx_ids.len() + pq_tx_ids.len()) as u32 != header.tx_count
+        {
+            return;
+        }
+        if !self.validate_proposal_header_and_shard(from_peer, &header, slot_time_ms, &shard) {
+            return;
+        }
+        let header_digest = header.digest();
+        self.received_shards
+            .insert((header.view, header_digest), shard.clone());
+
+        let mut resolved_v1: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
+        let mut missing_v1: Vec<Hash32> = Vec::new();
+        for id in &v1_tx_ids {
+            if let Some(body) = self.lookup_tx_by_key(1, id) {
+                resolved_v1.insert(*id, body);
+            } else {
+                missing_v1.push(*id);
+            }
+        }
+        let mut resolved_pq: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
+        let mut missing_pq: Vec<Hash32> = Vec::new();
+        for id in &pq_tx_ids {
+            if let Some(body) = self.lookup_tx_by_key(2, id) {
+                resolved_pq.insert(*id, body);
+            } else {
+                missing_pq.push(*id);
+            }
+        }
+
+        if missing_v1.is_empty() && missing_pq.is_empty() {
+            self.compact_metrics
+                .compact_propose_tx_hit
+                .fetch_add(1, Ordering::Relaxed);
+            let v1_txs: Vec<Vec<u8>> = v1_tx_ids
+                .iter()
+                .filter_map(|id| resolved_v1.get(id).cloned())
+                .collect();
+            let pq_txs: Vec<Vec<u8>> = pq_tx_ids
+                .iter()
+                .filter_map(|id| resolved_pq.get(id).cloned())
+                .collect();
+            self.finish_assembled_proposal(header, slot_time_ms, v1_txs, pq_txs, shard);
+            return;
+        }
+
+        self.compact_metrics
+            .compact_propose_tx_miss
+            .fetch_add(1, Ordering::Relaxed);
+        let mut shards = BTreeMap::new();
+        shards.insert(shard.index, shard.clone());
+        let view = header.view;
+        self.pending_compact.insert(
+            view,
+            PendingCompactAssembly {
+                header,
+                header_digest,
+                slot_time_ms,
+                v1_tx_ids,
+                pq_tx_ids,
+                my_shard: shard,
+                resolved_v1,
+                resolved_pq,
+                shards,
+                started_ms: now_unix_ms(),
+                requested_reconstruct: false,
+            },
+        );
+
+        let req = ReplicatedWireMsg::RequestProposalTxs {
+            view,
+            header_digest,
+            v1_tx_ids: missing_v1,
+            pq_tx_ids: missing_pq,
+        };
+        let expected_leader = (view as usize) % self.peers.len();
+        self.peer_pool.send_to(expected_leader, &req);
+        let mut extra_sent = 0usize;
+        if let Some(nots) = self.notarizes.get(&view) {
+            for (&peer_idx, (d, _)) in nots {
+                if peer_idx != expected_leader && peer_idx != self.my_index && *d == header_digest {
+                    self.peer_pool.send_to(peer_idx, &req);
+                    extra_sent += 1;
+                    if extra_sent >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.compact_metrics
+            .request_proposal_txs_sent
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn handle_request_proposal_txs(
+        &mut self,
+        from_peer: Option<usize>,
+        view: u64,
+        header_digest: Hash32,
+        v1_tx_ids: Vec<Hash32>,
+        pq_tx_ids: Vec<Hash32>,
+    ) {
+        if v1_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND || pq_tx_ids.len() > MAX_MEMPOOL_TXS_PER_KIND
+        {
+            return;
+        }
+        if view < self.view.saturating_sub(2) || view > self.view.saturating_add(4) {
+            return;
+        }
+        let approx = (v1_tx_ids.len() + pq_tx_ids.len()).saturating_mul(32);
+        if !self.allow_pull_from_peer(from_peer, approx) {
+            return;
+        }
+        let Some(reply_peer) = from_peer else {
+            return;
+        };
+        if reply_peer >= self.peers.len() || reply_peer == self.my_index {
+            return;
+        }
+        // Serve only if we know this (view, header_digest) from our staged/recent proposal or a
+        // verified Notarize vote.
+        let known = self
+            .proposals
+            .get(&view)
+            .is_some_and(|p| p.header_digest == header_digest)
+            || self
+                .received_shards
+                .contains_key(&(view, header_digest));
+        if !known {
+            return;
+        }
+
+        let max_bytes = MAX_REPLICATED_FRAME_BYTES.saturating_sub(4096);
+        let mut total_bytes = 0usize;
+        let mut v1_txs = Vec::new();
+        for id in &v1_tx_ids {
+            if let Some(body) = self.lookup_tx_by_key(1, id) {
+                if total_bytes.saturating_add(body.len()) > max_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(body.len());
+                v1_txs.push(body);
+            }
+        }
+        let mut pq_txs = Vec::new();
+        for id in &pq_tx_ids {
+            if let Some(body) = self.lookup_tx_by_key(2, id) {
+                if total_bytes.saturating_add(body.len()) > max_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(body.len());
+                pq_txs.push(body);
+            }
+        }
+        if v1_txs.is_empty() && pq_txs.is_empty() {
+            return;
+        }
+        self.peer_pool.send_to(
+            reply_peer,
+            &ReplicatedWireMsg::ProposalTxs {
+                view,
+                header_digest,
+                v1_txs,
+                pq_txs,
+            },
+        );
+    }
+
+    fn handle_proposal_txs(
+        &mut self,
+        from_peer: Option<usize>,
+        view: u64,
+        header_digest: Hash32,
+        v1_txs: Vec<Vec<u8>>,
+        pq_txs: Vec<Vec<u8>>,
+    ) {
+        if v1_txs.len() > MAX_MEMPOOL_TXS_PER_KIND || pq_txs.len() > MAX_MEMPOOL_TXS_PER_KIND {
+            return;
+        }
+        let total_bytes: usize = v1_txs
+            .iter()
+            .chain(pq_txs.iter())
+            .map(|b| b.len())
+            .fold(0usize, |a, b| a.saturating_add(b));
+        if total_bytes > MAX_REPLICATED_FRAME_BYTES
+            || !self.allow_pull_from_peer(from_peer, total_bytes)
+        {
+            return;
+        }
+        let ready = {
+            let Some(assembly) = self.pending_compact.get_mut(&view) else {
+                return;
+            };
+            if assembly.header_digest != header_digest {
+                return;
+            }
+            for body in v1_txs {
+                if body.is_empty() || body.len() > MAX_SINGLE_TX_BYTES {
+                    continue;
+                }
+                let k = tx_dedup_key(1, &body);
+                if assembly.v1_tx_ids.contains(&k) {
+                    assembly.resolved_v1.insert(k, body);
+                }
+            }
+            for body in pq_txs {
+                if body.is_empty() || body.len() > MAX_SINGLE_TX_BYTES {
+                    continue;
+                }
+                let k = tx_dedup_key(2, &body);
+                if assembly.pq_tx_ids.contains(&k) {
+                    assembly.resolved_pq.insert(k, body);
+                }
+            }
+            assembly
+                .v1_tx_ids
+                .iter()
+                .all(|id| assembly.resolved_v1.contains_key(id))
+                && assembly
+                    .pq_tx_ids
+                    .iter()
+                    .all(|id| assembly.resolved_pq.contains_key(id))
+        };
+        if !ready {
+            return;
+        }
+        let Some(assembly) = self.pending_compact.remove(&view) else {
+            return;
+        };
+        let ordered_v1: Vec<Vec<u8>> = assembly
+            .v1_tx_ids
+            .iter()
+            .filter_map(|id| assembly.resolved_v1.get(id).cloned())
+            .collect();
+        let ordered_pq: Vec<Vec<u8>> = assembly
+            .pq_tx_ids
+            .iter()
+            .filter_map(|id| assembly.resolved_pq.get(id).cloned())
+            .collect();
+        self.finish_assembled_proposal(
+            assembly.header,
+            assembly.slot_time_ms,
+            ordered_v1,
+            ordered_pq,
+            assembly.my_shard,
+        );
+    }
+
+    fn handle_request_shard(&mut self, from_peer: Option<usize>, view: u64, header_digest: Hash32) {
+        if view < self.view.saturating_sub(2) || view > self.view.saturating_add(4) {
+            return;
+        }
+        if !self.allow_pull_from_peer(from_peer, 64) {
+            return;
+        }
+        let Some(reply_peer) = from_peer else {
+            return;
+        };
+        if reply_peer >= self.peers.len() || reply_peer == self.my_index {
+            return;
+        }
+        if let Some(shard) = self.received_shards.get(&(view, header_digest)).cloned() {
+            self.peer_pool.send_to(
+                reply_peer,
+                &ReplicatedWireMsg::ShardResponse {
+                    view,
+                    header_digest,
+                    shard,
+                },
+            );
+        }
+    }
+
+    fn handle_shard_response(
+        &mut self,
+        from_peer: Option<usize>,
+        view: u64,
+        header_digest: Hash32,
+        shard: ZodaShard,
+    ) {
+        let approx = shard.words.len().saturating_mul(4);
+        if approx > MAX_REPLICATED_FRAME_BYTES || !self.allow_pull_from_peer(from_peer, approx) {
+            return;
+        }
+        let zoda_cfg = self.zoda_cfg;
+        let ready = {
+            let Some(assembly) = self.pending_compact.get_mut(&view) else {
+                return;
+            };
+            if assembly.header_digest != header_digest {
+                return;
+            }
+            if shard.original_len as u64 != assembly.header.da_payload_bytes
+                || !verify_shard_for_config(&assembly.header.zoda_root, &shard, zoda_cfg)
+            {
+                return;
+            }
+            assembly.shards.entry(shard.index).or_insert(shard);
+            assembly.shards.len() >= zoda_cfg.k
+        };
+        if !ready {
+            return;
+        }
+        let Some(assembly) = self.pending_compact.remove(&view) else {
+            return;
+        };
+        let shards: Vec<ZodaShard> = assembly.shards.values().cloned().collect();
+        let Ok(payload) =
+            reconstruct_and_verify_for_config(&assembly.header.zoda_root, &shards, zoda_cfg)
+        else {
+            return;
+        };
+        let Ok((rec_slot_time, rec_v1, rec_pq)) =
+            postcard::from_bytes::<(u64, Vec<Vec<u8>>, Vec<Vec<u8>>)>(&payload)
+        else {
+            return;
+        };
+        if rec_slot_time != assembly.slot_time_ms
+            || (rec_v1.len() + rec_pq.len()) as u32 != assembly.header.tx_count
+        {
+            return;
+        }
+        self.compact_metrics
+            .compact_propose_reconstruct
+            .fetch_add(1, Ordering::Relaxed);
+        self.finish_assembled_proposal(
+            assembly.header,
+            rec_slot_time,
+            rec_v1,
+            rec_pq,
+            assembly.my_shard,
+        );
     }
 
     fn handle_notarize(
@@ -4176,6 +4945,8 @@ impl ReplicatedSimplexActor {
         let keep_since = committed_view.saturating_sub(4);
         self.proposals.retain(|&v, _| v > committed_view);
         self.buffered_proposals.retain(|&v, _| v > committed_view);
+        self.pending_compact.retain(|&v, _| v > committed_view);
+        self.received_shards.retain(|&(v, _), _| v >= keep_since);
         self.notarizes.retain(|&v, _| v >= keep_since);
         self.finalizes.retain(|&v, _| v >= keep_since);
         self.nullifies.retain(|&v, _| v >= keep_since);
@@ -4349,6 +5120,7 @@ mod tests {
                 mainnet_mode: true,
                 initial_height: 0,
                 initial_app_hash: initial_root,
+                compact_proposals: false,
             })
             .await
             .expect("spawn replicated validator");
@@ -4436,6 +5208,7 @@ mod tests {
                 mainnet_mode: true,
                 initial_height: 0,
                 initial_app_hash: initial_root,
+                compact_proposals: false,
             })
             .await
             .expect("spawn");
@@ -4501,6 +5274,7 @@ mod tests {
             mainnet_mode: true,
             initial_height: 2,
             initial_app_hash: val0_root,
+            compact_proposals: false,
         })
         .await
         .expect("restart val 0");
@@ -4562,6 +5336,7 @@ mod tests {
                 mainnet_mode: true,
                 initial_height: 0,
                 initial_app_hash: initial_root,
+                compact_proposals: false,
             })
             .await
             .expect("spawn");
@@ -4692,6 +5467,7 @@ mod tests {
                 mainnet_mode: true,
                 initial_height: 0,
                 initial_app_hash: initial_root,
+                compact_proposals: false,
             })
             .await
             .expect("spawn");
@@ -4762,6 +5538,7 @@ mod tests {
                 mainnet_mode: true,
                 initial_height: 0,
                 initial_app_hash: initial_root,
+                compact_proposals: false,
             })
             .await
             .expect("spawn");
@@ -4850,6 +5627,7 @@ mod tests {
             mainnet_mode: true,
             initial_height: 0,
             initial_app_hash: [0u8; 32],
+            compact_proposals: false,
         })
         .await;
         assert!(
@@ -4897,6 +5675,7 @@ mod tests {
                 mainnet_mode: true,
                 initial_height: 0,
                 initial_app_hash: initial_root,
+                compact_proposals: false,
             })
             .await
             .expect("spawn");
@@ -5111,6 +5890,7 @@ mod tests {
                 mainnet_mode: true,
                 initial_height: 0,
                 initial_app_hash: initial_root,
+                compact_proposals: false,
             })
             .await
             .expect("spawn validator");
@@ -5257,6 +6037,8 @@ mod tests {
             peer_pool,
             bonsai_pks: vec![pk],
             zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: false,
+            compact_metrics: Arc::new(CompactProposalCounters::default()),
             quorum: 3,
             voting_powers: vec![1],
             shared_voting_powers: Arc::new(RwLock::new(vec![1])),
@@ -5305,6 +6087,18 @@ mod tests {
             proposal_attempts: BTreeMap::new(),
             proposals: BTreeMap::new(),
             buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_v1_txs: VecDeque::new(),
+            recent_pq_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            pull_limiters: (0..4)
+                .map(|_| {
+                    PeerRateLimiter::new(
+                        MAX_PULL_REQS_PER_SEC_PER_PEER,
+                        MAX_PULL_BYTES_PER_SEC_PER_PEER,
+                    )
+                })
+                .collect(),
             notarizes: BTreeMap::new(),
             finalizes: BTreeMap::new(),
             nullifies: BTreeMap::new(),
@@ -5350,5 +6144,488 @@ mod tests {
         assert_eq!(actor.quorum_power_u128(), 201);
         actor.peer_verified_views.insert(3, 999);
         assert_eq!(actor.verified_f_plus_1_view(), actor.view);
+    }
+
+    #[tokio::test]
+    async fn test_compact_proposals_mempool_hit_and_wire_bytes_reduction() {
+        async fn run_mode(compact: bool) -> (CompactProposalMetrics, Vec<CompactProposalMetrics>) {
+            let mut ports = Vec::new();
+            for _ in 0..4 {
+                let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                ports.push(l.local_addr().expect("addr"));
+                drop(l);
+            }
+            let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+            let genesis = now_unix_ms() + 700;
+            let initial_root = blake3_hash(b"genesis-compact-hit", b"v1");
+            let mut handles = Vec::new();
+            let mut rxs = Vec::new();
+            for i in 0..4 {
+                let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                    validator_index: i,
+                    p2p_bind: ports[i],
+                    peers: ports.clone(),
+                    zoda_k: 2,
+                    slot_ms: 400,
+                    genesis_unix_ms: genesis,
+                    nullify_timeout_ms: 500,
+                    validator_seed: Some(seeds[i]),
+                    validator_identities: Some(public_ids.clone()),
+                    validator_bonsai_pks: Some(bonsai_pks.clone()),
+                    epoch_upper_depth: Some(EPOCH_UPPER_DEPTH),
+                    data_dir: None,
+                    mainnet_mode: true,
+                    initial_height: 0,
+                    initial_app_hash: initial_root,
+                    compact_proposals: compact,
+                })
+                .await
+                .expect("spawn");
+                handles.push(h);
+                rxs.push(rx);
+            }
+            // Gossip 8 sizeable v1 txs to ALL nodes before slot 0 opens so mempool hit = 100%.
+            let txs: Vec<Vec<u8>> = (0..8u8)
+                .map(|j| vec![0x42u8.wrapping_add(j); 4096])
+                .collect();
+            for tx in &txs {
+                for h in &handles {
+                    h.gossip_v1_tx(tx.clone());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            for rx in &mut rxs {
+                let blk = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+                    .await
+                    .expect("block 1 timeout")
+                    .expect("channel open");
+                assert_eq!(blk.height, 1);
+                assert_eq!(blk.v1_txs.len(), 8);
+                let _ = blk
+                    .commit_ack
+                    .send(deterministic_next_root(blk.prev_app_hash, 1, blk.slot_time_ms));
+            }
+            let leader_m = handles[0].compact_proposal_metrics();
+            let follower_ms: Vec<_> = handles[1..]
+                .iter()
+                .map(|h| h.compact_proposal_metrics())
+                .collect();
+            for h in handles {
+                h.shutdown();
+            }
+            (leader_m, follower_ms)
+        }
+
+        let (full_leader, _) = run_mode(false).await;
+        let (compact_leader, compact_followers) = run_mode(true).await;
+        assert!(
+            compact_leader.propose_wire_bytes < full_leader.propose_wire_bytes,
+            "compact wire bytes ({}) must be strictly smaller than full ({})",
+            compact_leader.propose_wire_bytes,
+            full_leader.propose_wire_bytes
+        );
+        for (idx, m) in compact_followers.iter().enumerate() {
+            assert_eq!(
+                m.request_proposal_txs_sent, 0,
+                "follower {} should have zero RequestProposalTxs round-trips",
+                idx + 1
+            );
+            assert!(
+                m.compact_propose_tx_hit >= 1,
+                "follower {} should hit mempool on ProposeCompact",
+                idx + 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compact_proposals_missing_tx_pull_via_request_proposal_txs() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            ports.push(l.local_addr().expect("addr"));
+            drop(l);
+        }
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let genesis = now_unix_ms() + 700;
+        let initial_root = blake3_hash(b"genesis-compact-miss", b"v1");
+        let mut handles = Vec::new();
+        let mut rxs = Vec::new();
+        for i in 0..4 {
+            let (h, rx) = spawn_replicated_simplex_driver(ReplicatedP2pConfig {
+                validator_index: i,
+                p2p_bind: ports[i],
+                peers: ports.clone(),
+                zoda_k: 2,
+                slot_ms: 450,
+                genesis_unix_ms: genesis,
+                nullify_timeout_ms: 700,
+                validator_seed: Some(seeds[i]),
+                validator_identities: Some(public_ids.clone()),
+                validator_bonsai_pks: Some(bonsai_pks.clone()),
+                epoch_upper_depth: Some(EPOCH_UPPER_DEPTH),
+                data_dir: None,
+                mainnet_mode: true,
+                initial_height: 0,
+                initial_app_hash: initial_root,
+                compact_proposals: true,
+            })
+            .await
+            .expect("spawn");
+            handles.push(h);
+            rxs.push(rx);
+        }
+        // Only gossip the tx to leader 0 (do NOT call `gossip_v1_tx` on peer 3 directly;
+        // peers 1, 2, 3 still learn via leader 0's gossip, so simulate peer 3 missing a tx by
+        // injecting a compact proposal directly into peer 3? Wait — let's test the real pull
+        // by shutting off peer 3's gossip: send `TxGossip` only to peer 0 using `inject_wire_msg`
+        // so leader 0 does NOT re-broadcast `TxGossip` to peers 1, 2, 3!).
+        let hidden_tx = vec![0x77u8; 2048];
+        handles[0].inject_wire_msg_from(
+            1,
+            ReplicatedWireMsg::TxGossip {
+                kind: 1,
+                tx_bytes: hidden_tx.clone(),
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        for rx in &mut rxs {
+            let blk = tokio::time::timeout(Duration::from_secs(6), rx.recv())
+                .await
+                .expect("block 1 timeout")
+                .expect("channel open");
+            assert_eq!(blk.height, 1);
+            assert!(blk.v1_txs.iter().any(|b| b == &hidden_tx));
+            let _ = blk
+                .commit_ack
+                .send(deterministic_next_root(blk.prev_app_hash, 1, blk.slot_time_ms));
+        }
+        let m3 = handles[3].compact_proposal_metrics();
+        assert!(m3.compact_propose_tx_miss >= 1, "expected tx miss on peer 3: {m3:?}");
+        assert!(
+            m3.request_proposal_txs_sent >= 1,
+            "expected RequestProposalTxs sent by peer 3: {m3:?}"
+        );
+        for h in handles {
+            h.shutdown();
+        }
+    }
+
+    #[test]
+    fn test_compact_proposals_adversarial_rejection_and_pull_caps() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(16);
+        let (block_tx, _block_rx) = mpsc::channel(16);
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let genesis = now_unix_ms().saturating_sub(100);
+        let dummy_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut actor = ReplicatedSimplexActor {
+            my_index: 1,
+            my_seed: seeds[1],
+            my_bonsai_kp: validator_bonsai_keypair_from_seed(&seeds[1]),
+            peers: vec![dummy_addr; 4],
+            peer_pool: PeerOutboxPool {
+                my_index: 1,
+                senders: vec![None; 4],
+            },
+            bonsai_pks,
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: true,
+            compact_metrics: Arc::new(CompactProposalCounters::default()),
+            quorum: 3,
+            voting_powers: vec![1, 1, 1, 1],
+            shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
+            slot_ms: 500,
+            genesis_unix_ms: genesis,
+            nullify_timeout_ms: 300,
+            upper_depth: EPOCH_UPPER_DEPTH,
+            views_per_epoch: 32u64 << EPOCH_UPPER_DEPTH,
+            epoch_index: 0,
+            node: SimplexValidatorNode::new(1, seeds[1], 0, EPOCH_UPPER_DEPTH),
+            next_epoch_node: None,
+            next_epoch_announce: None,
+            next_epoch_preparing: None,
+            self_cmd_tx: cmd_tx,
+            identities: public_ids,
+            shared_current_identities: Arc::new(RwLock::new(Vec::new())),
+            epoch_registrations: BTreeMap::new(),
+            verified_epoch_announces: BTreeMap::new(),
+            shared_epoch_announces: Arc::new(RwLock::new(Vec::new())),
+            pending_epoch_schedules: BTreeMap::new(),
+            shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
+            hwm_path: None,
+            blocks_dir: None,
+            hwm: PersistedReplicatedHwm::default(),
+            height: 0,
+            view: 0,
+            view_entered_at_ms: genesis,
+            last_header_digest: [0u8; 32],
+            last_app_hash: [0u8; 32],
+            last_slot_time_ms: 0,
+            last_persisted_block: None,
+            nullified_slots: 0,
+            nullified_counter: Arc::new(AtomicU64::new(0)),
+            epoch_counter: Arc::new(AtomicU64::new(0)),
+            detected_faults: Arc::new(RwLock::new(Vec::new())),
+            seen_fault_keys: HashSet::new(),
+            pending_block_faults: Vec::new(),
+            v1_mempool: Vec::new(),
+            v1_mempool_bytes: 0,
+            v1_seen: HashSet::new(),
+            pq_mempool: Vec::new(),
+            pq_mempool_bytes: 0,
+            pq_seen: HashSet::new(),
+            rejected_seen: HashSet::new(),
+            rejected_order: std::collections::VecDeque::new(),
+            proposal_attempts: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_v1_txs: VecDeque::new(),
+            recent_pq_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            pull_limiters: (0..4)
+                .map(|_| PeerRateLimiter::new(2, 1024))
+                .collect(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            nullify_certs: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            block_archive: BTreeMap::new(),
+            shared_archive: Arc::new(RwLock::new(BTreeMap::new())),
+            sync_queue: VecDeque::new(),
+            peer_verified_views: BTreeMap::new(),
+            sync_grace_until_ms: 0,
+            last_sync_request_ms: 0,
+            last_stall_rebroadcast_ms: 0,
+            last_epoch_broadcast_ms: 0,
+            pending_commit: None,
+            block_tx,
+            shutdown_listener: Some(shutdown_tx),
+        };
+
+        let tx_a = b"honest-tx-a".to_vec();
+        let tx_b = b"bogus-tx-b".to_vec();
+        let key_a = tx_dedup_key(1, &tx_a);
+        let key_b = tx_dedup_key(1, &tx_b);
+        actor.enqueue_tx(1, tx_a.clone());
+        actor.enqueue_tx(1, tx_b.clone());
+
+        let slot_time_ms = actor.slot_open_ms(0).max(1);
+        let payload = encode_replicated_da_payload(slot_time_ms, &[tx_a.clone()], &[]).unwrap();
+        let da = encode_block_da(&payload, ZodaConfig { k: 2, n: 4 }).unwrap();
+        let header = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: [0u8; 32],
+            zoda_root: da.zoda_root,
+            da_payload_bytes: payload.len() as u64,
+            tx_count: 1,
+        };
+
+        // 1. Bogus tx_ids (claims tx_b instead of tx_a) MUST be rejected without HWM write.
+        actor.handle_propose_compact(
+            Some(0),
+            header.clone(),
+            slot_time_ms,
+            vec![key_b],
+            vec![],
+            da.shards[1].clone(),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty());
+        assert!(actor.proposals.is_empty());
+
+        // 2. Wrong shard index MUST be rejected without HWM write.
+        actor.handle_propose_compact(
+            Some(0),
+            header.clone(),
+            slot_time_ms,
+            vec![key_a],
+            vec![],
+            da.shards[0].clone(),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty());
+
+        // 3. Wrong (k, n) config shard MUST be rejected without HWM write.
+        let da_wrong_cfg = encode_block_da(&payload, ZodaConfig::validators_7()).unwrap();
+        let mut wrong_hdr = header.clone();
+        wrong_hdr.zoda_root = da_wrong_cfg.zoda_root;
+        actor.handle_propose_compact(
+            Some(0),
+            wrong_hdr,
+            slot_time_ms,
+            vec![key_a],
+            vec![],
+            da_wrong_cfg.shards[1].clone(),
+        );
+        assert!(actor.hwm.signed_notarizes.is_empty());
+
+        // 4. Pull caps: oversized RequestProposalTxs and out-of-range view are rejected.
+        actor.handle_request_proposal_txs(
+            Some(2),
+            0,
+            header.digest(),
+            vec![[0u8; 32]; MAX_MEMPOOL_TXS_PER_KIND + 1],
+            vec![],
+        );
+        actor.handle_request_proposal_txs(Some(2), 99, header.digest(), vec![], vec![]);
+        // Rate limiter allows 2 pull requests per sec for peer 2; 3rd is denied.
+        assert!(actor.allow_pull_from_peer(Some(2), 64));
+        assert!(actor.allow_pull_from_peer(Some(2), 64));
+        assert!(!actor.allow_pull_from_peer(Some(2), 64));
+    }
+
+    #[test]
+    fn test_compact_proposals_shard_reconstruction_fallback() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(16);
+        let (block_tx, _block_rx) = mpsc::channel(16);
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let genesis = now_unix_ms().saturating_sub(100);
+        let dummy_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut actor = ReplicatedSimplexActor {
+            my_index: 1,
+            my_seed: seeds[1],
+            my_bonsai_kp: validator_bonsai_keypair_from_seed(&seeds[1]),
+            peers: vec![dummy_addr; 4],
+            peer_pool: PeerOutboxPool {
+                my_index: 1,
+                senders: vec![None; 4],
+            },
+            bonsai_pks,
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: true,
+            compact_metrics: Arc::new(CompactProposalCounters::default()),
+            quorum: 3,
+            voting_powers: vec![1, 1, 1, 1],
+            shared_voting_powers: Arc::new(RwLock::new(vec![1, 1, 1, 1])),
+            slot_ms: 500,
+            genesis_unix_ms: genesis,
+            nullify_timeout_ms: 300,
+            upper_depth: EPOCH_UPPER_DEPTH,
+            views_per_epoch: 32u64 << EPOCH_UPPER_DEPTH,
+            epoch_index: 0,
+            node: SimplexValidatorNode::new(1, seeds[1], 0, EPOCH_UPPER_DEPTH),
+            next_epoch_node: None,
+            next_epoch_announce: None,
+            next_epoch_preparing: None,
+            self_cmd_tx: cmd_tx,
+            identities: public_ids,
+            shared_current_identities: Arc::new(RwLock::new(Vec::new())),
+            epoch_registrations: BTreeMap::new(),
+            verified_epoch_announces: BTreeMap::new(),
+            shared_epoch_announces: Arc::new(RwLock::new(Vec::new())),
+            pending_epoch_schedules: BTreeMap::new(),
+            shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
+            hwm_path: None,
+            blocks_dir: None,
+            hwm: PersistedReplicatedHwm::default(),
+            height: 0,
+            view: 0,
+            view_entered_at_ms: genesis,
+            last_header_digest: [0u8; 32],
+            last_app_hash: [0u8; 32],
+            last_slot_time_ms: 0,
+            last_persisted_block: None,
+            nullified_slots: 0,
+            nullified_counter: Arc::new(AtomicU64::new(0)),
+            epoch_counter: Arc::new(AtomicU64::new(0)),
+            detected_faults: Arc::new(RwLock::new(Vec::new())),
+            seen_fault_keys: HashSet::new(),
+            pending_block_faults: Vec::new(),
+            v1_mempool: Vec::new(),
+            v1_mempool_bytes: 0,
+            v1_seen: HashSet::new(),
+            pq_mempool: Vec::new(),
+            pq_mempool_bytes: 0,
+            pq_seen: HashSet::new(),
+            rejected_seen: HashSet::new(),
+            rejected_order: std::collections::VecDeque::new(),
+            proposal_attempts: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_v1_txs: VecDeque::new(),
+            recent_pq_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            pull_limiters: (0..4)
+                .map(|_| {
+                    PeerRateLimiter::new(
+                        MAX_PULL_REQS_PER_SEC_PER_PEER,
+                        MAX_PULL_BYTES_PER_SEC_PER_PEER,
+                    )
+                })
+                .collect(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            nullify_certs: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            block_archive: BTreeMap::new(),
+            shared_archive: Arc::new(RwLock::new(BTreeMap::new())),
+            sync_queue: VecDeque::new(),
+            peer_verified_views: BTreeMap::new(),
+            sync_grace_until_ms: 0,
+            last_sync_request_ms: 0,
+            last_stall_rebroadcast_ms: 0,
+            last_epoch_broadcast_ms: 0,
+            pending_commit: None,
+            block_tx,
+            shutdown_listener: Some(shutdown_tx),
+        };
+
+        let tx_missing = vec![0x99u8; 512];
+        let key_missing = tx_dedup_key(1, &tx_missing);
+        let slot_time_ms = actor.slot_open_ms(0).max(1);
+        let payload =
+            encode_replicated_da_payload(slot_time_ms, &[tx_missing.clone()], &[]).unwrap();
+        let da = encode_block_da(&payload, ZodaConfig { k: 2, n: 4 }).unwrap();
+        let header = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: [0u8; 32],
+            zoda_root: da.zoda_root,
+            da_payload_bytes: payload.len() as u64,
+            tx_count: 1,
+        };
+        let digest = header.digest();
+
+        // Compact proposal arrives with missing tx -> enters pending_compact, no HWM write yet.
+        actor.handle_propose_compact(
+            Some(0),
+            header,
+            slot_time_ms,
+            vec![key_missing],
+            vec![],
+            da.shards[1].clone(),
+        );
+        assert!(actor.pending_compact.contains_key(&0));
+        assert!(actor.hwm.signed_notarizes.is_empty());
+
+        // Leader ignores RequestProposalTxs, so send one invalid shard (ignored) and one valid
+        // shard from peer 2 -> k=2 reached -> reconstructs, writes HWM, and notarizes!
+        let mut bad_shard = da.shards[2].clone();
+        bad_shard.words[0] ^= 0xFF;
+        actor.handle_shard_response(Some(2), 0, digest, bad_shard);
+        assert!(actor.pending_compact.contains_key(&0));
+        assert!(actor.hwm.signed_notarizes.is_empty());
+
+        actor.handle_shard_response(Some(2), 0, digest, da.shards[2].clone());
+        assert!(!actor.pending_compact.contains_key(&0));
+        assert_eq!(
+            actor.compact_metrics.compact_propose_reconstruct.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(actor.hwm.signed_notarizes.get(&0), Some(&digest));
+        assert_eq!(actor.proposals.get(&0).unwrap().v1_txs, vec![tx_missing]);
     }
 }

@@ -506,23 +506,54 @@ pub fn verify_shard_for_config(
 /// Resilient against poisoned/forged shards anywhere in `shards` (including index 0): invalid
 /// shards are filtered out by `verify_shard` BEFORE trusting `(k, n, original_len, words.len())`.
 pub fn reconstruct_and_verify(zoda_root: &Hash32, shards: &[ZodaShard]) -> Result<Vec<u8>, ZodaError> {
-    let mut cfg: Option<ZodaConfig> = None;
+    reconstruct_and_verify_inner(zoda_root, shards, None)
+}
+
+/// Reconstruct 100% of the original DA payload from ANY `k` valid shards matching `expected_cfg`,
+/// then re-encode and cross-check against `zoda_root`.
+///
+/// Unlike [`reconstruct_and_verify`], this never trusts `(k, n)` from an untrusted shard: any
+/// shard whose `(k, n)` differs from `expected_cfg` is rejected by [`verify_shard_for_config`].
+pub fn reconstruct_and_verify_for_config(
+    zoda_root: &Hash32,
+    shards: &[ZodaShard],
+    expected_cfg: ZodaConfig,
+) -> Result<Vec<u8>, ZodaError> {
+    expected_cfg.validate()?;
+    reconstruct_and_verify_inner(zoda_root, shards, Some(expected_cfg))
+}
+
+fn reconstruct_and_verify_inner(
+    zoda_root: &Hash32,
+    shards: &[ZodaShard],
+    expected_cfg: Option<ZodaConfig>,
+) -> Result<Vec<u8>, ZodaError> {
+    let mut cfg: Option<ZodaConfig> = expected_cfg;
     let mut original_len = 0usize;
     let mut shard_words = 0usize;
     let mut valid: Vec<&ZodaShard> = Vec::new();
 
     for s in shards {
-        if !verify_shard(zoda_root, s) {
+        let shard_ok = match expected_cfg {
+            Some(c) => verify_shard_for_config(zoda_root, s, c),
+            None => verify_shard(zoda_root, s),
+        };
+        if !shard_ok {
             continue;
         }
         if let Some(c) = cfg {
-            if s.k != c.k || s.n != c.n || s.original_len != original_len || s.words.len() != shard_words {
+            if s.k != c.k || s.n != c.n {
+                continue;
+            }
+            if !valid.is_empty() && (s.original_len != original_len || s.words.len() != shard_words) {
                 continue;
             }
         } else {
             let c = ZodaConfig { k: s.k, n: s.n };
             c.validate()?;
             cfg = Some(c);
+        }
+        if valid.is_empty() {
             original_len = s.original_len;
             shard_words = s.words.len();
         }
@@ -1170,5 +1201,43 @@ mod vss_tests {
         assert_ne!(enc.zoda_root, enc.legacy_v1_root);
         assert!(verify_shard(&enc.zoda_root, &enc.shards[0]));
         assert!(!verify_shard(&enc.legacy_v1_root, &enc.shards[0]));
+    }
+
+    #[test]
+    fn test_reconstruct_and_verify_for_config_rejects_mismatched_cfg_and_tolerates_poison() {
+        let cfg7 = ZodaConfig::validators_7();
+        let cfg11 = ZodaConfig::validators_11();
+        let payload = b"penumbra2-zoda-expected-config-check-0123456789";
+        let enc = encode_block_da(payload, cfg7).unwrap();
+
+        // Valid shards encoded under (3, 7) MUST be rejected when expecting (4, 11).
+        assert!(matches!(
+            reconstruct_and_verify_for_config(&enc.zoda_root, &enc.shards, cfg11),
+            Err(ZodaError::InsufficientShards { needed: 4, got: 0 })
+        ));
+
+        // Invalid expected_cfg fails fast.
+        assert!(matches!(
+            reconstruct_and_verify_for_config(
+                &enc.zoda_root,
+                &enc.shards,
+                ZodaConfig { k: 0, n: 7 }
+            ),
+            Err(ZodaError::InvalidParams { k: 0, n: 7 })
+        ));
+
+        // Matching config succeeds even with poisoned shard and wrong-config shard mixed in.
+        let mut poisoned = enc.shards[0].clone();
+        poisoned.words[0] ^= 0xDEAD_BEEF;
+        let enc_other = encode_block_da(payload, cfg11).unwrap();
+        let mixed = vec![
+            poisoned,
+            enc_other.shards[0].clone(),
+            enc.shards[2].clone(),
+            enc.shards[4].clone(),
+            enc.shards[6].clone(),
+        ];
+        let recovered = reconstruct_and_verify_for_config(&enc.zoda_root, &mixed, cfg7).unwrap();
+        assert_eq!(recovered, payload);
     }
 }

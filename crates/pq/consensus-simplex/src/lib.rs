@@ -90,11 +90,12 @@ pub use replicated::{
     encode_replicated_da_payload, epoch_announce_digest, epoch_seed_for,
     spawn_replicated_simplex_driver, tx_dedup_key, validate_epoch_validator_set_schedule, validator_bonsai_keypair_from_seed,
     validator_bonsai_pk_from_seed, verify_consensus_fault, verify_epoch_announce,
-    verify_observer_block_qc, ArchivedReplicatedBlock, ConsensusFaultEvidence,
-    EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec, PersistedReplicatedHwm,
-    ReplicatedConsensusHandle, ReplicatedFinalizedBlock, ReplicatedP2pConfig, ReplicatedWireMsg,
-    effective_max_block_pq_bytes, effective_max_block_pq_txs, DEFAULT_ACTIVE_VALIDATOR_LIMIT,
-    MAX_BLOCK_PQ_BYTES, MAX_BLOCK_PQ_TXS,
+    verify_observer_block_qc, ArchivedReplicatedBlock, CompactProposalMetrics,
+    ConsensusFaultEvidence, EpochAnnouncePayload, EpochValidatorSetSchedule, EpochValidatorSpec,
+    PersistedReplicatedHwm, ReplicatedConsensusHandle, ReplicatedFinalizedBlock,
+    ReplicatedP2pConfig, ReplicatedWireMsg, effective_max_block_pq_bytes,
+    effective_max_block_pq_txs, DEFAULT_ACTIVE_VALIDATOR_LIMIT, MAX_BLOCK_PQ_BYTES,
+    MAX_BLOCK_PQ_TXS,
 };
 pub use perps::{
     PerpError, PerpMarket, PerpPositionHandle, PerpProofSummary, PerpSnapshot, ShieldedPerpEngine,
@@ -143,9 +144,10 @@ pub use zcash_pq_custody::{
     ZCASH_PQ_SCHEME_BONSAI, ZCASH_PQ_SIGNING_CONTEXT, ZPQ_BONSAI_PK_BYTES, ZPQ_BONSAI_SIG_BYTES,
 };
 pub use zoda::{
-    encode_block_da, encode_vss, encode_vss_with_seed, reconstruct_and_verify, reconstruct_vss,
-    verify_shard, verify_vss_shard, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard,
-    ZodaVssCommitment, ZodaVssDeal, ZodaVssShard, ZODA_VSS_CHECKS,
+    encode_block_da, encode_vss, encode_vss_with_seed, reconstruct_and_verify,
+    reconstruct_and_verify_for_config, reconstruct_vss, verify_shard, verify_shard_for_config,
+    verify_vss_shard, ZodaConfig, ZodaEncodedBlock, ZodaError, ZodaShard, ZodaVssCommitment,
+    ZodaVssDeal, ZodaVssShard, ZODA_VSS_CHECKS,
 };
 
 /// Crash-safe atomic file write using a unique `create_new(true)` temp file (`0o600` on Unix),
