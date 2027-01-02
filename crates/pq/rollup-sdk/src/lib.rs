@@ -17,6 +17,9 @@ use penumbra_pq_pool::blake3_hash;
 
 pub mod mpp;
 pub mod zk;
+pub mod pacer;
+
+pub use pacer::*;
 
 pub use penumbra_consensus_simplex::syndicate_rollup::{
     compute_rollup_header_hash, rollup_vault_address, CollatorBlockSig, CollatorEntry,
