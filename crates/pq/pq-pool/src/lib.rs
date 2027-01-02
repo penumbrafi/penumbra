@@ -1,6 +1,7 @@
 //! `penumbra-pq-pool`: the `penumbra-2` coexisting post-quantum shielded pool & DEX tx engine.
 
 pub mod compute;
+pub mod eddy_circuit;
 pub mod eddy_v2;
 pub mod epoch_ivc;
 pub mod faucet_pow;
@@ -31,6 +32,13 @@ pub use keys::{
     Nullifier, PqAddress, PqFullViewingKey, PqNote, PqSpendKey,
 };
 pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
+pub use eddy_circuit::{
+    add_bits_mod64, compute_statement_digest, prove_eddy_ciphertext,
+    prove_eddy_ciphertext_with_profile, swap_note_commitment, swap_note_commitment_digest,
+    synthesize_eddy_ciphertext, verify_eddy_ciphertext, verify_eddy_ciphertext_with_policy,
+    EddyCiphertextProof, EddyCiphertextStatement, EddyCiphertextWitness, EddyCircuitError,
+    D_EDDY_STMT_DIGEST, D_EDDY_SWAP_NOTE_CM, EDDY_CIRCUIT_STATEMENT, EDDY_DEFAULT_GRIND_BITS,
+};
 pub use eddy_v2::{
     aggregate, aggregate_two, combine_linear_shares, combine_weighted_partials, decrypt,
     decrypt_weighted, decrypt_with_commitments, encrypt, encrypt_with_noise,

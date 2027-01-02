@@ -28,4 +28,5 @@ import PenumbraV2.RollupPacing
 import PenumbraV2.PoolTurnstile
 import PenumbraV2.EddyV2Dkg
 import PenumbraV2.EddyV2Mlwe
+import PenumbraV2.EddyV2Circuit
 import PenumbraV2.CrossCheck
