@@ -376,6 +376,10 @@ pub struct BscLightClientAdvance {
     pub epoch_rotated: bool,
 }
 
+fn default_turn_length() -> u64 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BscLightClientState {
     pub chain_id: u64,
@@ -384,6 +388,10 @@ pub struct BscLightClientState {
     pub current_validators: Vec<BscValidator>,
     #[serde(default)]
     pub next_validators: Option<(u64, Vec<BscValidator>)>,
+    #[serde(default = "default_turn_length")]
+    pub turn_length: u64,
+    #[serde(default)]
+    pub next_turn_length: Option<u64>,
     pub finalized_number: u64,
     pub finalized_hash: [u8; 32],
     pub finalized_receipts_root: [u8; 32],
@@ -428,6 +436,8 @@ impl BscLightClientState {
             current_epoch,
             current_validators: validators,
             next_validators: None,
+            turn_length: parsed.turn_length.unwrap_or(1).max(1) as u64,
+            next_turn_length: None,
             finalized_number,
             finalized_hash,
             finalized_receipts_root,
@@ -562,7 +572,11 @@ impl BscLightClientState {
         let expected_next_ep = self.current_epoch.saturating_add(1);
         let handoff_block = expected_next_ep
             .saturating_mul(self.epoch_length)
-            .saturating_add((self.current_validators.len() as u64) / 2 + 1);
+            .saturating_add(
+                ((self.current_validators.len() as u64) / 2)
+                    .saturating_mul(self.turn_length.max(1))
+                    .saturating_add(1),
+            );
         let past_next_handoff = att.data.source_number >= handoff_block;
         let trusted_next = self
             .next_validators
@@ -610,12 +624,12 @@ impl BscLightClientState {
 
         // Only recover `next_validators` from `ancestor_headers_desc` when `self.current_validators`
         // authenticated `att` (`promoted_next.is_none()`) and the epoch boundary is strictly `current_epoch + 1`.
-        let ancestor_next_validators: Option<(u64, Vec<BscValidator>)> =
+        let ancestor_next_validators: Option<(u64, Vec<BscValidator>, Option<u64>)> =
             if promoted_next.is_none()
                 && src_hdr.header.block_number % self.epoch_length != 0
                 && !ancestor_headers_desc.is_empty()
             {
-                let mut best: Option<(u64, Vec<BscValidator>)> = None;
+                let mut best: Option<(u64, Vec<BscValidator>, Option<u64>)> = None;
                 for (raw, decoded) in ancestor_headers_desc.iter().zip(decoded_ancestors.iter()) {
                     if decoded.block_number % self.epoch_length == 0 {
                         let ep = decoded.block_number / self.epoch_length;
@@ -623,9 +637,13 @@ impl BscLightClientState {
                             if let Ok(parsed) = parse_bsc_header(raw, self.epoch_length) {
                                 if let Some(vals) = parsed.epoch_validators {
                                     if !vals.is_empty()
-                                        && best.as_ref().is_none_or(|(b_ep, _)| ep > *b_ep)
+                                        && best.as_ref().is_none_or(|(b_ep, _, _)| ep > *b_ep)
                                     {
-                                        best = Some((ep, vals));
+                                        best = Some((
+                                            ep,
+                                            vals,
+                                            parsed.turn_length.map(|t| (t as u64).max(1)),
+                                        ));
                                     }
                                 }
                             }
@@ -658,19 +676,22 @@ impl BscLightClientState {
             self.current_validators = next_vals;
             self.current_epoch = next_ep;
             self.next_validators = None;
+            self.turn_length = self.next_turn_length.take().unwrap_or(self.turn_length).max(1);
             epoch_rotated = true;
         }
         if src_hdr.header.block_number % self.epoch_length == 0 {
             if let Some(next_vals) = src_hdr.epoch_validators {
                 if src_epoch > self.current_epoch && !next_vals.is_empty() {
                     self.next_validators = Some((src_epoch, next_vals));
+                    self.next_turn_length = src_hdr.turn_length.map(|t| (t as u64).max(1));
                 }
             }
-        } else if let Some((anc_ep, anc_vals)) = ancestor_next_validators {
+        } else if let Some((anc_ep, anc_vals, anc_turn_len)) = ancestor_next_validators {
             if anc_ep > self.current_epoch
                 && self.next_validators.as_ref().is_none_or(|(cur_ep, _)| anc_ep > *cur_ep)
             {
                 self.next_validators = Some((anc_ep, anc_vals));
+                self.next_turn_length = anc_turn_len;
             }
         }
 
@@ -1166,5 +1187,60 @@ mod tests {
         ));
         assert_eq!(st.finalized_number, 1000);
         assert!(st.next_validators.is_none());
+    }
+
+    #[test]
+    fn bsc_lc_bep341_turn_length_8_handoff_window() {
+        let (sks1, vals1) = make_vals(0, 9);
+        let (sks2, vals2) = make_vals(100, 9);
+        // Epoch block 1000 uses turn_length = 8 (9 validators -> handoff at 2000 + (9/2)*8 + 1 = 2033).
+        let (ep1000_rlp, ep1000_hash) =
+            build_bsc_header(1000, [0x01; 32], [0xAA; 32], Some(&vals1), None);
+        let mut st = BscLightClientState::bootstrap(&ep1000_rlp, ep1000_hash, 1000)
+            .expect("bootstrap ok");
+        assert_eq!(st.turn_length, 8);
+
+        // Cache epoch 2 next_validators from epoch block 2000 signed by vals1.
+        let (b2000_rlp, b2000_hash) =
+            build_bsc_header(2000, [0x20; 32], [0x21; 32], Some(&vals2), None);
+        let att_ep2 = sign_att(&sks1, &[0, 1, 2, 3, 4, 5, 6], 2000, b2000_hash, 2001, [0x22; 32]);
+        let (b2002_rlp, _) = build_bsc_header(2002, [0x22; 32], [0x23; 32], None, Some(&att_ep2));
+        let adv_ep = st
+            .apply_finality_update(&b2002_rlp, &b2000_rlp, &[])
+            .expect("epoch 2000 ok");
+        assert!(!adv_ep.epoch_rotated);
+        assert_eq!(st.next_turn_length, Some(8));
+
+        // Pre-handoff block 2006 (< 2033) signed by current_validators (vals1) MUST succeed without rotating.
+        let (b2006_rlp, b2006_hash) = build_bsc_header(2006, [0x30; 32], [0x31; 32], None, None);
+        let att_2006 = sign_att(&sks1, &[0, 1, 2, 3, 4, 5, 6], 2006, b2006_hash, 2007, [0x32; 32]);
+        let (b2008_rlp, _) = build_bsc_header(2008, [0x32; 32], [0x33; 32], None, Some(&att_2006));
+        let adv_pre = st
+            .apply_finality_update(&b2008_rlp, &b2006_rlp, &[])
+            .expect("pre-handoff block signed by current_validators must succeed");
+        assert!(!adv_pre.epoch_rotated);
+        assert_eq!(st.current_epoch, 1);
+
+        // Post-handoff block 2040 (>= 2033) signed by stale vals1 MUST be rejected.
+        let (b2040_rlp, b2040_hash) = build_bsc_header(2040, [0x40; 32], [0x41; 32], None, None);
+        let att_2040_old = sign_att(&sks1, &[0, 1, 2, 3, 4, 5, 6], 2040, b2040_hash, 2041, [0x42; 32]);
+        let (b2042_old_rlp, _) =
+            build_bsc_header(2042, [0x42; 32], [0x43; 32], None, Some(&att_2040_old));
+        assert!(matches!(
+            st.apply_finality_update(&b2042_old_rlp, &b2040_rlp, &[]),
+            Err(BscLcError::InvalidSignature)
+        ));
+
+        // Post-handoff block 2040 signed by next_validators (vals2) rotates epoch and turn_length cleanly.
+        let att_2040_new = sign_att(&sks2, &[0, 1, 2, 3, 4, 5, 6], 2040, b2040_hash, 2041, [0x42; 32]);
+        let (b2042_new_rlp, _) =
+            build_bsc_header(2042, [0x42; 32], [0x43; 32], None, Some(&att_2040_new));
+        let adv_post = st
+            .apply_finality_update(&b2042_new_rlp, &b2040_rlp, &[])
+            .expect("post-handoff block signed by next_validators must rotate");
+        assert!(adv_post.epoch_rotated);
+        assert_eq!(st.current_epoch, 2);
+        assert_eq!(st.turn_length, 8);
+        assert!(st.next_turn_length.is_none());
     }
 }

@@ -16,6 +16,20 @@ into independent `pd custody-node` signer daemons coordinated by a keyless
   via `PENUMBRA_CUSTODY_RPC_TOKEN`, and maintains an `fsync`ed
   anti-equivocation withdrawal ledger (`SignedWithdrawalRecord`).
 
+## Threshold Custody Topology
+
+```mermaid
+flowchart LR
+    PD["pd simplex-start (Zero Custody Keys)"] --> COORD["Keyless custody-coordinator (Pinned Manifest)"]
+    COORD --> S1["custody-node 0 (0600 Share + Ledger)"]
+    COORD --> S2["custody-node 1 (0600 Share + Ledger)"]
+    COORD --> SN["custody-node n-1 (0600 Share + Ledger)"]
+    S1 --> AGG["Aggregate >= t Partial Sigs"]
+    S2 --> AGG
+    SN --> AGG
+    AGG --> L1["Zcash Zakura NU8 WeightedBonsaiVault / Bitcoin TapLeaf"]
+```
+
 ## Pinned Operator Manifest
 
 The coordinator refuses to operate against unpinned operator sets. Every

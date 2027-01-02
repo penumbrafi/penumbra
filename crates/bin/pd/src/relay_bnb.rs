@@ -488,10 +488,12 @@ pub async fn relay_once(client: &reqwest::Client, opts: &RelayBnbOptions) -> Res
                 }
                 found
             } else {
-                // `has_next` is already true: submit a BEP-126 attestation inside epoch `cur_epoch + 1`
-                // so pd promotes `current_epoch` cleanly without skipping an epoch.
+                // `has_next` is already true: scan backwards from `next_ep_block + 200` so we pick
+                // a post-BEP-341-handoff attestation inside epoch `cur_epoch + 1` (past
+                // `(N / 2) * turn_length + 1`) and promote `current_epoch` in a single update.
                 let mut found = None;
-                for b in (next_ep_block + 3)..=(next_ep_block + 64).min(latest_num) {
+                let hi = (next_ep_block + 200).min(latest_num);
+                for b in ((next_ep_block + 3)..=hi).rev() {
                     let Ok((_, att_rlp)) =
                         fetch_bsc_header_rlp_by_number(client, &opts.bsc_rpc, b).await
                     else {

@@ -9,6 +9,18 @@ physical bottlenecks measured in the `1500 ms` Simplex nullify window:
 | **`prove_slots`** | Active-leader Ligerito AC proving + peer verify | L1 PQ swaps, transfers, small txs | `32` / `64` slots per block |
 | **`da_kib`** | ZODA RS encoding + shard bandwidth + archival bytes | Rollup `SubmitBlock`, large memos | `4 MiB` / `8 MiB` per block |
 
+## Decoupled 2D Fee Controller
+
+```mermaid
+flowchart TB
+    BLK["Executed Block Resource Usage"] --> P["prove_slots (Target 32 / Max 64)"]
+    BLK --> D["da_kib (Target 4 MiB / Max 8 MiB)"]
+    P --> BP["Independent Prove Base Fee Update"]
+    D --> BD["Independent DA Base Fee Update"]
+    BP --> TIERS["Discrete Mempool Fee Tiers (Low / Med / High)"]
+    BD --> TIERS
+```
+
 ## Why 2D Dynamic Fees (and Not Bulk Coretime)
 
 - **Shared, bursty workload:** L1 PQ DEX trading and activity-gated Syndicate rollups

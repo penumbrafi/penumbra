@@ -14,6 +14,17 @@ combining:
    experimental throughput attestation bound to Simplex slot hashes (see Known
    Cryptographic Limitations below).
 
+## End-to-End Compute & Audit Flow
+
+```mermaid
+flowchart TB
+    BUYER["Buyer (Shielded UM)"] --> ROUTER["Router / PropAMM Quote"]
+    ROUTER --> PROV["Compute Provider (Inference + PayWord Steps)"]
+    PROV --> AUDIT{"ZODA SwiGLU Spot-Check (rel_l2_drift <= max?)"}
+    AUDIT -->|"Pass"| SETTLE["Honest Settlement + EWMA TTFT / SpeedTier"]
+    AUDIT -->|"Fail"| SLASH["Slash Provider Bond (20% Auditor / 80% LP Pool)"]
+```
+
 > **Known Cryptographic Limitations (Prototype / Mainnet-Gated OFF):**
 > - **No end-to-end inference binding:** A 1-layer SwiGLU MLP spot-check only
 >   verifies local `output ≈ MLP_layer(input)` consistency for
@@ -312,9 +323,9 @@ activation.
 
 | `SpeedTier` | Rank | Minimum Proven Throughput (`tok/s`) |
 |---|---:|---:|
-| `economy` | `1` | `>= 15.0` |
-| `fast` | `2` | `>= 40.0` |
-| `turbo` | `3` | `>= 80.0` |
+| `economy` | `1` | `>= 20.0` |
+| `fast` | `2` | `>= 60.0` |
+| `turbo` | `3` | `>= 150.0` |
 
 ### 4.2 Per-Request SLA Discounts & Live Failover
 
@@ -335,7 +346,7 @@ provider's declared SLA (`sla_target_ttft_ms`, `sla_target_tps`,
 
 | Scenario | Tokens | Slots (2 s) | Proven `tok/s` | `rel_l2_drift` | Verdict |
 |---|---:|---:|---:|---:|---|
-| Honest BF16 Turbo | `512` | `3` | `85.3` | `0.00000` | `VERIFIED turbo` |
+| Honest BF16 Fast | `512` | `3` | `85.3` | `0.00000` | `VERIFIED fast` |
 | Honest BF16 Economy | `160` | `4` | `20.0` | `0.00000` | `VERIFIED economy` |
 | Q4-as-BF16 Cheat | `512` | `1` | `256.0` | `0.21760` | `ZODA SLASH!` |
 | Precomputed Replay | `512` | `1` | `256.0` | — | `REJECTED` (`session_id` mismatch) |
@@ -393,8 +404,11 @@ All five variants are **gated behind `policy.allow_experimental_defi_flows`**
    `MAX_SPEED_SLOT_HISTORY = 4,096`), Simplex-slot-anchored VRF
    `prompt_seed`, `batch_session_id == prompt_seed`, and consensus-verified
    `authorized_speed_zoda_roots` (consumed atomically, `u128` slot-duration
-   arithmetic with no `u64` saturation artifact). `ComputeMarket::commitment()`
-   uses a zero-copy serialization view, and `set_block_height` keeps
+   arithmetic with no `u64` saturation artifact). `used_hash_roots` is persisted
+   to block closed-channel hash-root reuse across restarts,
+   `ComputeMarket::commitment()` is folded into both
+   `PqShieldedPool::state_commitment()` and `state_root()` with explicit
+   domain-separated option tags, and `set_block_height` keeps
    `gov_registry.current_height` and `compute.height` synchronized.
 5. **Proxy, ZODA & admin hardening:** `pd compute-provider` reserves
    prepaid `in_flight_units` atomically with drop-safe release (blocking
@@ -428,7 +442,7 @@ All five variants are **gated behind `policy.allow_experimental_defi_flows`**
 5. `speed_cert_replay_impossibility` — traces with
    `batchSessionId ≠ promptSeed` are unconditionally rejected.
 6. `speed_tier_sound_threshold` — every non-zero speed badge guarantees its
-   exact throughput floor (`turbo ≥ 80`, `fast ≥ 40`, `economy ≥ 15` tok/s).
+   exact throughput floor (`turbo ≥ 150`, `fast ≥ 60`, `economy ≥ 20` tok/s).
 7. `erc4626_virtual_offset_solvency_invariant` — virtual offset `V = 1_000_000`
    inductively preserves `S ≤ E` across deposit, slash recovery, and withdraw,
    and guarantees `umOut ≤ E` for every withdrawal.

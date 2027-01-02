@@ -184,9 +184,10 @@ flowchart LR
   `MAX_BLOCK_PQ_BYTES`, and `PQ_EPOCH_BLOCKS` from operator environment
   overrides to governance-controlled parameters enforced inside hard protocol
   safety bounds.
-- **Optional MEV-resistance research (`eddy-pq`):** Evaluate threshold
-  additive-only Ring-LWE (BFV-lite) encrypted batch swap flows if privacy
-  beyond uniform-clearing-price batch execution is warranted.
+- **Post-quantum threshold flow encryption (`eddy-v2`):** Implemented across
+  `zoda_dkg.rs`, `eddy_v2.rs`, `eddy_circuit.rs`, `eddy_reveal.rs`, and
+  `eddy_gr64_bridge.rs` behind `activation_epoch: None`, awaiting governance
+  activation once end-to-end batch swap benchmarks are signed off.
 
 #### 2.1.6 Post-Quantum Bridges & Wallet UX
 

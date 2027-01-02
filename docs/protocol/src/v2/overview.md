@@ -8,6 +8,24 @@ permutation; all zero-knowledge proofs use the Ligerito polynomial commitment
 scheme with a masked-zerocheck honest-verifier zero-knowledge (HVZK) layer and
 no trusted setup.
 
+## Layered Stack Overview
+
+```mermaid
+flowchart TB
+    L1["Binary Field F_2^128 + Vision-4 Permutation"]
+    L2["Ligerito HVZK PCS + Masked-Zerocheck Sumcheck + R1CS"]
+    L3["Shielded Pool (Notes, Canonical Nullifiers, Tachyon Epoch Acc, eddy-v2)"]
+    L4["Simplex BFT + ZODA DA + WOTS+C / Bonsai-160 + PQ4 Transport"]
+    L5["QMDB BLAKE3 MMR + Thin Cnidarium JMT Shim"]
+    L6["Multi-Chain Bridges (ETH, Arbitrum, BSC, Polkadot, Zcash, BTC, IBC v1)"]
+
+    L1 --> L2
+    L2 --> L3
+    L3 --> L4
+    L4 --> L5
+    L5 --> L6
+```
+
 ## Design Goals
 
 1. **No trusted setup.** Every proof system parameter is derived deterministically

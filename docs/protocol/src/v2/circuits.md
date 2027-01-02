@@ -14,6 +14,30 @@ Constants:
 - Domain separators `D_ASK..D_VOTE` are defined in
   [Keys, Notes, Memos & Nullifiers](./keys_notes_nullifiers.md).
 
+## Circuit Dataflow
+
+```mermaid
+flowchart TB
+    PUB["Public Inputs (anchor, nf, cm, external_flow)"]
+    WIT["Private Witness (note, merkle_path, ask, nk)"]
+    MERKLE["Depth-32 Vision-4 Merkle Inclusion"]
+    NF["Nullifier Derivation (D_NF)"]
+    BAL["72-Bit Value Conservation"]
+    COMP["Decoupled Companion Proofs (spend_auth_proof, eddy_circuit)"]
+    PROOF["Single Ligerito Release128 Proof"]
+
+    PUB --> MERKLE
+    WIT --> MERKLE
+    WIT --> NF
+    PUB --> NF
+    WIT --> BAL
+    PUB --> BAL
+    MERKLE --> PROOF
+    NF --> PROOF
+    BAL --> PROOF
+    COMP -.->|"Bound via tx_effect_hash"| PROOF
+```
+
 ## Shielded Transaction Circuit
 
 The circuit shape depends **only** on `TxPublic`: the anchor, the count of

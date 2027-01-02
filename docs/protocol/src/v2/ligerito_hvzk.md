@@ -5,6 +5,17 @@ $\mathbb{F}_{2^{128}}$ using Ligerito as a transparent polynomial commitment
 scheme (PCS), wrapped with a masked-zerocheck sumcheck and multi-layer blinding
 for honest-verifier zero-knowledge (HVZK).
 
+## Proving & Verification Pipeline
+
+```mermaid
+flowchart LR
+    R1CS["R1CS (A, B, C, witness z)"] --> BLIND["Row Blinding + RS Encode"]
+    BLIND --> COMMIT["Merkle Commit (Root)"]
+    COMMIT --> SUMCHECK["Masked-Zerocheck Sumcheck Folding"]
+    SUMCHECK --> GRIND["Fiat-Shamir Query Grinding"]
+    GRIND --> OPEN["Merkle Openings + Verifier Check"]
+```
+
 ## R1CS Statement
 
 A constraint system `Cs` defines sparse matrices $A, B, C \in \mathbb{F}_{2^{128}}^{M \times N}$

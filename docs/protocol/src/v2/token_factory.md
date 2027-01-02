@@ -17,6 +17,17 @@ founder multisigs, arbitrary smart-contract risk, or bank-run vectors.
 > - **No external cryptographic audit** has been performed on the token factory
 >   or community treasury governance flows.
 
+## Permanent Capital Lifecycle
+
+```mermaid
+flowchart LR
+    LAUNCH["Charter Launch (10 UM Anti-Spam Fee)"] --> SUB["SyndicateSubscribe"]
+    SUB --> TREAS["Keyless Treasury + Shielded Shares"]
+    TREAS --> VOTE["Snapshot-Anchored Vote (IndexedNullifierTree)"]
+    VOTE --> SPEND["Capped Epoch Spend (<= 2500 bps)"]
+    TREAS --> REDEEM["Pro-Rata Redeem"]
+```
+
 ---
 
 ## 1. Minimal Design Philosophy (Explicitly Excluded Attack Surface)

@@ -15,6 +15,29 @@ expiration so key rollover proceeds without stalling consensus views.
 
 Peer public keys are pinned per validator index in `peer_bonsai_pks`.
 
+## EpochTree & WOTS+C Key Hierarchy
+
+```mermaid
+flowchart TB
+    SEED["Validator Master Seed"] --> ET["EpochTree (upper_depth)"]
+    ET --> SUB["32-View Subtree"]
+    SUB --> SLOTS["Per-View WOTS+C Slots (Notarize, Finalize, Nullify)"]
+    ET -.->|"Async Rollover"| ANN["EpochAnnounce (Signed Ahead of Expiry)"]
+```
+
+## PQ4 Authenticated Handshake
+
+```mermaid
+sequenceDiagram
+    participant A as Peer A
+    participant B as Peer B
+    A->>B: ML-KEM-768 Encaps Key + Ephemeral X25519 + Bonsai-160 Sig
+    B->>A: ML-KEM-768 Ciphertext + Ephemeral X25519 + Bonsai-160 Sig
+    Note over A,B: Verify pinned peer_bonsai_pks + derive ChaCha20-Poly1305 session keys
+    A->>B: Exact Bucket-Padded Authenticated Frame
+    B->>A: Exact Bucket-Padded Authenticated Frame
+```
+
 > **Security Level Note & `PQ5` (`ML-DSA-65`) Upgrade:** A 160-bit Bonsai
 > identity digest provides ~`2^80` classical collision resistance and reduced
 > quantum multi-target security compared to 256-bit `Vision-4` and `ML-KEM-768`.

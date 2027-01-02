@@ -208,9 +208,24 @@ high-water mark with `fsync`.
   both the monotonic `pruned_below_view` floor and stake-weighted
   `voting_powers`, with backwards-compatible V3/V2/V1 decoding via
   `PersistedReplicatedHwm::from_postcard_compat`.
-- **DA pin commitment:** `DaPinRegistry::commitment()` is folded into
-  `PqShieldedPool::state_commitment()` and `state_root()` without changing
-  `PqShieldedPool`'s postcard layout.
+- **Pool state commitment & upgrade compatibility:** Both
+  `PqShieldedPool::state_commitment()` and `state_root()` fold
+  `recorded_swap_commitments_digest()` plus `compute`, `da_pins`,
+  `gov_registry`, and `fee_market` commitments with explicit domain-separated
+  option tags (`0u8` absent / `1u8 || hash` present). Boot and migration
+  loaders accept verified `legacy_state_commitment_v1` roots during upgrades
+  before rolling forward to v2 on the next committed block.
+- **Disjoint escrow view space & persisted proxy signers:**
+  `ESCROW_VIEW_BIT = 1 << 62` keeps proxy escrow views strictly disjoint from
+  the `1 << 63` view ceiling; `proxy_signers_state.postcard` persists the
+  CSPRNG proxy master secret, 128-aligned `proxy_view`, and signer seeds with
+  arch-correct `O_NOFOLLOW` / `0600` / parent-dir `fsync` before signing.
+- **Compact-proposal anti-equivocation & canonical IBC proposer:**
+  `handle_propose` enforces `seen_compact_digest_by_view`, and
+  `SimplexTendermintBridge` selects `07-tendermint` proposers from the
+  canonically sorted `validator_set.validators()` (preserving `slot_index`
+  order on checkpoint reload) so `CanonicalVote` hashes remain identical
+  across restarts.
 - **Transport & mempool bounds:** `pq_transport.rs` enforces exact minimal
   bucket padding on receive; replicated P2P enforces
   `MAX_CONCURRENT_CONNS_PER_PEER = 2`, shared per-peer rate limiting, bounded
@@ -439,16 +454,20 @@ Computer flow (`crates/pq/consensus-simplex/src/accidental_computer.rs`,
 
 ## Formal Verification Coverage
 
-- **Lean 4 proofs (`fv/PenumbraV2/`):** Core Simplex BFT and replicated PQ
-  transport invariants are proved without `sorry` or custom axioms in
-  `fv/PenumbraV2/SimplexBft.lean` (stake-weighted `> 2/3` quorum intersection)
-  and `fv/PenumbraV2/TransportAndReplicated.lean` (PQ3 transcript binding,
-  strictly monotonic nonces, fail-closed HWM anti-equivocation, leader-only
-  proposals, commit-requires-NQC+FQC, bounded epoch-announce window), checked
-  via `fv/PenumbraV2/AxiomCheck.lean`. Accidental Computer mode invariants
+- **Lean 4 proofs (`fv/PenumbraV2/`):** All **39 Lean 4 modules** (`41` Lake
+  build jobs) compile with zero `sorry`s and standard axioms only (`propext`,
+  `Classical.choice`, `Quot.sound`), verified by **326 `#print axioms` checks**
+  in `fv/PenumbraV2/AxiomCheck.lean`. Core Simplex BFT and replicated PQ
+  transport invariants live in `fv/PenumbraV2/SimplexBft.lean` (stake-weighted
+  `> 2/3` quorum intersection) and `fv/PenumbraV2/TransportAndReplicated.lean`
+  (PQ3 transcript binding, strictly monotonic nonces, fail-closed HWM
+  anti-equivocation, leader-only proposals, commit-requires-NQC+FQC, bounded
+  epoch-announce window). Accidental Computer mode invariants
   (`ZodaTranscriptBinding` soundness, `chain_id_hash` / `state_diff_root`
-  binding, and epoch-gated fallback) are tracked in
-  `fv/PenumbraV2/AccidentalComputer.lean`.
+  binding, and epoch-gated fallback) are proved in
+  `fv/PenumbraV2/AccidentalComputer.lean`, alongside perps funding conservation
+  (`PerpsSolvency.lean`), turnstile backing (`PoolTurnstile.lean`), and bridge
+  period-advance guards (`EthArbBridge.lean`).
 - **Rust exhaustive & property tests
   (`crates/pq/consensus-simplex/tests/formal_verification.rs`):** Exhaustive
   BFS exploration of replicated HWM anti-equivocation and pruning-floor

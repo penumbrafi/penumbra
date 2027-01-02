@@ -4,6 +4,18 @@ All algebraic operations inside the Penumbra v2 shielded pool take place in the
 binary extension field $\mathbb{F}_{2^{128}}$, and all in-circuit hashing uses
 the Vision-4 permutation.
 
+## Vision-4 Round & Sponge Pipeline
+
+```mermaid
+flowchart LR
+    IN["4-Lane State (s0, s1, s2=domain, s3)"] --> INV["Lanewise Inversion (x -> x^-1 in F_2^128)"]
+    INV --> AFF["Linearized Affine Map B(x)"]
+    AFF --> MDS["4x4 MDS Matrix Mix"]
+    MDS --> RC["Add Round Constant"]
+    RC -->|"Repeat R rounds"| INV
+    RC --> SPONGE["Domain-Separated Sponge Output (s0)"]
+```
+
 ## The Field $\mathbb{F}_{2^{128}}$
 
 $\mathbb{F}_{2^{128}}$ is defined as the quotient polynomial ring

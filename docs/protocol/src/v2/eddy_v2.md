@@ -103,42 +103,42 @@ flowchart TB
 
 ---
 
-## Penumbra Labs Subagent Swarm Implementation Plan
+## Implementation Status & Hardening Summary
 
-`eddy-v2` decomposes into **4 scoped implementation tasks** designed to be
-executed in parallel/staged order by isolated subagents (after the `#49`–`#52`
-compact-DA and block-proof stack lands):
+`eddy-v2` is **implemented** behind `activation_epoch: None` (awaiting
+governance activation) across the modules below:
 
 ```mermaid
 flowchart LR
-    E1["Task E1: zoda_dkg.rs (ZODA-VSS DKG & reshare)"]
-    E2["Task E2: eddy_v2.rs (MLWE Encrypt / Agg / Decrypt)"]
-    E3["Task E3: eddy_circuit.rs + tx_circuit.rs (Ligerito Release128 proof)"]
-    E4["Task E4: replicated.rs + simplex_node.rs (Post-finality reveal & DEX)"]
+    E1["E1: zoda_dkg.rs (ZODA-VSS DKG & reshare)"]
+    E2["E2: eddy_v2.rs (MLWE Encrypt / Agg / Decrypt)"]
+    E3["E3: eddy_circuit.rs + tx_circuit.rs (Ligerito Release128 proof)"]
+    E4["E4: eddy_reveal.rs + eddy_gr64_bridge.rs + replicated.rs"]
     E1 --> E4
     E2 --> E3
     E2 --> E4
     E3 --> E4
 ```
 
-| Task | Crate & File Targets | Scope & Invariants | Acceptance Tests |
-|---|---|---|---|
-| **E1** | `crates/pq/consensus-simplex/src/zoda_dkg.rs` | Generalize ZODA-VSS (4 blinded check polynomials) to $\mathbb{Z}_q$ / Galois ring for dealerless MLWE committee DKG, epoch resharing (same pattern as `quantum_recovery.rs`), and Byzantine dealer disqualification. Reuse `MAX_ZODA_SHARDS` and pre-decode bounds. | Valid $k$-of-$n$ DKG + reshare recovers identical committee secret; forged dealer share rejected without halting epoch; `< k` shares reveal zero secret bits. |
-| **E2** | `crates/pq/pq-pool/src/eddy_v2.rs` | Implement additive-only power-of-two MLWE parameters, `encrypt`, `aggregate`, `pre_decrypt` (with noise smudging), `decrypt` (streaming any $t$ valid shares + rounding), share-integrity verification, and hard pre-decode size caps. | Exact recovery of $\sum_{u=1}^{M} v_u$ up to $M_{\max}$; out-of-range noise or tampered share rejected cleanly without panic; ciphertext size constant across $n \in \{7, 32, 100\}$. |
-| **E3** | `crates/pq/pq-pool/src/eddy_circuit.rs`, `crates/pq/pq-pool/src/tx_circuit.rs` | Synthesize binary-field R1CS circuit proving ciphertext well-formedness, short noise norm $(r, e_1, e_2)$, and equality of encrypted amount $v$ with the burned swap note via Vision-4 commitment (decoupled companion proof matching `spend_auth_proof`). Verify strictly under `AdmissionPolicy::Release128`. | Honest proof verifies under `Release128`; mutating amount $v$, noise bound, committee key `PK`, or `tx_effect_hash` fails verification; all `cs.public_input(...)` allocated before `cs.witness(...)`. |
-| **E4** | `crates/pq/consensus-simplex/src/replicated.rs`, `crates/bin/pd/src/simplex_node.rs` | Append-only `FlowDecryptShare` variant on `ReplicatedWireMsg`, post-`FinalizeFast` 1-round streaming reveal (or 1-block pipelined mode), epoch-gated activation (`activation_epoch: None` default), bounded per-peer rate limiting, and `SwapExecution` batch total handoff. Leave `SimplexBlockHeader` untouched. | 4-node cluster finalizes encrypted swaps with `0 ms` added to `nullify_timeout_ms`, clears exact batch sum after `t` shares, tolerates $f$ offline validators, and rejects spoofed/duplicate shares. |
+| Component | Crate & File Targets | Implemented Scope & Invariants |
+|---|---|---|
+| **E1** | `crates/pq/consensus-simplex/src/zoda_dkg.rs` | ZODA-VSS (4 blinded check polynomials) over Galois ring for dealerless MLWE committee DKG, epoch resharing (with prior-epoch `share_digests` constant-term binding), and Byzantine dealer disqualification. Reuses `MAX_ZODA_SHARDS` and pre-decode bounds. |
+| **E2** | `crates/pq/pq-pool/src/eddy_v2.rs` | Additive-only power-of-two MLWE parameters, `encrypt`, `aggregate`, `pre_decrypt` (with noise smudging), `decrypt` (streaming any `t` valid shares + rounding), share-integrity verification, and hard pre-decode size caps. |
+| **E3** | `crates/pq/pq-pool/src/eddy_circuit.rs`, `crates/pq/pq-pool/src/tx_circuit.rs` | Binary-field R1CS circuit proving ciphertext well-formedness, short noise norm `(r, e_1, e_2)`, and equality of encrypted amount `v` with the burned swap note via Vision-4 commitment. Verified strictly under `AdmissionPolicy::Release128` with all `cs.public_input(...)` allocated before `cs.witness(...)`. |
+| **E4** | `crates/pq/consensus-simplex/src/eddy_reveal.rs`, `crates/pq/consensus-simplex/src/eddy_gr64_bridge.rs`, `crates/pq/consensus-simplex/src/replicated.rs`, `crates/bin/pd/src/simplex_node.rs` | Append-only `FlowDecryptShare` variant on `ReplicatedWireMsg`, post-`FinalizeFast` 1-round streaming reveal, epoch-gated activation (`activation_epoch: None` default), bounded per-peer rate limiting, and `SwapExecution` batch total handoff while leaving `SimplexBlockHeader` unchanged. |
 
-### Suggested Sequencing
+### Hardening Highlights
 
-1. Complete and merge `#49`–`#52` (compact shard-only proposals, unified
-   `BlockProofStatement`, async Ligerito block prover benchmark, and
-   Accidental Computer gate).
-2. Launch **E1** and **E2** in parallel in isolated worktrees.
-3. Launch **E3** once **E2** fixes the exact MLWE modulus, dimension, and noise
-   bounds.
-4. Launch **E4** to wire `eddy-v2` behind `activation_epoch: None`, benchmark
-   end-to-end swap throughput and reveal latency, and only then schedule
-   governance/epoch activation.
+- **Resharing dealer binding:** `GF(2^32)` and ZODA-VSS resharing bind each
+  dealer's constant term to prior-epoch `share_digests` using an exact threshold
+  dealer set and aggregator-side Lagrange weighting (non-vacuous proof in
+  `fv/PenumbraV2/QuantumRecovery.lean`).
+- **Reveal robustness:** `eddy_reveal.rs` enforces leave-one-out (LOO) committee
+  rotation with rational failure-rate ranking, FIFO eviction count conservation,
+  node-local CSPRNG seeding, session re-registration guards, and explicit
+  `InvalidParams` error handling.
+- **Secret hygiene:** Secret shares, DKG seeds, and intermediate blinding
+  values redact `Debug` output and implement `Zeroizing`/`Drop` zeroization.
 
 ---
 

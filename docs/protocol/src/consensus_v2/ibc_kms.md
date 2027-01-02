@@ -5,6 +5,25 @@ relayers, Penumbra v2 emits CometBFT-compatible headers and canonical votes
 committed by a validator's signing key — isolated inside a standalone
 `pd kms-signer` process.
 
+## `07-tendermint` + External KMS Signing Sequence
+
+```mermaid
+sequenceDiagram
+    participant S as Simplex Finalize (H)
+    participant B as SimplexTendermintBridge
+    participant K as pd kms-signer (Monotonic Watermark)
+    participant R as Hermes Relayer
+    participant C as Cosmos Counterparty
+
+    S->>B: Commit block H + JMT(H)
+    B->>B: Build Header(H) with canonical validator_set proposer
+    B->>K: POST /sign-canonical-vote (height, round, vote_type)
+    Note over K: fsync watermark; reject regressions & conflicting votes (HTTP 409)
+    K-->>B: Ed25519 signature (cached if identical digest)
+    B-->>R: Serve /ibc/v1/signed_header?height=H
+    R->>C: Submit MsgUpdateClient + ICS-23 Proof against JMT(H)
+```
+
 ## The `07-tendermint` ABCI State-Root Invariant
 
 Following standard ABCI semantics, block `H + 1` commits the application state

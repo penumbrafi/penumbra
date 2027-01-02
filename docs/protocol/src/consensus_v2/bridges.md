@@ -19,6 +19,34 @@ circuit breaker.
 | **Arbitrum One (2-Hop L1-Settled + Stylus)** | `ETH`, `USDC` | 2-hop verification in `penumbra-ibc-client-eth`: `L1 finalized state_root → RollupCore confirmed L2 hash → L2 header → Vault MPT` | `#![no_std]` `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` (`wasm32-unknown-unknown` for Arbitrum Stylus) | Ethereum L1 finality + Arbitrum RollupCore confirmation | Frozen-L1 guard, replay protection (`processed_packets`), `chain_id` pinning, Bonsai-160 epoch rotation |
 | **Polkadot Asset Hub (`PolkaVM` / `pallet-revive`)** | `DOT`, `USDC`, `USDT` | In-repo `penumbra-ibc-client-polkadot` (`crates/util/ibc-client-polkadot`): BEEFY (`> 2/3` secp256k1, low-S) + Keccak256 MMR + `para_id = 1000` head + Substrate Blake2-256 Radix-16 trie (`V0`/`V1`) | Shared `#![no_std]` `penumbra-pq-bridge-verifier` + `penumbra-pq-bridge-contract` compiled for PolkaVM | Polkadot BEEFY finality / Penumbra `> 2/3` stake-weighted PQ finality | Low-S check, duplicate authority rejection, misbehaviour freeze, replay & `chain_id` pinning |
 
+## Bidirectional Multi-Chain Bridge Flow
+
+```mermaid
+flowchart LR
+    subgraph Inbound["Inbound Verification (pd Light Clients)"]
+        ETH["ETH Beacon (BLS12-381 + SSZ)"]
+        ARB["Arbitrum (2-Hop L1 -> L2)"]
+        BSC["BSC Parlia (BEP-341 turnLength)"]
+        DOT["Polkadot BEEFY + Blake2 Trie"]
+    end
+
+    POOL["PqShieldedPool + QMDB BLAKE3 MMR"]
+
+    subgraph Outbound["Outbound Verification (#![no_std] Contracts)"]
+        PVM["PolkaVM (Asset Hub / Paseo)"]
+        STY["Arbitrum Stylus (WASM)"]
+        EVM["EVM wUM Relayer (0x02 Rotation)"]
+    end
+
+    ETH --> POOL
+    ARB --> POOL
+    BSC --> POOL
+    DOT --> POOL
+    POOL -->|"IbcV2EvmBurn + WOTS+C QC + MMR Proof"| PVM
+    POOL -->|"IbcV2EvmBurn + WOTS+C QC + MMR Proof"| STY
+    POOL -->|"QMDB Inclusion + Post-Rotation Verify"| EVM
+```
+
 ## 1. `penumbra-1 → penumbra-2` Shielded Migration & Rolling Turnstile
 
 Legacy `penumbra-1` notes migrate into `penumbra-2` through a consensus-only
@@ -36,7 +64,11 @@ one-way turnstile without granting public callers mint privileges:
 4. Per-asset `turnstile_caps`, the per-epoch velocity circuit breaker
    (`turnstile_window_bps`, `10%` in mainnet lockdown mode), and the governance
    kill switch (`legacy_v1_frozen`) cap blast radius if a discrete-log break on
-   `penumbra-1` is ever suspected.
+   `penumbra-1` is ever suspected. Native `upenumbra` interop turnstile returns
+   are bounded by `exported_um_by_chain` plus the velocity cap (rather than
+   the legacy migration-only lifetime cap), and outbound `relay_wum` verifies
+   bridge packets *after* applying any `0x02` epoch-rotation updates against
+   the rotated validator set.
 
 See [Migration & Rolling Turnstile](../v2/migration_turnstile.md) for full
 policy details.
@@ -109,14 +141,20 @@ routes:
   `crates/util/ibc-client-bnb` and dispatched natively inside `penumbra-sdk-ibc`
   via the unified `LightClientKind` enum (`/brinance.lightclients.bnb.v1.*`),
   verifying BSC/Parlia headers, fork rules, and EVM account + storage membership
-  proofs directly inside `pd`.
+  proofs directly inside `pd`. `bsc_light_client.rs` honors BEP-341
+  `turnLength` during epoch handoff
+  (`epoch_block + (N / 2) * turnLength + 1`), preventing premature validator
+  rotation across epoch boundaries.
 - **Ethereum L1 (`xx-ethereum`, `penumbra-ibc-client-eth`):** In-repo at
   `crates/util/ibc-client-eth` and wired natively into `penumbra-sdk-ibc`
   (`src/component/eth.rs`, `/penumbra.ibc.lightclients.ethereum.v1.*`, and IBC
   v2 `ProofVerifierV2`), verifying Deneb/Electra Beacon `LightClientUpdate`
   proofs (`>= 342/512` BLS12-381 sync committee fast-aggregate signatures,
   exact SSZ Merkle branches, period rotation, and equivocation freeze) plus
-  strict RLP/MPT `eth_getProof` membership and non-membership proofs.
+  strict RLP/MPT `eth_getProof` membership and non-membership proofs. The
+  formal model (`fv/PenumbraV2/EthArbBridge.lean`) enforces a `samePeriod`
+  guard on `BeaconSyncStep.advanceSlot`, proving that committee rotation
+  requires an authenticated `next_sync_committee`.
 - **Arbitrum One (2-hop L1-settled + Stylus WASM):** Inbound verification lives
   in `penumbra-ibc-client-eth::arbitrum` (`Ethereum L1 finalized state_root →
   RollupCore confirmed L2 block hash → strict L2 RLP header → Vault MPT`),

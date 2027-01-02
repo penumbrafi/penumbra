@@ -1,5 +1,29 @@
 # Keys, Notes, Memos & Nullifiers
 
+## Key Derivation Hierarchy
+
+```mermaid
+flowchart TB
+    SEED["Root Seed"] --> ASK["D_ASK -> ask (Spend Auth Secret)"]
+    SEED --> NK["D_NK -> nk (Nullifier Key)"]
+    ASK --> AK["D_AK -> ak (Verification Key)"]
+    AK --> IVK["D_IVK -> ivk (Incoming Viewing Key)"]
+    NK --> IVK
+    IVK --> PKD["D_PKD -> pk_d (Diversified Transmission Key)"]
+    PKD --> ADDR["48-Byte Address (penumbra2_...)"]
+```
+
+## Note & Nullifier Lifecycle
+
+```mermaid
+flowchart LR
+    OUT["Output Note (cm = Vision-4 D_CM)"] --> TREE["PqStateTree (Depth 32)"]
+    TREE --> SPEND["Spend Proof (Merkle Inclusion)"]
+    SPEND --> NF["Canonical Nullifier (nf = Vision-4 D_NF)"]
+    NF --> ACC["Tachyon Epoch Accumulator"]
+    NF --> IMT["IndexedNullifierTree (Unlinkable Snapshot Votes)"]
+```
+
 ## Domain Separators
 
 Every algebraic hash in the Penumbra v2 shielded pool passes a distinct 128-bit

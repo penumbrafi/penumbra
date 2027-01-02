@@ -4,6 +4,18 @@ Penumbra v2 accepts value migrated from `penumbra-1` without requiring users to
 expose their `penumbra-1` shielded history, while isolating `penumbra-2` from
 any silent compromise of the legacy Groth16 pool.
 
+## One-Way Turnstile Flow
+
+```mermaid
+flowchart LR
+    V1["penumbra-1 Burn (PQ_MIGRATION_CHANNEL)"] --> QUEUE["Consensus-Only Queue"]
+    QUEUE --> G1{"legacy_v1_frozen == false?"}
+    G1 -->|"No"| STOP["Reject / Halt Migration"]
+    G1 -->|"Yes"| G2{"Within turnstile_caps & window_bps?"}
+    G2 -->|"No"| TRIP["Trip Circuit Breaker"]
+    G2 -->|"Yes"| MINT["Mint into PqShieldedPool"]
+```
+
 ## Dedicated Migration Channel
 
 Migrations travel over the reserved logical channel identifier:
