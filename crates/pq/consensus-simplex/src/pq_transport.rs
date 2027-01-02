@@ -277,6 +277,36 @@ pub async fn accept_pq_encrypted_frame(
 // a strict 10-second handshake deadline against slowloris probing.
 // -----------------------------------------------------------------------------
 
+/// PQ5 header AAD and directional AEAD keys (s2c / c2s), explicitly bound to
+/// `MAGIC_PQ5_SERVER_HELLO || MAGIC_PQ5_CLIENT_FINISH` to prevent cross-version
+/// KDF collisions with PQ4 and bidirectional header key reuse.
+fn derive_pq5_hdr_keys(
+    server_ek: &[u8],
+    server_x25519: &[u8; X25519_PK_LEN],
+    client_ct: &[u8],
+    client_x25519: &[u8; X25519_PK_LEN],
+    ss_pq: &[u8],
+    ss_x25519: &[u8; 32],
+) -> (Hash32, Zeroizing<Hash32>, Zeroizing<Hash32>) {
+    let mut h_in = Vec::with_capacity(
+        8 + server_ek.len() + X25519_PK_LEN + client_ct.len() + X25519_PK_LEN,
+    );
+    h_in.extend_from_slice(&MAGIC_PQ5_SERVER_HELLO);
+    h_in.extend_from_slice(&MAGIC_PQ5_CLIENT_FINISH);
+    h_in.extend_from_slice(server_ek);
+    h_in.extend_from_slice(server_x25519);
+    h_in.extend_from_slice(client_ct);
+    h_in.extend_from_slice(client_x25519);
+    let hdr_aad = blake3_hash(b"penumbra2-pq-p2p-v5-hdr-aad", &h_in);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(ss_pq.len() + 32 + 32));
+    ikm.extend_from_slice(ss_pq);
+    ikm.extend_from_slice(ss_x25519);
+    ikm.extend_from_slice(&hdr_aad);
+    let k_hdr_s2c = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v5-hdr-key-s2c", &ikm));
+    let k_hdr_c2s = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v5-hdr-key-c2s", &ikm));
+    (hdr_aad, k_hdr_s2c, k_hdr_c2s)
+}
+
 fn derive_hdr_key(
     ss_pq: &[u8],
     ss_x25519: &[u8],
@@ -916,16 +946,16 @@ impl MlDsa65KeyPair {
     }
 
     /// Produce a deterministic FIPS 204 `ML-DSA-65` signature (3,309 bytes) bound to `PQ5_CTX`.
-    pub fn sign(&self, msg: &[u8]) -> [u8; ML_DSA_65_SIG_BYTES] {
+    pub fn sign(&self, msg: &[u8]) -> Result<[u8; ML_DSA_65_SIG_BYTES], String> {
         let sig = self
             .sk
             .expanded_key()
             .sign_deterministic(msg, PQ5_CTX)
-            .expect("ML-DSA-65 sign_deterministic");
+            .map_err(|e| format!("ML-DSA-65 sign_deterministic failed: {e:?}"))?;
         let enc = sig.encode();
         let mut out = [0u8; ML_DSA_65_SIG_BYTES];
         out.copy_from_slice(enc.as_slice());
-        out
+        Ok(out)
     }
 }
 
@@ -1033,6 +1063,12 @@ impl PqAuthSession {
                 .encapsulate()
                 .map_err(|_| "ML-KEM-768 encapsulate failed".to_string())?;
             let ct_bytes = ct.as_ref();
+            if ct_bytes.len() != ML_KEM_768_CT_LEN {
+                return Err(format!(
+                    "PQ5 ML-KEM-768 ct len {} != {ML_KEM_768_CT_LEN}",
+                    ct_bytes.len()
+                ));
+            }
             let rng = SystemRandom::new();
             let client_x_priv = EphemeralPrivateKey::generate(&X25519, &rng)
                 .map_err(|_| "X25519 keygen failed".to_string())?;
@@ -1040,6 +1076,9 @@ impl PqAuthSession {
                 .compute_public_key()
                 .map_err(|_| "X25519 pubkey failed".to_string())?;
             let client_x_bytes = client_x_pub.as_ref().to_vec();
+            if client_x_bytes.len() != X25519_PK_LEN {
+                return Err("PQ5 client X25519 pubkey len mismatch".to_string());
+            }
             let ss_x25519: Zeroizing<Vec<u8>> = agree_ephemeral(
                 client_x_priv,
                 &UnparsedPublicKey::new(&X25519, server_x25519),
@@ -1060,15 +1099,30 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ5 ClientFinish: {e}"))?;
 
-            let (hdr_aad, k_hdr) = derive_hdr_key(
-                ss_pq.as_ref(),
-                &ss_x25519,
-                server_ek,
-                server_x25519,
+            let ss_x_arr: [u8; X25519_PK_LEN] = ss_x25519
+                .as_slice()
+                .try_into()
+                .map_err(|_| "PQ5 ss_x25519 len mismatch".to_string())?;
+            let server_ek_arr: [u8; ML_KEM_768_EK_LEN] = server_ek
+                .try_into()
+                .map_err(|_| "PQ5 server ek len mismatch".to_string())?;
+            let server_x_arr: [u8; X25519_PK_LEN] = server_x25519
+                .try_into()
+                .map_err(|_| "PQ5 server x25519 len mismatch".to_string())?;
+            let client_x_arr: [u8; X25519_PK_LEN] = client_x_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "PQ5 client x25519 len mismatch".to_string())?;
+            let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq5_hdr_keys(
+                &server_ek_arr,
+                &server_x_arr,
                 ct_bytes,
-                &client_x_bytes,
+                &client_x_arr,
+                ss_pq.as_ref(),
+                &ss_x_arr,
             );
-            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+            let hdr_cipher_s2c = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_s2c));
+            let hdr_cipher_c2s = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_c2s));
 
             // Verify ServerAuth BEFORE signing!
             let mut slen_buf = [0u8; 4];
@@ -1085,7 +1139,7 @@ impl PqAuthSession {
                 .read_exact(&mut s_enc)
                 .await
                 .map_err(|e| format!("read PQ5 ServerAuth body: {e}"))?;
-            let server_plain = hdr_cipher
+            let server_plain = hdr_cipher_s2c
                 .decrypt(
                     Nonce::from_slice(&seq_nonce(0)),
                     Payload {
@@ -1094,6 +1148,13 @@ impl PqAuthSession {
                     },
                 )
                 .map_err(|_| "decrypt PQ5 ServerAuth failed".to_string())?;
+            if server_plain.len() != 4 + ML_DSA_65_SIG_BYTES {
+                return Err(format!(
+                    "PQ5 ServerAuth plaintext len {} != {}",
+                    server_plain.len(),
+                    4 + ML_DSA_65_SIG_BYTES
+                ));
+            }
             let server_index = u32::from_le_bytes([
                 server_plain[0],
                 server_plain[1],
@@ -1132,13 +1193,14 @@ impl PqAuthSession {
             let kp_clone = my_kp.clone();
             let client_sig = tokio::task::spawn_blocking(move || kp_clone.sign(&client_auth_msg))
                 .await
-                .map_err(|_| "client ML-DSA-65 sign panicked".to_string())?;
+                .map_err(|_| "client ML-DSA-65 sign panicked".to_string())?
+                .map_err(|e| format!("client ML-DSA-65 sign failed: {e}"))?;
             let mut client_payload = Vec::with_capacity(4 + ML_DSA_65_SIG_BYTES);
             client_payload.extend_from_slice(&my_index_u32.to_le_bytes());
             client_payload.extend_from_slice(&client_sig);
-            let enc_client = hdr_cipher
+            let enc_client = hdr_cipher_c2s
                 .encrypt(
-                    Nonce::from_slice(&seq_nonce(1)),
+                    Nonce::from_slice(&seq_nonce(0)),
                     Payload {
                         msg: &client_payload,
                         aad: &hdr_aad,
@@ -1214,6 +1276,9 @@ impl PqAuthSession {
                 .compute_public_key()
                 .map_err(|_| "X25519 pubkey failed".to_string())?;
             let server_x_bytes = server_x_pub.as_ref().to_vec();
+            if ek_bytes.as_ref().len() != ML_KEM_768_EK_LEN || server_x_bytes.len() != X25519_PK_LEN {
+                return Err("PQ5 server keygen produced unexpected key length".to_string());
+            }
 
             let mut hello = Vec::with_capacity(AUTH_SERVER_HELLO_LEN);
             hello.extend_from_slice(&MAGIC_PQ5_SERVER_HELLO);
@@ -1249,15 +1314,31 @@ impl PqAuthSession {
                 |km| Ok(Zeroizing::new(km.to_vec())),
             )?;
 
-            let (hdr_aad, k_hdr) = derive_hdr_key(
-                ss_pq.as_ref(),
-                &ss_x25519,
-                ek_bytes.as_ref(),
-                &server_x_bytes,
+            let ss_x_arr: [u8; X25519_PK_LEN] = ss_x25519
+                .as_slice()
+                .try_into()
+                .map_err(|_| "PQ5 ss_x25519 len mismatch".to_string())?;
+            let server_ek_arr: [u8; ML_KEM_768_EK_LEN] = ek_bytes
+                .as_ref()
+                .try_into()
+                .map_err(|_| "PQ5 server ek len mismatch".to_string())?;
+            let server_x_arr: [u8; X25519_PK_LEN] = server_x_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "PQ5 server x25519 len mismatch".to_string())?;
+            let client_x_arr: [u8; X25519_PK_LEN] = client_x25519
+                .try_into()
+                .map_err(|_| "PQ5 client x25519 len mismatch".to_string())?;
+            let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq5_hdr_keys(
+                &server_ek_arr,
+                &server_x_arr,
                 client_ct,
-                client_x25519,
+                &client_x_arr,
+                ss_pq.as_ref(),
+                &ss_x_arr,
             );
-            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+            let hdr_cipher_s2c = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_s2c));
+            let hdr_cipher_c2s = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_c2s));
 
             // Server authenticates FIRST
             let my_pk = my_kp.public_key_bytes();
@@ -1269,11 +1350,12 @@ impl PqAuthSession {
             let kp_clone = my_kp.clone();
             let server_sig = tokio::task::spawn_blocking(move || kp_clone.sign(&server_auth_msg))
                 .await
-                .map_err(|_| "server ML-DSA-65 sign panicked".to_string())?;
+                .map_err(|_| "server ML-DSA-65 sign panicked".to_string())?
+                .map_err(|e| format!("server ML-DSA-65 sign failed: {e}"))?;
             let mut server_payload = Vec::with_capacity(4 + ML_DSA_65_SIG_BYTES);
             server_payload.extend_from_slice(&my_index_u32.to_le_bytes());
             server_payload.extend_from_slice(&server_sig);
-            let enc_srv = hdr_cipher
+            let enc_srv = hdr_cipher_s2c
                 .encrypt(
                     Nonce::from_slice(&seq_nonce(0)),
                     Payload {
@@ -1311,15 +1393,22 @@ impl PqAuthSession {
                 .read_exact(&mut c_enc)
                 .await
                 .map_err(|e| format!("read PQ5 ClientAuth body: {e}"))?;
-            let client_plain = hdr_cipher
+            let client_plain = hdr_cipher_c2s
                 .decrypt(
-                    Nonce::from_slice(&seq_nonce(1)),
+                    Nonce::from_slice(&seq_nonce(0)),
                     Payload {
                         msg: &c_enc,
                         aad: &hdr_aad,
                     },
                 )
                 .map_err(|_| "decrypt PQ5 ClientAuth failed".to_string())?;
+            if client_plain.len() != 4 + ML_DSA_65_SIG_BYTES {
+                return Err(format!(
+                    "PQ5 ClientAuth plaintext len {} != {}",
+                    client_plain.len(),
+                    4 + ML_DSA_65_SIG_BYTES
+                ));
+            }
             let client_index = u32::from_le_bytes([
                 client_plain[0],
                 client_plain[1],

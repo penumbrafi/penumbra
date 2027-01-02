@@ -1277,6 +1277,10 @@ fn verify_with_policy_inner(
 ) -> bool {
     let m = row_log(cs);
     let queries = proof.queries as usize;
+    // Bound attacker-supplied vector sizes before any cloning/decoding.
+    if proof.grind_nonces.len() > 64 || proof.rounds.len() > 64 {
+        return false;
+    }
     if proof.rounds.len() != m
         || !(MIN_LOG..=MAX_LOG).contains(&proof.log_size)
         || !(3..=5).contains(&proof.log_inv_rate)
@@ -2056,5 +2060,22 @@ mod tests {
 
     fn prove_unchecked(cs: &Cs, domain: &[u8], context: &[u8]) -> R1csProof {
         super::prove_core(cs, domain, context, Q).unwrap()
+    }
+
+    #[test]
+    fn oversized_grind_nonces_and_rounds_rejected_before_decoding() {
+        let mut pcs = Cs::new_prover();
+        let digest = crate::vision::hash_elems(99, &[fe(1), fe(2), fe(3), fe(4)]);
+        preimage_circuit(&mut pcs, digest, Some([1, 2, 3, 4]));
+        let proof = prove(&pcs, b"test", b"ctx", Q).expect("prove");
+        let mut vcs = Cs::new_verifier();
+        preimage_circuit(&mut vcs, digest, None);
+        assert!(verify_with_policy(&vcs, b"test", b"ctx", &proof, AdmissionPolicy::Release100));
+        let mut huge = proof.clone();
+        huge.grind_nonces = vec![0u64; 65];
+        assert!(!verify_with_policy(&vcs, b"test", b"ctx", &huge, AdmissionPolicy::Release100));
+        let mut huge_rounds = proof;
+        huge_rounds.rounds = vec![[0u128; 4]; 65];
+        assert!(!verify_with_policy(&vcs, b"test", b"ctx", &huge_rounds, AdmissionPolicy::Release100));
     }
 }

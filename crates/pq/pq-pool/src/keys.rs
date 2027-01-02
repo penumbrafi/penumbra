@@ -4,6 +4,7 @@ use ligerito::{FiatShamir, Transcript};
 use ligerito_binary_fields::{BinaryElem128, BinaryFieldElement};
 use ligerito_wots::{Domain, WotsKeyPair, WotsPublicKey};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub type Hash32 = [u8; 32];
 pub type AssetId = [u8; 32];
@@ -47,6 +48,20 @@ pub struct PqFullViewingKey {
     pub ak: [u8; 32],
     pub ivk: [u8; 32],
     pub nk: [u8; 32],
+}
+
+impl Zeroize for PqFullViewingKey {
+    fn zeroize(&mut self) {
+        self.ak.zeroize();
+        self.ivk.zeroize();
+        self.nk.zeroize();
+    }
+}
+impl ZeroizeOnDrop for PqFullViewingKey {}
+impl Drop for PqFullViewingKey {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 /// Derive an unlinkable diversified 16-byte transmission key `pk_d = BLAKE3("penumbra2-pkd-v1", ivk || diversifier)[..16]`.

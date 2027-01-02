@@ -2028,7 +2028,7 @@ impl ZcashHeaderChain {
                 max_observed_work = sw;
             }
         }
-        let max_block_work = u256_shl_sat_le(&max_observed_work, 2);
+        let max_block_work = u256_shl_sat_le(&max_observed_work, 1);
         check_node_work_span_bound(&proof.mmr_root_node, &max_block_work, "mmr_root_node")?;
 
         // 2b. Cryptographically bind every inner trailing header `trailing_headers[1..len-1]`
@@ -2317,8 +2317,8 @@ impl ZcashHeaderChain {
                 .collect();
             sample_works.sort_by(|a, b| u256_cmp_le(a, b));
             let ref_work = sample_works[sample_works.len() / 2];
-            let min_allowed_work = u256_shr_le(&ref_work, 2); // >= ref_work / 4
-            let mut prev_hdr_work: Option<[u8; 32]> = None;
+            let min_allowed_work = u256_shr_le(&ref_work, 1); // >= ref_work / 2
+            let mut prev_hdr_work: Option<[u8; 32]> = Some(ref_work);
             for hdr in &proof.trailing_headers {
                 let w = block_work_from_bits(hdr.bits)?;
                 if u256_cmp_le(&w, &min_allowed_work) == core::cmp::Ordering::Less {

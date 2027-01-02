@@ -19603,11 +19603,8 @@ pub async fn run_simplex_node(
                                 })
                                 .await;
                                 let Ok(Ok(verified)) = verify_res else { continue };
-                                input.zk_proof_verified = true;
-                                input.zk_proof_mode = Some(verified.mode);
-                                input.zk_proof_bytes = Some(verified.proof_bytes);
                                 if let Ok(mut bg) = driver_bridge.lock() {
-                                    if bg.syndicate_rollups.submit_block_with_context(&cid, h, input).is_ok() {
+                                    if bg.syndicate_rollups.submit_block_with_context(&cid, h, input, Some(verified.token())).is_ok() {
                                         bg.syndicate_rollups.record_da_batch(&rid, rh, verified.batch_words, None);
                                         bg.syndicate_rollups.record_verified_state_words(&rid, verified.new_state_words);
                                     }
@@ -21029,11 +21026,9 @@ pub async fn run_simplex_node(
                                                     v_opt.as_ref().map(|v| v.batch_words.clone());
                                                 let verified_new_state_words =
                                                     v_opt.as_ref().map(|v| v.new_state_words.clone());
-                                                if let Some(v) = v_opt {
-                                                    input.zk_proof_verified = true;
-                                                    input.zk_proof_mode = Some(v.mode);
-                                                    input.zk_proof_bytes = Some(v.proof_bytes);
-                                                }
+                                                // ZK verification is required for every block:
+                                                // None rejects inside submit_block_with_context.
+                                                let verified_token = v_opt.as_ref().map(|v| v.token().clone());
                                                 match driver_bridge.lock() {
                                                     Ok(mut g) => {
                                                         let state_ok = g
@@ -21069,6 +21064,7 @@ pub async fn run_simplex_node(
                                                                 &chain_id_cur,
                                                                 next_height,
                                                                 input,
+                                                                verified_token.as_ref(),
                                                             ) {
                                                                 Ok(header) => {
                                                                     let mut disbursed = Vec::new();

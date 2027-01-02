@@ -1161,8 +1161,14 @@ pub struct SubmitRollupBlockInput {
     pub collator_id: String,
     pub settlement_deltas: Vec<SettlementDelta>,
     pub sig: CollatorBlockSig,
+    /// Wire-compatibility field only; ignored/overwritten from `VerifiedRollupZkToken`.
+    #[serde(default)]
     pub zk_proof_verified: bool,
+    /// Wire-compatibility field only; ignored/overwritten from `VerifiedRollupZkToken`.
+    #[serde(default)]
     pub zk_proof_mode: Option<String>,
+    /// Wire-compatibility field only; ignored/overwritten from `VerifiedRollupZkToken`.
+    #[serde(default)]
     pub zk_proof_bytes: Option<usize>,
     pub next_program_id_hex: Option<String>,
     pub next_collators: Option<Vec<CollatorEntry>>,
@@ -1976,9 +1982,10 @@ impl SyndicateRollupStore {
     pub fn submit_block(
         &mut self,
         input: SubmitRollupBlockInput,
+        verified_zk: Option<&crate::syndicate_rollup_zk::VerifiedRollupZkToken>,
     ) -> Result<RollupBlockHeader, SyndicateRollupError> {
         let auth_h = input.l1_height;
-        self.submit_block_with_context("", auth_h, input)
+        self.submit_block_with_context("", auth_h, input, verified_zk)
     }
 
     /// Execute a rollup block transition anchored to `(chain_id, authoritative_l1_height)`.
@@ -1987,6 +1994,7 @@ impl SyndicateRollupStore {
         chain_id: &str,
         authoritative_l1_height: u64,
         mut input: SubmitRollupBlockInput,
+        verified_zk: Option<&crate::syndicate_rollup_zk::VerifiedRollupZkToken>,
     ) -> Result<RollupBlockHeader, SyndicateRollupError> {
         let rec = self
             .rollups
@@ -2073,7 +2081,7 @@ impl SyndicateRollupStore {
         let hk = SyndicateRollupRecord::header_key(input.rollup_height, &input.collator_id);
 
         let col_idx_opt: Option<usize> = if input.permissionless_fallback {
-            if !input.zk_proof_verified {
+            if verified_zk.is_none() {
                 return Err(SyndicateRollupError::Invalid(
                     "permissionless fallback requires a verified Ligerito-VM ZK proof",
                 ));
@@ -2213,11 +2221,13 @@ impl SyndicateRollupStore {
             None => None,
         };
 
-        if !input.zk_proof_verified {
-            return Err(SyndicateRollupError::Invalid(
-                "rollup requires a verified Ligerito-VM ZK proof for every block",
-            ));
-        }
+        let zk = verified_zk.ok_or(SyndicateRollupError::Invalid(
+            "rollup requires a verified Ligerito-VM ZK proof for every block",
+        ))?;
+        // Never trust wire-supplied ZK fields; populate strictly from the sealed token.
+        input.zk_proof_verified = true;
+        input.zk_proof_mode = Some(zk.mode.clone());
+        input.zk_proof_bytes = Some(zk.proof_bytes);
 
         if input.consumed_inbox_seq < rec.consumed_inbox_seq
             || input.consumed_inbox_seq > rec.next_inbox_seq
@@ -3019,6 +3029,23 @@ impl SyndicateRollupStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syndicate_rollup_zk::VerifiedRollupZkToken;
+
+    /// Sealed test token minted only when `zk == true`.
+    fn test_token(zk: bool) -> Option<VerifiedRollupZkToken> {
+        zk.then(|| VerifiedRollupZkToken::for_test("hvzk", 1024))
+    }
+
+    /// Submit using a sealed test token derived from the input's wire
+    /// `zk_proof_verified` flag (wire fields are ignored by the gate).
+    fn sb(store: &mut SyndicateRollupStore, input: SubmitRollupBlockInput) -> Result<RollupBlockHeader, SyndicateRollupError> {
+        let token = test_token(input.zk_proof_verified);
+        store.submit_block(input, token.as_ref())
+    }
+    fn sbc(store: &mut SyndicateRollupStore, chain: &str, h: u64, input: SubmitRollupBlockInput) -> Result<RollupBlockHeader, SyndicateRollupError> {
+        let token = test_token(input.zk_proof_verified);
+        store.submit_block_with_context(chain, h, input, token.as_ref())
+    }
 
     fn mk_collator(id: &str, seed_byte: u8, entity_id: u32, bond: u64) -> (CollatorEntry, CollatorWotsKeypair) {
         let kp = CollatorWotsKeypair::derive(&[seed_byte; 32], entity_id, 0);
@@ -3144,20 +3171,20 @@ mod tests {
 
         // L1 height 100 -> 100 % 3 == 1 (col-1 primary). col-0 MUST be rejected.
         let wrong = sign_input("stitches-rsi", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
-        assert!(matches!(store.submit_block(wrong), Err(SyndicateRollupError::WrongSlotLeader { .. })));
+        assert!(matches!(sb(&mut store, wrong), Err(SyndicateRollupError::WrongSlotLeader { .. })));
 
         // Valid ZK block 1 authored by col-1 at l1_height 100 -> finalized immediately!
         let ok1 = sign_input("stitches-rsi", 1, 100, &gen, &s1, &da, &prog, "col-1", vec![], &kp1, 0, true);
-        assert!(store.submit_block(ok1).unwrap().finalized);
+        assert!(sb(&mut store, ok1).unwrap().finalized);
 
         // Forged WOTS signature rejected
         let mut forged = sign_input("stitches-rsi", 2, 101, &s1, &s2, &da, &prog, "col-2", vec![], &kp2, 1, true);
         forged.new_state_root_hex = hex::encode([0x99u8; 32]);
-        assert!(matches!(store.submit_block(forged), Err(SyndicateRollupError::InvalidSignature)));
+        assert!(matches!(sb(&mut store, forged), Err(SyndicateRollupError::InvalidSignature)));
 
         // Fallback allowed after missed L1 slot: at l1_height 103 (> 100 + 1), primary=col-1, fallback=col-2
         let fb = sign_input("stitches-rsi", 2, 103, &s1, &s2, &da, &prog, "col-2", vec![], &kp2, 1, true);
-        assert!(store.submit_block(fb).unwrap().finalized);
+        assert!(sb(&mut store, fb).unwrap().finalized);
         assert_eq!(store.rollups["stitches-rsi"].finalized_height, 2);
     }
 
@@ -3258,19 +3285,19 @@ mod tests {
         }];
         let bad_cap = mk_v2(1, 100, &gen, &s1, "col-0", too_big, &kp0, 0);
         assert!(matches!(
-            store.submit_block_with_context(chain, 100, bad_cap),
+            sbc(&mut store, chain, 100, bad_cap),
             Err(SyndicateRollupError::BlastRadiusExceeded { .. } | SyndicateRollupError::VaultBalanceInsufficient { .. })
         ));
 
         // Submit valid ZK block 1 by col-0
         let ok = mk_v2(1, 100, &gen, &s1, "col-0", vec![], &kp0, 0);
-        assert!(store.submit_block_with_context(chain, 100, ok).unwrap().finalized);
+        assert!(sbc(&mut store, chain, 100, ok).unwrap().finalized);
 
         // Double-sign height 1 with different state root -> submit_block_with_context returns
         // side-effect-free Err(EquivocationSlashed), then explicit submit_equivocation slashes!
         // Bond is NOT added to treasury_escrow_cap_micro (share-coin bond vs vault asset cap).
         let eqv = mk_v2(1, 100, &gen, &s1_alt, "col-0", vec![], &kp0, 1);
-        assert!(matches!(store.submit_block_with_context(chain, 100, eqv), Err(SyndicateRollupError::EquivocationSlashed { .. })));
+        assert!(matches!(sbc(&mut store, chain, 100, eqv), Err(SyndicateRollupError::EquivocationSlashed { .. })));
         assert!(!store.rollups[rid].collators[0].slashed);
         let hdr_a = RollupSignedHeaderPreimage {
             rollup_height: 1,
@@ -3298,7 +3325,7 @@ mod tests {
 
         // Remaining active collator col-1 advances cleanly with instant finality.
         let ok2 = mk_v2(2, 101, &s1, &s1_alt, "col-1", vec![], &kp1, 0);
-        assert!(store.submit_block_with_context(chain, 101, ok2).unwrap().finalized);
+        assert!(sbc(&mut store, chain, 101, ok2).unwrap().finalized);
         assert_eq!(store.rollups[rid].finalized_height, 2);
     }
 
@@ -3349,7 +3376,7 @@ mod tests {
             Some(prog_v2.clone()),
             Some(vec![c1, c2]),
         );
-        assert!(store.submit_block(ok_gov).unwrap().finalized);
+        assert!(sb(&mut store, ok_gov).unwrap().finalized);
         assert_eq!(store.rollups["sov-rsi"].program_id_hex, prog_v2);
         let active_ids: Vec<&str> = store.rollups["sov-rsi"]
             .collators
@@ -3403,7 +3430,7 @@ mod tests {
         store.rollups.get_mut("unbond-test").unwrap().collators[0].bond_position = Some(42);
 
         let b1 = sign_input("unbond-test", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
-        assert!(store.submit_block(b1).unwrap().finalized);
+        assert!(sb(&mut store, b1).unwrap().finalized);
 
         let refunded = store.unbond_collator("unbond-test", "col-0").unwrap();
         assert_eq!(refunded.bond_position, Some(42));
@@ -3496,7 +3523,7 @@ mod tests {
             None,
             Some(vec![c1_next, c2]),
         );
-        assert!(store.submit_block(blk).unwrap().finalized);
+        assert!(sb(&mut store, blk).unwrap().finalized);
 
         let kept = store.rollups["bond-keep"]
             .collators
@@ -3538,12 +3565,12 @@ mod tests {
 
         let unproved = sign_input("zk-only", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, false);
         assert!(matches!(
-            store.submit_block(unproved),
+            sb(&mut store, unproved),
             Err(SyndicateRollupError::Invalid("rollup requires a verified Ligerito-VM ZK proof for every block"))
         ));
 
         let proved = sign_input("zk-only", 1, 100, &gen, &s1, &da, &prog, "col-0", vec![], &kp0, 0, true);
-        let hdr = store.submit_block(proved).unwrap();
+        let hdr = sb(&mut store, proved).unwrap();
         assert!(hdr.finalized);
         assert!(hdr.zk_proof_verified);
         assert_eq!(store.rollups["zk-only"].finalized_height, 1);
@@ -3629,7 +3656,7 @@ mod tests {
             consumed_inbox_seq: 3,
             permissionless_fallback: false,
         };
-        assert!(matches!(store.submit_block(bad_seq), Err(SyndicateRollupError::BadInboxSeq { .. })));
+        assert!(matches!(sb(&mut store, bad_seq), Err(SyndicateRollupError::BadInboxSeq { .. })));
 
         // Cannot disburse more than vault balance (9000 > 8000).
         let over_deltas = vec![SettlementDelta {
@@ -3659,7 +3686,7 @@ mod tests {
             consumed_inbox_seq: 1,
             permissionless_fallback: false,
         };
-        assert!(matches!(store.submit_block(over_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
+        assert!(matches!(sb(&mut store, over_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
 
         // Cannot spend unconsumed deposit (seq 2 = 3000) before consuming it!
         let steal_unconsumed = vec![SettlementDelta {
@@ -3689,7 +3716,7 @@ mod tests {
             consumed_inbox_seq: 1,
             permissionless_fallback: false,
         };
-        assert!(matches!(store.submit_block(steal_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
+        assert!(matches!(sb(&mut store, steal_blk), Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
 
         // Valid block consumes seq 1 with 2000 USDC payout.
         let ok_deltas = vec![SettlementDelta {
@@ -3719,7 +3746,7 @@ mod tests {
             consumed_inbox_seq: 1,
             permissionless_fallback: false,
         };
-        let hdr = store.submit_block(ok_blk.clone()).unwrap();
+        let hdr = sb(&mut store, ok_blk.clone()).unwrap();
         assert!(hdr.finalized);
         assert_eq!(store.rollups["vault-rollup"].consumed_inbox_seq, 1);
         assert_eq!(store.rollups["vault-rollup"].settled_vault_balances_micro["USDC"], 3_000);
@@ -3818,21 +3845,21 @@ mod tests {
 
         // 1. Before delay (103 < 100 + 4) -> rejected.
         assert!(matches!(
-            store.submit_block(mk_fb(103, true, None)),
+            sb(&mut store, mk_fb(103, true, None)),
             Err(SyndicateRollupError::PermissionlessFallbackNotOpen { opens_at: 104, current_l1_height: 103 })
         ));
         // 2. Without verified ZK proof -> rejected.
         assert!(matches!(
-            store.submit_block(mk_fb(104, false, None)),
+            sb(&mut store, mk_fb(104, false, None)),
             Err(SyndicateRollupError::Invalid(_))
         ));
         // 3. Attempting governance upgrade in fallback -> rejected.
         assert!(matches!(
-            store.submit_block(mk_fb(104, true, Some(hex::encode([0x77u8; 32])))),
+            sb(&mut store, mk_fb(104, true, Some(hex::encode([0x77u8; 32])))),
             Err(SyndicateRollupError::Invalid(_))
         ));
         // 4. Valid ZK fallback at L1 height 104 advances state permissionlessly!
-        let hdr = store.submit_block(mk_fb(104, true, None)).unwrap();
+        let hdr = sb(&mut store, mk_fb(104, true, None)).unwrap();
         assert!(hdr.finalized);
         assert!(hdr.permissionless_fallback);
         assert_eq!(store.rollups["jam-zk"].finalized_height, 1);
@@ -3929,7 +3956,7 @@ mod tests {
             consumed_inbox_seq: 0,
             permissionless_fallback: false,
         };
-        assert!(store.submit_block_with_context(chain, 100, b1).unwrap().finalized);
+        assert!(sbc(&mut store, chain, 100, b1).unwrap().finalized);
 
         // Reusing slot 0 on block 2 MUST be rejected.
         let hh2 = compute_rollup_header_hash_v2(chain, rid, 2, 102, &s1, &s2, &da, &prog, "col-0", &[], None, None, 0);
@@ -3953,7 +3980,7 @@ mod tests {
             permissionless_fallback: false,
         };
         assert!(matches!(
-            store.submit_block_with_context(chain, 102, b2_reuse),
+            sbc(&mut store, chain, 102, b2_reuse),
             Err(SyndicateRollupError::WotsSlotReused { .. })
         ));
 
@@ -4241,7 +4268,7 @@ mod tests {
             consumed_inbox_seq: 1,
             permissionless_fallback: false,
         };
-        let res = store.submit_block_with_context("", 12, bad);
+        let res = sbc(&mut store, "", 12, bad);
         assert!(matches!(res, Err(SyndicateRollupError::VaultBalanceInsufficient { .. })));
         assert_eq!(store.rollups["unfunded"].pending_inbox_escrow_micro, before_pending);
         assert_eq!(store.rollups["unfunded"].settled_vault_balances_micro, before_settled);

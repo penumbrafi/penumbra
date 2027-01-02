@@ -865,8 +865,10 @@ fn compute_and_check_balance(
                 asset_id,
                 amount,
                 destination_address,
+                return_address,
                 timeout_height,
                 timeout_timestamp,
+                memo,
                 ..
             } => {
                 if *amount == 0 {
@@ -874,6 +876,10 @@ fn compute_and_check_balance(
                 }
                 if channel_id.trim().is_empty()
                     || destination_address.trim().is_empty()
+                    || return_address.trim().is_empty()
+                    || return_address.len() > 256
+                    || memo.len() > 2048
+                    || memo.bytes().any(|b| b == 0)
                     || (*timeout_height == 0 && *timeout_timestamp == 0)
                     || crate::keys::asset_id_from_denom(denom) != *asset_id
                 {
@@ -1504,6 +1510,9 @@ fn compute_and_check_balance(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
                 let entry = visible.entry(*asset_id).or_default();
                 *entry = entry
                     .checked_sub(*amount as i128)
@@ -2016,8 +2025,10 @@ pub fn verify_tx_independent_with_min_profile(
                 asset_id,
                 amount,
                 destination_address,
+                return_address,
                 timeout_height,
                 timeout_timestamp,
+                memo,
                 ..
             } => {
                 if *amount == 0 {
@@ -2025,6 +2036,10 @@ pub fn verify_tx_independent_with_min_profile(
                 }
                 if channel_id.trim().is_empty()
                     || destination_address.trim().is_empty()
+                    || return_address.trim().is_empty()
+                    || return_address.len() > 256
+                    || memo.len() > 2048
+                    || memo.bytes().any(|b| b == 0)
                     || (*timeout_height == 0 && *timeout_timestamp == 0)
                     || crate::keys::asset_id_from_denom(denom) != *asset_id
                 {
@@ -2657,6 +2672,9 @@ pub fn verify_tx_independent_with_min_profile(
                     .ok_or(PqPoolError::BalanceMismatch)?;
             }
             ExternalValueFlow::Fee { asset_id, amount } => {
+                if *amount == 0 {
+                    return Err(PqPoolError::ZeroAmountFlow);
+                }
                 let entry = expected_vis.entry(*asset_id).or_default();
                 *entry = entry
                     .checked_sub(*amount as i128)
@@ -2715,9 +2733,9 @@ pub fn verify_tx_independent_with_min_profile(
     let policy = tx.body.profile.admission_policy();
     let expected_auths = tx.body.nullifiers.len() + count_vote_flows(&tx.body.external_flows);
     if expected_auths == 0 {
-        if !tx.body.spend_auth_comms.is_empty() {
+        if !tx.body.spend_auth_comms.is_empty() || tx.spend_auth_proof.is_some() {
             return Err(PqPoolError::ConstraintUnsatisfied(
-                "unexpected spend_auth_comms with zero spends or votes".into(),
+                "unexpected spend_auth_comms or spend_auth_proof with zero spends or votes".into(),
             ));
         }
     } else {
@@ -2731,6 +2749,9 @@ pub fn verify_tx_independent_with_min_profile(
                 "missing cold spend_auth_proof".into(),
             ));
         };
+        if auth_proof.rounds.len() > 64 || auth_proof.grind_nonces.len() > 64 {
+            return Err(PqPoolError::TxCardinalityExceeded);
+        }
         if auth_proof.pcs.len() > MAX_LIGERITO_PROOF_BYTES {
             return Err(PqPoolError::ProofTooLarge {
                 got: auth_proof.pcs.len(),
@@ -2802,6 +2823,29 @@ pub fn tx_statement(body: &PqTransactionBody) -> Result<TxPublic, PqPoolError> {
     let n_slots = body.balance_slots as usize;
     if n_slots > n_items || (n_items > 0 && n_slots == 0) || n_slots > MAX_BALANCE_SLOTS {
         return Err(PqPoolError::ConstraintUnsatisfied("invalid balance slot count".into()));
+    }
+    // Enforce disjoint 16-bit top prefixes across Gov (0x0000), LQT (0x4C51),
+    // and Company (0x434F) vote scopes by bounding IDs to 48 bits.
+    const MAX_SCOPED_VOTE_ID: u64 = (1u64 << 48) - 1;
+    for flow in &body.external_flows {
+        match flow {
+            ExternalValueFlow::GovernanceDelegatorVote { proposal_id, .. }
+            | ExternalValueFlow::CompanyProposalVote { proposal_id, .. } => {
+                if *proposal_id > MAX_SCOPED_VOTE_ID {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "vote proposal_id exceeds 48-bit domain-separated range".into(),
+                    ));
+                }
+            }
+            ExternalValueFlow::LqtVote { epoch_index, .. } => {
+                if *epoch_index > MAX_SCOPED_VOTE_ID {
+                    return Err(PqPoolError::ConstraintUnsatisfied(
+                        "lqt epoch_index exceeds 48-bit domain-separated range".into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
     let um = crate::keys::asset_id_from_denom("upenumbra");
     let mut votes = Vec::new();
@@ -3533,5 +3577,66 @@ mod forgery_tests {
             .is_ok(),
             "Qrom128 query count must satisfy Release128 at halved grind_bits = 6"
         );
+    }
+
+    #[test]
+    fn vote_id_above_48_bits_rejected_and_zero_fee_rejected() {
+        let mk_body = |flows: Vec<ExternalValueFlow>| PqTransactionBody {
+            profile: SecurityProfile::Classical100,
+            anchor_root: [0u8; 32],
+            epoch: 0,
+            nullifiers: vec![],
+            output_commitments: vec![],
+            swaps: vec![],
+            external_flows: flows,
+            visible_balance: vec![],
+            balance_slots: 0,
+            spend_auth_comms: vec![],
+        };
+        let vote = |pid: u64| ExternalValueFlow::GovernanceDelegatorVote {
+            proposal_id: pid,
+            vote_choice: 1,
+            validator_id: [1u8; 32],
+            voting_power: 1,
+            snapshot_anchor: [0u8; 32],
+            snapshot_nf_root: [0u8; 32],
+            vote_nullifier: [2u8; 32],
+        };
+        let mut vote_body = mk_body(vec![vote((1u64 << 48) - 1)]);
+        vote_body.spend_auth_comms = vec![[9u8; 32]];
+        assert!(tx_statement(&vote_body).is_ok());
+        let mut bad_vote_body = mk_body(vec![vote(1u64 << 48)]);
+        bad_vote_body.spend_auth_comms = vec![[9u8; 32]];
+        assert!(matches!(
+            tx_statement(&bad_vote_body),
+            Err(PqPoolError::ConstraintUnsatisfied(_))
+        ));
+        // Fee with zero amount is rejected in the verify/balance path.
+        let tx = PqTransaction {
+            body: mk_body(vec![ExternalValueFlow::Fee {
+                asset_id: [3u8; 32],
+                amount: 0,
+            }]),
+            spend_auths: vec![],
+            proof: R1csProof {
+                log_size: 16,
+                queries: 121,
+                rounds: vec![],
+                a_r: 0,
+                b_r: 0,
+                c_r: 0,
+                eval_mask: 0,
+                grind_bits: 0,
+                grind_nonces: vec![],
+                log_inv_rate: 3,
+                pcs: vec![],
+            },
+            spend_auth_proof: None,
+        };
+        let anchors: BTreeSet<crate::keys::Hash32> = [[0u8; 32]].into_iter().collect();
+        assert!(matches!(
+            verify_tx_independent(&tx, &anchors, |_| false),
+            Err(PqPoolError::ZeroAmountFlow)
+        ));
     }
 }

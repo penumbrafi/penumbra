@@ -377,11 +377,80 @@ impl InteropTurnstile {
         nullifier_hex: &str,
         current_epoch: u64,
     ) -> Result<(), InteropTurnstileError> {
+        // Re-validate all manhole invariants inline (commit_inbound takes a hex
+        // nullifier, so validate_inbound's proof_id path cannot be reused):
+        // zero amount, pause, allowlist, duplicate nullifier, upenumbra backing,
+        // breaker, supply cap, epoch velocity, and stale-epoch rejection.
+        if amount_micro == 0 {
+            return Err(InteropTurnstileError::ZeroAmount);
+        }
+        if self.paused_chains.contains(&chain_id) {
+            return Err(InteropTurnstileError::ChainPaused(chain_id));
+        }
+        validate_origin_allowlist(chain_id, denom)?;
         let nf = nullifier_hex.trim().to_ascii_lowercase();
         if self.claimed_nullifiers.contains(&nf) {
-            return Err(InteropTurnstileError::DuplicateNullifier(nf));
+            return Err(InteropTurnstileError::DuplicateNullifier(nf.clone()));
         }
         let amount = amount_micro as u128;
+        let key = bucket_key(chain_id, denom);
+        if let Some(b) = self.buckets.get(&key) {
+            if b.breaker_tripped {
+                return Err(InteropTurnstileError::BreakerTripped {
+                    bucket: key.clone(),
+                    reason: b
+                        .breaker_reason
+                        .clone()
+                        .unwrap_or_else(|| "manual pause".to_string()),
+                });
+            }
+            if b.net_minted_micro.saturating_add(amount) > b.max_supply_micro {
+                return Err(InteropTurnstileError::SupplyCapExceeded {
+                    bucket: key.clone(),
+                    net: b.net_minted_micro,
+                    amount,
+                    cap: b.max_supply_micro,
+                });
+            }
+            if current_epoch < b.epoch_window_id {
+                return Err(InteropTurnstileError::VelocityCapExceeded {
+                    bucket: key.clone(),
+                    used: b.epoch_minted_micro,
+                    amount,
+                    cap: b.max_epoch_mint_micro,
+                });
+            }
+            let used = if current_epoch > b.epoch_window_id {
+                0
+            } else {
+                b.epoch_minted_micro
+            };
+            if used.saturating_add(amount) > b.max_epoch_mint_micro {
+                return Err(InteropTurnstileError::VelocityCapExceeded {
+                    bucket: key.clone(),
+                    used,
+                    amount,
+                    cap: b.max_epoch_mint_micro,
+                });
+            }
+        } else {
+            if amount > DEFAULT_BUCKET_MAX_SUPPLY_MICRO {
+                return Err(InteropTurnstileError::SupplyCapExceeded {
+                    bucket: key,
+                    net: 0,
+                    amount,
+                    cap: DEFAULT_BUCKET_MAX_SUPPLY_MICRO,
+                });
+            }
+            if amount > DEFAULT_BUCKET_MAX_EPOCH_MINT_MICRO {
+                return Err(InteropTurnstileError::VelocityCapExceeded {
+                    bucket: key,
+                    used: 0,
+                    amount,
+                    cap: DEFAULT_BUCKET_MAX_EPOCH_MINT_MICRO,
+                });
+            }
+        }
         if denom.trim() == "upenumbra" {
             let entry = self.exported_um_by_chain.entry(chain_id).or_insert(0);
             if amount > *entry {
@@ -586,5 +655,39 @@ mod tests {
         let _ = ts.validate_inbound(CHAIN_ID_BSC_TESTNET, "TAZ", 100, &pid, 1);
         assert!(ts.claimed_nullifiers.is_empty());
         assert!(ts.buckets.is_empty());
+    }
+
+    #[test]
+    fn commit_inbound_revalidates_paused_breaker_and_stale_epoch() {
+        let mut ts = InteropTurnstile::default();
+        // Paused chain rejected even with a well-formed nullifier.
+        ts.paused_chains.insert(CHAIN_ID_ETH_SEPOLIA);
+        assert!(matches!(
+            ts.commit_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 100, "aa", 1),
+            Err(InteropTurnstileError::ChainPaused(_))
+        ));
+        // Zero amount rejected.
+        assert!(matches!(
+            ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 0, "aa", 1),
+            Err(InteropTurnstileError::ZeroAmount)
+        ));
+        // Breaker-tripped bucket rejected.
+        ts.trip_bucket_breaker(CHAIN_ID_TEMPO_MODERATO, "pathUSD", "test");
+        assert!(matches!(
+            ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 100, "aa", 1),
+            Err(InteropTurnstileError::BreakerTripped { .. })
+        ));
+        // Stale epoch (current_epoch < bucket.epoch_window_id) rejected.
+        let mut ts2 = InteropTurnstile::default();
+        let mut b = BridgeBucket::new(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 5);
+        b.max_epoch_mint_micro = 500;
+        b.max_supply_micro = 5_000;
+        ts2.buckets.insert(bucket_key(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep"), b);
+        assert!(matches!(
+            ts2.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, "bb", 4),
+            Err(InteropTurnstileError::VelocityCapExceeded { .. })
+        ));
+        // Current epoch still succeeds on the fresh turnstile.
+        assert!(ts2.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, "bb", 5).is_ok());
     }
 }

@@ -499,13 +499,14 @@ impl LendingMarginEngine {
             return;
         }
         // Snapshot a per-block mark anchor so N wash trades within the same block cannot
-        // compound ±15% into 1.15^N. Also refresh when height == 0 so unheighted updates
-        // never permanently pin an outdated anchor.
+        // compound ±15% into 1.15^N. Never allow an unheighted (height == 0) call to
+        // reset the per-block winsorization anchor after initialization, which would
+        // permit 1.15^N single-block compounding.
+        let effective_height = if height == 0 { m.block_anchor_height } else { height };
         if m.block_anchor_price_micro == 0
-            || height == 0
-            || height != m.block_anchor_height
+            || (effective_height != 0 && effective_height != m.block_anchor_height)
         {
-            m.block_anchor_height = height;
+            m.block_anchor_height = effective_height;
             m.block_anchor_price_micro = m.mark_price_micro.max(1);
         }
         let ref_mark = m.block_anchor_price_micro.max(1) as u128;
@@ -1650,8 +1651,24 @@ impl LendingMarginEngine {
             let den = MICRO.saturating_mul(eff_factor).max(1);
             num / den
         };
-        let col_seized = collateral_seized_u128
-            .min(auction.collateral_remaining_micro as u128) as u64;
+        let (col_seized, effective_repay) = if collateral_seized_u128
+            > auction.collateral_remaining_micro as u128
+        {
+            let clamped = auction.collateral_remaining_micro;
+            // Scale repay proportionally (ceiling) so keepers are not overcharged
+            // when remaining collateral is exhausted.
+            let scaled_repay = (repay as u128)
+                .saturating_mul(clamped as u128)
+                .saturating_add(collateral_seized_u128.saturating_sub(1))
+                / collateral_seized_u128.max(1);
+            (clamped, (scaled_repay as u64).min(repay))
+        } else {
+            (collateral_seized_u128 as u64, repay)
+        };
+        if col_seized == 0 || effective_repay == 0 {
+            return Err(MarginError::ZeroAmount);
+        }
+        let repay = effective_repay;
 
         // Repay matched lenders pro-rata against total slice owed (principal + accrued_interest),
         // deducting accrued interest first then principal so repayments never vanish or skew.
@@ -1710,8 +1727,43 @@ impl LendingMarginEngine {
             }
         }
 
-        let rem_debt = auction.debt_remaining_micro.saturating_sub(repay);
+        let mut rem_debt = auction.debt_remaining_micro.saturating_sub(repay);
         let rem_col = auction.collateral_remaining_micro.saturating_sub(col_seized);
+
+        // Terminal case: the (clamped/scaled) seizure exhausted all remaining
+        // collateral but scaled `repay` still leaves residual debt. A zero-collateral
+        // auction can never be restored or filled, so liquidate now: write down the
+        // residual matched-loan debt (lenders keep what this fill already paid them;
+        // unbacked residual principal is released from `offer.lent_micro`, mirroring
+        // the underwater path in `close_margin_inner`). The clamp/scaling and
+        // zero-seizure rejection above are unchanged.
+        if rem_col == 0 && rem_debt > 0 {
+            let residual: Vec<(u64, u64)> = self.positions[pos_idx]
+                .matched_loans
+                .iter()
+                .map(|s| {
+                    (
+                        s.offer_id,
+                        s.principal_micro.saturating_sub(s.folded_interest_micro),
+                    )
+                })
+                .collect();
+            for slice in &mut self.positions[pos_idx].matched_loans {
+                slice.principal_micro = 0;
+                slice.accrued_interest_micro = 0;
+                slice.folded_interest_micro = 0;
+            }
+            // Residual debt is still paid out (principal is `lent_micro`, i.e.
+            // unspent cash): un-lend it and restore it to the lender's `available`.
+            // Only the interest portion of the residual is written down.
+            for (offer_id, orig_prin) in residual {
+                if let Some(offer) = self.offers.iter_mut().find(|o| o.offer_id == offer_id) {
+                    offer.lent_micro = offer.lent_micro.saturating_sub(orig_prin);
+                    offer.available_micro = offer.available_micro.saturating_add(orig_prin);
+                }
+            }
+            rem_debt = 0;
+        }
 
         // Check partial-liquidation health restoration threshold (115% collateral/debt).
         let healthy_after_partial = if rem_debt == 0 {

@@ -364,6 +364,8 @@ impl Program {
     fn from_elf_inner(elf_bytes: &[u8], allow_ram: bool) -> Result<(Self, Vec<(u32, u32)>), VmError> {
         const MAX_DATA_SEGMENTS: usize = 16;
         const MAX_TOTAL_DATA_MEMSZ: usize = 2 * 1024 * 1024;
+        const MAX_EXEC_FILESZ: usize = 1_048_572; // <= RV32I 21-bit signed JAL range - 4
+        const MAX_JAL_TRAMPOLINE_OFF: u32 = 1_048_574;
         if elf_bytes.len() < 52 {
             return Err(VmError::InvalidProgram("ELF32 header shorter than 52 bytes".into()));
         }
@@ -484,14 +486,27 @@ impl Program {
             )));
         }
 
+        if p_filesz > MAX_EXEC_FILESZ {
+            return Err(VmError::InvalidProgram(format!(
+                "executable PT_LOAD p_filesz {p_filesz} exceeds cap {MAX_EXEC_FILESZ}"
+            )));
+        }
         let need_trampoline = e_entry > p_vaddr;
         let word_count = p_filesz / 4;
         let mut instrs = Vec::with_capacity(word_count + usize::from(need_trampoline));
         if need_trampoline {
             let entry_off = e_entry - p_vaddr;
+            let jal_off = entry_off
+                .checked_add(4)
+                .filter(|&o| o <= MAX_JAL_TRAMPOLINE_OFF)
+                .ok_or_else(|| {
+                    VmError::InvalidProgram(format!(
+                        "trampoline JAL offset {entry_off} exceeds RV32I 21-bit bound"
+                    ))
+                })?;
             instrs.push(Instr::Jal {
                 rd: 0,
-                offset: (entry_off.wrapping_add(4)) as i32,
+                offset: jal_off as i32,
             });
         }
         for (i, chunk) in seg_bytes.chunks_exact(4).enumerate() {

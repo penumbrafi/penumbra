@@ -585,6 +585,11 @@ pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
 }
 
 /// Verify a ZODA shard against both `zoda_root` and the expected validator-set `ZodaConfig`.
+///
+/// Note: `verify_shard_for_config` verifies the Merkle inclusion proof and the 4 Fiat-Shamir
+/// degree-`(k-1)` RS consistency polynomials (guaranteeing codeword RS consistency), but does NOT
+/// by itself bind the systematic payload bytes to a specific decoded transaction list — callers
+/// without a block proof must still cross-check the assembled payload's `zoda_root`.
 pub fn verify_shard_for_config(
     zoda_root: &Hash32,
     shard: &ZodaShard,
@@ -598,6 +603,9 @@ pub fn verify_shard_for_config(
 ///
 /// Resilient against poisoned/forged shards anywhere in `shards` (including index 0): invalid
 /// shards are filtered out by `verify_shard` BEFORE trusting `(k, n, original_len, words.len())`.
+///
+/// Callers that know the validator set's `(k, n)` should prefer
+/// [`reconstruct_and_verify_for_config`] so shards with attacker-chosen `(k, n)` are rejected.
 pub fn reconstruct_and_verify(zoda_root: &Hash32, shards: &[ZodaShard]) -> Result<Vec<u8>, ZodaError> {
     reconstruct_and_verify_inner(zoda_root, shards, None)
 }
@@ -638,7 +646,8 @@ fn reconstruct_and_verify_inner(
             if s.k != c.k || s.n != c.n {
                 continue;
             }
-            if !valid.is_empty() && (s.original_len != original_len || s.words.len() != shard_words) {
+            if !valid.is_empty() && (s.original_len != original_len || s.words.len() != shard_words)
+            {
                 continue;
             }
         } else {

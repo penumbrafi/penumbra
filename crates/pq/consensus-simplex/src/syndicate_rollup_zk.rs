@@ -440,13 +440,59 @@ pub struct RollupZkVerifyContext<'a> {
     pub consumed_inbox_entries: &'a [RollupInboxEntry],
 }
 
+/// Sealed capability token proving `verify_rollup_zk_proof` succeeded. Cannot be
+/// constructed outside this module in non-test builds; wire-supplied
+/// `zk_proof_*` fields are never trusted, only this token.
+#[derive(Clone, Debug)]
+pub struct VerifiedRollupZkToken {
+    pub(crate) mode: String,
+    pub(crate) proof_bytes: usize,
+    _sealed: (),
+}
+
+impl VerifiedRollupZkToken {
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn proof_bytes(&self) -> usize {
+        self.proof_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(mode: impl Into<String>, proof_bytes: usize) -> Self {
+        Self {
+            mode: mode.into(),
+            proof_bytes,
+            _sealed: (),
+        }
+    }
+}
+
 /// Result returned when L1 cryptographically verifies a rollup block ZK proof.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VerifiedRollupZk {
     pub mode: String,
     pub proof_bytes: usize,
     pub batch_words: Vec<u32>,
     pub new_state_words: Vec<u32>,
+    token: VerifiedRollupZkToken,
+}
+
+impl PartialEq for VerifiedRollupZk {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && self.proof_bytes == other.proof_bytes
+            && self.batch_words == other.batch_words
+            && self.new_state_words == other.new_state_words
+    }
+}
+impl Eq for VerifiedRollupZk {}
+
+impl VerifiedRollupZk {
+    pub fn token(&self) -> &VerifiedRollupZkToken {
+        &self.token
+    }
 }
 
 /// Build and validate the canonical `ligerito-vm` `Statement` from L1 context + proof metadata.
@@ -693,11 +739,17 @@ pub fn verify_rollup_zk_proof(
             if !ok {
                 return Err("ligerito-vm ZK proof verification failed".to_string());
             }
+            let token = VerifiedRollupZkToken {
+                mode: mode_str.to_string(),
+                proof_bytes: proof_bytes.len(),
+                _sealed: (),
+            };
             Ok(VerifiedRollupZk {
                 mode: mode_str.to_string(),
                 proof_bytes: proof_bytes.len(),
                 batch_words: p.batch_words,
                 new_state_words: p.new_state_words,
+                token,
             })
         }
     }
