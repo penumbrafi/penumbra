@@ -8,6 +8,7 @@
   - [Permanent Capital & Token Factory](./v2/token_factory.md)
   - [Minimal Kernel & Syndicate Rollups](./v2/minimal_kernel_rollups.md)
   - [Syndicate ZK Rollups (SDK)](./v2/syndicate_rollups.md)
+  - [Post-Quantum Flow Encryption (eddy-v2)](./v2/eddy_v2.md)
   - [Protocol Roadmap (v2.0 → v2.1+)](./v2/roadmap.md)
 - [Consensus, Transport & Custody (v2)](./consensus_v2.md)
   - [Simplex BFT & ZODA DA](./consensus_v2/simplex_bft.md)
