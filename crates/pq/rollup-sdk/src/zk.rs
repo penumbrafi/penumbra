@@ -495,6 +495,7 @@ pub struct PreparedZkBlock {
 /// JSON payload for one ZK-proved Syndicate Rollup block.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_zk_rollup_block(
+    chain_id: &str,
     rollup_id: &str,
     rollup_height: u64,
     l1_height: u64,
@@ -516,7 +517,7 @@ pub fn prepare_zk_rollup_block(
     let da_hash = zk_da_blob_hash_hex(batch_words);
 
     let (new_state_words, final_regs) = simulate_rollup_vm_with_domain_and_inbox(
-        "",
+        chain_id,
         rollup_id,
         &program,
         num_cycles,
@@ -538,7 +539,7 @@ pub fn prepare_zk_rollup_block(
     let new_root = zk_state_root_hex(&new_state_words);
 
     let ctx = RollupZkVerifyContext {
-        chain_id: "",
+        chain_id,
         rollup_id,
         expected_program_id_hex: &prog_hex,
         expected_prev_state_root_hex: &prev_root,
@@ -569,7 +570,7 @@ pub fn prepare_zk_rollup_block(
     )?;
 
     let hh = compute_rollup_header_hash_v2(
-        "",
+        chain_id,
         rollup_id,
         rollup_height,
         l1_height,
@@ -618,6 +619,7 @@ pub fn prepare_zk_rollup_block(
 /// `permissionless_fallback_open == true` to keep a `zk_required` Syndicate Rollup live forever.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_permissionless_zk_block(
+    chain_id: &str,
     rollup_id: &str,
     rollup_height: u64,
     l1_height: u64,
@@ -638,7 +640,7 @@ pub fn prepare_permissionless_zk_block(
     let da_hash = zk_da_blob_hash_hex(batch_words);
 
     let (new_state_words, final_regs) = simulate_rollup_vm_with_domain_and_inbox(
-        "",
+        chain_id,
         rollup_id,
         &program,
         num_cycles,
@@ -660,7 +662,7 @@ pub fn prepare_permissionless_zk_block(
     let new_root = zk_state_root_hex(&new_state_words);
 
     let ctx = RollupZkVerifyContext {
-        chain_id: "",
+        chain_id,
         rollup_id,
         expected_program_id_hex: &prog_hex,
         expected_prev_state_root_hex: &prev_root,
@@ -1411,5 +1413,86 @@ mod tests {
         ).unwrap();
         assert_eq!(ns, vec![42]);
         assert_eq!(regs[10], 1);
+    }
+
+    #[test]
+    fn prepared_zk_rollup_block_binds_chain_id_and_rejects_cross_chain() {
+        use penumbra_consensus_simplex::syndicate_rollup_zk::{
+            verify_rollup_zk_proof, zk_denom_hash_words, zk_recipient_hash_words,
+        };
+        use penumbra_pq_pool::{blake3_hash, PqSpendKey};
+
+        let author = PqSpendKey::from_seed([0x61u8; 32])
+            .address(0)
+            .to_penumbra2_string();
+        let usdc = zk_denom_hash_words("USDC");
+        let prog = embroidery_rsi_zk_program(usdc).expect("program");
+        let prog_hex = hex::encode(prog.program_digest());
+        let ah = zk_recipient_hash_words(&author);
+        let genesis = vec![0, 0, 0, 8_400, ah[0], ah[1], ah[2], ah[3], ah[4], ah[5], ah[6], ah[7]];
+        let batch = vec![10_000_000u32, 8_650u32];
+        let deltas = vec![SettlementDelta {
+            recipient_pq_addr: author,
+            denom: "USDC".to_string(),
+            amount_micro: 2_000_000,
+            memo: "cross-chain-test".to_string(),
+            recipient_ek_hex: None,
+        }];
+        let seed = blake3_hash(b"zk-chain-bind-test", b"0");
+        let kp = CollatorWotsKeypair::derive(&seed, 901, 0);
+
+        let prepared = prepare_zk_rollup_block(
+            "penumbra-2-chain-a",
+            "emb-chain-test",
+            1,
+            10,
+            50_000_000,
+            prog.clone(),
+            DEFAULT_SYNDICATE_VM_CYCLES,
+            &genesis,
+            &batch,
+            &[2_000_000],
+            deltas.clone(),
+            None,
+            None,
+            "col-0",
+            &kp,
+            0,
+        )
+        .expect("prepare block for chain A");
+        let proof_b64 = prepared.body["zk_proof_b64"].as_str().expect("proof b64");
+        let proof_bytes = base64::engine::general_purpose::STANDARD
+            .decode(proof_b64)
+            .expect("decode proof");
+        let prev_root = zk_state_root_hex(&genesis);
+        let new_root = zk_state_root_hex(&prepared.new_state_words);
+        let da_hash = zk_da_blob_hash_hex(&batch);
+
+        let ctx_a = RollupZkVerifyContext {
+            chain_id: "penumbra-2-chain-a",
+            rollup_id: "emb-chain-test",
+            expected_program_id_hex: &prog_hex,
+            expected_prev_state_root_hex: &prev_root,
+            new_state_root_hex: &new_root,
+            da_blob_hash_hex: &da_hash,
+            rollup_height: 1,
+            remaining_cap_micro: 50_000_000,
+            settlement_deltas: &deltas,
+            next_program_id_hex: None,
+            next_collators: None,
+            prev_consumed_inbox_seq: 0,
+            new_consumed_inbox_seq: 0,
+            consumed_inbox_entries: &[],
+        };
+        assert!(verify_rollup_zk_proof(&ctx_a, &proof_bytes, AdmissionPolicy::Release128).is_ok());
+
+        let ctx_b = RollupZkVerifyContext {
+            chain_id: "penumbra-2-chain-b",
+            ..ctx_a
+        };
+        assert!(
+            verify_rollup_zk_proof(&ctx_b, &proof_bytes, AdmissionPolicy::Release128).is_err(),
+            "proof bound to chain A must fail verification on chain B"
+        );
     }
 }

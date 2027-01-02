@@ -81,7 +81,7 @@ pub struct PreparedFinalizedBlock {
     round: Round,
     chain_id_str: String,
     sign_bytes: Vec<u8>,
-    total_voting_power: u64,
+    total_voting_power: u128,
     signers: Vec<(account::Id, u64, ValidatorSignerBackend)>,
 }
 
@@ -147,6 +147,12 @@ pub struct SimplexTendermintCheckpoint {
     pub last_commit_hash: Option<Hash>,
     pub last_committed_app_hash: [u8; 32],
     pub latest_height: u64,
+    #[serde(default)]
+    pub validator_set: Option<ValidatorSet>,
+    #[serde(default)]
+    pub next_validator_set: Option<ValidatorSet>,
+    #[serde(default)]
+    pub next_validators_hash: Option<Hash>,
 }
 
 impl SimplexTendermintBridge {
@@ -364,6 +370,9 @@ impl SimplexTendermintBridge {
             last_commit_hash: self.last_commit_hash,
             last_committed_app_hash: self.last_committed_app_hash,
             latest_height,
+            validator_set: Some(self.validator_set.clone()),
+            next_validator_set: self.next_validator_set.clone(),
+            next_validators_hash: Some(self.next_validators_hash),
         };
         use std::io::Write as _;
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -417,6 +426,74 @@ impl SimplexTendermintBridge {
         self.last_block_id = cp.last_block_id;
         self.last_commit_hash = cp.last_commit_hash;
         self.last_committed_app_hash = cp.last_committed_app_hash;
+
+        if cp.validator_set.is_some() || cp.next_validator_set.is_some() {
+            let mut known_signers: Vec<SimplexConsensusValidator> = self.validators.clone();
+            if let Some(ref staged) = self.next_validators {
+                for sv in staged {
+                    if !known_signers
+                        .iter()
+                        .any(|k| k.info.pub_key == sv.info.pub_key)
+                    {
+                        known_signers.push(sv.clone());
+                    }
+                }
+            }
+            let rebuild_signers =
+                |vs: &ValidatorSet| -> Result<Vec<SimplexConsensusValidator>> {
+                    let mut out = Vec::with_capacity(vs.validators().len());
+                    for val_info in vs.validators() {
+                        let matched = known_signers
+                            .iter()
+                            .find(|k| k.info.pub_key == val_info.pub_key)
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "checkpoint references validator {} with no configured signer",
+                                    val_info.address
+                                )
+                            })?;
+                        out.push(SimplexConsensusValidator {
+                            slot_index: matched.slot_index,
+                            signer: matched.signer.clone(),
+                            info: val_info.clone(),
+                        });
+                    }
+                    Ok(out)
+                };
+
+            if let Some(vs) = cp.validator_set {
+                let rebuilt = rebuild_signers(&vs)?;
+                let hash = vs.hash();
+                let proposer_info = vs
+                    .proposer()
+                    .clone()
+                    .unwrap_or_else(|| vs.validators()[0].clone());
+                self.proposer_address = proposer_info.address;
+                self.proposer_info = proposer_info;
+                self.validators = rebuilt;
+                self.validators_hash = hash;
+                self.validator_set = vs;
+            }
+            if let Some(next_vs) = cp.next_validator_set {
+                let next_hash = next_vs.hash();
+                if let Some(saved_hash) = cp.next_validators_hash {
+                    ensure!(
+                        saved_hash == next_hash,
+                        "checkpoint next_validators_hash mismatch: saved={saved_hash}, computed={next_hash}"
+                    );
+                }
+                let rebuilt_next = rebuild_signers(&next_vs)?;
+                self.next_validators = Some(rebuilt_next);
+                self.next_validator_set = Some(next_vs);
+                self.next_validators_hash = next_hash;
+            } else {
+                self.next_validators = None;
+                self.next_validator_set = None;
+                self.next_validators_hash = self.validators_hash;
+            }
+        } else if let Some(saved_next_hash) = cp.next_validators_hash {
+            self.next_validators_hash = saved_next_hash;
+        }
         Ok(true)
     }
 
@@ -598,7 +675,7 @@ impl SimplexTendermintBridge {
 
         // Signatures must be ordered identically to `validator_set.validators()` (sorted by power desc, addr asc).
         let mut signers = Vec::with_capacity(self.validator_set.validators().len());
-        let mut total_voting_power: u64 = 0;
+        let mut total_voting_power: u128 = 0;
         for val_info in self.validator_set.validators() {
             let signer = self
                 .validators
@@ -607,7 +684,7 @@ impl SimplexTendermintBridge {
                 .map(|v| v.signer.clone())
                 .ok_or_else(|| anyhow!("missing signing backend for validator"))?;
             let vp = val_info.power();
-            total_voting_power = total_voting_power.saturating_add(vp);
+            total_voting_power = total_voting_power.saturating_add(u128::from(vp));
             signers.push((val_info.address, vp, signer));
         }
 
@@ -734,7 +811,7 @@ impl SimplexTendermintBridge {
         }
         ensure!(
             prepared.total_voting_power > 0
-                && signed_power.saturating_mul(3) > u128::from(prepared.total_voting_power).saturating_mul(2),
+                && signed_power.saturating_mul(3) > prepared.total_voting_power.saturating_mul(2),
             "insufficient 07-tendermint KMS quorum: signed_power={signed_power} total_voting_power={}",
             prepared.total_voting_power
         );
@@ -965,9 +1042,7 @@ impl SimplexTendermintBridge {
                 let bh = Height::try_from(h).map_err(|e| anyhow!("invalid height: {e}"))?;
                 let vs = if let Some(hist) = self.validator_sets_by_height.get(&h) {
                     hist.validators().clone()
-                } else if self.signed_headers.contains_key(&h)
-                    || self.validator_sets_by_height.is_empty()
-                {
+                } else if self.signed_headers.contains_key(&h) {
                     self.validator_set.validators().clone()
                 } else {
                     return Err(anyhow!(
@@ -1298,7 +1373,7 @@ mod tests {
             let seed = [0x80u8.wrapping_add(i as u8); 32];
             let wm_path = dir.path().join(format!("val{i}.watermark.json"));
             let (router, pk_bytes) =
-                crate::kms_signer::build_kms_router(chain_id.to_string(), seed, wm_path, token.clone())?;
+                crate::kms_signer::build_kms_router(chain_id.to_string(), zeroize::Zeroizing::new(seed), wm_path, token.clone())?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             tasks.push(tokio::spawn(async move {
@@ -1441,7 +1516,7 @@ mod tests {
                 let wm_path = dir.path().join(format!("q3-val{i}.watermark.json"));
                 let (router, pk_bytes) = crate::kms_signer::build_kms_router(
                     chain_id.to_string(),
-                    seed,
+                    zeroize::Zeroizing::new(seed),
                     wm_path,
                     None,
                 )?;
@@ -1493,6 +1568,89 @@ mod tests {
         for t in tasks {
             t.abort();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_checkpoint_persists_active_and_staged_validator_sets_and_legacy_compat() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cp_path = dir.path().join("valset_cp.json");
+        let base_ms: u64 = 1_765_000_000_000;
+
+        let mut bridge = SimplexTendermintBridge::new("penumbra-2-valset-cp", 4)?;
+        let hash_before = bridge.validators_hash();
+        let pk_remove = bridge.validators[1].info.pub_key;
+        let _sh1 = bridge.sign_finalized_block(1, base_ms, [0x00u8; 32], [0x11u8; 32])?;
+
+        // Stage validator removal (for H+2 activation) and save checkpoint BEFORE H+1.
+        let remove = tendermint::validator::Update {
+            pub_key: pk_remove,
+            power: Power::from(0u32),
+        };
+        let (applied, _) = bridge.apply_validator_updates(&[remove]);
+        assert_eq!(applied, 1);
+        let staged_next_hash = bridge.next_validators_hash;
+        assert_ne!(staged_next_hash, hash_before);
+        bridge.save_checkpoint(&cp_path)?;
+
+        // Restart into a fresh 4-validator bridge and restore checkpoint.
+        let mut restarted = SimplexTendermintBridge::new("penumbra-2-valset-cp", 4)?;
+        assert!(restarted.load_checkpoint(&cp_path)?);
+        assert_eq!(restarted.validator_set().validators().len(), 4);
+        assert_eq!(restarted.validators_hash(), hash_before);
+        assert_eq!(restarted.next_validators_hash, staged_next_hash);
+        assert!(restarted.next_validators.is_some());
+
+        // H+1 signs with 4-val set and commits staged next_validators_hash; H+2 activates 3-val set.
+        let sh2 = restarted.sign_finalized_block(2, base_ms + 2_000, [0x11u8; 32], [0x22u8; 32])?;
+        assert_eq!(sh2.header.validators_hash, hash_before);
+        assert_eq!(sh2.header.next_validators_hash, staged_next_hash);
+        assert_eq!(restarted.validator_set().validators().len(), 3);
+        assert_eq!(restarted.validators_hash(), staged_next_hash);
+
+        // Save again after promotion and confirm active 3-val set survives another restart.
+        restarted.save_checkpoint(&cp_path)?;
+        let mut restarted2 = SimplexTendermintBridge::new("penumbra-2-valset-cp", 4)?;
+        assert!(restarted2.load_checkpoint(&cp_path)?);
+        assert_eq!(restarted2.validator_set().validators().len(), 3);
+        assert_eq!(restarted2.validators_hash(), staged_next_hash);
+        assert!(restarted2.next_validators.is_none());
+
+        // Legacy checkpoint JSON without the new validator fields still loads cleanly.
+        let legacy_path = dir.path().join("legacy_cp.json");
+        let legacy = serde_json::json!({
+            "chain_id": "penumbra-2-valset-cp",
+            "last_block_id": null,
+            "last_commit_hash": null,
+            "last_committed_app_hash": vec![0u8; 32],
+            "latest_height": 0
+        });
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy)?)?;
+        let mut legacy_bridge = SimplexTendermintBridge::new("penumbra-2-valset-cp", 4)?;
+        assert!(legacy_bridge.load_checkpoint(&legacy_path)?);
+        assert_eq!(legacy_bridge.validator_set().validators().len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn test_prepared_finalized_block_total_voting_power_is_u128() -> Result<()> {
+        let bridge = SimplexTendermintBridge::new("penumbra-2-vp128", 4)?;
+        let prep = bridge.prepare_finalized_block(1, 1_765_000_000_000, [0xAAu8; 32])?;
+        assert_eq!(
+            std::mem::size_of_val(&prep.total_voting_power),
+            std::mem::size_of::<u128>()
+        );
+        assert_eq!(prep.total_voting_power, 400u128);
+        Ok(())
+    }
+
+    #[test]
+    fn test_tm_validators_response_rejects_unknown_height_when_history_empty() -> Result<()> {
+        let bridge = SimplexTendermintBridge::new("penumbra-2-empty-hist", 4)?;
+        assert!(bridge.validator_sets_by_height.is_empty());
+        assert!(bridge.signed_headers.is_empty());
+        assert!(bridge.tm_validators_response(Some(1)).is_err());
+        assert!(bridge.tm_validators_response(Some(42)).is_err());
         Ok(())
     }
 }

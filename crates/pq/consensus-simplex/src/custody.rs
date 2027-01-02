@@ -21,7 +21,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, ZeroizeOnDrop, Zeroizing};
 
 use crate::quantum_recovery::{
     derive_orchard_qr_keys, sample_distributed_orchard_sk, split_pallas_ask_feldman,
@@ -477,8 +477,7 @@ impl ZcashFrostCommittee {
         sk.zeroize();
         let qr_vault = qr_vault?;
         let shares = split_pallas_ask_feldman(&ask, &ak, &allocation);
-        ask = PallasS::zero();
-        let _ = ask;
+        CurveScalar::zeroize(&mut ask);
         let shares = shares?;
 
         Ok(Self {
@@ -859,10 +858,10 @@ impl BitcoinTaprootCommittee {
         let mut comm = Self::run_stake_weighted_dkg(epoch, allocation.clone())?;
         let contributors = allocation.active_validators().len().max(1);
         let mut rng = OsRng;
-        let mut sk = [0u8; 32];
+        let mut sk = Zeroizing::new([0u8; 32]);
         for _ in 0..contributors {
-            let mut part = [0u8; 32];
-            rng.fill_bytes(&mut part);
+            let mut part = Zeroizing::new([0u8; 32]);
+            rng.fill_bytes(&mut *part);
             for i in 0..32 {
                 sk[i] ^= part[i];
             }
@@ -1194,7 +1193,7 @@ mod tests {
 // ============================================================================
 
 /// Per-operator isolated cryptographic share bundle produced by keygen / DKG.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperatorCryptoShare {
     /// 1-indexed Shamir evaluation index (`1..=n`).
     pub share_index: u32,
@@ -1203,6 +1202,24 @@ pub struct OperatorCryptoShare {
     /// Operator's public Pallas verifying share point (`Y_i = [s_i]·G`).
     pub pallas_vk_bytes: [u8; 32],
 }
+
+impl std::fmt::Debug for OperatorCryptoShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorCryptoShare")
+            .field("share_index", &self.share_index)
+            .field("pallas_share_bytes", &"<redacted>")
+            .field("pallas_vk_bytes", &self.pallas_vk_bytes)
+            .finish()
+    }
+}
+
+impl Drop for OperatorCryptoShare {
+    fn drop(&mut self) {
+        self.pallas_share_bytes.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for OperatorCryptoShare {}
 
 /// Output of splitting a Zcash Orchard spending key `sk` across `n` isolated operator shares.
 #[derive(Clone, Debug)]

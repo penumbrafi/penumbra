@@ -1,4 +1,3 @@
-use crate::compute::AUDITOR_BOUNTY_BPS;
 use crate::pool::PqGovernanceConfig;
 use serde::{Deserialize, Serialize};
 
@@ -32,13 +31,12 @@ pub enum SpeedTier {
     Ultra,
 }
 
-/// Protocol drift caps per quantization tier. `cfg` is accepted for
-/// future governance-defined caps; current caps are fixed constants.
-pub fn quant_tier_cap_ppm(tier: QuantTier, _cfg: &PqGovernanceConfig) -> u32 {
+/// Protocol drift caps per quantization tier from governance configuration.
+pub fn quant_tier_cap_ppm(tier: QuantTier, cfg: &PqGovernanceConfig) -> u32 {
     match tier {
-        QuantTier::Bf16 => 2_000,
-        QuantTier::Fp8 => 10_000,
-        QuantTier::Q4 => 30_000,
+        QuantTier::Bf16 => cfg.compute_bf16_max_drift_ppm,
+        QuantTier::Fp8 => cfg.compute_fp8_max_drift_ppm,
+        QuantTier::Q4 => cfg.compute_q4_max_drift_ppm,
     }
 }
 
@@ -79,7 +77,7 @@ pub fn evaluate_audit(
 
     let capped_slash_bps = slash_bps.min(10_000);
     let slashed_um = ((bond_um as u128 * u128::from(capped_slash_bps)) / 10_000) as u64;
-    let bounty_bps = (AUDITOR_BOUNTY_BPS as u128).min(10_000);
+    let bounty_bps = (cfg.compute_auditor_bounty_bps as u128).min(10_000);
     let auditor_bounty_um = ((slashed_um as u128 * bounty_bps) / 10_000) as u64;
     let pool_recovery_um = slashed_um - auditor_bounty_um;
 
@@ -132,21 +130,36 @@ mod tests {
 
     #[test]
     fn audit_honest_and_slashable_caps_slash_bps() {
-        let cfg = PqGovernanceConfig::default();
+        let mut cfg = PqGovernanceConfig::default();
+        assert_eq!(quant_tier_cap_ppm(QuantTier::Bf16, &cfg), cfg.compute_bf16_max_drift_ppm);
+        assert_eq!(quant_tier_cap_ppm(QuantTier::Fp8, &cfg), cfg.compute_fp8_max_drift_ppm);
+        assert_eq!(quant_tier_cap_ppm(QuantTier::Q4, &cfg), cfg.compute_q4_max_drift_ppm);
+
         assert!(matches!(
-            evaluate_audit(QuantTier::Bf16, 2_000, 1_000_000, 5_000, &cfg),
+            evaluate_audit(
+                QuantTier::Bf16,
+                cfg.compute_bf16_max_drift_ppm,
+                1_000_000,
+                5_000,
+                &cfg
+            ),
             AuditVerdict::Honest { .. }
         ));
+        cfg.compute_bf16_max_drift_ppm = 3_000;
+        cfg.compute_auditor_bounty_bps = 4_000;
         if let AuditVerdict::SlashableDrift {
+            cap_ppm,
             slashed_um,
             auditor_bounty_um,
             pool_recovery_um,
             ..
-        } = evaluate_audit(QuantTier::Bf16, 2_001, 1_000_000, 20_000, &cfg)
+        } = evaluate_audit(QuantTier::Bf16, 3_001, 1_000_000, 20_000, &cfg)
         {
+            assert_eq!(cap_ppm, 3_000);
             // slash_bps is capped at 10_000, so the whole bond is slashed.
             assert_eq!(slashed_um, 1_000_000);
-            assert_eq!(pool_recovery_um, slashed_um - auditor_bounty_um);
+            assert_eq!(auditor_bounty_um, 400_000);
+            assert_eq!(pool_recovery_um, 600_000);
         } else {
             panic!("expected SlashableDrift");
         }

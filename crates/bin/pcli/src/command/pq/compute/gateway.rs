@@ -25,8 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -63,6 +64,8 @@ const MAX_FAILOVER_ATTEMPTS: usize = 4;
 const PROVIDER_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout waiting for a complete non-streaming response body.
 const PROVIDER_BODY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum accepted local gateway HTTP request body size (4 MiB).
+const MAX_GATEWAY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingMode {
@@ -171,9 +174,205 @@ pub struct Gw {
 
 struct Shared {
     gw: Gw,
+    /// Outbound HTTP client for provider SKU endpoints with redirects disabled.
+    provider_client: reqwest::Client,
+    /// Optional Bearer auth token (`PENUMBRA_GATEWAY_TOKEN`).
+    auth_token: Option<String>,
     /// Requests hold this lock across channel accounting and wallet writes so PayWord tokens and
     /// channel counters stay strictly sequential (including for active SSE streams).
     lock: Arc<Mutex<()>>,
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .and_then(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then_some(p))
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some();
+    }
+    let (name, port_opt) = match h.rsplit_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (h, None),
+    };
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn check_gateway_request_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bool {
+    let is_cross_site_fetch = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("cross-site"))
+        .unwrap_or(false);
+    if is_cross_site_fetch {
+        return false;
+    }
+    if let Some(expected) = expected_token.as_deref() {
+        if headers.contains_key("origin") {
+            return false;
+        }
+        let Some(val) = headers.get("authorization").and_then(|h| h.to_str().ok()) else {
+            return false;
+        };
+        let Some(supplied) = val.strip_prefix("Bearer ") else {
+            return false;
+        };
+        let supplied_h = blake3::hash(supplied.as_bytes());
+        let expected_h = blake3::hash(expected.as_bytes());
+        return ct_eq_32(supplied_h.as_bytes(), expected_h.as_bytes());
+    }
+    let Some(host_val) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if !is_loopback_host_header(host_val) {
+        return false;
+    }
+    if headers.contains_key("origin") {
+        return false;
+    }
+    const PROXY_HEADERS: &[&str] = &[
+        "x-forwarded-for",
+        "forwarded",
+        "cf-connecting-ip",
+        "x-real-ip",
+        "true-client-ip",
+    ];
+    !PROXY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
+async fn gateway_auth_middleware(
+    State(s): State<Arc<Shared>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !check_gateway_request_auth(req.headers(), &s.auth_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": { "message": "unauthorized" } })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+fn validate_ipv4_not_link_local_or_metadata(ip: std::net::Ipv4Addr) -> Result<()> {
+    if ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.octets() == [100, 100, 100, 200]
+    {
+        bail!("blocked SKU endpoint IPv4 literal {ip}");
+    }
+    Ok(())
+}
+
+/// Validate a provider SKU endpoint URL before sending paid requests.
+/// Allows `https://` (non-metadata/non-link-local) and plaintext `http://` only on explicit loopback
+/// literals (`127.0.0.1`, `[::1]`, `localhost`) for local tests.
+fn validate_sku_endpoint(endpoint: &str) -> Result<()> {
+    let parsed = url::Url::parse(endpoint.trim())
+        .map_err(|e| anyhow!("invalid SKU endpoint URL {endpoint:?}: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("SKU endpoint must not embed userinfo");
+    }
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        bail!("unsupported SKU endpoint scheme {scheme:?}");
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| anyhow!("SKU endpoint missing host"))?;
+    match host {
+        url::Host::Ipv4(ip) => {
+            validate_ipv4_not_link_local_or_metadata(ip)?;
+            if scheme == "http" && !ip.is_loopback() {
+                bail!("plaintext http SKU endpoint only allowed on loopback");
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                validate_ipv4_not_link_local_or_metadata(v4)?;
+                if scheme == "http" && !v4.is_loopback() {
+                    bail!("plaintext http SKU endpoint only allowed on loopback");
+                }
+            } else {
+                let seg0 = ip.segments()[0];
+                if ip.is_unspecified() || ip.is_multicast() || (seg0 & 0xffc0) == 0xfe80 {
+                    bail!("blocked SKU endpoint IPv6 literal {ip}");
+                }
+                if scheme == "http" && !ip.is_loopback() {
+                    bail!("plaintext http SKU endpoint only allowed on loopback");
+                }
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower.is_empty()
+                || lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower.ends_with(".metadata.google.internal")
+            {
+                bail!("blocked SKU endpoint metadata host {domain:?}");
+            }
+            if scheme == "http" && lower != "localhost" {
+                bail!("plaintext http SKU endpoint only allowed on loopback");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_json_utf8_bytes(v: &serde_json::Value) -> u64 {
+    match v {
+        serde_json::Value::String(s) => s.len() as u64,
+        serde_json::Value::Array(items) => items
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(count_json_utf8_bytes(item))),
+        serde_json::Value::Object(map) => map
+            .values()
+            .fold(0u64, |acc, val| acc.saturating_add(count_json_utf8_bytes(val))),
+        _ => 0,
+    }
+}
+
+fn messages_prompt_bytes(msgs: &[serde_json::Value]) -> u64 {
+    msgs.iter().fold(0u64, |acc, m| {
+        let content = count_json_utf8_bytes(&m["content"]);
+        let tool_calls = count_json_utf8_bytes(&m["tool_calls"]);
+        let fn_call = count_json_utf8_bytes(&m["function_call"]);
+        acc.saturating_add(content)
+            .saturating_add(tool_calls)
+            .saturating_add(fn_call)
+    })
+}
+
+fn is_payment_required_strike(reason: &str, sent_paid_units: u64, consumed: u64) -> bool {
+    reason.contains("pay for") && sent_paid_units > consumed
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,11 +519,16 @@ fn resolve_candidates_from_registry(
             .unwrap_or_default()
             .into_iter()
             .filter_map(|s| {
+                let endpoint = s["endpoint"].as_str()?.trim_end_matches('/').to_string();
+                if let Err(e) = validate_sku_endpoint(&endpoint) {
+                    tracing::warn!(endpoint = %endpoint, error = %e, "skipping SKU with invalid endpoint");
+                    return None;
+                }
                 Some(Sku {
                     model_id: id.clone(),
                     sku_id: s["sku_id"].as_str()?.to_string(),
                     provider_id: s["provider_id"].as_str()?.to_string(),
-                    endpoint: s["endpoint"].as_str()?.trim_end_matches('/').to_string(),
+                    endpoint,
                     price_um: s["price_um"].as_u64()?,
                     tokens_per_credit: s["ai_tokens_per_credit"].as_u64()?.max(1),
                     available: s["available_credits"].as_u64().unwrap_or(0),
@@ -509,6 +713,10 @@ fn settle_local_record(
 }
 
 async fn send_final_pay(client: &reqwest::Client, endpoint: &str, cid: &str, units: u64, token: [u8; 32]) {
+    if validate_sku_endpoint(endpoint).is_err() {
+        tracing::warn!(channel = %cid, %endpoint, "refusing to send final payment to invalid endpoint");
+        return;
+    }
     let r = client
         .post(format!("{endpoint}/v1/compute/pay"))
         .header("x-compute-channel", cid)
@@ -775,6 +983,7 @@ impl Gw {
     async fn chat(
         &self,
         mut body: serde_json::Value,
+        provider_client: &reqwest::Client,
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<Response> {
         let specs = extract_model_specs(&body)?;
@@ -789,10 +998,7 @@ impl Gw {
             obj.remove("models");
         }
         let msgs = body["messages"].as_array().cloned().unwrap_or_default();
-        let prompt_bytes: u64 = msgs
-            .iter()
-            .map(|m| m["content"].as_str().map_or(0, |c| c.len() as u64))
-            .sum();
+        let prompt_bytes = messages_prompt_bytes(&msgs);
         let prompt_bound = prompt_bytes + PROMPT_SLACK_TOKENS + PER_MESSAGE_SLACK_TOKENS * msgs.len() as u64;
         let cands = self.candidates(&specs).await?;
 
@@ -811,21 +1017,43 @@ impl Gw {
             }
             let mut book = ComputeBook::load(&self.book_path)?;
             let (cid, sku) = self.channel_for(&eligible, &mut book).await?;
+            if let Err(e) = validate_sku_endpoint(&sku.endpoint) {
+                last_err = format!("provider {} invalid endpoint: {e}", sku.provider_id);
+                failed_skus.insert(sku.sku_id.clone());
+                continue;
+            }
             let ch = book.channels.get(&cid).cloned().expect("just found");
 
             let mut fwd_body = body.clone();
             fwd_body["model"] = sku.model_id.clone().into();
 
-            let mut req = self
-                .client
+            // Advance upfront PayWord units on fresh/exhausted channels so the provider's
+            // `paid_units >= consumed_units + 1` check passes cleanly (P3-04).
+            let prompt_bound_toks = prompt_bytes;
+            let max_toks = fwd_body["max_tokens"].as_u64().unwrap_or(1024);
+            let tpc = sku.tokens_per_credit.max(1);
+            let sent_paid_units = prepay::compute_upfront_prepay_units(
+                ch.consumed,
+                ch.credits,
+                prompt_bound_toks,
+                max_toks,
+                tpc,
+                4,
+            );
+
+            let mut req = provider_client
                 .post(format!("{}/v1/chat/completions", sku.endpoint))
                 .json(&fwd_body)
                 .header("x-compute-channel", &cid)
-                .header("x-compute-paid-units", ch.consumed.to_string());
-            if ch.consumed > 0 {
+                .header("x-compute-paid-units", sent_paid_units.to_string());
+            if sent_paid_units > 0 {
                 req = req.header(
                     "x-compute-token",
-                    hex::encode(payword_token(&parse_id(&ch.seed)?, ch.credits, ch.consumed)),
+                    hex::encode(payword_token(
+                        &parse_id(&ch.seed)?,
+                        ch.credits,
+                        sent_paid_units,
+                    )),
                 );
             }
 
@@ -877,7 +1105,7 @@ impl Gw {
                     .and_then(Result::ok)
                     .unwrap_or_default();
                 tracing::warn!(channel = %cid, reason = %text, "provider refused channel");
-                let is_strike = text.contains("pay for");
+                let is_strike = is_payment_required_strike(&text, sent_paid_units, ch.consumed);
                 let r = rep.providers.entry(sku.provider_id.clone()).or_default();
                 if is_strike {
                     r.record_strike(now_epoch_s());
@@ -926,7 +1154,7 @@ impl Gw {
 
             // Streaming SSE path: forward chunks live and settle exact PayWord units when done.
             if want_stream && content_type.contains("text/event-stream") {
-                let client = self.client.clone();
+                let client = provider_client.clone();
                 let rep_path = self.rep_path.clone();
                 let book_path = self.book_path.clone();
                 let provider_id = sku.provider_id.clone();
@@ -1061,7 +1289,8 @@ impl Gw {
                             let reasoning = c["message"]["reasoning_content"]
                                 .as_str()
                                 .map_or(0, |t| t.len() as u64);
-                            content + reasoning
+                            let tool_calls = count_json_utf8_bytes(&c["message"]["tool_calls"]);
+                            content + reasoning + tool_calls
                         })
                         .sum()
                 })
@@ -1083,7 +1312,7 @@ impl Gw {
             rep.save(&self.rep_path);
             book.save(&self.book_path)?;
             if let Some((paid, token)) = final_pay {
-                send_final_pay(&self.client, &sku.endpoint, &cid, paid, token).await;
+                send_final_pay(provider_client, &sku.endpoint, &cid, paid, token).await;
             }
             v["penumbra_gateway"] = serde_json::json!({
                 "provider": sku.provider_id,
@@ -1111,11 +1340,206 @@ impl Gw {
         }
         bail!("all provider attempts failed (max {MAX_FAILOVER_ATTEMPTS}); last error: {last_err}")
     }
+    async fn embeddings(
+        &self,
+        body: serde_json::Value,
+        provider_client: &reqwest::Client,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Response> {
+        let specs = extract_model_specs(&body)?;
+        let bound_bytes = prepay::embeddings_prompt_bytes(&body["input"]);
+        let cands = self.candidates(&specs).await?;
+
+        let mut failed_skus = BTreeSet::new();
+        let mut last_err = String::from("all embeddings providers failed");
+        let mut channel_rollover_used = false;
+
+        for attempt in 0..MAX_FAILOVER_ATTEMPTS {
+            let eligible: Vec<Sku> = cands
+                .iter()
+                .filter(|s| !failed_skus.contains(&s.sku_id))
+                .cloned()
+                .collect();
+            if eligible.is_empty() {
+                break;
+            }
+            let mut book = ComputeBook::load(&self.book_path)?;
+            let (cid, sku) = self.channel_for(&eligible, &mut book).await?;
+            if let Err(e) = validate_sku_endpoint(&sku.endpoint) {
+                last_err = format!("provider {} invalid endpoint: {e}", sku.provider_id);
+                failed_skus.insert(sku.sku_id.clone());
+                continue;
+            }
+            let ch = book.channels.get(&cid).cloned().expect("just found");
+            let bound_units = prepay::embeddings_bound_units(&body["input"], sku.tokens_per_credit);
+            let prepay_step = bound_units.max(1);
+            let sent_paid_units = ch
+                .consumed
+                .saturating_add(prepay_step)
+                .min(ch.credits);
+
+            let mut fwd = body.clone();
+            fwd["model"] = serde_json::json!(sku.model_id);
+            let mut req = provider_client
+                .post(format!("{}/v1/embeddings", sku.endpoint))
+                .json(&fwd)
+                .header("x-compute-channel", &cid)
+                .header("x-compute-paid-units", sent_paid_units.to_string());
+            if sent_paid_units > 0 {
+                req = req.header(
+                    "x-compute-token",
+                    hex::encode(payword_token(
+                        &parse_id(&ch.seed)?,
+                        ch.credits,
+                        sent_paid_units,
+                    )),
+                );
+            }
+
+            let started = Instant::now();
+            let mut rep = Reputation::load(&self.rep_path);
+            let resp = match tokio::time::timeout(PROVIDER_HEADER_TIMEOUT, req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    rep.providers
+                        .entry(sku.provider_id.clone())
+                        .or_default()
+                        .record_failure(now_epoch_s());
+                    rep.save(&self.rep_path);
+                    last_err = format!("embeddings transport error: {e}");
+                    tracing::warn!(attempt, sku = %sku.sku_id, error = %e, "embeddings transport error; failing over");
+                    failed_skus.insert(sku.sku_id.clone());
+                    continue;
+                }
+                Err(_) => {
+                    rep.providers
+                        .entry(sku.provider_id.clone())
+                        .or_default()
+                        .record_failure(now_epoch_s());
+                    rep.save(&self.rep_path);
+                    last_err = format!("embeddings provider {} timed out waiting for headers", sku.provider_id);
+                    failed_skus.insert(sku.sku_id.clone());
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            let request_units = resp
+                .headers()
+                .get("x-compute-request-units")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+
+            if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+                let text = tokio::time::timeout(PROVIDER_BODY_TIMEOUT, resp.text())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                let is_strike = is_payment_required_strike(&text, sent_paid_units, ch.consumed);
+                let r = rep.providers.entry(sku.provider_id.clone()).or_default();
+                if is_strike {
+                    r.record_strike(now_epoch_s());
+                } else {
+                    r.record_failure(now_epoch_s());
+                }
+                rep.save(&self.rep_path);
+                if let Some(c) = book.channels.get_mut(&cid) {
+                    c.done = true;
+                }
+                book.save(&self.book_path)?;
+                last_err = format!("embeddings provider {} refused channel: {text}", sku.provider_id);
+                if is_strike || eligible.len() > 1 || channel_rollover_used {
+                    failed_skus.insert(sku.sku_id.clone());
+                } else {
+                    channel_rollover_used = true;
+                }
+                continue;
+            }
+
+            if !status.is_success() {
+                let text = tokio::time::timeout(PROVIDER_BODY_TIMEOUT, resp.text())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if is_retryable_status(status) {
+                    rep.providers
+                        .entry(sku.provider_id.clone())
+                        .or_default()
+                        .record_failure(now_epoch_s());
+                    rep.save(&self.rep_path);
+                    last_err = format!("embeddings HTTP {status}: {text}");
+                    failed_skus.insert(sku.sku_id.clone());
+                    continue;
+                }
+                let v: serde_json::Value =
+                    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "error": text }));
+                let code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                return Ok((code, Json(v)).into_response());
+            }
+
+            let text = match tokio::time::timeout(PROVIDER_BODY_TIMEOUT, resp.text()).await {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => {
+                    rep.providers
+                        .entry(sku.provider_id.clone())
+                        .or_default()
+                        .record_failure(now_epoch_s());
+                    rep.save(&self.rep_path);
+                    last_err = format!("embeddings body read error: {e}");
+                    failed_skus.insert(sku.sku_id.clone());
+                    continue;
+                }
+                Err(_) => {
+                    rep.providers
+                        .entry(sku.provider_id.clone())
+                        .or_default()
+                        .record_failure(now_epoch_s());
+                    rep.save(&self.rep_path);
+                    last_err = format!("embeddings provider {} timed out reading body", sku.provider_id);
+                    failed_skus.insert(sku.sku_id.clone());
+                    continue;
+                }
+            };
+            let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+            let mut v: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "error": text }));
+            let (units, claimed, settled_bound_units, final_pay) = settle_local_record(
+                &mut rep,
+                &mut book,
+                &cid,
+                &sku,
+                bound_bytes,
+                0,
+                0,
+                request_units,
+                elapsed_ms,
+                0,
+            )?;
+            rep.save(&self.rep_path);
+            book.save(&self.book_path)?;
+            if let Some((paid, token)) = final_pay {
+                send_final_pay(provider_client, &sku.endpoint, &cid, paid, token).await;
+            }
+            v["penumbra_gateway"] = serde_json::json!({
+                "provider": sku.provider_id,
+                "channel": cid,
+                "paid_units": units,
+                "claimed_units": claimed,
+                "bound_bytes": bound_bytes,
+                "bound_units": settled_bound_units.max(bound_units),
+            });
+            return Ok((StatusCode::OK, Json(v)).into_response());
+        }
+
+        bail!("all embeddings provider attempts failed (max {MAX_FAILOVER_ATTEMPTS}); last error: {last_err}")
+    }
 }
 
 async fn chat(State(s): State<Arc<Shared>>, Json(body): Json<serde_json::Value>) -> Response {
     let guard = s.lock.clone().lock_owned().await;
-    match s.gw.chat(body, guard).await {
+    match s.gw.chat(body, &s.provider_client, guard).await {
         Ok(resp) => resp,
         Err(e) => (
             StatusCode::BAD_GATEWAY,
@@ -1166,7 +1590,7 @@ async fn anthropic_messages(
     let mut oai_req = anthropic::anthropic_to_openai_request(&body);
     oai_req["stream"] = serde_json::json!(false);
     let _g = s.lock.clone().lock_owned().await;
-    match s.gw.chat(oai_req, _g).await {
+    match s.gw.chat(oai_req, &s.provider_client, _g).await {
         Ok(resp) => {
             if !resp.status().is_success() {
                 return resp;
@@ -1208,69 +1632,33 @@ async fn embeddings(
     State(s): State<Arc<Shared>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let model = body["model"].as_str().unwrap_or("");
-    let bound_bytes = prepay::embeddings_prompt_bytes(&body["input"]);
-    let _g = s.lock.clone().lock_owned().await;
-    let specs = match extract_model_specs(&body) {
-        Ok(sp) if !sp.is_empty() => sp,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": { "message": format!("invalid embeddings model {model:?}") } })),
-            )
-                .into_response();
-        }
-    };
-    let candidates = match s.gw.candidates(&specs).await {
-        Ok(list) if !list.is_empty() => list,
-        Ok(_) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": { "message": "no providers available for embeddings model" } })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": { "message": e.to_string() } })),
-            )
-                .into_response();
-        }
-    };
-    let mut rep = Reputation::load(&s.gw.rep_path);
-    let mut last_err = String::from("all embeddings providers failed");
-    for sku in candidates.into_iter().take(MAX_FAILOVER_ATTEMPTS) {
-        let mut fwd = body.clone();
-        fwd["model"] = serde_json::json!(sku.model_id);
-        let url = format!("{}/v1/embeddings", sku.endpoint);
-        match s.gw.client.post(&url).json(&fwd).send().await {
-            Ok(r) if r.status().is_success() => {
-                if let Ok(mut v) = r.json::<serde_json::Value>().await {
-                    let units = prepay::embeddings_bound_units(&body["input"], sku.tokens_per_credit);
-                    v["penumbra_gateway"] = serde_json::json!({
-                        "provider": sku.provider_id,
-                        "bound_bytes": bound_bytes,
-                        "bound_units": units,
-                    });
-                    rep.providers.entry(sku.provider_id).or_default().ok += 1;
-                    rep.save(&s.gw.rep_path);
-                    return (StatusCode::OK, Json(v)).into_response();
-                }
-            }
-            Ok(r) => last_err = format!("embeddings HTTP {}", r.status()),
-            Err(e) => last_err = format!("embeddings transport error: {e}"),
-        }
+    let guard = s.lock.clone().lock_owned().await;
+    match s.gw.embeddings(body, &s.provider_client, guard).await {
+        Ok(resp) => resp,
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": { "message": format!("{e:#}") } })),
+        )
+            .into_response(),
     }
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(serde_json::json!({ "error": { "message": last_err } })),
-    )
-        .into_response()
 }
 
-pub async fn serve(gw: Gw, bind: SocketAddr) -> Result<()> {
-    println!("penumbra-2 compute gateway on http://{bind}/v1 (OpenAI/OpenRouter/Anthropic-compatible)");
+fn build_provider_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(PROVIDER_BODY_TIMEOUT)
+        .build()
+        .map_err(|e| anyhow!("build provider HTTP client: {e}"))
+}
+
+fn build_gateway_router(gw: Gw, auth_token: Option<String>) -> Result<Router> {
+    let provider_client = build_provider_http_client()?;
+    let shared = Arc::new(Shared {
+        gw,
+        provider_client,
+        auth_token,
+        lock: Arc::new(Mutex::new(())),
+    });
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(anthropic_messages))
@@ -1278,10 +1666,22 @@ pub async fn serve(gw: Gw, bind: SocketAddr) -> Result<()> {
         .route("/v1/models", get(models))
         .route("/v1/providers", get(providers))
         .route("/health", get(health))
-        .with_state(Arc::new(Shared {
-            gw,
-            lock: Arc::new(Mutex::new(())),
-        }));
+        .layer(DefaultBodyLimit::max(MAX_GATEWAY_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            shared.clone(),
+            gateway_auth_middleware,
+        ))
+        .with_state(shared);
+    Ok(app)
+}
+
+pub async fn serve(gw: Gw, bind: SocketAddr) -> Result<()> {
+    let auth_token = std::env::var("PENUMBRA_GATEWAY_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    println!("penumbra-2 compute gateway on http://{bind}/v1 (OpenAI/OpenRouter/Anthropic-compatible)");
+    let app = build_gateway_router(gw, auth_token)?;
     axum::serve(tokio::net::TcpListener::bind(bind).await?, app).await?;
     Ok(())
 }
@@ -1525,5 +1925,308 @@ mod tests {
         assert_eq!(pout["private"], true);
         assert_eq!(pout["data"][0]["provider_id"], "p1");
         assert_eq!(pout["data"][0]["ewma_ttft_ms"], 150);
+    }
+
+    #[test]
+    fn p3_04_upfront_prepay_and_non_strike_on_unpaid_402() {
+        // Fresh channel advances >= ch.consumed + 1, capped at ch.credits.
+        let sent_fresh = prepay::compute_upfront_prepay_units(0, 10, 500, 1024, 256, 4);
+        assert!(sent_fresh >= 1 && sent_fresh <= 10);
+        assert_eq!(sent_fresh, 4);
+
+        let sent_tight = prepay::compute_upfront_prepay_units(3, 4, 500, 1024, 256, 4);
+        assert_eq!(sent_tight, 4);
+
+        // Exhausted channel yields sent_paid_units == ch.consumed; "pay for" 402 MUST NOT strike.
+        let sent_exhausted = prepay::compute_upfront_prepay_units(5, 5, 500, 1024, 256, 4);
+        assert_eq!(sent_exhausted, 5);
+        assert!(!is_payment_required_strike(
+            "pay for at least 6 units upfront",
+            sent_exhausted,
+            5
+        ));
+        assert!(is_payment_required_strike(
+            "pay for at least 6 units upfront",
+            sent_fresh,
+            0
+        ));
+    }
+
+    #[test]
+    fn p3_26_multimodal_prompt_bytes_and_endpoint_validation() {
+        let msgs = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "hello" },
+                    { "type": "image_url", "image_url": { "url": "https://img/a" } }
+                ]
+            }),
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    { "id": "c1", "type": "function", "function": { "name": "fn", "arguments": "{\"k\":1}" } }
+                ]
+            }),
+        ];
+        // Ensure nested multimodal text/url and tool_calls bytes are counted (non-zero, > "hello").
+        let bytes = messages_prompt_bytes(&msgs);
+        assert!(bytes > 30, "expected recursive byte sum, got {bytes}");
+
+        // Valid endpoints.
+        assert!(validate_sku_endpoint("https://provider.example").is_ok());
+        assert!(validate_sku_endpoint("http://127.0.0.1:8080").is_ok());
+        assert!(validate_sku_endpoint("http://localhost:8080").is_ok());
+        assert!(validate_sku_endpoint("http://[::1]:8080").is_ok());
+
+        // Rejected schemes, metadata/link-local literals, userinfo, and plaintext remote http.
+        for bad in [
+            "http://provider.example",
+            "file:///etc/passwd",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:169.254.169.254]",
+            "https://[fe80::1]:8080",
+            "https://metadata.google.internal",
+            "https://user:pass@provider.example",
+            "https://0.0.0.0:443",
+            "https://100.100.100.200",
+        ] {
+            assert!(validate_sku_endpoint(bad).is_err(), "expected reject for {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn p3_15_gateway_auth_host_origin_and_body_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_gw = || Gw {
+            aliases: BTreeMap::new(),
+            rep_path: dir.path().join("rep.json"),
+            client: reqwest::Client::new(),
+            rpc: "http://127.0.0.1:1".to_string(),
+            wallet_path: dir.path().join("wallet.json"),
+            book_path: dir.path().join("book.json"),
+            profile: SecurityProfile::Classical100,
+            channel_credits: 10,
+            channel_blocks: 100,
+        };
+
+        // Tokenless mode enforces loopback Host and rejects Origin / Sec-Fetch-Site: cross-site.
+        let router_open = build_gateway_router(make_gw(), None).expect("router");
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let t1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, router_open).await;
+        });
+
+        let c = reqwest::Client::new();
+        assert_eq!(c.get(format!("http://{a1}/health")).send().await.unwrap().status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            c.get(format!("http://{a1}/health"))
+                .header("host", "evil.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            c.get(format!("http://{a1}/health"))
+                .header("origin", "https://evil.example")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            c.get(format!("http://{a1}/health"))
+                .header("sec-fetch-site", "cross-site")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        t1.abort();
+
+        // Bearer token mode rejects unauthenticated calls and caps body size at MAX_GATEWAY_BODY_BYTES.
+        let router_tok = build_gateway_router(make_gw(), Some("gw-secret".to_string())).expect("router");
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let t2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, router_tok).await;
+        });
+        assert_eq!(
+            c.get(format!("http://{a2}/health")).send().await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            c.get(format!("http://{a2}/health"))
+                .bearer_auth("gw-secret")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        let huge = format!("{{\"x\":\"{}\"}}", "a".repeat(MAX_GATEWAY_BODY_BYTES + 1024));
+        assert_eq!(
+            c.post(format!("http://{a2}/v1/embeddings"))
+                .bearer_auth("gw-secret")
+                .header("content-type", "application/json")
+                .body(huge)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn p3_26_embeddings_routes_through_payword_channel_and_disables_redirects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_id = mk_id(0x77);
+        let sku_id = mk_id(0x88);
+        let cid = mk_id(0x99);
+        let seed_hex = mk_id(0xaa);
+
+        // Mock provider checks PayWord headers and returns embedding JSON.
+        let seen_paid = Arc::new(std::sync::Mutex::new(None::<(String, u64, String)>));
+        let seen_paid_c = seen_paid.clone();
+        let prov_app = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(move |headers: HeaderMap, Json(_body): Json<serde_json::Value>| {
+                    let seen_paid_c = seen_paid_c.clone();
+                    async move {
+                        let ch = headers
+                            .get("x-compute-channel")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let paid: u64 = headers
+                            .get("x-compute-paid-units")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let tok = headers
+                            .get("x-compute-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        *seen_paid_c.lock().unwrap() = Some((ch, paid, tok));
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "data": [{ "embedding": [0.1, 0.2] }] })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/redir",
+                get(|| async { axum::response::Redirect::temporary("/v1/embeddings") }),
+            );
+        let pl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pa = pl.local_addr().unwrap();
+        let pt = tokio::spawn(async move {
+            let _ = axum::serve(pl, prov_app).await;
+        });
+
+        // Verify provider HTTP client disables redirects.
+        let pclient = build_provider_http_client().unwrap();
+        let redir_resp = pclient.get(format!("http://{pa}/redir")).send().await.unwrap();
+        assert!(redir_resp.status().is_redirection());
+
+        // Mock RPC serving /compute/models with our local loopback provider SKU.
+        let model_id_c = model_id.clone();
+        let sku_id_c = sku_id.clone();
+        let rpc_app = Router::new().route(
+            "/compute/models",
+            get(move || {
+                let model_id_c = model_id_c.clone();
+                let sku_id_c = sku_id_c.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "models": [{
+                            "model_id": model_id_c,
+                            "name": "embed-test",
+                            "skus": [{
+                                "sku_id": sku_id_c,
+                                "provider_id": "prov-emb",
+                                "endpoint": format!("http://{pa}"),
+                                "price_um": 10,
+                                "ai_tokens_per_credit": 4,
+                                "available_credits": 100
+                            }]
+                        }]
+                    }))
+                }
+            }),
+        );
+        let rl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ra = rl.local_addr().unwrap();
+        let rt = tokio::spawn(async move {
+            let _ = axum::serve(rl, rpc_app).await;
+        });
+
+        let book_path = dir.path().join("book.json");
+        let mut book = ComputeBook::default();
+        book.channels.insert(
+            cid.clone(),
+            BuyerChannel {
+                sku: sku_id.clone(),
+                credits: 20,
+                seed: seed_hex,
+                consumed: 0,
+                done: false,
+            },
+        );
+        book.save(&book_path).unwrap();
+
+        let gw = Gw {
+            aliases: BTreeMap::new(),
+            rep_path: dir.path().join("rep.json"),
+            client: reqwest::Client::new(),
+            rpc: format!("http://{ra}"),
+            wallet_path: dir.path().join("wallet.json"),
+            book_path: book_path.clone(),
+            profile: SecurityProfile::Classical100,
+            channel_credits: 20,
+            channel_blocks: 100,
+        };
+        let router = build_gateway_router(gw, None).unwrap();
+        let gl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ga = gl.local_addr().unwrap();
+        let gt = tokio::spawn(async move {
+            let _ = axum::serve(gl, router).await;
+        });
+
+        // "hello world" = 11 bytes / 4 tpc = ceil(11/4) = 3 units.
+        let resp = reqwest::Client::new()
+            .post(format!("http://{ga}/v1/embeddings"))
+            .json(&serde_json::json!({ "model": model_id, "input": "hello world" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let out: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(out["penumbra_gateway"]["channel"], cid);
+        assert_eq!(out["penumbra_gateway"]["paid_units"], 3);
+        assert_eq!(out["penumbra_gateway"]["bound_bytes"], 11);
+
+        let captured = seen_paid.lock().unwrap().clone().expect("provider received headers");
+        assert_eq!(captured.0, cid);
+        assert_eq!(captured.1, 3);
+        assert_eq!(captured.2.len(), 64);
+
+        let updated_book = ComputeBook::load(&book_path).unwrap();
+        assert_eq!(updated_book.channels[&cid].consumed, 3);
+
+        gt.abort();
+        rt.abort();
+        pt.abort();
     }
 }

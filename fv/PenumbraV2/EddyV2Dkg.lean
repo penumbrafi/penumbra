@@ -153,4 +153,61 @@ theorem reshare_epoch_strictly_advances {s s' : DkgEpochState}
   | reshare h_epoch h_zero =>
     exact ⟨h_epoch, reshare_preserves_secret s.secretMod64 _ h_zero⟩
 
+/-- Abstract dealer deal carrying secret constant term and the constant terms of all
+    blinded check polynomials `Q_m(0)`. -/
+structure CheckedDeal where
+  dealerId : Nat
+  valid : Bool
+  secretCoord : UInt64
+  checkPolyZeroTerms : List UInt64
+  deriving DecidableEq, Repr
+
+/-- Checked zero-offset deal verification (models `verify_zero_offset_deal` in `zoda_dkg.rs`):
+    the deal must pass full verification AND every check polynomial must satisfy `Q_m(0) = 0`. -/
+def isValidZeroOffsetDeal (d : CheckedDeal) : Bool :=
+  d.valid && d.checkPolyZeroTerms.all (· == 0)
+
+/-- Verify deals before deduplicating dealer IDs so malformed spoofed deals cannot
+    disqualify an honest dealer slot. -/
+def filterZeroOffsetDeals (deals : List CheckedDeal) : List CheckedDeal :=
+  deals.filter isValidZeroOffsetDeal
+
+/-- Every deal accepted by `filterZeroOffsetDeals` is valid and has zero constant terms
+    on all check polynomials. -/
+theorem filterZeroOffsetDeals_sound (deals : List CheckedDeal) (d : CheckedDeal)
+    (hmem : d ∈ filterZeroOffsetDeals deals) :
+    d.valid = true ∧ ∀ q ∈ d.checkPolyZeroTerms, q = 0 := by
+  have h := (List.mem_filter.mp hmem).2
+  simp [isValidZeroOffsetDeal, List.all_eq_true] at h
+  exact ⟨h.1, fun q hq => h.2 q hq⟩
+
+/-- A malformed spoofed deal placed before an honest zero-offset deal does not block it. -/
+theorem spoofed_deal_does_not_block_honest_zero_offset
+    (spoof honest : CheckedDeal) (hvalid : isValidZeroOffsetDeal honest = true) :
+    honest ∈ filterZeroOffsetDeals [spoof, honest] := by
+  simp [filterZeroOffsetDeals, hvalid]
+
+/-- When check-polynomial zero terms bind `secretCoord = 0`, applying filtered zero-offset deals
+    preserves the committee secret mod `2^64`. -/
+theorem applyZeroOffsetDeals_preserves_secret
+    (secret : Nat) (deals : List CheckedDeal)
+    (hbind : ∀ d ∈ deals, (∀ q ∈ d.checkPolyZeroTerms, q = 0) → d.secretCoord = 0) :
+    (secret + ((filterZeroOffsetDeals deals).map (fun d => d.secretCoord.toNat)).sum) % MOD64 =
+      secret % MOD64 := by
+  have hzero : ∀ d ∈ filterZeroOffsetDeals deals, d.secretCoord = 0 := by
+    intro d hd
+    have hmem : d ∈ deals := (List.mem_filter.mp hd).1
+    have hsound := filterZeroOffsetDeals_sound deals d hd
+    exact hbind d hmem hsound.2
+  have hsum : ((filterZeroOffsetDeals deals).map (fun d => d.secretCoord.toNat)).sum = 0 := by
+    generalize filterZeroOffsetDeals deals = ds at hzero
+    induction ds with
+    | nil => simp
+    | cons d ds ih =>
+      have hd0 : d.secretCoord = 0 := hzero d List.mem_cons_self
+      have hds0 : ∀ d' ∈ ds, d'.secretCoord = 0 :=
+        fun d' hd' => hzero d' (List.mem_cons_of_mem d hd')
+      simp [hd0, ih hds0]
+  simp [hsum]
+
 end PenumbraV2.EddyV2Dkg

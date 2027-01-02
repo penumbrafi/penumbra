@@ -97,6 +97,74 @@ pub enum ShareCombineMode {
     LagrangeDynamic,
 }
 
+/// Hard cap on alternative `threshold`-sized share subsets attempted when decryption fails.
+const MAX_REVEAL_SUBSET_ATTEMPTS: usize = 32;
+
+/// Try up to `MAX_REVEAL_SUBSET_ATTEMPTS` distinct `threshold`-sized subsets from `all_shares`
+/// (starting with the first `threshold` shares, then leave-one-out replacements using newly
+/// arrived shares, then bounded lexicographic combinations).
+fn collect_candidate_subsets(len: usize, threshold: usize, max_attempts: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    if len < threshold || threshold == 0 || max_attempts == 0 {
+        return out;
+    }
+    let first: Vec<usize> = (0..threshold).collect();
+    let mut seen = BTreeSet::new();
+    seen.insert(first.clone());
+    out.push(first);
+    if len == threshold || out.len() >= max_attempts {
+        return out;
+    }
+    // Prioritize leave-one-out replacements using the newest extra shares first.
+    for extra in (threshold..len).rev() {
+        for drop_idx in 0..threshold {
+            if out.len() >= max_attempts {
+                return out;
+            }
+            let mut sub: Vec<usize> = (0..threshold).collect();
+            sub[drop_idx] = extra;
+            sub.sort_unstable();
+            if seen.insert(sub.clone()) {
+                out.push(sub);
+            }
+        }
+    }
+    // Fill remaining budget with lexicographic combinations.
+    fn dfs(
+        start: usize,
+        len: usize,
+        need: usize,
+        cur: &mut Vec<usize>,
+        seen: &mut BTreeSet<Vec<usize>>,
+        out: &mut Vec<Vec<usize>>,
+        max_attempts: usize,
+    ) {
+        if out.len() >= max_attempts {
+            return;
+        }
+        if need == 0 {
+            if seen.insert(cur.clone()) {
+                out.push(cur.clone());
+            }
+            return;
+        }
+        if len - start < need {
+            return;
+        }
+        for i in start..=(len - need) {
+            cur.push(i);
+            dfs(i + 1, len, need - 1, cur, seen, out, max_attempts);
+            cur.pop();
+            if out.len() >= max_attempts {
+                return;
+            }
+        }
+    }
+    let mut cur = Vec::with_capacity(threshold);
+    dfs(0, len, threshold, &mut cur, &mut seen, &mut out, max_attempts);
+    out
+}
+
 /// Errors produced by [`FlowDecryptCollector`] while registering sessions or admitting shares.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum RevealError {
@@ -435,21 +503,24 @@ impl FlowDecryptCollector {
             });
         }
 
-        // Threshold reached! Combine strictly the first `threshold` distinct verified shares.
-        let selected: Vec<EddyV2DecryptShare> = session
-            .shares
-            .values()
-            .take(session.threshold)
-            .cloned()
+        // Threshold reached! Try the canonical first `threshold` shares first, and if decryption
+        // fails (e.g. a share committed to an out-of-range noisy partial), try bounded alternative
+        // `threshold`-sized subsets from `session.shares`.
+        let all_shares: Vec<EddyV2DecryptShare> = session.shares.values().cloned().collect();
+        let commits: Vec<(u32, Hash32)> = session
+            .share_commitments
+            .iter()
+            .map(|(&idx, &c)| (idx, c))
             .collect();
-        let batch_sum = match session.combine_mode {
-            ShareCombineMode::AdditiveOrPreWeighted => {
-                let commits: Vec<(u32, Hash32)> = session
-                    .share_commitments
-                    .iter()
-                    .map(|(&idx, &c)| (idx, c))
-                    .collect();
-                decrypt_with_commitments(
+        let candidate_indices =
+            collect_candidate_subsets(all_shares.len(), session.threshold, MAX_REVEAL_SUBSET_ATTEMPTS);
+        let mut recovered = None;
+        let mut last_err = None;
+        for idxs in candidate_indices {
+            let selected: Vec<EddyV2DecryptShare> =
+                idxs.into_iter().map(|i| all_shares[i].clone()).collect();
+            let res = match session.combine_mode {
+                ShareCombineMode::AdditiveOrPreWeighted => decrypt_with_commitments(
                     &session.pk.params,
                     &session.pk,
                     &session.agg_ct,
@@ -457,18 +528,35 @@ impl FlowDecryptCollector {
                     &selected,
                     session.threshold,
                     &commits,
-                )
-            }
-            ShareCombineMode::LagrangeDynamic => {
-                decrypt_lagrange_cleared(
+                ),
+                ShareCombineMode::LagrangeDynamic => decrypt_lagrange_cleared(
                     &session.pk.params,
                     &session.agg_ct,
                     &selected,
                     session.threshold,
-                )
+                ),
+            };
+            match res {
+                Ok(sum) => {
+                    recovered = Some(sum);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
             }
         }
-        .map_err(RevealError::DecryptFailed)?;
+        let batch_sum = match recovered {
+            Some(sum) => sum,
+            None => {
+                return Err(RevealError::DecryptFailed(
+                    last_err.unwrap_or(EddyV2Error::InsufficientShares {
+                        got: valid_count,
+                        required: session.threshold,
+                    }),
+                ));
+            }
+        };
 
         session.recovered_sum = Some(batch_sum);
         Ok(RevealOutcome::Completed {
@@ -618,7 +706,16 @@ fn decrypt_lagrange_cleared(
             bound: noise_bound as u64,
         });
     }
-    Ok(shifted / scaled_delta)
+    let value = shifted / scaled_delta;
+    let max_exclusive =
+        (((1u128 << 64) - (scaled_delta as u128 / 2)) / (scaled_delta as u128)) as u64;
+    if value >= max_exclusive {
+        return Err(EddyV2Error::PlaintextOutOfRange {
+            value,
+            max_exclusive,
+        });
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -925,5 +1022,122 @@ mod tests {
                 "exact sum failed when validator {offline} was offline"
             );
         }
+    }
+
+    #[test]
+    fn fallback_subset_recovers_when_initial_threshold_contains_poisoned_share() {
+        let epoch = 9u64;
+        let height = 55u64;
+        let pair = test_pair();
+        let swaps = [100u64, 250, 75];
+        let (pk, sk_shares, agg_ct, commitments, expected_sum, mut rng) =
+            setup_4node_t3_fixture(0xE4_0008, epoch, &swaps);
+
+        let mut collector = FlowDecryptCollector::new(EddyV2EpochConfig {
+            activation_epoch: Some(epoch),
+        });
+        collector
+            .register_session(RevealSessionSpec {
+                epoch,
+                height,
+                pair_digest: pair,
+                pk: pk.clone(),
+                agg_ct: agg_ct.clone(),
+                threshold: 3,
+                share_commitments: commitments,
+                combine_mode: ShareCombineMode::LagrangeDynamic,
+            })
+            .expect("register");
+
+        // Validator 0 commits to a wildly noisy partial (passes commitment verification).
+        let ct_digest = agg_ct.digest();
+        let bad_partial = 0x5555_5555_5555_5555u64;
+        let bad_commit = EddyV2DecryptShare::compute_commitment(
+            &pk.key_id,
+            epoch,
+            0,
+            &ct_digest,
+            &sk_shares[0].share_commitment,
+            bad_partial,
+        );
+        let bad_digest = EddyV2DecryptShare::compute_digest(
+            &pk.key_id,
+            epoch,
+            0,
+            &ct_digest,
+            bad_partial,
+            &bad_commit,
+        );
+        let bad_s0 = EddyV2DecryptShare {
+            validator_index: 0,
+            epoch,
+            key_id: pk.key_id,
+            ct_digest,
+            partial: bad_partial,
+            commitment: bad_commit,
+            share_digest: bad_digest,
+        }
+        .to_postcard_bytes()
+        .unwrap();
+
+        let s1 = pre_decrypt_with_rng(&pk.params, &sk_shares[1], &agg_ct, &mut rng)
+            .unwrap()
+            .to_postcard_bytes()
+            .unwrap();
+        let s2 = pre_decrypt_with_rng(&pk.params, &sk_shares[2], &agg_ct, &mut rng)
+            .unwrap()
+            .to_postcard_bytes()
+            .unwrap();
+        let s3 = pre_decrypt_with_rng(&pk.params, &sk_shares[3], &agg_ct, &mut rng)
+            .unwrap()
+            .to_postcard_bytes()
+            .unwrap();
+
+        assert!(matches!(
+            collector.admit_share_bytes(Some(0), epoch, height, pair, &bad_s0),
+            Ok(RevealOutcome::Admitted { .. })
+        ));
+        assert!(matches!(
+            collector.admit_share_bytes(Some(1), epoch, height, pair, &s1),
+            Ok(RevealOutcome::Admitted { .. })
+        ));
+        // Subset {0, 1, 2} fails with DecryptFailed.
+        assert!(matches!(
+            collector.admit_share_bytes(Some(2), epoch, height, pair, &s2),
+            Err(RevealError::DecryptFailed(_))
+        ));
+        // When honest share 3 arrives, alternative subset {1, 2, 3} succeeds!
+        assert_eq!(
+            collector.admit_share_bytes(Some(3), epoch, height, pair, &s3),
+            Ok(RevealOutcome::Completed {
+                validator_index: 3,
+                batch_sum: expected_sum,
+                shares_used: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn decrypt_lagrange_cleared_rejects_out_of_range_plaintext() {
+        let params = EddyV2Params::default();
+        let mut rng = StdRng::seed_from_u64(0xE4_0010);
+        let (pk, sk_shares) =
+            keygen_simulated_for_tests(&params, 3, 4, 0, &mut rng).expect("keygen");
+        // For indices [0, 1, 2], x = [1, 2, 3], common_den = 1.
+        let (common_den, _coeffs) = integer_lagrange_weights_at_zero(&[0, 1, 2]).unwrap();
+        let scaled_delta = common_den * (params.delta as u128);
+        let max_exclusive = (((1u128 << 64) - (scaled_delta / 2)) / scaled_delta) as u64;
+
+        // Craft zero ciphertext, then shift c2 by max_exclusive * delta so value == max_exclusive.
+        let mut ct = encrypt(&pk, 0, &mut rng).expect("encrypt 0");
+        ct.c2 = ct.c2.wrapping_add(max_exclusive.wrapping_mul(params.delta));
+        let shares: Vec<EddyV2DecryptShare> = (0..3)
+            .map(|i| pre_decrypt_with_rng(&params, &sk_shares[i], &ct, &mut rng).unwrap())
+            .collect();
+        assert!(matches!(
+            decrypt_lagrange_cleared(&params, &ct, &shares, 3),
+            Err(EddyV2Error::PlaintextOutOfRange { value, max_exclusive: me })
+                if value >= me && me == max_exclusive
+        ));
     }
 }

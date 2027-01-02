@@ -633,13 +633,13 @@ impl EddyV2DecryptShare {
 }
 
 /// Constant-time 32-byte equality check.
-#[inline]
+#[inline(never)]
 fn ct_eq_32(a: &Hash32, b: &Hash32) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i] ^ b[i]);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 #[inline]
@@ -1240,6 +1240,9 @@ pub fn pre_decrypt_weighted_with_rng<R: Rng + ?Sized>(
 }
 
 /// Compute a partial decryption share using deterministic BLAKE3-derived bounded smudging noise.
+/// Test-only: production threshold decryption MUST sample fresh smudging noise via
+/// [`pre_decrypt_with_rng`] / [`pre_decrypt_weighted_with_rng`].
+#[cfg(test)]
 pub fn pre_decrypt_deterministic(
     params: &EddyV2Params,
     share: &EddyV2SecretKeyShare,

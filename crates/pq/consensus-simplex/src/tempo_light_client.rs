@@ -397,16 +397,28 @@ pub fn verify_tempo_tip20_transfer_receipt_proof(
         if t0 != want_topic0 || &t2[12..32] != expected_to {
             continue;
         }
-        let data = log_fields[2]
-            .as_bytes()
-            .map_err(|e| TempoLcError::MptProof(format!("log.data: {e}")))?;
+        let data = match log_fields[2].as_bytes() {
+            Ok(d) => d,
+            Err(e) => {
+                if expected_log_index.is_some() {
+                    return Err(TempoLcError::MptProof(format!("log.data: {e}")));
+                }
+                continue;
+            }
+        };
         if data.len() != 32 {
-            return Err(TempoLcError::MptProof(
-                "TIP-20 TransferWithMemo data must be exact 32-byte ABI uint256".into(),
-            ));
+            if expected_log_index.is_some() {
+                return Err(TempoLcError::MptProof(
+                    "TIP-20 TransferWithMemo data must be exact 32-byte ABI uint256".into(),
+                ));
+            }
+            continue;
         }
         if data[..16].iter().any(|&x| x != 0) {
-            return Err(TempoLcError::MptProof("TIP-20 amount overflows u128".into()));
+            if expected_log_index.is_some() {
+                return Err(TempoLcError::MptProof("TIP-20 amount overflows u128".into()));
+            }
+            continue;
         }
         let mut arr = [0u8; 16];
         arr.copy_from_slice(&data[16..32]);
@@ -754,6 +766,68 @@ mod tests {
         // log 2 fails closed (non-32-byte data)
         assert!(matches!(
             verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, Some(2)),
+            Err(TempoLcError::MptProof(_))
+        ));
+    }
+
+    #[test]
+    fn none_log_index_skips_malformed_and_overflowing_logs_to_find_valid_one() {
+        let token = [0x20u8; 20];
+        let from = [0xAAu8; 20];
+        let to = tempo_tip20_direct_custody_address();
+        let memo_ok = [0x77u8; 32];
+
+        let mk_log = |data_bytes: Vec<u8>, memo: [u8; 32]| {
+            let mut t1 = [0u8; 32];
+            t1[12..32].copy_from_slice(&from);
+            let mut t2 = [0u8; 32];
+            t2[12..32].copy_from_slice(&to);
+            let topics = eth_mpt::encode_rlp_list(&[
+                eth_mpt::encode_rlp_bytes(&tip20_transfer_with_memo_topic0()),
+                eth_mpt::encode_rlp_bytes(&t1),
+                eth_mpt::encode_rlp_bytes(&t2),
+                eth_mpt::encode_rlp_bytes(&memo),
+            ]);
+            eth_mpt::encode_rlp_list(&[
+                eth_mpt::encode_rlp_bytes(&token),
+                topics,
+                eth_mpt::encode_rlp_bytes(&data_bytes),
+            ])
+        };
+
+        let mut overflow_d32 = [0u8; 32];
+        overflow_d32[0] = 1; // overflows u128
+        overflow_d32[31] = 1;
+        let mut valid_d32 = [0u8; 32];
+        valid_d32[16..32].copy_from_slice(&42_000u128.to_be_bytes());
+        let logs = eth_mpt::encode_rlp_list(&[
+            mk_log(vec![0x01, 0x02], [0x11u8; 32]),    // log 0: non-32-byte data
+            mk_log(overflow_d32.to_vec(), [0x22u8; 32]), // log 1: u128 overflow
+            mk_log(valid_d32.to_vec(), memo_ok),       // log 2: valid
+        ]);
+        let mut receipt = vec![0x02u8];
+        receipt.extend_from_slice(&eth_mpt::encode_rlp_list(&[
+            eth_mpt::encode_rlp_u64(1),
+            eth_mpt::encode_rlp_u64(50_000),
+            eth_mpt::encode_rlp_bytes(&[0u8; 256]),
+            logs,
+        ]));
+        let key = eth_mpt::encode_rlp_u64(0);
+        let (root, proof) = eth_mpt::build_mpt_proof(&[(key.clone(), receipt)], &key).unwrap();
+
+        // With None, malformed and overflowing logs are skipped and log 2 succeeds.
+        let ok = verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, None).unwrap();
+        assert_eq!(ok.log_index, 2);
+        assert_eq!(ok.amount_raw, 42_000);
+        assert_eq!(ok.memo, memo_ok);
+
+        // With Some(idx), malformed/overflowing logs still return Err.
+        assert!(matches!(
+            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, Some(0)),
+            Err(TempoLcError::MptProof(_))
+        ));
+        assert!(matches!(
+            verify_tempo_tip20_transfer_receipt_proof(root, 0, &proof, token, to, Some(1)),
             Err(TempoLcError::MptProof(_))
         ));
     }

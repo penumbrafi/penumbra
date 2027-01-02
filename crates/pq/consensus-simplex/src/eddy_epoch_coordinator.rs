@@ -96,7 +96,7 @@ impl EddyEpochCoordinator {
         Ok(())
     }
 
-    /// Advance strictly to `next_epoch` with a reshared committee, rejecting regressions.
+    /// Advance strictly to `next_epoch` with a validated reshared committee matching `next_epoch`.
     pub fn advance_reshared_epoch(
         &mut self,
         next_epoch: u64,
@@ -106,6 +106,13 @@ impl EddyEpochCoordinator {
             return Err(CoordinatorError::EpochRegression {
                 current: self.active_epoch,
                 got: next_epoch,
+            });
+        }
+        reshared.config.validate()?;
+        if reshared.config.epoch != next_epoch {
+            return Err(CoordinatorError::StaleEpoch {
+                active: next_epoch,
+                got: reshared.config.epoch,
             });
         }
         self.active_epoch = next_epoch;
@@ -158,5 +165,37 @@ mod tests {
             }),
             Err(CoordinatorError::StaleEpoch { active: 1, got: 0 })
         ));
+    }
+
+    #[test]
+    fn advance_reshared_epoch_validates_config_and_epoch_match() {
+        let cfg = DkgConfig {
+            epoch: 0,
+            k: 3,
+            n: 4,
+            secret_dim: 2,
+        };
+        let d = deal_secret_with_seed(1, &[10, 20], cfg, [0x01; 32]).unwrap();
+        let mut coord = EddyEpochCoordinator::new();
+        coord.install_epoch_dkg(&[d], cfg).unwrap();
+
+        // Mismatched reshared.config.epoch != next_epoch rejected cleanly.
+        let wrong_ep_cfg = DkgConfig { epoch: 5, ..cfg };
+        let wrong_d = deal_secret_with_seed(1, &[10, 20], wrong_ep_cfg, [0x02; 32]).unwrap();
+        let wrong_comm = aggregate_committee(&[wrong_d], wrong_ep_cfg).unwrap();
+        assert_eq!(
+            coord.advance_reshared_epoch(1, wrong_comm),
+            Err(CoordinatorError::StaleEpoch { active: 1, got: 5 })
+        );
+        assert_eq!(coord.active_epoch, 0);
+
+        // Invalid reshared.config rejected cleanly.
+        let mut invalid_comm = coord.active_committee.clone().unwrap();
+        invalid_comm.config = DkgConfig { epoch: 1, k: 0, ..cfg };
+        assert!(matches!(
+            coord.advance_reshared_epoch(1, invalid_comm),
+            Err(CoordinatorError::Dkg(_))
+        ));
+        assert_eq!(coord.active_epoch, 0);
     }
 }

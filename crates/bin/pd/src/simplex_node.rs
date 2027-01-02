@@ -1883,6 +1883,50 @@ pub(crate) fn effective_pq_epoch_blocks() -> u64 {
         .max(1)
 }
 
+pub(crate) fn effective_pq_epoch_blocks_for_mode(mainnet_mode: bool) -> u64 {
+    if mainnet_mode {
+        DEFAULT_PQ_EPOCH_BLOCKS
+    } else {
+        effective_pq_epoch_blocks()
+    }
+}
+
+pub(crate) fn reject_mainnet_consensus_env_overrides(mainnet_mode: bool) -> Result<()> {
+    if !mainnet_mode {
+        return Ok(());
+    }
+    const CONSENSUS_ENV_OVERRIDES: &[&str] = &[
+        "PENUMBRA_FEE_MARKET_2D",
+        "PENUMBRA_PQ_EPOCH_BLOCKS",
+        "PENUMBRA_MAX_BLOCK_PQ_TXS",
+        "PENUMBRA_MAX_BLOCK_PQ_BYTES",
+    ];
+    for name in CONSENSUS_ENV_OVERRIDES {
+        if let Ok(val) = std::env::var(name) {
+            if !val.trim().is_empty() {
+                return Err(anyhow!(
+                    "refusing to start in mainnet mode with consensus-affecting env override {name}={}",
+                    val.trim()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_bridge_tx_fee_2d(
+    bridge: &Mutex<PqBridgeState>,
+    tx: &PqTransaction,
+    tx_bytes_len: usize,
+) -> std::result::Result<penumbra_pq_pool::PqFeeTier, String> {
+    bridge
+        .lock()
+        .map_err(|_| "bridge state lock poisoned".to_string())?
+        .pool
+        .check_tx_fee_2d(tx, tx_bytes_len)
+        .map_err(|e| e.to_string())
+}
+
 fn env_usize_or(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -3087,7 +3131,7 @@ async fn handle_pq_status(
         empty_block_interval_ms: g.empty_block_interval_ms,
         max_block_pq_txs: effective_max_block_pq_txs(),
         max_block_pq_bytes: effective_max_block_pq_bytes(),
-        pq_epoch_blocks: effective_pq_epoch_blocks(),
+        pq_epoch_blocks: effective_pq_epoch_blocks_for_mode(st.mainnet_mode),
         last_block_time_ms: g.last_block_time_ms,
         last_block_tx_count: g.last_block_tx_count,
         nullified_slots: g.nullified_slots,
@@ -3289,10 +3333,7 @@ async fn handle_pq_submit_tx(
             swap_output_notes: Vec::new(),
         });
     }
-    let fee_check = match st.bridge.lock() {
-        Ok(g) => g.pool.check_tx_fee_2d(&tx, tx_bytes.len()),
-        Err(_) => Ok(penumbra_pq_pool::PqFeeTier::Low),
-    };
+    let fee_check = check_bridge_tx_fee_2d(&st.bridge, &tx, tx_bytes.len());
     if let Err(e) = fee_check {
         return Json(PqSubmitTxResponse {
             ok: false,
@@ -3305,7 +3346,7 @@ async fn handle_pq_submit_tx(
             zoda_root: String::new(),
             notarize_bytes: 0,
             finalize_bytes: 0,
-            error: Some(e.to_string()),
+            error: Some(e),
             swap_output_notes: Vec::new(),
         });
     }
@@ -16985,6 +17026,7 @@ pub async fn run_simplex_node(
         .with_context(|| format!("failed to create {}", rocksdb_dir.display()))?;
 
     let mainnet_mode = is_mainnet_mode(&chain_id, unsafe_devnet);
+    reject_mainnet_consensus_env_overrides(mainnet_mode)?;
     let simplex_epoch_state_path = data_dir.join("simplex_epoch_state.json");
     let persisted_simplex_epoch = if p2p_opts.is_none() && observer_opts.is_none() {
         load_simplex_epoch_state(&simplex_epoch_state_path)
@@ -17554,7 +17596,7 @@ pub async fn run_simplex_node(
                 }
             }
             None => {
-                if std::env::var("PENUMBRA_FEE_MARKET_2D").ok().as_deref() == Some("1") {
+                if !mainnet_mode && std::env::var("PENUMBRA_FEE_MARKET_2D").ok().as_deref() == Some("1") {
                     Some(
                         penumbra_pq_pool::FeeMarket2dState::new_enabled(
                             penumbra_pq_pool::FeeMarket2dConfig::mainnet_default(),
@@ -22388,7 +22430,7 @@ pub async fn run_simplex_node(
             if let Ok(mut bg) = driver_bridge.lock() {
                 bg.pool.set_block_height(next_height);
                 let mut epoch_rolled = false;
-                let pq_epoch_blocks = effective_pq_epoch_blocks();
+                let pq_epoch_blocks = effective_pq_epoch_blocks_for_mode(mainnet_mode);
                 if next_height % pq_epoch_blocks == 0 {
                     bg.pool.advance_epoch();
                     epoch_rolled = true;
@@ -22442,7 +22484,14 @@ pub async fn run_simplex_node(
                         gov_registry_snapshot = postcard::to_allocvec(&bg.pool.gov_registry).ok();
                     }
                     if bg.pool.fee_market.commitment().is_some() {
-                        fee_market_snapshot = serde_json::to_vec(&bg.pool.fee_market).ok();
+                        match serde_json::to_vec(&bg.pool.fee_market) {
+                            Ok(b) => fee_market_snapshot = Some(b),
+                            Err(e) => {
+                                fatal_exit(&format!(
+                                    "fatal: failed to serialize fee_market_snapshot at height {next_height}: {e}"
+                                ));
+                            }
+                        }
                     }
                 }
                 let mut syndicate_rollups_snapshot: Option<Vec<u8>> = None;
@@ -22482,7 +22531,9 @@ pub async fn run_simplex_node(
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(?e, "failed to commit pq_pool state into Cnidarium JMT");
+                        fatal_exit(&format!(
+                            "fatal: failed to commit pq_pool state into Cnidarium JMT at height {next_height}: {e:?}"
+                        ));
                     }
                 }
             }
@@ -24529,5 +24580,44 @@ mod pacer_tests {
         assert!(!wds[0].mmr_proof_hex.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_p2_10_mainnet_rejects_consensus_env_overrides() {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let vars = [
+            "PENUMBRA_FEE_MARKET_2D",
+            "PENUMBRA_PQ_EPOCH_BLOCKS",
+            "PENUMBRA_MAX_BLOCK_PQ_TXS",
+            "PENUMBRA_MAX_BLOCK_PQ_BYTES",
+        ];
+        let prev: Vec<(&str, Option<String>)> =
+            vars.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        for &k in &vars {
+            std::env::remove_var(k);
+        }
+        assert!(reject_mainnet_consensus_env_overrides(true).is_ok());
+        assert_eq!(effective_pq_epoch_blocks_for_mode(true), DEFAULT_PQ_EPOCH_BLOCKS);
+
+        for &k in &vars {
+            std::env::set_var(k, "42");
+            assert!(
+                reject_mainnet_consensus_env_overrides(true).is_err(),
+                "expected mainnet mode to reject {k}"
+            );
+            assert!(reject_mainnet_consensus_env_overrides(false).is_ok());
+            if k == "PENUMBRA_PQ_EPOCH_BLOCKS" {
+                assert_eq!(effective_pq_epoch_blocks_for_mode(true), DEFAULT_PQ_EPOCH_BLOCKS);
+                assert_eq!(effective_pq_epoch_blocks_for_mode(false), 42);
+            }
+            std::env::remove_var(k);
+        }
+        for (k, v) in prev {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 }

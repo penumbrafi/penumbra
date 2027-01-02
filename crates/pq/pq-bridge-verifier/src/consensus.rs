@@ -146,8 +146,12 @@ pub fn verify_simplex_finality(
     if validators.is_empty() {
         return Err(VerifyError::EmptyValidatorSet);
     }
+    let mut seen_ids = BTreeSet::new();
     let mut total_power: u128 = 0;
     for v in validators {
+        if !seen_ids.insert(v.validator_id) {
+            return Err(VerifyError::DuplicateSigner);
+        }
         total_power = total_power
             .checked_add(v.voting_power as u128)
             .ok_or(VerifyError::InsufficientQuorum)?;
@@ -388,6 +392,34 @@ mod tests {
         }];
         assert_eq!(
             verify_bonsai_quorum(&[0u8; 32], &ops, 1, &[(0, &[]), (0, &[])]),
+            Err(VerifyError::DuplicateSigner)
+        );
+    }
+
+    #[test]
+    fn verify_simplex_finality_rejects_duplicate_validator_id() {
+        let v = ValidatorEntry {
+            validator_id: [7u8; 16],
+            base_view: 0,
+            upper_depth: 4,
+            epoch_root: [8u8; 16],
+            voting_power: 10,
+        };
+        let proof = SimplexFinalityProof {
+            header: SimplexHeader {
+                height: 1,
+                view: 0,
+                parent_hash: [0u8; 32],
+                app_state_root: [0u8; 32],
+                zoda_root: [0u8; 32],
+                da_payload_bytes: 0,
+                tx_count: 0,
+            },
+            notarizations: vec![],
+            finalizations: vec![],
+        };
+        assert_eq!(
+            verify_simplex_finality(&proof, &[v, v]),
             Err(VerifyError::DuplicateSigner)
         );
     }

@@ -86,7 +86,7 @@ fn fuzz_mempool_batch_and_settlement_policy_10000_steps() {
     for h in 1..=10_000u64 {
         let pending = if rng.next_u64() % 4 == 0 { 0 } else { (rng.next_u64() % 8) + 1 };
         let fee = rng.next_u64() % 20_000;
-        let d = evaluate_settlement_policy(policy, h, last_settled, pending, fee, 2_000);
+        let d = evaluate_settlement_policy(policy, h, last_settled, pending, fee, 1_024, 0, 2_000);
         if pending == 0 {
             assert_eq!(d, SettlementDecision::SkipNoActivity);
         } else if h.saturating_sub(last_settled) >= 30 {

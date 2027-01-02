@@ -19,7 +19,7 @@
 //!   conversion.
 //!
 //! # Security & DoS Properties
-//! - 4 blinded degree-`(k-1)` check polynomials (`CHECK_POLY_COUNT = 4`) committed via
+//! - 16 blinded degree-`(k-1)` check polynomials (`CHECK_POLY_COUNT = 16`) committed via
 //!   BLAKE3 Merkle root (`vss_root`).
 //! - Each check polynomial is blinded with a fresh uniform random polynomial `B_m(X)` over
 //!   `GR(2^64, 8)` — perfect one-time-pad hiding of secret coordinates.
@@ -39,8 +39,11 @@ use thiserror::Error;
 
 use crate::zoda::MAX_ZODA_SHARDS;
 
-/// Number of blinded ZODA-VSS consistency check polynomials per deal.
-pub const CHECK_POLY_COUNT: usize = 4;
+/// Number of blinded ZODA-VSS consistency check polynomials per deal (`16 * 8 = 128`-bit check security).
+pub const CHECK_POLY_COUNT: usize = 16;
+
+/// Compile-time check enforcing at least 128-bit check-polynomial security.
+const _: () = assert!(CHECK_POLY_COUNT * 8 >= 128);
 
 /// Maximum DKG committee size: `255` distinct nonzero exceptional points in `GR(2^64, 8)`
 /// (`x_0 = 0` is reserved for the secret). Strictly bounded by `MAX_ZODA_SHARDS`.
@@ -52,8 +55,8 @@ const _: () = assert!(MAX_DKG_COMMITTEE <= MAX_ZODA_SHARDS);
 /// Maximum secret vector dimension (number of `u64` MLWE coordinates per deal).
 pub const MAX_DKG_SECRET_DIM: usize = 256;
 
-/// Hard pre-decode byte cap for a serialized `DkgDeal` (4 MiB).
-pub const MAX_DKG_DEAL_BYTES: usize = 4 * 1024 * 1024;
+/// Hard pre-decode byte cap for a serialized `DkgDeal` (8 MiB).
+pub const MAX_DKG_DEAL_BYTES: usize = 8 * 1024 * 1024;
 
 /// Hard pre-decode byte cap for a serialized `DkgShard` (128 KiB).
 pub const MAX_DKG_SHARD_BYTES: usize = 128 * 1024;
@@ -207,7 +210,7 @@ impl Gr64 {
         ])
     }
 
-    /// Multiplication in `GR(2^64, 8)` reduced modulo `Y^8 + Y^4 + Y^3 + Y + 1`.
+    /// Multiplication in `GR(2^64, 8)` reduced modulo `Y^8 + Y^4 + Y^3 + Y + 1` (branchless).
     ///
     /// Since `Y^8 == -(Y^4 + Y^3 + Y + 1)` in `Z_{2^64}[Y] / (Phi(Y))`, each high term
     /// `c * Y^i` (`i >= 8`) subtracts `c` from degrees `i-8, i-7, i-5, i-4`.
@@ -216,22 +219,17 @@ impl Gr64 {
         let mut prod = [0u64; 15];
         for i in 0..8 {
             let ai = self.0[i];
-            if ai == 0 {
-                continue;
-            }
             for j in 0..8 {
                 prod[i + j] = prod[i + j].wrapping_add(ai.wrapping_mul(rhs.0[j]));
             }
         }
         for i in (8..15).rev() {
             let c = prod[i];
-            if c != 0 {
-                prod[i - 8] = prod[i - 8].wrapping_sub(c);
-                prod[i - 7] = prod[i - 7].wrapping_sub(c);
-                prod[i - 5] = prod[i - 5].wrapping_sub(c);
-                prod[i - 4] = prod[i - 4].wrapping_sub(c);
-                prod[i] = 0;
-            }
+            prod[i - 8] = prod[i - 8].wrapping_sub(c);
+            prod[i - 7] = prod[i - 7].wrapping_sub(c);
+            prod[i - 5] = prod[i - 5].wrapping_sub(c);
+            prod[i - 4] = prod[i - 4].wrapping_sub(c);
+            prod[i] = 0;
         }
         Self([
             prod[0], prod[1], prod[2], prod[3], prod[4], prod[5], prod[6], prod[7],
@@ -306,30 +304,24 @@ impl Gr64 {
     }
 }
 
-/// Multiplication in `GF(2^8) = GF(2)[Y] / (Y^8 + Y^4 + Y^3 + Y + 1)`.
+/// Multiplication in `GF(2^8) = GF(2)[Y] / (Y^8 + Y^4 + Y^3 + Y + 1)` (branchless).
 #[inline]
 fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
     let mut res = 0u8;
     for _ in 0..8 {
-        if (b & 1) != 0 {
-            res ^= a;
-        }
-        let hi = a & 0x80;
-        a <<= 1;
-        if hi != 0 {
-            a ^= 0x1b;
-        }
+        let mask_b = 0u8.wrapping_sub(b & 1);
+        res ^= a & mask_b;
+        let mask_hi = 0u8.wrapping_sub(a >> 7);
+        a = (a << 1) ^ (0x1b & mask_hi);
         b >>= 1;
     }
     res
 }
 
-/// Multiplicative inverse in `GF(2^8)` via Fermat's little theorem (`a^254`).
+/// Multiplicative inverse in `GF(2^8)` via Fermat's little theorem (`a^254`, branchless).
+/// Maps `0 -> 0` without branching.
 #[inline]
 fn gf256_inv(a: u8) -> u8 {
-    if a == 0 {
-        return 0;
-    }
     // 254 = 0b1111_1110 = 2 + 4 + 8 + 16 + 32 + 64 + 128
     let mut sq = gf256_mul(a, a); // a^2
     let mut res = sq;
@@ -443,7 +435,7 @@ pub struct DkgCommitment {
     pub vss_root: Hash32,
     /// Domain-separated metadata binding `(dealer_id, epoch, k, n, secret_dim, vss_root)`.
     pub meta_root: Hash32,
-    /// `CHECK_POLY_COUNT` (4) blinded degree-`(k-1)` check polynomials `Q_m(X)` over `GR(2^64, 8)`.
+    /// `CHECK_POLY_COUNT` (16) blinded degree-`(k-1)` check polynomials `Q_m(X)` over `GR(2^64, 8)`.
     pub check_polys: Vec<Vec<Gr64>>,
 }
 
@@ -666,10 +658,12 @@ pub fn deal_secret_with_seed(
     dealer_id: u32,
     secret: &[u64],
     cfg: DkgConfig,
-    seed: [u8; 32],
+    mut seed: [u8; 32],
 ) -> Result<DkgDeal, DkgError> {
     let embedded: Vec<Gr64> = secret.iter().copied().map(Gr64::from_u64).collect();
-    deal_ring_secret_with_seed(dealer_id, &embedded, cfg, seed)
+    let res = deal_ring_secret_with_seed(dealer_id, &embedded, cfg, seed);
+    zeroize_bytes(&mut seed);
+    res
 }
 
 /// Deal an arbitrary `GR(2^64, 8)` secret vector (used internally for dealerless resharing
@@ -679,6 +673,18 @@ pub fn deal_ring_secret_with_seed(
     secret: &[Gr64],
     cfg: DkgConfig,
     mut seed: [u8; 32],
+) -> Result<DkgDeal, DkgError> {
+    let res = deal_ring_secret_inner(dealer_id, secret, cfg, seed, false);
+    zeroize_bytes(&mut seed);
+    res
+}
+
+fn deal_ring_secret_inner(
+    dealer_id: u32,
+    secret: &[Gr64],
+    cfg: DkgConfig,
+    mut seed: [u8; 32],
+    zero_blind_const: bool,
 ) -> Result<DkgDeal, DkgError> {
     cfg.validate()?;
     if secret.len() != cfg.secret_dim {
@@ -704,14 +710,20 @@ pub fn deal_ring_secret_with_seed(
         }
     }
 
-    // 2. Sample CHECK_POLY_COUNT (4) independent degree-(k-1) blinding polynomials B_m(X).
+    // 2. Sample CHECK_POLY_COUNT (16) independent degree-(k-1) blinding polynomials B_m(X).
+    //    When `zero_blind_const` is set (zero-offset refresh deals), force B_m(0) = 0 so
+    //    Q_m(0) = 0 iff all secret constant terms P_c(0) = 0.
     let mut blind_polys = Vec::with_capacity(CHECK_POLY_COUNT);
     let mut blind_counter = 0u64;
     for _ in 0..CHECK_POLY_COUNT {
         let mut poly = Vec::with_capacity(k);
-        for _ in 0..k {
-            poly.push(dkg_rng_elem(&seed, 2, blind_counter));
-            blind_counter += 1;
+        for d in 0..k {
+            if zero_blind_const && d == 0 {
+                poly.push(Gr64::ZERO);
+            } else {
+                poly.push(dkg_rng_elem(&seed, 2, blind_counter));
+                blind_counter += 1;
+            }
         }
         blind_polys.push(poly);
     }
@@ -749,7 +761,7 @@ pub fn deal_ring_secret_with_seed(
     let (vss_root, proofs) = build_dkg_merkle(&leaves);
     let meta_root = dkg_meta_root(dealer_id, &cfg, &vss_root);
 
-    // 5. Compute 4 blinded check polynomials Q_m(X) = B_m(X) + sum_c alpha_{m,c} * P_c(X).
+    // 5. Compute CHECK_POLY_COUNT blinded check polynomials Q_m(X) = B_m(X) + sum_c alpha_{m,c} * P_c(X).
     let mut check_polys = Vec::with_capacity(CHECK_POLY_COUNT);
     for m in 0..CHECK_POLY_COUNT {
         let mut q = blind_polys[m].clone();
@@ -797,9 +809,15 @@ pub fn deal_ring_secret_with_seed(
 }
 
 /// Deal a zero-constant refresh offset (`f_j(0) = 0`) for proactive dealerless secret refresh.
+/// Blinding polynomials satisfy `B_m(0) = 0` so verifiers can enforce `Q_m(0) = 0`.
 pub fn deal_zero_offset(dealer_id: u32, cfg: DkgConfig) -> Result<DkgDeal, DkgError> {
-    let zeros = vec![0u64; cfg.secret_dim];
-    deal_secret(dealer_id, &zeros, cfg)
+    cfg.validate()?;
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let zeros = vec![Gr64::ZERO; cfg.secret_dim];
+    let res = deal_ring_secret_inner(dealer_id, &zeros, cfg, seed, true);
+    zeroize_bytes(&mut seed);
+    res
 }
 
 /// Verify a single validator shard against a dealer's public `DkgCommitment`.
@@ -856,7 +874,7 @@ pub fn verify_dkg_shard(commitment: &DkgCommitment, shard: &DkgShard) -> bool {
         return false;
     }
 
-    // 2. Verify all 4 blinded ZODA-VSS linear checks:
+    // 2. Verify all CHECK_POLY_COUNT blinded ZODA-VSS linear checks:
     //    blind_evals[m] + sum_c alpha_{m,c} * secret_evals[c] == Q_m(x_{share_index}).
     let x = Gr64::exceptional_point(shard.share_index as u8);
     for m in 0..CHECK_POLY_COUNT {
@@ -892,15 +910,28 @@ pub fn verify_deal(deal: &DkgDeal, expected_cfg: &DkgConfig) -> bool {
     true
 }
 
+/// Verify a zero-constant refresh deal: enforces full `verify_deal` AND that every
+/// blinded check polynomial vanishes at `X = 0` (`check_polys[m][0] == Gr64::ZERO`).
+pub fn verify_zero_offset_deal(deal: &DkgDeal, cfg: &DkgConfig) -> bool {
+    verify_deal(deal, cfg)
+        && deal
+            .commitment
+            .check_polys
+            .iter()
+            .all(|q| q.first() == Some(&Gr64::ZERO))
+}
+
 /// Aggregate dealer deals into committee shares, cleanly disqualifying any invalid or
 /// duplicate dealer without halting the epoch.
+/// Malformed/spoofed deals are rejected BEFORE recording `dealer_id` in `seen_dealers` so a
+/// spoofed invalid deal cannot disqualify an honest dealer's subsequent valid deal.
 pub fn aggregate_committee(
     deals: &[DkgDeal],
     cfg: DkgConfig,
 ) -> Result<CommitteeKeyShares, DkgError> {
     cfg.validate()?;
     let mut accepted_dealers = Vec::new();
-    let mut disqualified_dealers = Vec::new();
+    let mut disqualified_set = BTreeSet::new();
     let mut seen_dealers = BTreeSet::new();
     let mut shares: BTreeMap<usize, Vec<Gr64>> = (1..=cfg.n)
         .map(|idx| (idx, vec![Gr64::ZERO; cfg.secret_dim]))
@@ -908,14 +939,16 @@ pub fn aggregate_committee(
 
     for deal in deals {
         let dealer_id = deal.commitment.dealer_id;
-        if !seen_dealers.insert(dealer_id) {
-            // Duplicate deal from same dealer: ignore/disqualify duplicate submission.
+        if seen_dealers.contains(&dealer_id) {
+            // Duplicate deal after an accepted deal from same dealer: ignore.
             continue;
         }
         if !verify_deal(deal, &cfg) {
-            disqualified_dealers.push(dealer_id);
+            disqualified_set.insert(dealer_id);
             continue;
         }
+        seen_dealers.insert(dealer_id);
+        disqualified_set.remove(&dealer_id);
         accepted_dealers.push(dealer_id);
         for shard in &deal.shards {
             if let Some(acc) = shares.get_mut(&shard.share_index) {
@@ -930,7 +963,7 @@ pub fn aggregate_committee(
         return Err(DkgError::EmptyCommittee);
     }
     accepted_dealers.sort_unstable();
-    disqualified_dealers.sort_unstable();
+    let disqualified_dealers: Vec<u32> = disqualified_set.into_iter().collect();
 
     Ok(CommitteeKeyShares {
         config: cfg,
@@ -984,7 +1017,9 @@ pub fn reshare_dealerless(
         let weighted: Vec<Gr64> = share.iter().map(|s| lam.mul(s)).collect();
         let mut seed = [0u8; 32];
         OsRng.fill_bytes(&mut seed);
-        let deal = deal_ring_secret_with_seed(dealer_idx as u32, &weighted, new_cfg, seed)?;
+        let deal_res = deal_ring_secret_with_seed(dealer_idx as u32, &weighted, new_cfg, seed);
+        zeroize_bytes(&mut seed);
+        let deal = deal_res?;
         sub_deals.push(deal);
     }
 
@@ -1017,20 +1052,23 @@ pub fn apply_zero_offset_refresh(
         n: current.config.n,
         secret_dim: current.config.secret_dim,
     };
+    refresh_cfg.validate()?;
     let mut new_shares = current.shares.clone();
     let mut accepted = Vec::new();
-    let mut disqualified = Vec::new();
+    let mut disqualified_set = BTreeSet::new();
     let mut seen = BTreeSet::new();
 
     for deal in offset_deals {
         let did = deal.commitment.dealer_id;
-        if !seen.insert(did) {
+        if seen.contains(&did) {
             continue;
         }
-        if !verify_deal(deal, &refresh_cfg) {
-            disqualified.push(did);
+        if !verify_zero_offset_deal(deal, &refresh_cfg) {
+            disqualified_set.insert(did);
             continue;
         }
+        seen.insert(did);
+        disqualified_set.remove(&did);
         accepted.push(did);
         for shard in &deal.shards {
             if let Some(acc) = new_shares.get_mut(&shard.share_index) {
@@ -1042,7 +1080,7 @@ pub fn apply_zero_offset_refresh(
     }
 
     accepted.sort_unstable();
-    disqualified.sort_unstable();
+    let disqualified: Vec<u32> = disqualified_set.into_iter().collect();
     Ok(CommitteeKeyShares {
         config: refresh_cfg,
         accepted_dealers: accepted,
@@ -1398,5 +1436,113 @@ mod tests {
             reshare_dealerless(&comm, &[1, 2], next_cfg),
             Err(DkgError::InsufficientValidDealers { needed: 3, got: 2 })
         );
+    }
+
+    #[test]
+    fn nonzero_offset_rejected_by_apply_zero_offset_refresh() {
+        let cfg = DkgConfig {
+            epoch: 0,
+            k: 3,
+            n: 4,
+            secret_dim: 2,
+        };
+        let initial = vec![100u64, 200u64];
+        let deal0 = deal_secret_with_seed(1, &initial, cfg, [0x41; 32]).unwrap();
+        let comm = aggregate_committee(&[deal0], cfg).unwrap();
+
+        let refresh_cfg = DkgConfig { epoch: 1, ..cfg };
+        let honest_zero = deal_zero_offset(1, refresh_cfg).unwrap();
+        assert!(verify_zero_offset_deal(&honest_zero, &refresh_cfg));
+
+        let nonzero_deal = deal_secret(2, &[1, 0], refresh_cfg).unwrap();
+        assert!(verify_deal(&nonzero_deal, &refresh_cfg));
+        assert!(!verify_zero_offset_deal(&nonzero_deal, &refresh_cfg));
+
+        let refreshed = apply_zero_offset_refresh(&comm, &[nonzero_deal, honest_zero], 1).unwrap();
+        assert_eq!(refreshed.accepted_dealers, vec![1]);
+        assert_eq!(refreshed.disqualified_dealers, vec![2]);
+
+        let subset: Vec<(usize, Vec<Gr64>)> = vec![1, 2, 4]
+            .into_iter()
+            .map(|i| (i, refreshed.shares[&i].clone()))
+            .collect();
+        assert_eq!(reconstruct_secret_from_shares(&subset, 3, 2).unwrap(), initial);
+    }
+
+    #[test]
+    fn spoofed_malformed_deal_ahead_of_valid_deal_does_not_disqualify_honest_dealer() {
+        let cfg = DkgConfig {
+            epoch: 0,
+            k: 3,
+            n: 4,
+            secret_dim: 2,
+        };
+        let secret = vec![77u64, 88u64];
+        let honest = deal_secret_with_seed(5, &secret, cfg, [0x55; 32]).unwrap();
+        let mut spoof = honest.clone();
+        spoof.shards[0].secret_evals[0] = spoof.shards[0].secret_evals[0].add(&Gr64::ONE);
+        assert!(!verify_deal(&spoof, &cfg));
+        assert!(verify_deal(&honest, &cfg));
+
+        let comm = aggregate_committee(&[spoof, honest], cfg).unwrap();
+        assert_eq!(comm.accepted_dealers, vec![5]);
+        assert!(comm.disqualified_dealers.is_empty());
+
+        let subset: Vec<(usize, Vec<Gr64>)> = vec![1, 2, 3]
+            .into_iter()
+            .map(|i| (i, comm.shares[&i].clone()))
+            .collect();
+        assert_eq!(reconstruct_secret_from_shares(&subset, 3, 2).unwrap(), secret);
+
+        // Same invariant holds for apply_zero_offset_refresh.
+        let refresh_cfg = DkgConfig { epoch: 1, ..cfg };
+        let honest_off = deal_zero_offset(5, refresh_cfg).unwrap();
+        let spoof_off = deal_secret(5, &[42, 0], refresh_cfg).unwrap();
+        let refreshed = apply_zero_offset_refresh(&comm, &[spoof_off, honest_off], 1).unwrap();
+        assert_eq!(refreshed.accepted_dealers, vec![5]);
+        assert!(refreshed.disqualified_dealers.is_empty());
+        let subset_after: Vec<(usize, Vec<Gr64>)> = vec![1, 3, 4]
+            .into_iter()
+            .map(|i| (i, refreshed.shares[&i].clone()))
+            .collect();
+        assert_eq!(reconstruct_secret_from_shares(&subset_after, 3, 2).unwrap(), secret);
+    }
+
+    #[test]
+    fn branchless_gr64_and_gf256_match_algebra() {
+        assert_eq!(gf256_inv(0), 0);
+        for a in 1u8..=255 {
+            let inv = gf256_inv(a);
+            assert_eq!(gf256_mul(a, inv), 1, "gf256_inv failed for {a}");
+            assert_eq!(gf256_mul(inv, a), 1);
+        }
+        // Check GF(2^8) multiplication against reference bitwise carry-less mod 0x11b.
+        for a in (0u8..=255).step_by(17) {
+            for b in (0u8..=255).step_by(19) {
+                let mut ref_res = 0u16;
+                for i in 0..8 {
+                    if (b >> i) & 1 != 0 {
+                        ref_res ^= (a as u16) << i;
+                    }
+                }
+                for i in (8..15).rev() {
+                    if (ref_res >> i) & 1 != 0 {
+                        ref_res ^= 0x11bu16 << (i - 8);
+                    }
+                }
+                assert_eq!(gf256_mul(a, b), ref_res as u8);
+            }
+        }
+        // Verify GR(2^64, 8) identities including zero terms and full reduction.
+        let a = Gr64([3, 0, 5, 0, 7, 11, 0, u64::MAX]);
+        let b = Gr64([0, 9, 0, 13, 17, 0, 19, 23]);
+        let c = Gr64([1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(a.mul(&Gr64::ZERO), Gr64::ZERO);
+        assert_eq!(Gr64::ZERO.mul(&b), Gr64::ZERO);
+        assert_eq!(a.mul(&Gr64::ONE), a);
+        assert_eq!(a.mul(&b), b.mul(&a));
+        assert_eq!(a.mul(&b).mul(&c), a.mul(&b.mul(&c)));
+        assert_eq!(a.mul(&b.add(&c)), a.mul(&b).add(&a.mul(&c)));
+        assert_eq!(CHECK_POLY_COUNT, 16);
     }
 }

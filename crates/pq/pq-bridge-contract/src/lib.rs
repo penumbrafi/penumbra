@@ -182,10 +182,14 @@ fn validate_next_validators(value: &[u8]) -> Result<Vec<ValidatorEntry>, Contrac
     if new_validators.is_empty() {
         return Err(ContractError::EmptyValidatorSet);
     }
+    let mut seen_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
     let mut total_stake: u128 = 0;
     for v in &new_validators {
         if v.voting_power == 0 {
             return Err(ContractError::EmptyValidatorSet);
+        }
+        if !seen_ids.insert(v.validator_id) {
+            return Err(ContractError::Verifier(VerifyError::DuplicateSigner));
         }
         total_stake = total_stake
             .checked_add(v.voting_power as u128)
@@ -552,4 +556,25 @@ pub fn call_rotate_epoch_bytes(
     let new_epoch = state.rotate_validator_set_bytes(rotation_bytes)?;
     let next_state = postcard::to_allocvec(&state).map_err(|_| ContractError::CodecError)?;
     Ok((next_state, new_epoch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_next_validators_rejects_duplicate_validator_id() {
+        let v = ValidatorEntry {
+            validator_id: [0x42u8; 16],
+            base_view: 0,
+            upper_depth: 4,
+            epoch_root: [0x11u8; 16],
+            voting_power: 100,
+        };
+        let bytes = postcard::to_allocvec(&alloc::vec![v, v]).unwrap();
+        assert_eq!(
+            validate_next_validators(&bytes),
+            Err(ContractError::Verifier(VerifyError::DuplicateSigner))
+        );
+    }
 }

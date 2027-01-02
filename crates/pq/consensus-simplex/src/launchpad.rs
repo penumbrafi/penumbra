@@ -899,6 +899,12 @@ impl TokenLaunchpad {
             slot_high = slot_high.max(uniform_price);
             slot_low = slot_low.min(uniform_price);
             for s in &sells {
+                let filled_amount_in = if sold_tokens < total_tokens_in {
+                    (((s.amount_in as u128) * sold_tokens) / total_tokens_in)
+                        .min(u64::MAX as u128) as u64
+                } else {
+                    s.amount_in
+                };
                 let gross = (((s.amount_in as u128) * total_gross_quote) / total_tokens_in)
                     .min(u64::MAX as u128) as u64;
                 let fee = ((gross as u128) * (token.fee_bps as u128) / 10_000) as u64;
@@ -909,7 +915,7 @@ impl TokenLaunchpad {
                 let rec = BatchFillReceipt {
                     trader: s.trader.clone(),
                     is_buy: false,
-                    amount_in: s.amount_in,
+                    amount_in: filled_amount_in,
                     amount_out: net_out,
                     fee_to_treasury: fee,
                     uniform_clearing_price_micro: uniform_price,
@@ -1020,6 +1026,21 @@ impl TokenLaunchpad {
                 return Err(LaunchpadError::InvalidParams(
                     "market-maker ask crosses existing bid price".into(),
                 ));
+            }
+        }
+        if quote_reserve > 0 {
+            if let Some(lowest_ask) = token
+                .tranches
+                .iter()
+                .filter(|t| t.token_reserve > 0)
+                .map(|t| t.price_micro_quote)
+                .min()
+            {
+                if price_micro_quote > lowest_ask {
+                    return Err(LaunchpadError::InvalidParams(
+                        "market-maker bid crosses existing ask price".into(),
+                    ));
+                }
             }
         }
         let next_idx = token
@@ -2553,5 +2574,111 @@ mod tests {
             lp.add_market_maker_lp(&tok.token_id, "mm".into(), 1, 100_000, 0),
             Err(LaunchpadError::InvalidParams(_))
         ));
+    }
+
+    #[test]
+    fn mm_lp_rejects_bid_above_lowest_ask() {
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "BidCross".into(),
+                    symbol: "BXC".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 1_000_000,
+                    start_price_micro: 1_000_000,
+                    end_price_micro: 2_000_000,
+                    curve: CurveType::Linear,
+                    num_positions: 4,
+                    fee_bps: 0,
+                    charter_mode: CharterMode::BondingCurve,
+                    subscription_target_quote: None,
+                    permanent_treasury_bps: None,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let lowest_ask = lp.tokens[&tok.token_id]
+            .tranches
+            .iter()
+            .filter(|t| t.token_reserve > 0)
+            .map(|t| t.price_micro_quote)
+            .min()
+            .unwrap();
+        assert!(matches!(
+            lp.add_market_maker_lp(&tok.token_id, "mm".into(), lowest_ask + 1, 0, 10_000_000),
+            Err(LaunchpadError::InvalidParams(_))
+        ));
+        assert!(lp
+            .add_market_maker_lp(&tok.token_id, "mm".into(), lowest_ask, 0, 10_000_000)
+            .is_ok());
+    }
+
+    #[test]
+    fn partial_sell_batch_records_actual_filled_amount_in() {
+        let mut lp = TokenLaunchpad::new();
+        let tok = lp
+            .launch_token(
+                TokenLaunchParams {
+                    name: "PartSell".into(),
+                    symbol: "PSL".into(),
+                    quote_asset: "USDC".into(),
+                    total_supply: 1_000,
+                    start_price_micro: 100,
+                    end_price_micro: 200,
+                    curve: CurveType::Linear,
+                    num_positions: 2,
+                    fee_bps: 0,
+                    charter_mode: CharterMode::BondingCurve,
+                    subscription_target_quote: None,
+                    permanent_treasury_bps: None,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        // Buy 50 tokens first so circulating_supply == 50.
+        lp.execute_uniform_slot_batch(
+            &tok.token_id,
+            &[BatchOrder {
+                trader: "buyer".into(),
+                is_buy: true,
+                amount_in: 50 * 200,
+            }],
+            1,
+        )
+        .unwrap();
+        let circ_before = lp.tokens[&tok.token_id].circulating_supply;
+        assert!(circ_before > 0);
+        // Submit two sells totaling more than circulating_supply so sell fill is partial.
+        let s1 = circ_before;
+        let s2 = circ_before;
+        let receipts = lp
+            .execute_uniform_slot_batch(
+                &tok.token_id,
+                &[
+                    BatchOrder {
+                        trader: "s1".into(),
+                        is_buy: false,
+                        amount_in: s1,
+                    },
+                    BatchOrder {
+                        trader: "s2".into(),
+                        is_buy: false,
+                        amount_in: s2,
+                    },
+                ],
+                2,
+            )
+            .unwrap();
+        let sold_tokens = circ_before - lp.tokens[&tok.token_id].circulating_supply;
+        let filled_sum: u64 = receipts.iter().map(|r| r.amount_in).sum();
+        assert!(filled_sum <= sold_tokens, "filled_sum={filled_sum} > sold_tokens={sold_tokens}");
+        for r in &receipts {
+            assert!(
+                r.amount_in < s1,
+                "partial sell receipt must record filled qty, got {}",
+                r.amount_in
+            );
+        }
     }
 }

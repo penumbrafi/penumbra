@@ -121,9 +121,15 @@ struct InFlightGuard {
     channel_id: String,
     reserved_units: u64,
     settled: bool,
+    sse_tracker: Option<(Arc<std::sync::Mutex<SseUsageTracker>>, PathBuf)>,
 }
 
 impl InFlightGuard {
+    /// Settle on early drop if an attached SSE tracker recorded activity.
+    fn mark_tracker(&mut self, tracker: Arc<std::sync::Mutex<SseUsageTracker>>, state_path: PathBuf) {
+        self.sse_tracker = Some((tracker, state_path));
+    }
+
     /// Atomically reserve prepaid units on `channel_id` while holding the book lock
     /// and return a drop-safe guard plus the channel's `ai_tokens_per_credit`.
     fn reserve_locked(
@@ -140,6 +146,7 @@ impl InFlightGuard {
             channel_id,
             reserved_units,
             settled: false,
+            sse_tracker: None,
         };
         Some((guard, ai_tokens_per_credit))
     }
@@ -184,9 +191,28 @@ impl Drop for InFlightGuard {
         }
         self.settled = true;
         let reserved = self.reserved_units;
+        let tracked_tokens = self.sse_tracker.as_ref().and_then(|(t, _)| {
+            let mut tr = t.lock().ok()?;
+            tr.flush();
+            if tr.has_activity() {
+                Some(tr.resolved_tokens())
+            } else {
+                None
+            }
+        });
+        let persist_path = self.sse_tracker.as_ref().map(|(_, p)| p.clone());
+        let apply = move |ch: &mut ChannelState| {
+            let actual = tracked_tokens.map(|toks| toks.div_ceil(ch.ai_tokens_per_credit.max(1)).max(1));
+            release_and_settle_units(ch, reserved, actual);
+        };
         if let Ok(mut g) = self.inner.try_lock() {
             if let Some(ch) = g.book.channels.get_mut(&self.channel_id) {
-                release_and_settle_units(ch, reserved, None);
+                apply(ch);
+                if tracked_tokens.is_some() {
+                    if let Some(ref sp) = persist_path {
+                        let _ = save_book_atomic(sp, &g.book);
+                    }
+                }
             }
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let inner = self.inner.clone();
@@ -194,11 +220,37 @@ impl Drop for InFlightGuard {
             handle.spawn(async move {
                 let mut g = inner.lock().await;
                 if let Some(ch) = g.book.channels.get_mut(&cid) {
-                    release_and_settle_units(ch, reserved, None);
+                    apply(ch);
+                    if tracked_tokens.is_some() {
+                        if let Some(ref sp) = persist_path {
+                            let _ = save_book_atomic(sp, &g.book);
+                        }
+                    }
                 }
             });
         }
     }
+}
+
+fn save_book_atomic(state_path: &std::path::Path, book: &ProviderBook) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let bytes = serde_json::to_vec_pretty(book)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if let Some(dir) = state_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = state_path.with_extension("json.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, state_path)
 }
 
 /// Inject `"stream_options": { "include_usage": true }` when streaming if missing.
@@ -329,9 +381,13 @@ impl SseUsageTracker {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ProviderBook {
     channels: BTreeMap<String, ChannelState>,
+}
+
+fn is_channel_expiring_soon(height: u64, expiry_height: u64) -> bool {
+    height.saturating_add(EXPIRY_MARGIN_BLOCKS) >= expiry_height
 }
 
 struct Inner {
@@ -469,7 +525,7 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
         None => p.fetch_channel(&cid).await?,
     };
     let height = p.rpc("/status").await?["height"].as_u64().unwrap_or(0);
-    if height + EXPIRY_MARGIN_BLOCKS >= fetched.expiry_height {
+    if is_channel_expiring_soon(height, fetched.expiry_height) {
         return Err(err(StatusCode::PAYMENT_REQUIRED, "channel is about to expire"));
     }
     let upstream_model = p
@@ -506,24 +562,32 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
         None
     };
 
-    // Phase 3: atomically persist verified payment AND reserve prepaid in-flight units.
+    // Phase 3: stage and persist verified payment BEFORE mutating in-memory book, then reserve prepaid units.
     let (mut guard, ai_tokens_per_credit) = {
         let mut g = p.inner.lock().await;
+        let mut staged = g
+            .book
+            .channels
+            .get(&cid)
+            .cloned()
+            .unwrap_or_else(|| fetched.clone());
         let mut did_update_payment = false;
-        let ch = g.book.channels.entry(cid.clone()).or_insert_with(|| fetched.clone());
         if let Some(t) = verified_token {
-            if paid > ch.paid_units {
-                ch.paid_units = paid;
-                ch.token = Some(t);
+            if paid > staged.paid_units {
+                staged.paid_units = paid;
+                staged.token = Some(t);
                 did_update_payment = true;
             }
         }
-        let min_required_paid = ch.consumed_units.saturating_add(1);
-        let paid_units = ch.paid_units;
-        let credits = ch.credits;
-        let consumed_units = ch.consumed_units;
+        let min_required_paid = staged.consumed_units.saturating_add(1);
+        let paid_units = staged.paid_units;
+        let credits = staged.credits;
+        let consumed_units = staged.consumed_units;
         if did_update_payment {
-            p.save(&g.book)?;
+            let mut next_book = g.book.clone();
+            next_book.channels.insert(cid.clone(), staged.clone());
+            p.save(&next_book)?;
+            g.book = next_book;
         }
         if paid_units < min_required_paid {
             return Err(err(
@@ -534,7 +598,7 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
         if credits.saturating_sub(consumed_units) == 0 {
             return Err(err(StatusCode::PAYMENT_REQUIRED, "channel exhausted"));
         }
-        g.book.channels.entry(cid.clone()).or_insert_with(|| fetched.clone());
+        g.book.channels.entry(cid.clone()).or_insert(staged);
         InFlightGuard::reserve_locked(p.inner.clone(), &mut g.book, cid.clone(), 4)
             .ok_or_else(|| err(StatusCode::PAYMENT_REQUIRED, "pay for next unit before requesting"))?
     };
@@ -581,28 +645,44 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
         let mut upstream_stream = resp.bytes_stream();
         let sse_stream = async_stream::stream! {
             let mut guard = guard;
-            let mut tracker = SseUsageTracker::default();
+            let tracker = Arc::new(std::sync::Mutex::new(SseUsageTracker::default()));
+            guard.mark_tracker(tracker.clone(), prov.state_path.clone());
             let mut stream_err = false;
             let mut settled_done = false;
 
             while let Some(item) = upstream_stream.next().await {
                 match item {
                     Ok(chunk) => {
-                        tracker.push_bytes(&chunk);
-                        if tracker.saw_done && !settled_done {
+                        let done_tokens = {
+                            let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                            tr.push_bytes(&chunk);
+                            if tr.saw_done && !settled_done {
+                                Some(tr.resolved_tokens())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(toks) = done_tokens {
                             settled_done = true;
-                            prov.settle_and_save(
-                                &mut guard,
-                                &cid_stream,
-                                &fetched_stream,
-                                tracker.resolved_tokens(),
-                            )
-                            .await;
+                            prov.settle_and_save(&mut guard, &cid_stream, &fetched_stream, toks)
+                                .await;
                         }
                         yield Ok::<bytes::Bytes, std::io::Error>(chunk);
                     }
                     Err(e) => {
                         stream_err = true;
+                        let partial_tokens = {
+                            let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                            tr.flush();
+                            tr.has_activity().then(|| tr.resolved_tokens())
+                        };
+                        if let Some(toks) = partial_tokens {
+                            if !settled_done {
+                                settled_done = true;
+                                prov.settle_and_save(&mut guard, &cid_stream, &fetched_stream, toks)
+                                    .await;
+                            }
+                        }
                         yield Err(std::io::Error::new(std::io::ErrorKind::Other, e));
                         break;
                     }
@@ -610,18 +690,18 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
             }
 
             if !stream_err && !settled_done {
-                tracker.flush();
-                if tracker.has_activity() {
-                    prov.settle_and_save(
-                        &mut guard,
-                        &cid_stream,
-                        &fetched_stream,
-                        tracker.resolved_tokens(),
-                    )
-                    .await;
+                let final_tokens = {
+                    let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                    tr.flush();
+                    tr.has_activity().then(|| tr.resolved_tokens())
+                };
+                if let Some(toks) = final_tokens {
+                    prov.settle_and_save(&mut guard, &cid_stream, &fetched_stream, toks)
+                        .await;
                 }
             }
-            // If aborted, errored, or empty, `guard` drops here and releases `in_flight_units`.
+            // On early client disconnect (drop mid-stream), `InFlightGuard::drop` settles any
+            // recorded partial SSE activity before releasing `in_flight_units` (P3-02).
         };
 
         return Response::builder()
@@ -638,18 +718,24 @@ async fn chat(State(p): State<Prov>, headers: HeaderMap, Json(mut body): Json<se
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("upstream: {e}")))?;
     let mut g = p.inner.lock().await;
-    let ch = g.book.channels.entry(cid.clone()).or_insert(fetched);
+    let mut next_book = g.book.clone();
+    let ch = next_book.channels.entry(cid.clone()).or_insert(fetched);
     let tokens = out["usage"]["total_tokens"].as_u64().unwrap_or(0);
     let est_units = tokens.div_ceil(ch.ai_tokens_per_credit).max(1);
     let units = guard.settle_locked(ch, Some(est_units));
+    let credits = ch.credits;
+    let consumed = ch.consumed_units;
+    if let Err(e) = p.save(&next_book) {
+        guard.settled = false;
+        return Err(e);
+    }
+    g.book = next_book;
     out["penumbra_compute"] = serde_json::json!({
         "channel": cid,
         "request_units": units,
-        "consumed_units": ch.consumed_units,
-        "credits": ch.credits,
+        "consumed_units": consumed,
+        "credits": credits,
     });
-    let consumed = ch.consumed_units;
-    p.save(&g.book)?;
     Ok((
         [
             ("x-compute-consumed-units", consumed.to_string()),
@@ -700,13 +786,18 @@ async fn pay(State(p): State<Prov>, headers: HeaderMap) -> Result<Json<serde_jso
         }
     }
     let mut g = p.inner.lock().await;
-    let ch = g.book.channels.get_mut(&cid).ok_or_else(|| err(StatusCode::NOT_FOUND, "unknown channel"))?;
+    let mut next_book = g.book.clone();
+    let ch = next_book
+        .channels
+        .get_mut(&cid)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "unknown channel"))?;
     if paid > ch.paid_units {
         ch.paid_units = paid;
         ch.token = Some(token);
     }
     let v = serde_json::json!({ "channel": cid, "paid_units": ch.paid_units, "consumed_units": ch.consumed_units });
-    p.save(&g.book)?;
+    p.save(&next_book)?;
+    g.book = next_book;
     Ok(Json(v))
 }
 
@@ -1011,5 +1102,80 @@ mod tests {
                 "models_served": ["model-a", "model-b"],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn test_inflight_guard_drop_settles_partial_sse_activity_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("provider_state.json");
+        let cid = "ch_sse_partial_drop";
+        let mut ch = sample_channel(100, 4);
+        ch.ai_tokens_per_credit = 10;
+        let inner = make_inner(cid, ch);
+
+        {
+            let mut g = inner.lock().await;
+            let (mut guard, _) =
+                InFlightGuard::reserve_locked(inner.clone(), &mut g.book, cid.to_string(), 4)
+                    .expect("reservation");
+            let tracker = Arc::new(std::sync::Mutex::new(SseUsageTracker::default()));
+            // Simulate partial SSE content streamed before abrupt disconnect (no [DONE], no trailing newline).
+            {
+                let mut tr = tracker.lock().unwrap();
+                tr.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"12345678901234567890123\"}}]}");
+            }
+            guard.mark_tracker(tracker, state_path.clone());
+            drop(g); // release mutex so Drop takes the synchronous try_lock path
+            drop(guard);
+        }
+
+        // 23 bytes / 10 ai_tokens_per_credit rounded up = 3 units settled.
+        let g = inner.lock().await;
+        assert_eq!(g.book.channels[cid].in_flight_units, 0);
+        assert_eq!(g.book.channels[cid].consumed_units, 3);
+        let disk_book: ProviderBook =
+            serde_json::from_slice(&std::fs::read(&state_path).expect("state file written"))
+                .expect("valid json");
+        assert_eq!(disk_book.channels[cid].consumed_units, 3);
+        assert_eq!(disk_book.channels[cid].in_flight_units, 0);
+    }
+
+    #[tokio::test]
+    async fn test_pay_save_failure_does_not_mutate_in_memory_book_and_expiry_saturates() {
+        assert!(is_channel_expiring_soon(u64::MAX, u64::MAX));
+        assert!(is_channel_expiring_soon(u64::MAX - 10, u64::MAX));
+        assert!(!is_channel_expiring_soon(100, 200));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Point state_path inside a non-existent directory so atomic tmp creation fails.
+        let bad_state_path = dir.path().join("missing_parent").join("state.json");
+        let seed = [0x44u8; 32];
+        let credits = 50u64;
+        let root_hex = hex::encode(chain_hash(&seed, credits));
+        let tok2 = hex::encode(payword_token(&seed, credits, 2));
+        let cid = "ch_save_fail";
+        let mut ch = sample_channel(credits, 0);
+        ch.hash_root = root_hex;
+        let inner = make_inner(cid, ch);
+
+        let prov = Prov {
+            inner: inner.clone(),
+            state_path: bad_state_path,
+            provider_id: "prov1".to_string(),
+            pq_rpc: "http://127.0.0.1:1".to_string(),
+            upstream: "http://127.0.0.1:2".to_string(),
+            serve: BTreeMap::new(),
+            http: reqwest::Client::new(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-compute-channel", cid.parse().unwrap());
+        headers.insert("x-compute-paid-units", "2".parse().unwrap());
+        headers.insert("x-compute-token", tok2.parse().unwrap());
+
+        let res = pay(State(prov), headers).await;
+        assert!(res.is_err());
+        let g = inner.lock().await;
+        assert_eq!(g.book.channels[cid].paid_units, 0);
+        assert!(g.book.channels[cid].token.is_none());
     }
 }

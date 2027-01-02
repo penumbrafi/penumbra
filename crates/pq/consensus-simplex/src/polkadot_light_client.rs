@@ -57,6 +57,8 @@ pub enum PolkadotLcError {
     InsufficientQuorum { signed: u128, total: u128 },
     #[error("GRANDPA authority set empty")]
     EmptyAuthoritySet,
+    #[error("GRANDPA pending authority change already scheduled")]
+    PendingAuthorityChangeExists,
     #[error("Substrate trie proof error: {0}")]
     Trie(String),
     #[error("missing Asset Hub verified header #{0}")]
@@ -399,7 +401,9 @@ pub fn verify_grandpa_justification(
     let mut weight_map: HashMap<[u8; 32], u64> = HashMap::with_capacity(authorities.len());
     let mut total_weight: u128 = 0;
     for &(pk, w) in authorities {
-        weight_map.insert(pk, w);
+        if weight_map.insert(pk, w).is_some() {
+            return Err(PolkadotLcError::DuplicateAuthority);
+        }
         total_weight = total_weight.saturating_add(w as u128);
     }
     if total_weight == 0 {
@@ -529,7 +533,13 @@ pub fn verify_substrate_trie_proof(
         .get(&root)
         .ok_or_else(|| PolkadotLcError::Trie("root node missing from proof".into()))?;
 
+    const MAX_TRIE_DEPTH: usize = 128;
+    let mut depth = 0usize;
     loop {
+        depth += 1;
+        if depth > MAX_TRIE_DEPTH {
+            return Err(PolkadotLcError::Trie("max trie depth exceeded".into()));
+        }
         let mut c = ScaleCursor::new(cur_node);
         let hdr = c.u8()?;
 
@@ -618,8 +628,12 @@ pub fn verify_substrate_trie_proof(
                                 })?,
                         );
                     } else {
-                        // Inline child node (< 32 bytes): copy slice safely via db lookup fallback
-                        // by validating inline bytes directly.
+                        // Inline child node MUST be strictly < 32 bytes (and non-empty).
+                        if child_ref.is_empty() || child_ref.len() >= 32 {
+                            return Err(PolkadotLcError::Trie(
+                                "invalid inline child node length".into(),
+                            ));
+                        }
                         let inline_start = c.pos - child_ref.len();
                         target_child = Some(&c.buf[inline_start..c.pos]);
                     }
@@ -870,6 +884,13 @@ impl PolkadotLightClientStore {
         if let Some((ref next_auths, _)) = relay_hdr.scheduled_authority_change {
             if next_auths.is_empty() {
                 return Err(PolkadotLcError::EmptyAuthoritySet);
+            }
+            let pending_clears = rotated_before_verify || delayed_rotation_auths.is_some();
+            if self.pending_change.is_some()
+                && !pending_clears
+                && relay_hdr.forced_change_median.is_none()
+            {
+                return Err(PolkadotLcError::PendingAuthorityChangeExists);
             }
         }
 
@@ -1372,5 +1393,140 @@ mod tests {
         };
         store.apply_verified_header(&parsed, &just, &[leaf_node], true).expect("apply forced change");
         assert_eq!(store.pending_change.as_ref().unwrap().effective_block, 110);
+    }
+
+    #[test]
+    fn rejects_second_scheduled_change_inline_ge32_max_depth_and_dup_authority() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
+
+        // 1. Duplicate pk in verify_grandpa_justification authorities must be rejected.
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[0x31u8; 32]).unwrap();
+        let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let just_empty = GrandpaJustification {
+            round: 1,
+            target_hash: [0u8; 32],
+            target_number: 1,
+            precommits: vec![],
+            votes_ancestries: vec![],
+        };
+        assert!(matches!(
+            verify_grandpa_justification(&just_empty, &[(pk, 1), (pk, 1)], 1),
+            Err(PolkadotLcError::DuplicateAuthority)
+        ));
+
+        fn encode_compact(n: u64) -> Vec<u8> {
+            if n < 64 {
+                vec![(n as u8) << 2]
+            } else if n < (1 << 14) {
+                (((n as u16) << 2) | 1).to_le_bytes().to_vec()
+            } else if n < (1 << 30) {
+                (((n as u32) << 2) | 2).to_le_bytes().to_vec()
+            } else {
+                let b = n.to_le_bytes();
+                let mut len = 8usize;
+                while len > 4 && b[len - 1] == 0 {
+                    len -= 1;
+                }
+                let mut out = vec![(((len - 4) as u8) << 2) | 3];
+                out.extend_from_slice(&b[..len]);
+                out
+            }
+        }
+
+        // 2. Branch node with inline child length 33 (> 32) must be rejected.
+        let mut branch_bad = vec![0b1000_0000u8]; // branch, no val, partial len 0
+        branch_bad.extend_from_slice(&1u16.to_le_bytes()); // nibble 0 present
+        let fake_inline = vec![0x40u8; 33]; // >= 32 bytes, != 32 bytes
+        branch_bad.extend_from_slice(&encode_compact(fake_inline.len() as u64));
+        branch_bad.extend_from_slice(&fake_inline);
+        let root_bad = blake2b_256(&branch_bad);
+        assert!(matches!(
+            verify_substrate_trie_proof(root_bad, &[0x00u8; 4], &[branch_bad]),
+            Err(PolkadotLcError::Trie(_))
+        ));
+
+        // 3. Branch chain exceeding MAX_TRIE_DEPTH must return Err (no unbounded loop).
+        let key_zero = vec![0u8; 80];
+        let mut nodes: Vec<Vec<u8>> = Vec::new();
+        let mut next_hash = blake2b_256(&[0x00u8]);
+        nodes.push(vec![0x00u8]);
+        for _ in 0..135 {
+            let mut b = vec![0b1000_0000u8];
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&encode_compact(32));
+            b.extend_from_slice(&next_hash);
+            next_hash = blake2b_256(&b);
+            nodes.push(b);
+        }
+        assert!(matches!(
+            verify_substrate_trie_proof(next_hash, &key_zero, &nodes),
+            Err(PolkadotLcError::Trie(_))
+        ));
+
+        // 4. Second non-forced ScheduledChange while pending_change.is_some() must be rejected.
+        let mut store = PolkadotLightClientStore::default();
+        store.set_authorities(1, &[(pk, 1)]);
+        store.pending_change = Some(PendingAuthorityChange {
+            effective_block: 200,
+            authorities: vec![(format!("0x{}", hex::encode(pk)), 1)],
+        });
+        let key_nibbles = bytes_to_nibbles(&PASEO_PARAS_HEADS_1000_KEY);
+        let mut ah_raw = Vec::new();
+        ah_raw.extend_from_slice(&[0u8; 32]);
+        ah_raw.extend_from_slice(&encode_compact(1));
+        ah_raw.extend_from_slice(&[0u8; 32]);
+        ah_raw.extend_from_slice(&[0u8; 32]);
+        ah_raw.extend_from_slice(&encode_compact(0));
+        let mut head_data = encode_compact(ah_raw.len() as u64);
+        head_data.extend_from_slice(&ah_raw);
+        let mut leaf_node = Vec::new();
+        leaf_node.push(0x40 | 63);
+        leaf_node.push((key_nibbles.len() - 63) as u8);
+        for pair in key_nibbles.chunks(2) {
+            leaf_node.push((pair[0] << 4) | pair.get(1).copied().unwrap_or(0));
+        }
+        leaf_node.extend_from_slice(&encode_compact(head_data.len() as u64));
+        leaf_node.extend_from_slice(&head_data);
+        let state_root = blake2b_256(&leaf_node);
+
+        let mut frnk = vec![1u8]; // non-forced ScheduledChange
+        frnk.extend_from_slice(&encode_compact(1));
+        frnk.extend_from_slice(&pk);
+        frnk.extend_from_slice(&1u64.to_le_bytes());
+        frnk.extend_from_slice(&50u32.to_le_bytes());
+        let mut digest = encode_compact(1);
+        digest.push(4u8);
+        digest.extend_from_slice(b"FRNK");
+        digest.extend_from_slice(&encode_compact(frnk.len() as u64));
+        digest.extend_from_slice(&frnk);
+        let mut hdr_raw = Vec::new();
+        hdr_raw.extend_from_slice(&[0u8; 32]);
+        hdr_raw.extend_from_slice(&encode_compact(100));
+        hdr_raw.extend_from_slice(&state_root);
+        hdr_raw.extend_from_slice(&[0u8; 32]);
+        hdr_raw.extend_from_slice(&digest);
+        let parsed = decode_substrate_header(&hdr_raw).unwrap();
+        let mut msg = vec![1u8];
+        msg.extend_from_slice(&parsed.header_hash);
+        msg.extend_from_slice(&parsed.number.to_le_bytes());
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        let sig: [u8; 64] = kp.sign(&msg).as_ref().try_into().unwrap();
+        let just = GrandpaJustification {
+            round: 1,
+            target_hash: parsed.header_hash,
+            target_number: parsed.number,
+            precommits: vec![GrandpaSignedPrecommit {
+                target_hash: parsed.header_hash,
+                target_number: parsed.number,
+                signature: sig,
+                id: pk,
+            }],
+            votes_ancestries: vec![],
+        };
+        assert!(matches!(
+            store.apply_verified_header(&parsed, &just, &[leaf_node], false),
+            Err(PolkadotLcError::PendingAuthorityChangeExists)
+        ));
     }
 }

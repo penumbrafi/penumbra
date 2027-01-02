@@ -220,4 +220,35 @@ impl Cs {
         }
         crate::keys::blake3_hash(b"penumbra2-r1cs-shape-v2", &h)
     }
+
+    /// Zeroize all witness and assignment values in memory.
+    pub fn zeroize(&mut self) {
+        if let Some(vals) = &mut self.values {
+            for x in vals.iter_mut() {
+                // SAFETY: `x` is a valid, aligned, uniquely borrowed reference to `F`.
+                unsafe { core::ptr::write_volatile(x, F::zero()) };
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Cs {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroize_clears_prover_values() {
+        let mut cs = Cs::new_prover();
+        let v = cs.witness(|| F::from(0xCAFE_BABEu128));
+        assert_eq!(cs.values.as_ref().unwrap()[v.0], F::from(0xCAFE_BABEu128));
+        cs.zeroize();
+        assert!(cs.values.as_ref().unwrap().iter().all(|&x| x == F::zero()));
+    }
 }

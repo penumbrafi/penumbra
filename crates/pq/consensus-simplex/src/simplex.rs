@@ -148,6 +148,15 @@ impl SimplexBlockHeader {
         let bytes = postcard::to_allocvec(self).expect("serialize block header");
         blake3_hash(b"penumbra2-simplex-header-v1", &bytes)
     }
+
+    /// Chain-ID-bound header digest to prevent cross-chain header/vote replay (`P2-06`).
+    pub fn digest_for_chain(&self, chain_id_hash: &Hash32) -> Hash32 {
+        let bytes = postcard::to_allocvec(self).expect("serialize block header");
+        let mut pre = Vec::with_capacity(32 + bytes.len());
+        pre.extend_from_slice(chain_id_hash);
+        pre.extend_from_slice(&bytes);
+        blake3_hash(b"penumbra2-simplex-header-chain-v2", &pre)
+    }
 }
 
 /// Public registry entry for one PQ validator in an epoch (`EpochRegistration` + bonded voting power).

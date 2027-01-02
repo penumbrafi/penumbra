@@ -966,6 +966,23 @@ impl EpochRotationPlan {
                 "cannot rotate across different Zcash networks".into(),
             ));
         }
+        if old_vault.shard_index != new_vault.shard_index {
+            return Err(ZcashPqCustodyError::RotationMismatch(format!(
+                "shard index mismatch: old={} vs new={}",
+                old_vault.shard_index, new_vault.shard_index
+            )));
+        }
+        if old_vault.total_shards != new_vault.total_shards {
+            return Err(ZcashPqCustodyError::RotationMismatch(format!(
+                "total shards mismatch: old={} vs new={}",
+                old_vault.total_shards, new_vault.total_shards
+            )));
+        }
+        if old_vault.script_commitment == new_vault.script_commitment {
+            return Err(ZcashPqCustodyError::RotationMismatch(
+                "new vault script commitment must differ from old vault".into(),
+            ));
+        }
         if new_vault.epoch <= old_vault.epoch {
             return Err(ZcashPqCustodyError::RotationMismatch(format!(
                 "new epoch {} must be > old epoch {}",
@@ -982,6 +999,26 @@ impl EpochRotationPlan {
             to_address: new_vault.pq_address.clone(),
         })
     }
+
+    /// Canonical domain-separated sighash binding this rotation plan's source and destination
+    /// vault commitments, epochs, and shard index.
+    pub fn canonical_sighash(&self) -> [u8; 32] {
+        let mut buf = Vec::with_capacity(84);
+        buf.extend_from_slice(&self.from_epoch.to_le_bytes());
+        buf.extend_from_slice(&self.to_epoch.to_le_bytes());
+        buf.extend_from_slice(&self.shard_index.to_le_bytes());
+        buf.extend_from_slice(&self.from_commitment);
+        buf.extend_from_slice(&self.to_commitment);
+        blake3_hash(b"penumbra2-zcash-pq-epoch-sweep-v1", &buf)
+    }
+}
+
+/// Compute the canonical rotation sweep sighash binding `old_vault` and `new_vault`.
+pub fn epoch_rotation_sighash(
+    old_vault: &WeightedBonsaiVault,
+    new_vault: &WeightedBonsaiVault,
+) -> Result<[u8; 32], ZcashPqCustodyError> {
+    Ok(EpochRotationPlan::new(old_vault, new_vault)?.canonical_sighash())
 }
 
 /// Verify an epoch-rotation sweep spend authorized by `old_vault`'s weighted Bonsai quorum.
@@ -992,6 +1029,11 @@ pub fn verify_epoch_sweep(
     unlock_script: &[u8],
 ) -> Result<(EpochRotationPlan, VerifiedPqSpend), ZcashPqCustodyError> {
     let plan = EpochRotationPlan::new(old_vault, new_vault)?;
+    if *sweep_sighash != plan.canonical_sighash() {
+        return Err(ZcashPqCustodyError::RotationMismatch(
+            "sweep sighash does not bind old_vault and new_vault script commitments".into(),
+        ));
+    }
     let verified = old_vault.verify_weighted_pq_spend(sweep_sighash, unlock_script)?;
     Ok((plan, verified))
 }
@@ -1538,7 +1580,7 @@ mod tests {
         let v1 = WeightedBonsaiVault::from_validators(1, 0, 1, ZcashPqNetwork::Regtest, &e1_vals, None).unwrap();
         assert_ne!(v0.script_commitment, v1.script_commitment);
 
-        let sweep_hash = [0x99u8; 32];
+        let sweep_hash = epoch_rotation_sighash(&v0, &v1).unwrap();
         let mut sweep_sigs = BTreeMap::new();
         sweep_sigs.insert(0, s[0].sign_sighash(&sweep_hash, SIGHASH_ALL_BYTE).unwrap());
         sweep_sigs.insert(1, s[1].sign_sighash(&sweep_hash, SIGHASH_ALL_BYTE).unwrap());
@@ -1548,6 +1590,24 @@ mod tests {
         assert_eq!(plan.from_epoch, 0);
         assert_eq!(plan.to_epoch, 1);
         assert_eq!(verified.verified_signatures, 2);
+
+        // Regression (P3-17): mismatched shard_index, total_shards, identical commitment,
+        // or unbound sweep_sighash must be rejected.
+        let v1_other_shard = WeightedBonsaiVault::from_validators(1, 1, 2, ZcashPqNetwork::Regtest, &e1_vals, None).unwrap();
+        assert!(EpochRotationPlan::new(&v0, &v1_other_shard).is_err());
+        let v1_other_total = WeightedBonsaiVault::from_validators(1, 0, 2, ZcashPqNetwork::Regtest, &e1_vals, None).unwrap();
+        assert!(EpochRotationPlan::new(&v0, &v1_other_total).is_err());
+        let v1_same_commit = WeightedBonsaiVault::from_validators(1, 0, 1, ZcashPqNetwork::Regtest, &e0_vals, None).unwrap();
+        assert!(EpochRotationPlan::new(&v0, &v1_same_commit).is_err());
+        let bad_hash = [0x99u8; 32];
+        let mut bad_sigs = BTreeMap::new();
+        bad_sigs.insert(0, s[0].sign_sighash(&bad_hash, SIGHASH_ALL_BYTE).unwrap());
+        bad_sigs.insert(1, s[1].sign_sighash(&bad_hash, SIGHASH_ALL_BYTE).unwrap());
+        let bad_spend = v0.assemble_unlock_script(&bad_hash, &bad_sigs).unwrap();
+        assert!(matches!(
+            verify_epoch_sweep(&v0, &v1, &bad_hash, &bad_spend.unlock_script),
+            Err(ZcashPqCustodyError::RotationMismatch(_))
+        ));
 
         // Epoch-0 unlock script must be rejected when replayed against epoch-1 commitment.
         assert!(v1.verify_weighted_pq_spend(&sweep_hash, &sweep_spend.unlock_script).is_err());

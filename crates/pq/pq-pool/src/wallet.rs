@@ -16,11 +16,35 @@ pub struct TrackedNote {
     pub spent: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PqWalletFile {
     pub seed_hex: String,
     pub next_diversifier: u32,
     pub notes: Vec<TrackedNote>,
+}
+
+impl std::fmt::Debug for PqWalletFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PqWalletFile")
+            .field("seed_hex", &"[REDACTED]")
+            .field("next_diversifier", &self.next_diversifier)
+            .field("notes_len", &self.notes.len())
+            .finish()
+    }
+}
+
+impl zeroize::Zeroize for PqWalletFile {
+    fn zeroize(&mut self) {
+        self.seed_hex.zeroize();
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for PqWalletFile {}
+
+impl Drop for PqWalletFile {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.seed_hex);
+    }
 }
 
 impl PqWalletFile {
@@ -38,6 +62,20 @@ impl PqWalletFile {
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path)
+                .map_err(|e| format!("stat wallet: {e}"))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "refusing to load wallet with insecure permissions {:04o} (expected no group/other access)",
+                    mode & 0o777
+                ));
+            }
+        }
         let txt = std::fs::read_to_string(path).map_err(|e| format!("read wallet: {e}"))?;
         serde_json::from_str(&txt).map_err(|e| format!("parse wallet: {e}"))
     }
@@ -232,5 +270,30 @@ mod tests {
         assert_eq!(big_plans.len(), 1);
         assert_eq!(big_idx, vec![1]);
         assert_eq!(big_total, u64::MAX);
+    }
+
+    #[test]
+    fn wallet_debug_redacts_seed_and_load_rejects_permissive_mode() {
+        let w = PqWalletFile::generate_new([0xABu8; 32]);
+        let dbg = format!("{w:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&w.seed_hex));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = std::env::temp_dir().join(format!(
+                "penumbra2_wallet_perm_test_{}.json",
+                std::process::id()
+            ));
+            w.save(&path).expect("save wallet with 0600");
+            assert!(PqWalletFile::load(&path).is_ok());
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            assert!(PqWalletFile::load(&path).is_err());
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

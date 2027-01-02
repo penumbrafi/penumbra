@@ -1753,13 +1753,59 @@ impl LendingMarginEngine {
                 slice.accrued_interest_micro = 0;
                 slice.folded_interest_micro = 0;
             }
-            // Residual debt is still paid out (principal is `lent_micro`, i.e.
-            // unspent cash): un-lend it and restore it to the lender's `available`.
-            // Only the interest portion of the residual is written down.
-            for (offer_id, orig_prin) in residual {
+            // Terminal bad-debt write-down: residual principal is NOT unspent cash.
+            // Never restore unbacked `orig_prin` to `offer.available_micro`; cover any
+            // shortfall only pro-rata out of `mkt.reserve_buffer_micro` (mirroring
+            // `close_margin_inner`).
+            let total_residual: u128 = residual.iter().map(|(_, p)| *p as u128).sum();
+            let reserve_avail = self
+                .markets
+                .get(&market_id)
+                .map(|m| m.reserve_buffer_micro as u128)
+                .unwrap_or(0);
+            let draw_quote_u128 = if is_long {
+                total_residual.min(reserve_avail)
+            } else {
+                let buf_in_debt = reserve_avail.saturating_mul(MICRO) / mark.max(1);
+                let draw_debt = total_residual.min(buf_in_debt);
+                (draw_debt.saturating_mul(mark).div_ceil(MICRO)).min(reserve_avail)
+            };
+            let cover_u128 = if is_long {
+                draw_quote_u128
+            } else {
+                (draw_quote_u128.saturating_mul(MICRO) / mark.max(1)).min(total_residual)
+            };
+            if draw_quote_u128 > 0 {
+                if let Some(mkt) = self.markets.get_mut(&market_id) {
+                    mkt.reserve_buffer_micro = mkt
+                        .reserve_buffer_micro
+                        .saturating_sub(draw_quote_u128.min(u64::MAX as u128) as u64);
+                }
+            }
+            let mut shares: Vec<u128> = if total_residual == 0 || cover_u128 == 0 {
+                vec![0u128; residual.len()]
+            } else {
+                residual
+                    .iter()
+                    .map(|(_, p)| (cover_u128.saturating_mul(*p as u128) / total_residual).min(*p as u128))
+                    .collect()
+            };
+            let mut rem_cov = cover_u128.saturating_sub(shares.iter().copied().sum::<u128>());
+            for i in (0..shares.len()).rev() {
+                if rem_cov == 0 {
+                    break;
+                }
+                let room = (residual[i].1 as u128).saturating_sub(shares[i]);
+                let add = rem_cov.min(room);
+                shares[i] = shares[i].saturating_add(add);
+                rem_cov = rem_cov.saturating_sub(add);
+            }
+            for ((offer_id, orig_prin), paid_u128) in residual.into_iter().zip(shares) {
                 if let Some(offer) = self.offers.iter_mut().find(|o| o.offer_id == offer_id) {
                     offer.lent_micro = offer.lent_micro.saturating_sub(orig_prin);
-                    offer.available_micro = offer.available_micro.saturating_add(orig_prin);
+                    offer.available_micro = offer
+                        .available_micro
+                        .saturating_add(paid_u128.min(u64::MAX as u128) as u64);
                 }
             }
             rem_debt = 0;
@@ -2512,8 +2558,11 @@ mod tests {
         let half = total_owed / 2;
         eng2.bid_liquidation_auction(pos.id, "k1".into(), half, 37).unwrap();
         eng2.bid_liquidation_auction(pos.id, "k2".into(), total_owed - half, 38).unwrap();
-        assert!(eng2.offers[0].available_micro >= 100_000_000);
-        assert!(eng2.offers[1].available_micro >= 100_000_000);
+        // At mark $0.50, 300M collateral is worth ~$150M against $200M borrowed (underwater).
+        // With zero reserve buffer, lenders receive only backed collateral proceeds — NEVER
+        // unbacked phantom principal (P3-01).
+        let total_avail = eng2.offers[0].available_micro + eng2.offers[1].available_micro;
+        assert!(total_avail > 0 && total_avail < 200_000_000, "unexpected backed payout: {total_avail}");
         assert_eq!(eng2.offers[0].lent_micro, 0);
         assert_eq!(eng2.offers[1].lent_micro, 0);
     }
@@ -2734,5 +2783,56 @@ mod tests {
             .price_window
             .iter()
             .all(|&(px, _)| px <= 1_150_000));
+    }
+
+    #[test]
+    fn bid_liquidation_auction_bad_debt_does_not_restore_unbacked_principal() {
+        let mut eng = LendingMarginEngine::new();
+        let o1 = eng
+            .post_offer("UM-USDC", "lender-a".into(), "USDC".into(), 100_000_000, 1200, 3.0, 30, 1)
+            .unwrap();
+        let (pos, _) = eng
+            .open_margin("UM-USDC", true, 50_000_000, 2.0, 1_500, "alice".into(), 2)
+            .unwrap();
+        assert_eq!(pos.matched_loans.len(), 1);
+        let init_avail = eng
+            .offers
+            .iter()
+            .find(|o| o.offer_id == o1.offer_id)
+            .unwrap()
+            .available_micro;
+        let orig_prin = pos.matched_loans[0].principal_micro;
+
+        // Zero reserve buffer so terminal bad debt has ZERO backed reserve draw.
+        eng.markets.get_mut("UM-USDC").unwrap().reserve_buffer_micro = 0;
+
+        // Force position into an active auction where collateral is completely exhausted
+        // with residual unpaid debt (mark price far below debt / collateral).
+        let crash_mark = 100_000u64; // 0.10 USDC
+        eng.markets.get_mut("UM-USDC").unwrap().mark_price_micro = crash_mark;
+        eng.sweep_liquidations("UM-USDC", 100);
+
+        let (debt_rem, col_rem) = {
+            let p = eng.positions.iter().find(|p| p.id == pos.id).unwrap();
+            let a = p.auction.as_ref().unwrap();
+            (a.debt_remaining_micro, a.collateral_remaining_micro)
+        };
+        assert!(col_rem > 0 && debt_rem > 0);
+        // Check that seizing all remaining collateral at crash_mark leaves residual debt.
+        let (_fill, res) = eng
+            .bid_liquidation_auction(pos.id, "liq-keeper".into(), debt_rem, 101)
+            .unwrap();
+        assert_eq!(res.status, "liquidated");
+
+        let offer_after = eng.offers.iter().find(|o| o.offer_id == o1.offer_id).unwrap();
+        assert_eq!(offer_after.lent_micro, 0, "residual principal must be written down");
+        let restored = offer_after.available_micro.saturating_sub(init_avail);
+        // Only actual backed repayment (derived from collateral at discounted auction price)
+        // may enter offer.available_micro — never unbacked orig_prin!
+        let max_backed = ((col_rem as u128) * (crash_mark as u128) / MICRO) as u64;
+        assert!(
+            restored <= max_backed && restored < orig_prin,
+            "unbacked principal leaked to available_micro: restored={restored}, max_backed={max_backed}, orig_prin={orig_prin}"
+        );
     }
 }

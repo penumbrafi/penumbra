@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::pq_transport::{BonsaiKeyPair, PqAuthSession, BONSAI_PK_BYTES};
+use crate::pq_transport::{BonsaiKeyPair, PeerRateLimiter, PqAuthSession, BONSAI_PK_BYTES};
 use crate::qmdb::{QmdbOp, QmdbStore};
 use crate::replicated::validator_bonsai_keypair_from_seed;
 use crate::simplex::{
@@ -216,7 +216,12 @@ struct PersistedCheckpoint {
 }
 
 const MAX_P2P_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SINGLE_TX_BYTES: usize = 1024 * 1024;
 const MAX_P2P_CONCURRENT_HANDSHAKES: usize = 32;
+const MAX_P2P_FRAMES_PER_SEC_PER_PEER: u32 = 500;
+const MAX_P2P_BYTES_PER_SEC_PER_PEER: usize = 32 * 1024 * 1024;
+const MAX_P2P_PULL_REQS_PER_SEC_PER_PEER: u32 = 64;
+const MAX_P2P_PULL_BYTES_PER_SEC_PER_PEER: usize = 32 * 1024 * 1024;
 const P2P_ACTOR_QUEUE_CAP: usize = 4096;
 const P2P_OUTBOX_CAP: usize = 256;
 
@@ -661,6 +666,16 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
     let srv_kp = my_bonsai_kp.clone();
     let srv_pks = peer_bonsai_pks.clone();
     let handshake_sem = Arc::new(tokio::sync::Semaphore::new(MAX_P2P_CONCURRENT_HANDSHAKES));
+    let peer_limiters: Arc<Vec<std::sync::Mutex<PeerRateLimiter>>> = Arc::new(
+        (0..n)
+            .map(|_| {
+                std::sync::Mutex::new(PeerRateLimiter::new(
+                    MAX_P2P_FRAMES_PER_SEC_PER_PEER,
+                    MAX_P2P_BYTES_PER_SEC_PER_PEER,
+                ))
+            })
+            .collect(),
+    );
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -671,6 +686,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                     let tx = net_tx.clone();
                     let kp = srv_kp.clone();
                     let pks = srv_pks.clone();
+                    let limiters = peer_limiters.clone();
                     tokio::spawn(async move {
                         let sess_res = tokio::time::timeout(
                             Duration::from_secs(10),
@@ -680,7 +696,22 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                         drop(permit);
                         if let Ok(Ok(mut sess)) = sess_res {
                             let peer_idx = sess.peer_index;
+                            if peer_idx >= limiters.len() {
+                                return;
+                            }
                             while let Ok(buf) = sess.reader.recv_frame(MAX_P2P_FRAME_BYTES).await {
+                                let allowed = limiters[peer_idx]
+                                    .lock()
+                                    .map(|mut l| l.allow(buf.len()))
+                                    .unwrap_or(false);
+                                if !allowed {
+                                    tracing::warn!(
+                                        validator = srv_index,
+                                        peer = peer_idx,
+                                        "rate-limited P2P peer stream prior to decode"
+                                    );
+                                    continue;
+                                }
                                 if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
                                     if tx.try_send(ActorCmd::Net { from: peer_idx, msg }).is_err()
                                         && tx.is_closed()
@@ -758,6 +789,15 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         pending_compact: BTreeMap::new(),
         recent_txs: VecDeque::new(),
         received_shards: BTreeMap::new(),
+        proposal_tx_ids: BTreeMap::new(),
+        pull_limiters: (0..n)
+            .map(|_| {
+                PeerRateLimiter::new(
+                    MAX_P2P_PULL_REQS_PER_SEC_PER_PEER,
+                    MAX_P2P_PULL_BYTES_PER_SEC_PER_PEER,
+                )
+            })
+            .collect(),
         notarizes: BTreeMap::new(),
         finalizes: BTreeMap::new(),
         nullifies: BTreeMap::new(),
@@ -795,6 +835,7 @@ struct PendingP2pCompactAssembly {
     header: SimplexBlockHeader,
     header_digest: Hash32,
     tx_ids: Vec<Hash32>,
+    tx_id_set: HashSet<Hash32>,
     my_shard: ZodaShard,
     resolved: BTreeMap<Hash32, Vec<u8>>,
     shards: BTreeMap<usize, ZodaShard>,
@@ -841,6 +882,10 @@ struct SimplexP2pActor {
     pending_compact: BTreeMap<u64, PendingP2pCompactAssembly>,
     recent_txs: VecDeque<(Hash32, Vec<u8>)>,
     received_shards: BTreeMap<(u64, Hash32), ZodaShard>,
+    /// Exact tx IDs belonging to each known `(view, header_digest)` to block mempool exfiltration (`P2-03`).
+    proposal_tx_ids: BTreeMap<(u64, Hash32), HashSet<Hash32>>,
+    /// Per-peer rate limiters for `RequestProposalTxs` / `ProposalTxs` (`P2-15`).
+    pull_limiters: Vec<PeerRateLimiter>,
     notarizes: BTreeMap<u64, BTreeMap<usize, (Hash32, NotarizeVote)>>,
     finalizes: BTreeMap<u64, BTreeMap<usize, FinalizeFastVote>>,
     nullifies: BTreeMap<u64, BTreeMap<usize, NullifyVote>>,
@@ -1056,17 +1101,25 @@ impl SimplexP2pActor {
                 if reply_peer >= self.peers.len() || reply_peer == self.my_index {
                     return;
                 }
-                let known = self
-                    .proposals
-                    .get(&view)
-                    .is_some_and(|p| p.header_digest == header_digest)
-                    || self.received_shards.contains_key(&(view, header_digest));
-                if !known {
+                let approx = tx_ids.len().saturating_mul(32);
+                if !self
+                    .pull_limiters
+                    .get_mut(reply_peer)
+                    .is_some_and(|l| l.allow(approx))
+                {
                     return;
                 }
+                // Filter strictly to tx IDs known to belong to `(view, header_digest)` (blocks
+                // arbitrary unproposed mempool exfiltration, `P2-03`).
+                let Some(allowed_ids) = self.proposal_tx_ids.get(&(view, header_digest)) else {
+                    return;
+                };
                 let mut tx_blobs = Vec::new();
                 let mut total_bytes = 0usize;
                 for id in &tx_ids {
+                    if !allowed_ids.contains(id) {
+                        continue;
+                    }
                     if let Some(b) = self.lookup_tx(id) {
                         if total_bytes.saturating_add(b.len()) > MAX_P2P_FRAME_BYTES - 4096 {
                             break;
@@ -1095,6 +1148,22 @@ impl SimplexP2pActor {
                 if tx_blobs.len() > MAX_MEMPOOL_TXS {
                     return;
                 }
+                let total_bytes: usize = tx_blobs
+                    .iter()
+                    .map(|b| b.len())
+                    .fold(0usize, |a, b| a.saturating_add(b));
+                if total_bytes > MAX_P2P_FRAME_BYTES {
+                    return;
+                }
+                if let Some(peer) = from_peer {
+                    if !self
+                        .pull_limiters
+                        .get_mut(peer)
+                        .is_some_and(|l| l.allow(total_bytes))
+                    {
+                        return;
+                    }
+                }
                 let ready = {
                     let Some(a) = self.pending_compact.get_mut(&view) else {
                         return;
@@ -1103,8 +1172,11 @@ impl SimplexP2pActor {
                         return;
                     }
                     for b in tx_blobs {
+                        if b.is_empty() || b.len() > MAX_SINGLE_TX_BYTES {
+                            continue;
+                        }
                         let k = tx_waiter_key(&b);
-                        if a.tx_ids.contains(&k) {
+                        if a.tx_id_set.contains(&k) {
                             a.resolved.insert(k, b);
                         }
                     }
@@ -1453,6 +1525,8 @@ impl SimplexP2pActor {
         }
         self.received_shards
             .insert((view, header_digest), encoded_da.shards[self.my_index].clone());
+        self.proposal_tx_ids
+            .insert((view, header_digest), tx_ids.iter().copied().collect());
 
         for (i, &peer_addr) in self.peers.iter().enumerate() {
             if i == self.my_index {
@@ -1687,6 +1761,10 @@ impl SimplexP2pActor {
         let header_digest = header.digest();
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
+        self.proposal_tx_ids.insert(
+            (header.view, header_digest),
+            tx_blobs.iter().map(|b| tx_waiter_key(b)).collect(),
+        );
         self.finish_assembled_proposal(header, tx_blobs, shard, Instant::now());
     }
 
@@ -1706,6 +1784,9 @@ impl SimplexP2pActor {
         let header_digest = header.digest();
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
+        let tx_id_set: HashSet<Hash32> = tx_ids.iter().copied().collect();
+        self.proposal_tx_ids
+            .insert((header.view, header_digest), tx_id_set.clone());
 
         let mut resolved = BTreeMap::new();
         let mut missing = Vec::new();
@@ -1733,6 +1814,7 @@ impl SimplexP2pActor {
                 header,
                 header_digest,
                 tx_ids,
+                tx_id_set,
                 my_shard: shard,
                 resolved,
                 shards,
@@ -1912,6 +1994,8 @@ impl SimplexP2pActor {
         self.pending_compact.retain(|&v, _| v >= self.view);
         self.received_shards
             .retain(|&(v, _), _| v >= self.view.saturating_sub(4));
+        self.proposal_tx_ids
+            .retain(|&(v, _), _| v >= self.view.saturating_sub(4));
         self.notarizes.retain(|&v, _| v >= self.view);
         self.finalizes.retain(|&v, _| v >= self.view);
         self.nullifies.retain(|&v, _| v >= self.view);
@@ -1956,12 +2040,9 @@ impl SimplexP2pActor {
         }
         db.commit_batch(&ops)
             .map_err(|e| format!("QMDB commit_batch checkpoint failed: {e}"))?;
-        // Auto-compact superseded QMDB records on epoch boundaries only after checkpoint commit succeeds!
-        if cp.height > 0 && cp.height % cp.app.blocks_per_epoch == 0 {
-            if let Err(e) = db.prune_inactive() {
-                tracing::error!(height = cp.height, error = %e, "QMDB prune_inactive failed");
-            }
-        }
+        // Automatic `db.prune_inactive()` is intentionally disabled (`P2-12`): QMDB compaction
+        // must only run as an explicit offline/versioned state-root transition so live nodes
+        // cannot silently diverge or drop historical proofs.
         if let Some((h, shard)) = new_shard {
             if let Err(e) = db.save_zoda_shard(h, shard, self.zoda_retain_blocks) {
                 tracing::warn!(height = h, error = %e, "save_zoda_shard failed after checkpoint commit");
@@ -2489,5 +2570,164 @@ mod tests {
             assert_eq!(s.height, 1, "isolated validator {i} height");
             assert_eq!(s.state_root, expected_root, "isolated validator {i} state_root");
         }
+    }
+
+    #[test]
+    fn test_p2p_request_proposal_txs_blocks_mempool_exfiltration_and_rate_limits() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let peers = vec![addr, addr, addr, addr];
+        let mut peer_outboxes = Vec::new();
+        let mut rx_peer2 = None;
+        for i in 0..4 {
+            let (tx, rx) = mpsc::channel(8);
+            if i == 2 {
+                rx_peer2 = Some(rx);
+            }
+            peer_outboxes.push(Some(tx));
+        }
+        let mut rx_peer2 = rx_peer2.unwrap();
+        let node = SimplexValidatorNode::new(0, default_validator_seed(0), 0, EPOCH_UPPER_DEPTH);
+        let identities: Vec<ValidatorIdentity> = (0..4)
+            .map(|i| {
+                SimplexValidatorNode::new(i, default_validator_seed(i), 0, EPOCH_UPPER_DEPTH)
+                    .public_identity()
+            })
+            .collect();
+        let app = PqPoolApp::new(PqShieldedPool::new(), 4);
+        let snap = Arc::new(RwLock::new(P2pNodeSnapshot {
+            validator_index: 0,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            slot_ms: 0,
+            genesis_unix_ms: 0,
+            last_block_time_ms: 0,
+            last_block_tx_count: 0,
+            nullified_slots: 0,
+            mempool_len: 0,
+            validators: 4,
+            frost_threshold: 3,
+            zoda_k: 2,
+            zoda_n: 4,
+            anchor_root: app.pool.state_tree.root(),
+            state_root: app.pool.state_root(),
+            qmdb_root: [0u8; 32],
+            qmdb_log_bytes: 0,
+            last_zoda_root: [0u8; 32],
+            note_count: 0,
+            active_nullifiers: 0,
+            pruned_nullifiers: 0,
+            last_notarize_bytes: 0,
+            last_finalize_bytes: 0,
+            last_block_ms: 0.0,
+            pending_withdrawals: Vec::new(),
+            last_shard: None,
+        }));
+        let mut actor = SimplexP2pActor {
+            my_index: 0,
+            peers,
+            peer_outboxes,
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: true,
+            quorum: 3,
+            quorum_power: 3,
+            slot_ms: 0,
+            genesis_unix_ms: 0,
+            nullify_timeout_ms: 3000,
+            zoda_retain_blocks: 8,
+            node,
+            identities,
+            app,
+            qmdb: None,
+            wal_path: None,
+            height: 0,
+            view: 0,
+            last_header_digest: [0u8; 32],
+            last_zoda_root: [0u8; 32],
+            last_block_time_ms: 0,
+            last_block_tx_count: 0,
+            nullified_slots: 0,
+            last_notarize_bytes: 0,
+            last_finalize_bytes: 0,
+            last_block_ms: 0.0,
+            last_shard: None,
+            mempool: Vec::new(),
+            mempool_seen: HashSet::new(),
+            view_tx_pending_since_ms: None,
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            proposal_tx_ids: BTreeMap::new(),
+            pull_limiters: (0..4).map(|_| PeerRateLimiter::new(2, 1024)).collect(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            tx_waiters: HashMap::new(),
+            snapshot: snap,
+        };
+
+        let tx_proposed = b"proposed-tx".to_vec();
+        let tx_secret = b"unproposed-mempool-tx".to_vec();
+        let key_proposed = tx_waiter_key(&tx_proposed);
+        let key_secret = tx_waiter_key(&tx_secret);
+        actor.enqueue_mempool(tx_proposed.clone());
+        actor.enqueue_mempool(tx_secret.clone());
+
+        let hdr_digest = [0x42u8; 32];
+        let mut allowed = HashSet::new();
+        allowed.insert(key_proposed);
+        actor.proposal_tx_ids.insert((0, hdr_digest), allowed);
+
+        // Requesting an unproposed mempool tx MUST NOT serve it.
+        actor.handle_net(
+            Some(2),
+            P2pMessage::RequestProposalTxs {
+                view: 0,
+                header_digest: hdr_digest,
+                tx_ids: vec![key_secret],
+            },
+        );
+        assert!(
+            rx_peer2.try_recv().is_err(),
+            "unproposed mempool tx must not be exfiltrated via RequestProposalTxs"
+        );
+
+        // Requesting the actually proposed tx succeeds once (2nd pull call used).
+        actor.handle_net(
+            Some(2),
+            P2pMessage::RequestProposalTxs {
+                view: 0,
+                header_digest: hdr_digest,
+                tx_ids: vec![key_proposed, key_secret],
+            },
+        );
+        let raw = rx_peer2.try_recv().expect("expected ProposalTxs reply");
+        let reply: P2pMessage = postcard::from_bytes(&raw).expect("decode reply");
+        match reply {
+            P2pMessage::ProposalTxs { tx_blobs, .. } => {
+                assert_eq!(tx_blobs, vec![tx_proposed]);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        // 3rd request within the same second MUST be rate-limited.
+        actor.handle_net(
+            Some(2),
+            P2pMessage::RequestProposalTxs {
+                view: 0,
+                header_digest: hdr_digest,
+                tx_ids: vec![key_proposed],
+            },
+        );
+        assert!(
+            rx_peer2.try_recv().is_err(),
+            "3rd RequestProposalTxs within window must be rate-limited"
+        );
     }
 }

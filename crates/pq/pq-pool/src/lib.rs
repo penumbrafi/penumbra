@@ -43,7 +43,7 @@ pub use eddy_circuit::{
 pub use eddy_v2::{
     aggregate, aggregate_two, combine_linear_shares, combine_weighted_partials, decrypt,
     decrypt_weighted, decrypt_with_commitments, encrypt, encrypt_with_noise,
-    keygen_simulated_for_tests, lagrange_weights_mod_q, pre_decrypt, pre_decrypt_deterministic,
+    keygen_simulated_for_tests, lagrange_weights_mod_q, pre_decrypt,
     pre_decrypt_weighted, pre_decrypt_weighted_with_rng, pre_decrypt_with_rng, round_decrypt,
     verify_share, EddyV2Ciphertext, EddyV2DecryptShare, EddyV2Error, EddyV2Params,
     EddyV2PublicKey, EddyV2SecretKeyShare, DEFAULT_EDDY_DELTA, DEFAULT_EDDY_DIM,

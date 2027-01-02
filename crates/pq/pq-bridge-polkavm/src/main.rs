@@ -32,6 +32,7 @@ const MAX_CALLDATA_BYTES: usize = 256 * 1024;
 const MAX_STATE_BYTES: usize = 64 * 1024;
 const STATE_KEY: [u8; 32] = *b"penumbra2-pq-bridge-vault-v1\0\0\0\0";
 const COUNT_KEY: [u8; 32] = *b"penumbra2-pq-bridge-count-v1\0\0\0\0";
+const SETTLE_ONLY_COUNT_KEY: [u8; 32] = *b"penumbra2-pq-bridge-scnt-v1\0\0\0\0\0";
 const WUM_KEY: [u8; 32] = *b"penumbra2-pq-bridge-wum-v1\0\0\0\0\0\0";
 
 #[inline]
@@ -81,10 +82,10 @@ fn is_packet_processed(packet_id: &[u8; 32]) -> bool {
     HostFnImpl::get_storage(StorageFlags::empty(), &key, &mut out).is_ok() && !out.is_empty()
 }
 
-fn load_processed_count() -> u64 {
+fn load_counter(key: &[u8; 32]) -> u64 {
     let mut buf = [0u8; 8];
     let mut out: &mut [u8] = &mut buf;
-    if HostFnImpl::get_storage(StorageFlags::empty(), &COUNT_KEY, &mut out).is_ok()
+    if HostFnImpl::get_storage(StorageFlags::empty(), key, &mut out).is_ok()
         && out.len() == 8
     {
         u64::from_le_bytes([
@@ -95,14 +96,31 @@ fn load_processed_count() -> u64 {
     }
 }
 
+fn load_processed_count() -> u64 {
+    load_counter(&COUNT_KEY)
+}
+
+fn validate_initial_state(state_bytes: &[u8]) {
+    if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
+        revert();
+    }
+    if postcard::from_bytes::<BridgeVaultState>(state_bytes).is_err() {
+        revert();
+    }
+}
+
 fn mark_packet_processed(packet_id: &[u8; 32]) {
     if is_packet_processed(packet_id) {
         revert();
     }
     let key = pkt_storage_key(packet_id);
     HostFnImpl::set_storage(StorageFlags::empty(), &key, &[1u8]);
-    let next_count = load_processed_count().saturating_add(1);
-    HostFnImpl::set_storage(StorageFlags::empty(), &COUNT_KEY, &next_count.to_le_bytes());
+    let next_count = load_counter(&SETTLE_ONLY_COUNT_KEY).saturating_add(1);
+    HostFnImpl::set_storage(
+        StorageFlags::empty(),
+        &SETTLE_ONLY_COUNT_KEY,
+        &next_count.to_le_bytes(),
+    );
 }
 
 fn store_state_compact(state: &BridgeVaultState) {
@@ -321,8 +339,12 @@ fn mark_settle_only_processed(packet_id: &[u8; 32]) {
         revert();
     }
     HostFnImpl::set_storage(StorageFlags::empty(), &key, &[1u8]);
-    let next_count = load_processed_count().saturating_add(1);
-    HostFnImpl::set_storage(StorageFlags::empty(), &COUNT_KEY, &next_count.to_le_bytes());
+    let next_count = load_counter(&SETTLE_ONLY_COUNT_KEY).saturating_add(1);
+    HostFnImpl::set_storage(
+        StorageFlags::empty(),
+        &SETTLE_ONLY_COUNT_KEY,
+        &next_count.to_le_bytes(),
+    );
 }
 
 fn mint_wum_after_cei(wum_callee: &[u8; 20], settled: &SettledPacket, qmdb_root: &[u8; 32]) -> ! {
@@ -449,8 +471,10 @@ fn exec_accumulate_chunk(state_bytes: &[u8], body: &[u8]) -> ! {
     };
     store_acc(state.epoch, &digest, &updated);
     let mut out = [0u8; 17];
-    out[0..8].copy_from_slice(&(updated.not_power as u64).to_le_bytes());
-    out[8..16].copy_from_slice(&(updated.fin_power as u64).to_le_bytes());
+    let not_sat = updated.not_power.min(u64::MAX as u128) as u64;
+    let fin_sat = updated.fin_power.min(u64::MAX as u128) as u64;
+    out[0..8].copy_from_slice(&not_sat.to_le_bytes());
+    out[8..16].copy_from_slice(&fin_sat.to_le_bytes());
     out[16] = updated.finalized as u8;
     return_ok(&out);
 }
@@ -541,26 +565,20 @@ pub extern "C" fn deploy() {
     };
     match mode {
         0x00 => {
-            if body.is_empty() || body.len() > MAX_STATE_BYTES {
-                revert();
-            }
+            validate_initial_state(body);
             HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, body);
             return_ok(&[]);
         }
         0x01 => {
             let (state_bytes, payload) = split_state_and_arg(body);
-            if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
-                revert();
-            }
+            validate_initial_state(state_bytes);
             HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, state_bytes);
             let stored = load_state();
             exec_settle(&stored, payload);
         }
         0x02 => {
             let (state_bytes, rot_bytes) = split_state_and_arg(body);
-            if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
-                revert();
-            }
+            validate_initial_state(state_bytes);
             HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, state_bytes);
             let stored = load_state();
             exec_rotate(&stored, rot_bytes);
@@ -576,9 +594,7 @@ pub extern "C" fn deploy() {
                 revert();
             }
             let state_bytes = &body[20..];
-            if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
-                revert();
-            }
+            validate_initial_state(state_bytes);
             HostFnImpl::set_storage(StorageFlags::empty(), &WUM_KEY, &wum_addr);
             HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, state_bytes);
             return_ok(&[]);

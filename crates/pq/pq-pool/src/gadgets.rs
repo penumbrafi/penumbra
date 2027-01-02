@@ -102,6 +102,7 @@ pub fn hash_elems(cs: &mut Cs, domain: u128, elems: &[Lc]) -> DigestLc {
 /// `x^i` as a field element: packing bits `b_i` as `Σ b_i·x^i` gives the integer's bit pattern.
 #[inline]
 pub fn bit_weight(i: usize) -> F {
+    assert!(i < 128, "bit index {i} exceeds GF(2^128) width");
     fe(1u128 << i)
 }
 
@@ -109,6 +110,7 @@ pub fn bit_weight(i: usize) -> F {
 /// `Σ b_i·x^i` (equal to `fe(value)`). `n` booleanity constraints: the packed value is a range
 /// proof `value < 2^n`.
 pub fn alloc_bits(cs: &mut Cs, value: u128, n: usize) -> (Vec<Lc>, Lc) {
+    assert!(n <= 128, "alloc_bits width {n} exceeds GF(2^128)");
     let mut bits = Vec::with_capacity(n);
     let mut packed = Lc::zero();
     for i in 0..n {
@@ -332,5 +334,18 @@ pub(crate) mod tests {
             enforce_one_hot(&mut cs, &vars);
             assert!(!cs.is_satisfied(), "invalid one-hot {pattern:?} (k={k}) MUST be rejected");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds GF(2^128)")]
+    fn alloc_bits_rejects_width_over_128() {
+        let mut cs = Cs::new_prover();
+        let _ = alloc_bits(&mut cs, 0, 129);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds GF(2^128)")]
+    fn bit_weight_rejects_index_128() {
+        let _ = bit_weight(128);
     }
 }

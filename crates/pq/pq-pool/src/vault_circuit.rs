@@ -265,6 +265,11 @@ pub fn synthesize_vault_solvency(
     } else {
         0
     };
+    let rem_slack_v = if witness.is_some() {
+        (INTEREST_DENOM - 1).saturating_sub(rem_int_v)
+    } else {
+        0
+    };
     let total_owed_v = debt_v.saturating_add(interest_v);
 
     let (lhs_val, rhs_val) = if pub_in.is_long {
@@ -287,18 +292,23 @@ pub fn synthesize_vault_solvency(
     // 1. Allocate tightly range-checked private witness words.
     let (col_bits, col_packed) = alloc_bits(cs, col_v, 64);
     let (debt_bits, debt_packed) = alloc_bits(cs, debt_v, 64);
-    let (apr_bits, apr_packed) = alloc_bits(cs, apr_v, 16);
-    let (maint_bits, maint_packed) = alloc_bits(cs, maint_v, 16);
-    let (_win_bits, win_packed) = alloc_bits(cs, win_v, 16);
+    let (apr_bits, apr_packed) = alloc_bits(cs, apr_v, 32);
+    let (maint_bits, maint_packed) = alloc_bits(cs, maint_v, 32);
+    let (_win_bits, win_packed) = alloc_bits(cs, win_v, 32);
     let (int_bits, _int_packed) = alloc_bits(cs, interest_v, 64);
-    let (rem_int_bits, _rem_int_packed) = alloc_bits(cs, rem_int_v, 64);
+    let (rem_int_bits, _rem_int_packed) = alloc_bits(cs, rem_int_v, 38);
+    let (rem_slack_bits, _rem_slack_packed) = alloc_bits(cs, rem_slack_v, 38);
     let (slack_bits, _slack_packed) = alloc_bits(cs, slack_v, 128);
     let r0 = Lc::var(cs.witness(|| r_v[0]));
     let r1 = Lc::var(cs.witness(|| r_v[1]));
 
     // 2. Enforce exact conservative accrued interest:
     //    `debt * apr_bps * blocks_elapsed + rem_int == interest_micro * INTEREST_DENOM`
-    let debt_x_apr = mul_bits_var(cs, &debt_bits, &apr_bits, 80);
+    //    and tight canonical remainder bound `0 <= rem_int < INTEREST_DENOM`.
+    let rem_sum = add_bits_no_overflow(cs, &rem_int_bits, &rem_slack_bits);
+    enforce_bits_eq(cs, &rem_sum, &const_bits(INTEREST_DENOM - 1, 38));
+
+    let debt_x_apr = mul_bits_var(cs, &debt_bits, &apr_bits, 96);
     let num_int = mul_bits_const(cs, &debt_x_apr, blocks_clamped, 128);
     let q_x_denom = mul_bits_const(cs, &int_bits, INTEREST_DENOM, 128);
     let num_plus_rem = add_bits_no_overflow(cs, &num_int, &extend(&rem_int_bits, 128));
@@ -306,7 +316,7 @@ pub fn synthesize_vault_solvency(
 
     // 3. Enforce half-space solvency inequality over Z>=0: `lhs >= rhs` (`rhs + slack == lhs`, no carry).
     let total_owed_65 = add_bits(cs, &debt_bits, &int_bits);
-    let maint_x_owed = mul_bits_var(cs, &total_owed_65, &maint_bits, 81);
+    let maint_x_owed = mul_bits_var(cs, &total_owed_65, &maint_bits, 97);
     let (lhs_128, rhs_128) = if pub_in.is_long {
         (
             mul_bits_const(cs, &col_bits, mark.saturating_mul(BPS), 128),
@@ -446,12 +456,16 @@ fn synthesize_ownership_tier(
     pub_in: &OwnershipTierPublic,
     witness: Option<(u64, &[u8; 32])>,
 ) {
+    if pub_in.total_supply == 0 {
+        cs.enforce_eq(Lc::constant(F::one()), Lc::zero());
+        return;
+    }
     let (held_v, r_v) = match witness {
         Some((h, b)) => (h as u128, vision::digest_from_bytes(b)),
         None => (0u128, [F::zero(), F::zero()]),
     };
     let lhs_v = held_v.saturating_mul(BPS);
-    let rhs_v = (pub_in.verified_bps as u128).saturating_mul(pub_in.total_supply.max(1) as u128);
+    let rhs_v = (pub_in.verified_bps as u128).saturating_mul(pub_in.total_supply as u128);
     let slack_v = if witness.is_some() {
         lhs_v.saturating_sub(rhs_v)
     } else {
@@ -957,5 +971,85 @@ mod tests {
             decrypt_margin_terms_p2k2(&wire, intruder.ivk(), &div, &th),
             Err(MemoError::AuthFailed)
         );
+    }
+
+    #[test]
+    fn wide_window_blocks_and_u32_apr_prove_and_verify() {
+        let w = VaultSolvencyWitness {
+            collateral_micro: 500_000_000,
+            debt_principal_micro: 100_000_000,
+            apr_bps: 70_000,
+            maint_bps: 10_800,
+            window_blocks: 100_000, // >= 65_536
+            r_vault: [0x61u8; 32],
+        };
+        let p = VaultSolvencyPublic {
+            vault_cm: vault_commitment(&w, true),
+            terms_hash: vault_terms_hash(w.apr_bps, w.maint_bps, w.window_blocks),
+            mark_price_micro: 1_000_000,
+            blocks_elapsed: 1_000,
+            is_long: true,
+        };
+        let proof = prove_vault_solvency(&p, &w).expect("prove wide window_blocks >= 65_536");
+        assert!(verify_vault_solvency(&p, &proof));
+    }
+
+    #[test]
+    fn rem_int_range_check_enforces_strict_bound_below_interest_denom() {
+        // Witness indices for synthesize_vault_solvency:
+        // col: 64, debt: 64, apr: 32, maint: 32, win: 32, int: 64, rem_int: 38, rem_slack: 38
+        let w = VaultSolvencyWitness {
+            collateral_micro: 300_000_000,
+            debt_principal_micro: 200_000_000,
+            apr_bps: 800,
+            maint_bps: 10_800,
+            window_blocks: 24,
+            r_vault: [0x62u8; 32],
+        };
+        let p = VaultSolvencyPublic {
+            vault_cm: vault_commitment(&w, true),
+            terms_hash: vault_terms_hash(w.apr_bps, w.maint_bps, w.window_blocks),
+            mark_price_micro: 1_000_000,
+            blocks_elapsed: 10_000,
+            is_long: true,
+        };
+        let mut cs = Cs::new_prover();
+        synthesize_vault_solvency(&mut cs, &p, Some(&w));
+        assert!(cs.is_satisfied());
+
+        // Set rem_int = INTEREST_DENOM - 1 and attempt to overflow rem_int + rem_slack.
+        let int_start = 1 + 64 + 64 + 32 + 32 + 32;
+        let rem_start = int_start + 64;
+        let rem_slack_start = rem_start + 38;
+        let mut z = cs.values.clone().unwrap();
+        // Force rem_int to max 38-bit value (2^38 - 1 > INTEREST_DENOM - 1) and rem_slack to 0.
+        for i in 0..38 {
+            z[rem_start + i] = F::one();
+            z[rem_slack_start + i] = F::zero();
+        }
+        assert!(
+            cs.first_unsatisfied(&z).is_some(),
+            "rem_int >= INTEREST_DENOM MUST violate tight 38-bit bound check"
+        );
+    }
+
+    #[test]
+    fn ownership_tier_zero_total_supply_is_unsat() {
+        let tok = ownership_tier_token_id_hash("VOC");
+        let tier_pub = OwnershipTierPublic {
+            commitment: ownership_tier_commitment(&tok, 0, 0, &[0x63u8; 32]),
+            token_id_hash: tok,
+            verified_bps: 0,
+            total_supply: 0,
+            epoch: 1,
+        };
+        let mut pcs = Cs::new_prover();
+        synthesize_ownership_tier(&mut pcs, &tier_pub, Some((0, &[0x63u8; 32])));
+        assert!(!pcs.is_satisfied(), "total_supply == 0 must be UNSAT");
+        assert!(prove_ownership_tier_r1cs(&tier_pub, 0, &[0x63u8; 32]).is_err());
+
+        let mut vcs = Cs::new_verifier();
+        synthesize_ownership_tier(&mut vcs, &tier_pub, None);
+        assert_eq!(vcs.constraints.len(), 1);
     }
 }

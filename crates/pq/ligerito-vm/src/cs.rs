@@ -285,18 +285,23 @@ impl Cs {
         used.iter().all(|&u| u)
     }
 
-    /// Deterministic SHA-256 digest of the constraint system shape (variable counts and rows).
+    /// Deterministic SHA-256 digest of the constraint system shape (variable counts,
+    /// row indices, variable indices, and coefficients).
     pub fn shape_digest(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(b"ligerito-vm-cs-shape-v1");
+        h.update(b"ligerito-vm-cs-shape-v2");
         h.update((self.phase1_vars as u64).to_le_bytes());
         h.update((self.values.len() as u64).to_le_bytes());
         h.update((self.constraints.len() as u64).to_le_bytes());
         for c in &self.constraints {
-            h.update((c.a.0.len() as u32).to_le_bytes());
-            h.update((c.b.0.len() as u32).to_le_bytes());
-            h.update((c.c.0.len() as u32).to_le_bytes());
+            for lc in [&c.a, &c.b, &c.c] {
+                h.update((lc.0.len() as u32).to_le_bytes());
+                for &(v, coeff) in &lc.0 {
+                    h.update((v as u64).to_le_bytes());
+                    h.update(val(coeff).to_le_bytes());
+                }
+            }
         }
         h.finalize().into()
     }
@@ -307,5 +312,47 @@ impl Cs {
             unsafe { core::ptr::write_volatile(x, F::zero()) };
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Cs {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_digest_binds_var_indices_and_coeffs() {
+        let mut a = Cs::new(true);
+        let x1 = a.alloc(fe(7));
+        let x2 = a.alloc(fe(9));
+        a.constrain(Lin::scaled(x1, fe(3)), Lin::var(x2), Lin::zero());
+
+        let mut b = Cs::new(true);
+        let y1 = b.alloc(fe(7));
+        let y2 = b.alloc(fe(9));
+        b.constrain(Lin::scaled(y2, fe(3)), Lin::var(y1), Lin::zero());
+
+        let mut c = Cs::new(true);
+        let z1 = c.alloc(fe(7));
+        let z2 = c.alloc(fe(9));
+        c.constrain(Lin::scaled(z1, fe(5)), Lin::var(z2), Lin::zero());
+
+        assert_ne!(a.shape_digest(), b.shape_digest());
+        assert_ne!(a.shape_digest(), c.shape_digest());
+        assert_ne!(b.shape_digest(), c.shape_digest());
+    }
+
+    #[test]
+    fn zeroize_clears_witness_values() {
+        let mut cs = Cs::new(true);
+        let v = cs.alloc(fe(0xDEAD_BEEF));
+        assert_eq!(cs.values[v], fe(0xDEAD_BEEF));
+        cs.zeroize();
+        assert!(cs.values.iter().all(|&x| x == F::zero()));
     }
 }

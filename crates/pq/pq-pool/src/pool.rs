@@ -237,9 +237,19 @@ impl DaPinRegistry {
         for (id, rec) in &self.active {
             buf.extend_from_slice(id);
             buf.extend_from_slice(&rec.blob_hash);
+            buf.push(rec.bucket.tag());
             buf.extend_from_slice(&rec.deposit_uum.to_le_bytes());
+            buf.extend_from_slice(&rec.receipt_nft_id);
+            buf.extend_from_slice(&rec.pinned_epoch.to_le_bytes());
+            match rec.zoda_root {
+                Some(r) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&r);
+                }
+                None => buf.push(0),
+            }
         }
-        Some(crate::keys::blake3_hash(b"penumbra2-da-pins-root-v1", &buf))
+        Some(crate::keys::blake3_hash(b"penumbra2-da-pins-root-v2", &buf))
     }
 }
 
@@ -418,6 +428,7 @@ impl GovProposalRegistry {
         for (id, p) in &self.proposals {
             buf.extend_from_slice(&id.to_le_bytes());
             buf.extend_from_slice(&p.snapshot_anchor);
+            buf.extend_from_slice(&p.snapshot_nf_root);
             buf.extend_from_slice(&p.start_height.to_le_bytes());
             buf.extend_from_slice(&p.end_height.to_le_bytes());
             if let Some(a) = p.eligible_asset {
@@ -590,6 +601,10 @@ pub struct PqShieldedPool {
     /// Consensus-tracked 2D dynamic fee market (`prove_slots` × `da_kib`).
     #[serde(skip)]
     pub fee_market: crate::fee_market::FeeMarket2dState,
+    /// Set of recorded DEX batch swap commitments authorized for `DexSwapClaim`
+    /// when `TxApplyPolicy::require_recorded_swap_output` is enabled.
+    #[serde(skip)]
+    pub recorded_swap_commitments: BTreeSet<Hash32>,
 }
 
 impl Default for PqShieldedPool {
@@ -786,6 +801,7 @@ impl PqShieldedPool {
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
+            recorded_swap_commitments: BTreeSet::new(),
         }
     }
 
@@ -970,6 +986,7 @@ impl PqShieldedPool {
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
+            recorded_swap_commitments: BTreeSet::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1054,6 +1071,7 @@ impl PqShieldedPool {
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
+            recorded_swap_commitments: BTreeSet::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1132,6 +1150,7 @@ impl PqShieldedPool {
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
+            recorded_swap_commitments: BTreeSet::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1205,6 +1224,7 @@ impl PqShieldedPool {
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
+            recorded_swap_commitments: BTreeSet::new(),
             });
         }
         #[derive(Deserialize)]
@@ -1271,6 +1291,7 @@ impl PqShieldedPool {
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
             fee_market: crate::fee_market::FeeMarket2dState::default(),
+            recorded_swap_commitments: BTreeSet::new(),
             })
     }
 
@@ -1525,7 +1546,9 @@ impl PqShieldedPool {
                     swap_commitment, ..
                 } = flow
                 {
-                    if self.swap_outputs.is_empty() || *swap_commitment == [0u8; 32] {
+                    if *swap_commitment == [0u8; 32]
+                        || !self.recorded_swap_commitments.contains(swap_commitment)
+                    {
                         return Err(PqPoolError::UnknownSwapOutput);
                     }
                 }
@@ -2915,7 +2938,16 @@ impl PqShieldedPool {
     }
 
     pub fn record_batch_swap_output(&mut self, bsod: &BatchSwapOutputData) -> u64 {
+        self.recorded_swap_commitments.insert(bsod.digest());
         self.swap_outputs.record(bsod)
+    }
+
+    /// Record a settled DEX swap commitment eligible for `DexSwapClaim` under
+    /// `TxApplyPolicy::require_recorded_swap_output`.
+    pub fn record_swap_commitment(&mut self, swap_commitment: Hash32) {
+        if swap_commitment != [0u8; 32] {
+            self.recorded_swap_commitments.insert(swap_commitment);
+        }
     }
 
     /// Tachyon epoch transition: seal and prune active nullifiers into a 32-byte accumulator root.
@@ -2983,6 +3015,8 @@ impl PqShieldedPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{asset_id_from_denom, unbonding_asset_id, PqNote, PqSpendKey};
+    use crate::tx::{PqTransactionPlan, PqTxProver, SpendPlan};
 
     #[test]
     fn test_gov_runtime_caps_defaults_and_legacy_commitment() {
@@ -3081,6 +3115,160 @@ mod tests {
         assert_eq!(reg.config.config_version, 5);
         let c5 = reg.commitment().expect("commitment present at v5");
         assert_ne!(c5, c4);
+    }
+
+    #[test]
+    fn test_mainnet_rejects_stake_undelegate_claim() {
+        let um = asset_id_from_denom("upenumbra");
+        let validator = blake3_hash(b"test-val", b"mainnet-val");
+        let unb_asset = unbonding_asset_id(&validator, 0);
+        let alice = PqSpendKey::from_seed([0xA5u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let prover = PqTxProver::with_profile(SecurityProfile::Qrom128);
+
+        let unb_note = PqNote::new(unb_asset, 1_000, alice.address(0), [0x11u8; 32]);
+        let pos = pool.state_tree.insert(unb_note.commitment());
+        pool.record_anchor(pool.state_tree.root());
+        pool.advance_epoch();
+        pool.advance_epoch();
+
+        let (claim_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 2,
+                    spends: vec![SpendPlan {
+                        note: unb_note,
+                        position: pos,
+                    }],
+                    outputs: vec![PqNote::new(um, 1_000, alice.address(0), [0x12u8; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::StakeUndelegateClaim {
+                        validator_id: validator,
+                        unbonding_asset_id: unb_asset,
+                        um_asset_id: um,
+                        unbonding_amount: 1_000,
+                        penalty_bps: 0,
+                        claimed_um: 1_000,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+        assert!(matches!(
+            pool.apply_tx_with_policy(&claim_tx, TxApplyPolicy::mainnet()),
+            Err(PqPoolError::UnauthorizedPrivilegedMint)
+        ));
+    }
+
+    #[test]
+    fn test_registry_commitments_bind_all_security_fields() {
+        // GovProposalRegistry::commitment must bind snapshot_nf_root.
+        let mut reg = GovProposalRegistry::default();
+        reg.proposals.insert(
+            1,
+            GovProposalSnapshot {
+                proposal_id: 1,
+                snapshot_anchor: [0x11; 32],
+                snapshot_nf_root: [0x22; 32],
+                start_height: 10,
+                end_height: 20,
+                eligible_asset: None,
+            },
+        );
+        let base_gov = reg.commitment().expect("gov commitment");
+        reg.proposals.get_mut(&1).unwrap().snapshot_nf_root = [0x33; 32];
+        assert_ne!(reg.commitment().expect("gov commitment updated"), base_gov);
+
+        // DaPinRegistry::commitment must bind bucket, receipt_nft_id, pinned_epoch, zoda_root.
+        let mut pins = DaPinRegistry::default();
+        let rec = DaPinRecord {
+            blob_hash: [0xAA; 32],
+            bucket: crate::tx::DaPinBucket::Small4Kb,
+            deposit_uum: 1_000_000,
+            receipt_nft_id: [0xBB; 32],
+            pinned_epoch: 1,
+            zoda_root: None,
+        };
+        pins.active.insert([0x01; 32], rec);
+        pins.total_locked_deposit_uum = 1_000_000;
+        let c0 = pins.commitment().expect("pin commitment");
+
+        pins.active.get_mut(&[0x01; 32]).unwrap().bucket = crate::tx::DaPinBucket::Medium64Kb;
+        let c1 = pins.commitment().expect("bucket changed");
+        assert_ne!(c1, c0);
+
+        pins.active.get_mut(&[0x01; 32]).unwrap().receipt_nft_id = [0xCC; 32];
+        let c2 = pins.commitment().expect("receipt changed");
+        assert_ne!(c2, c1);
+
+        pins.active.get_mut(&[0x01; 32]).unwrap().pinned_epoch = 2;
+        let c3 = pins.commitment().expect("epoch changed");
+        assert_ne!(c3, c2);
+
+        pins.active.get_mut(&[0x01; 32]).unwrap().zoda_root = Some([0xDD; 32]);
+        let c4 = pins.commitment().expect("zoda_root changed");
+        assert_ne!(c4, c3);
+    }
+
+    #[test]
+    fn test_require_recorded_swap_output_checks_membership() {
+        let um = asset_id_from_denom("upenumbra");
+        let usdc = asset_id_from_denom("USDC");
+        let alice = PqSpendKey::from_seed([0xB7u8; 32]);
+        let mut pool = PqShieldedPool::new();
+        let prover = PqTxProver::with_profile(SecurityProfile::Qrom128);
+
+        // Record an unrelated BSOD so swap_outputs is non-empty!
+        let bsod = BatchSwapOutputData {
+            height: 1,
+            asset_1: um,
+            asset_2: usdc,
+            delta_1: 100,
+            delta_2: 0,
+            lambda_1: 0,
+            lambda_2: 100,
+        };
+        pool.record_batch_swap_output(&bsod);
+        assert!(!pool.swap_outputs.is_empty());
+
+        let unknown_cm = [0x55; 32];
+        let (claim_tx, _) = prover
+            .prove_tx(
+                &PqTransactionPlan {
+                    epoch: 0,
+                    spends: vec![],
+                    outputs: vec![PqNote::new(usdc, 50, alice.address(0), [0x21; 32])],
+                    swaps: vec![],
+                    external_flows: vec![ExternalValueFlow::DexSwapClaim {
+                        swap_commitment: unknown_cm,
+                        asset_1: um,
+                        asset_2: usdc,
+                        lambda_1_i: 0,
+                        lambda_2_i: 50,
+                    }],
+                },
+                &pool.state_tree,
+                &alice,
+            )
+            .unwrap();
+
+        let policy = TxApplyPolicy {
+            allow_privileged_mints: false,
+            min_unbonding_epochs: 0,
+            require_recorded_swap_output: true,
+            allow_public_migration: false,
+            min_security_profile: SecurityProfile::Qrom128,
+            allow_unverified_dex_claims: true,
+            allow_experimental_defi_flows: false,
+        };
+        assert!(matches!(
+            pool.apply_tx_with_policy(&claim_tx, policy),
+            Err(PqPoolError::UnknownSwapOutput)
+        ));
+
+        pool.record_swap_commitment(unknown_cm);
+        assert!(pool.apply_tx_with_policy(&claim_tx, policy).is_ok());
     }
 }
 

@@ -182,19 +182,29 @@ structure SimplexBlockHeader where
   txCount : Nat
   deriving DecidableEq, Repr
 
-structure AccidentalComputerStatement where
-  chainIdHash : Hash32
+/-- Unified Accidental Computer statement (matching `AccidentalComputerStatement` in
+    `accidental_computer.rs`, including chain ID and the 4 `LigeritoPqBatchV1` batch
+    commitment fields). -/
+structure AcUnifiedStatement where
+  chainIdHash : Nat
+  parentHash : Nat
+  headerDigest : Nat
+  zodaRoot : Nat
+  prevAppHash : Nat
+  postAppHash : Nat
+  stateDiffRoot : Nat
+  pqTxsRoot : Nat
   height : Nat
   view : Nat
-  parentHash : Hash32
-  headerDigest : Hash32
-  zodaRoot : Hash32
   slotTimeMs : Nat
-  prevAppHash : Hash32
-  postAppHash : Hash32
   txCount : Nat
-  stateDiffRoot : Hash32
+  pqTxCount : Nat
+  batchVisionRoot0 : Nat
+  batchVisionRoot1 : Nat
+  totalFees : Nat
   deriving DecidableEq, Repr
+
+abbrev AccidentalComputerStatement := AcUnifiedStatement
 
 structure AccidentalComputerProof where
   statement : AccidentalComputerStatement
@@ -203,7 +213,9 @@ structure AccidentalComputerProof where
   deriving DecidableEq, Repr
 
 inductive AccidentalComputerError where
+  | chainIdMismatch
   | daPayloadLengthMismatch
+  | daPayloadDecodeFailed
   | shardVerificationFailed
   | invalidShardParams
   | zodaRootMismatch
@@ -217,6 +229,10 @@ inductive AccidentalComputerError where
   | headerAppStateRootMismatch
   | slotTimeMismatch
   | txCountMismatch
+  | pqTxCountMismatch
+  | pqTxsRootMismatch
+  | batchVisionRootMismatch
+  | totalFeesMismatch
   | proofVerificationFailed
   | stateDiffRootMismatch
   deriving DecidableEq, Repr
@@ -252,19 +268,32 @@ def bindingFromShard (H : AcHashModel) (shard : ZodaShard) (zodaRoot : Hash32) :
         zodaRoot := zodaRoot
       }
 
-/-- Model of `verify_accidental_computer_fast_path` (`accidental_computer.rs:515-596`). -/
+/-- Model of `verify_accidental_computer_fast_path` (`accidental_computer.rs`) unified with
+    `AcUnifiedStatement`, enforcing `chainIdHash`, `pqTxCount`, `pqTxsRoot`, `batchVisionRoot`,
+    `totalFees`, and requiring `zodaPayloadDecodesTo = true` whenever `skipDaReencode = true`. -/
 def verifyAccidentalComputerFastPath
     (H : AcHashModel)
     (verifyShard : Hash32 → ZodaShard → Bool)
+    (expectedChainIdHash : Hash32)
     (header : SimplexBlockHeader)
     (shard : ZodaShard)
     (expectedCfg : ZodaConfig)
     (proof : AccidentalComputerProof)
     (expectedPrevAppHash expectedParentHash : Hash32)
-    (expectedSlotTimeMs : Nat) :
+    (expectedSlotTimeMs : Nat)
+    (expectedPqTxCount : Nat)
+    (expectedPqTxsRoot : Hash32)
+    (expectedBatchVisionRoot0 expectedBatchVisionRoot1 : Nat)
+    (expectedTotalFees : Nat)
+    (skipDaReencode : Bool)
+    (zodaPayloadDecodesTo : Bool) :
     Except AccidentalComputerError Hash32 :=
-  if shard.originalLen != header.daPayloadBytes then
+  if proof.statement.chainIdHash != expectedChainIdHash then
+    .error .chainIdMismatch
+  else if shard.originalLen != header.daPayloadBytes then
     .error .daPayloadLengthMismatch
+  else if skipDaReencode && !zodaPayloadDecodesTo then
+    .error .daPayloadDecodeFailed
   else if !verifyShardForConfig verifyShard header.zodaRoot shard expectedCfg then
     .error .shardVerificationFailed
   else
@@ -292,6 +321,15 @@ def verifyAccidentalComputerFastPath
         .error .slotTimeMismatch
       else if proof.statement.txCount != header.txCount then
         .error .txCountMismatch
+      else if proof.statement.pqTxCount != expectedPqTxCount then
+        .error .pqTxCountMismatch
+      else if proof.statement.pqTxsRoot != expectedPqTxsRoot then
+        .error .pqTxsRootMismatch
+      else if proof.statement.batchVisionRoot0 != expectedBatchVisionRoot0 ||
+              proof.statement.batchVisionRoot1 != expectedBatchVisionRoot1 then
+        .error .batchVisionRootMismatch
+      else if proof.statement.totalFees != expectedTotalFees then
+        .error .totalFeesMismatch
       else if proof.statement.zodaRoot != proof.zodaBinding.zodaRoot then
         .error .zodaRootMismatch
       else if !proof.proofValid then
@@ -321,6 +359,29 @@ theorem bindingFromShard_ok_root
         simpa [bne_iff_ne] using hne
       exact ⟨rfl, heq⟩
 
+/-- When `skipDaReencode = true`, `verifyAccidentalComputerFastPath` strictly rejects any
+    proposal whose ZODA payload does not decode to the expected batch (`zodaPayloadDecodesTo = false`). -/
+theorem ac_fast_path_requires_zoda_decode_when_skip_reencode
+    (H : AcHashModel)
+    (verifyShard : Hash32 → ZodaShard → Bool)
+    (expectedChainIdHash : Hash32)
+    (header : SimplexBlockHeader)
+    (shard : ZodaShard)
+    (expectedCfg : ZodaConfig)
+    (proof : AccidentalComputerProof)
+    (expectedPrevAppHash expectedParentHash : Hash32)
+    (expectedSlotTimeMs expectedPqTxCount : Nat)
+    (expectedPqTxsRoot : Hash32)
+    (expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees : Nat)
+    (h_chain : proof.statement.chainIdHash = expectedChainIdHash)
+    (h_len : shard.originalLen = header.daPayloadBytes) :
+    verifyAccidentalComputerFastPath H verifyShard expectedChainIdHash header shard expectedCfg proof
+      expectedPrevAppHash expectedParentHash expectedSlotTimeMs expectedPqTxCount expectedPqTxsRoot
+      expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees true false =
+      .error .daPayloadDecodeFailed := by
+  unfold verifyAccidentalComputerFastPath
+  simp [h_chain, h_len]
+
 /-- **Theorem 3 (`ac_binding_rejects_codeword_swap`):**
     Under an injective `zodaDaRoot` hash model, pairing a shard committed to codeword A
     (`zodaRootA`) with an Accidental Computer proof committed to codeword B (`zodaRootB`,
@@ -330,49 +391,60 @@ theorem bindingFromShard_ok_root
 theorem ac_binding_rejects_codeword_swap
     (H : AcHashModel)
     (verifyShard : Hash32 → ZodaShard → Bool)
+    (expectedChainIdHash : Hash32)
     (header : SimplexBlockHeader)
     (shardA : ZodaShard)
     (expectedCfg : ZodaConfig)
     (proofB : AccidentalComputerProof)
     (expectedPrevAppHash expectedParentHash : Hash32)
-    (expectedSlotTimeMs : Nat)
+    (expectedSlotTimeMs expectedPqTxCount : Nat)
+    (expectedPqTxsRoot : Hash32)
+    (expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees : Nat)
+    (skipDaReencode zodaPayloadDecodesTo : Bool)
     (metaA metaB : Hash32) (checkA checkB : List (List GF32))
     (h_shardA_meta : H.zodaMetaRoot shardA.k shardA.n shardA.originalLen shardA.merkleRoot = metaA)
     (h_shardA_check : shardA.checkPolys = checkA)
     (h_proofB_root : proofB.zodaBinding.zodaRoot = H.zodaDaRoot metaB checkB)
     (h_cw_distinct : (metaA, checkA) ≠ (metaB, checkB)) :
-    verifyAccidentalComputerFastPath H verifyShard header shardA expectedCfg proofB
-      expectedPrevAppHash expectedParentHash expectedSlotTimeMs ≠ .ok proofB.statement.postAppHash := by
+    verifyAccidentalComputerFastPath H verifyShard expectedChainIdHash header shardA expectedCfg proofB
+      expectedPrevAppHash expectedParentHash expectedSlotTimeMs expectedPqTxCount expectedPqTxsRoot
+      expectedBatchVisionRoot0 expectedBatchVisionRoot1 expectedTotalFees
+      skipDaReencode zodaPayloadDecodesTo ≠ .ok proofB.statement.postAppHash := by
   intro hok
   have hroot_ne : H.zodaDaRoot metaA checkA ≠ H.zodaDaRoot metaB checkB := by
     intro heq
     obtain ⟨hm, hc⟩ := H.zodaDaRoot_injective metaA checkA metaB checkB heq
     exact h_cw_distinct (by rw [hm, hc])
   unfold verifyAccidentalComputerFastPath at hok
-  cases hlen : (shardA.originalLen != header.daPayloadBytes)
-  · rw [hlen] at hok; simp only [Bool.false_eq_true, ↓reduceIte] at hok
-    cases hvs : verifyShardForConfig verifyShard header.zodaRoot shardA expectedCfg
-    · rw [hvs] at hok; simp at hok
-    · rw [hvs] at hok; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hok
-      cases hbind : bindingFromShard H shardA header.zodaRoot with
-      | error e => rw [hbind] at hok; cases hok
-      | ok binding =>
-        rw [hbind] at hok
-        dsimp only at hok
-        have ⟨hbr, hrecomp⟩ := bindingFromShard_ok_root H shardA header.zodaRoot binding hbind
-        rw [h_shardA_meta, h_shardA_check] at hrecomp
-        cases hbeq : (binding != proofB.zodaBinding)
-        · have hb_eq : binding = proofB.zodaBinding := by
-            simpa using hbeq
-          have hzr : H.zodaDaRoot metaA checkA = H.zodaDaRoot metaB checkB := by
-            calc H.zodaDaRoot metaA checkA
-                = header.zodaRoot := hrecomp
-              _ = binding.zodaRoot := hbr.symm
-              _ = proofB.zodaBinding.zodaRoot := by rw [hb_eq]
-              _ = H.zodaDaRoot metaB checkB := h_proofB_root
-          exact hroot_ne hzr
-        · rw [hbeq] at hok; cases hok
-  · rw [hlen] at hok; cases hok
+  cases hc : (proofB.statement.chainIdHash != expectedChainIdHash)
+  · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hok
+    cases hl : (shardA.originalLen != header.daPayloadBytes)
+    · simp only [hl, Bool.false_eq_true, ↓reduceIte] at hok
+      cases hd : (skipDaReencode && !zodaPayloadDecodesTo)
+      · simp only [hd, Bool.false_eq_true, ↓reduceIte] at hok
+        cases hv : (!verifyShardForConfig verifyShard header.zodaRoot shardA expectedCfg)
+        · simp only [hv, Bool.false_eq_true, ↓reduceIte] at hok
+          cases hbind : bindingFromShard H shardA header.zodaRoot with
+          | error e => rw [hbind] at hok; cases hok
+          | ok binding =>
+            rw [hbind] at hok
+            dsimp only at hok
+            have ⟨hbr, hrecomp⟩ := bindingFromShard_ok_root H shardA header.zodaRoot binding hbind
+            rw [h_shardA_meta, h_shardA_check] at hrecomp
+            cases hbeq : (binding != proofB.zodaBinding)
+            · have hb_eq : binding = proofB.zodaBinding := by simpa using hbeq
+              have hzr : H.zodaDaRoot metaA checkA = H.zodaDaRoot metaB checkB := by
+                calc H.zodaDaRoot metaA checkA
+                    = header.zodaRoot := hrecomp
+                  _ = binding.zodaRoot := hbr.symm
+                  _ = proofB.zodaBinding.zodaRoot := by rw [hb_eq]
+                  _ = H.zodaDaRoot metaB checkB := h_proofB_root
+              exact hroot_ne hzr
+            · rw [hbeq] at hok; cases hok
+        · simp only [hv, ↓reduceIte] at hok; cases hok
+      · simp only [hd, ↓reduceIte] at hok; cases hok
+    · simp only [hl, ↓reduceIte] at hok; cases hok
+  · simp only [hc, ↓reduceIte] at hok; cases hok
 
 -- ============================================================================
 -- 4. Forged / reordered tx IDs rejected even without sidecar (`replicated.rs`)
@@ -644,27 +716,6 @@ theorem block_fee_sum_72bit_no_overflow (fees : List Nat)
     rw [hcout] at hsound
     simp only [↓reduceIte, Nat.mul_one] at hsound
     omega
-
-/-- Unified Accidental Computer statement (matching `AccidentalComputerStatement` in
-    `accidental_computer.rs`, including the 4 `LigeritoPqBatchV1` batch commitment fields). -/
-structure AcUnifiedStatement where
-  chainIdHash : Nat
-  parentHash : Nat
-  headerDigest : Nat
-  zodaRoot : Nat
-  prevAppHash : Nat
-  postAppHash : Nat
-  stateDiffRoot : Nat
-  pqTxsRoot : Nat
-  height : Nat
-  view : Nat
-  slotTimeMs : Nat
-  txCount : Nat
-  pqTxCount : Nat
-  batchVisionRoot0 : Nat
-  batchVisionRoot1 : Nat
-  totalFees : Nat
-  deriving DecidableEq, Repr
 
 /-- Canonical tuple projection committed by `penumbra2-ac-statement-v2`. -/
 def acStatementFields (s : AcUnifiedStatement) : List Nat :=

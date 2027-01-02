@@ -33,6 +33,11 @@ async fn main() {
         .find(|w| w[0] == "--rpc")
         .map(|w| w[1].clone())
         .unwrap_or_else(|| "https://pq.penumbra2.rotko.net".to_string());
+    let chain_id = args
+        .windows(2)
+        .find(|w| w[0] == "--chain-id")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "penumbra-2-testnet".to_string());
     let rpc = rpc.trim_end_matches('/');
 
     // MPP (HTTP 402) `method="penumbra", intent="charge"` demo for order ord-101 ($10 USDC).
@@ -198,6 +203,7 @@ async fn main() {
     }];
     let t0 = std::time::Instant::now();
     let prepared = prepare_zk_rollup_block(
+        &chain_id,
         rollup_id,
         cur_h + 1,
         l1_height,
@@ -298,6 +304,7 @@ async fn main() {
     }];
     let t1 = std::time::Instant::now();
     let prepared2 = prepare_permissionless_zk_block(
+        &chain_id,
         rollup_id,
         header.rollup_height + 1,
         fb_l1_h,

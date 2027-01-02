@@ -623,7 +623,7 @@ pub fn init_zcash_pq_bonsai_committee(
         let mut bonsai_seed = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *bonsai_seed);
         let (bonsai_kp, share_commitment) = derive_signer_identity(&bonsai_seed);
-        let zpq_signer = BonsaiValidatorSigner::from_seed(&bonsai_seed, ZpqKeyMode::Regular);
+        let zpq_signer = BonsaiValidatorSigner::from_seed(&bonsai_seed, ZpqKeyMode::Custody);
         let zpq_pk = zpq_signer.public_key();
 
         let bundle = OperatorShareBundle {
@@ -1041,6 +1041,14 @@ async fn handle_signer_partial_sign(
             "invalid withdrawal signing request".to_string(),
         ));
     }
+    let sighash_bytes = hex::decode(req.sighash_hex.trim())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "sighash_hex must be valid hex".to_string()))?;
+    let sighash_arr: [u8; 32] = sighash_bytes.as_slice().try_into().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "sighash_hex must be exactly 32 bytes".to_string(),
+        )
+    })?;
     let digest = withdrawal_digest(
         st.custody_epoch,
         &req.withdrawal_id,
@@ -1077,19 +1085,21 @@ async fn handle_signer_partial_sign(
 
     let kp = st.bonsai_kp.clone();
     let zpq_signer = st.zpq_signer.clone();
-    let sighash_opt: Option<[u8; 32]> = hex::decode(req.sighash_hex.trim())
-        .ok()
-        .and_then(|v| v.as_slice().try_into().ok());
     let (sig_bytes, zpq_sig_hex) = tokio::task::spawn_blocking(move || {
         let sig = kp.sign_deterministic(&digest).to_bytes();
-        let zpq_sig = match (zpq_signer, sighash_opt) {
-            (Some(zs), Some(sh)) => zs.sign_sighash(&sh, SIGHASH_ALL_BYTE).ok().map(hex::encode),
-            _ => None,
+        let zpq_sig = match zpq_signer {
+            Some(zs) => Some(
+                zs.sign_sighash(&sighash_arr, SIGHASH_ALL_BYTE)
+                    .map(hex::encode)
+                    .map_err(|e| format!("zpq sign_sighash failed: {e}"))?,
+            ),
+            None => None,
         };
-        (sig, zpq_sig)
+        Ok::<(Vec<u8>, Option<String>), String>((sig, zpq_sig))
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("sign join: {e}")))?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("sign join: {e}")))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let bonsai_sig_hex = hex::encode(sig_bytes);
 
     // Persist atomically to anti-equivocation ledger BEFORE returning HTTP 200.
@@ -1479,7 +1489,7 @@ pub fn build_signer_router_with_committee(
     let (bonsai_kp, share_commitment) = derive_signer_identity(&share_seed);
     let bonsai_pk_hex = hex::encode(bonsai_kp.pk.to_bytes());
     let (zpq_signer, zpq_bonsai_pk_hex) = if backend == CustodyBackend::ZcashPqBonsai {
-        let zs = BonsaiValidatorSigner::from_seed(&share_seed, ZpqKeyMode::Regular);
+        let zs = BonsaiValidatorSigner::from_seed(&share_seed, ZpqKeyMode::Custody);
         let pk_hex = hex::encode(zs.public_key());
         (Some(Arc::new(zs)), Some(pk_hex))
     } else {
@@ -2237,8 +2247,7 @@ async fn handle_coordinator_sign_withdrawal(
                 "sighash_hex must be exactly 32 bytes for Zakura v7 PQ signing".to_string(),
             )
         })?;
-        let mut zpq_sigs: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        let mut valid_partials = Vec::new();
+        let mut verified_entries: Vec<(SignerPartialSigResp, Vec<u8>, u32)> = Vec::new();
         for p in partials {
             let Some(ref zpq_hex) = p.zpq_bonsai_sig_hex else {
                 continue;
@@ -2258,9 +2267,42 @@ async fn handle_coordinator_sign_withdrawal(
                 &sighash_arr,
                 &sig_bytes,
             ) {
-                zpq_sigs.insert(p.signer_index, sig_bytes);
-                valid_partials.push(p);
+                verified_entries.push((p, sig_bytes, member.weight_bps));
             }
+        }
+        // Uniformly shuffle valid partials with OsRng and select a minimal quorum so returned
+        // signer subsets do not leak operator latency or availability order.
+        let mut shuffle_len = verified_entries.len();
+        while shuffle_len > 1 {
+            let j = (OsRng.next_u64() as usize) % shuffle_len;
+            verified_entries.swap(shuffle_len - 1, j);
+            shuffle_len -= 1;
+        }
+        let mut selected: Vec<(SignerPartialSigResp, Vec<u8>, u32)> = Vec::new();
+        let mut selected_weight_bps: u32 = 0;
+        for entry in verified_entries {
+            selected_weight_bps = selected_weight_bps.saturating_add(entry.2);
+            selected.push(entry);
+            if selected_weight_bps >= vault.threshold_bps {
+                break;
+            }
+        }
+        if selected_weight_bps >= vault.threshold_bps {
+            let mut idx = selected.len();
+            while idx > 0 {
+                idx -= 1;
+                if selected_weight_bps.saturating_sub(selected[idx].2) >= vault.threshold_bps {
+                    selected_weight_bps = selected_weight_bps.saturating_sub(selected[idx].2);
+                    selected.remove(idx);
+                }
+            }
+        }
+        selected.sort_by_key(|(p, _, _)| p.signer_index);
+        let mut zpq_sigs: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let mut valid_partials = Vec::with_capacity(selected.len());
+        for (p, sig_bytes, _) in selected {
+            zpq_sigs.insert(p.signer_index, sig_bytes);
+            valid_partials.push(p);
         }
         let assembled = vault
             .assemble_unlock_script(&sighash_arr, &zpq_sigs)
@@ -2384,7 +2426,6 @@ pub fn build_coordinator_router_with_manifest(
         let mut urls = Vec::with_capacity(m.operators.len());
         let mut tuples = Vec::with_capacity(m.operators.len());
         let mut pq_validators = Vec::with_capacity(m.operators.len());
-        let mut all_have_weighted_pq = m_backend == CustodyBackend::ZcashPqBonsai;
         for mut op in m.operators {
             op.url = normalize_url(&op.url);
             ensure!(
@@ -2407,7 +2448,7 @@ pub fn build_coordinator_router_with_manifest(
                 op.bonsai_pk_hex.clone(),
                 op.share_commitment_hex.clone(),
             ));
-            if all_have_weighted_pq {
+            if m_backend == CustodyBackend::ZcashPqBonsai {
                 match (op.stake_weight, op.zpq_bonsai_pk_hex.as_deref()) {
                     (Some(stake), Some(pk_hex)) => {
                         let raw = hex::decode(pk_hex.trim())
@@ -2422,13 +2463,20 @@ pub fn build_coordinator_router_with_manifest(
                             bonsai_pk: pk,
                         });
                     }
-                    _ => all_have_weighted_pq = false,
+                    _ => anyhow::bail!(
+                        "zcash-pq-bonsai manifest operator {} missing stake_weight or zpq_bonsai_pk_hex",
+                        op.signer_index
+                    ),
                 }
             }
             urls.push(op.url.clone());
             map.insert(op.url.clone(), op);
         }
-        let weighted_vault = if all_have_weighted_pq && !pq_validators.is_empty() {
+        let weighted_vault = if m_backend == CustodyBackend::ZcashPqBonsai {
+            ensure!(
+                !pq_validators.is_empty(),
+                "zcash-pq-bonsai manifest must list at least one weighted operator"
+            );
             let pq_net = ZcashPqNetwork::parse_str(&m.network)?;
             let vault = WeightedBonsaiVault::from_validators(
                 m.custody_epoch,
@@ -2439,12 +2487,25 @@ pub fn build_coordinator_router_with_manifest(
                 m.weighted_threshold_bps,
             )
             .map_err(|e| anyhow!("invalid weighted Bonsai manifest: {e}"))?;
-            if let Some(ref pinned_commit_hex) = m.zcash_pq_script_commitment_hex {
-                let got_hex = hex::encode(vault.script_commitment);
+            let pinned_commit_hex = m
+                .zcash_pq_script_commitment_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("zcash-pq-bonsai manifest missing required zcash_pq_script_commitment_hex")
+                })?;
+            let got_hex = hex::encode(vault.script_commitment);
+            ensure!(
+                got_hex.eq_ignore_ascii_case(pinned_commit_hex),
+                "manifest zcash_pq_script_commitment_hex mismatch (got {got_hex}, expected {pinned_commit_hex})"
+            );
+            if let Some(ref pinned_addr) = m.zcash_pq_address {
                 ensure!(
-                    got_hex.eq_ignore_ascii_case(pinned_commit_hex.trim()),
-                    "manifest zcash_pq_script_commitment_hex mismatch (got {got_hex}, expected {})",
-                    pinned_commit_hex.trim()
+                    pinned_addr.trim() == vault.pq_address,
+                    "manifest zcash_pq_address mismatch (got {}, expected {})",
+                    vault.pq_address,
+                    pinned_addr.trim()
                 );
             }
             Some(Arc::new(vault))
@@ -2471,6 +2532,13 @@ pub fn build_coordinator_router_with_manifest(
             }
             _ => None,
         };
+        if let (Some(ref fvk), Some(ak)) = (&decoded_fvk, ak_bytes) {
+            let fvk_bytes = fvk.to_bytes();
+            ensure!(
+                &fvk_bytes[0..32] == ak.as_slice(),
+                "manifest orchard_ak_hex does not match orchard_ufvk spend validating key"
+            );
+        }
         (
             urls,
             m.threshold,
@@ -2698,7 +2766,7 @@ mod tests {
             .bearer_auth("secret-token")
             .json(&SignWithdrawalReq {
                 withdrawal_id: "wd-1".to_string(),
-                sighash_hex: "0123456789abcdef0123456789abcdef".to_string(),
+                sighash_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
                 asset: "TAZ".to_string(),
                 amount: 100_000,
                 destination_hash: "dest-alice".to_string(),
@@ -2787,7 +2855,7 @@ mod tests {
             let router = build_signer_router_with_epoch_and_ledger(
                 i,
                 seed,
-                CustodyBackend::ZcashPqBonsai,
+                CustodyBackend::OrchardFrost,
                 "test".to_string(),
                 token.clone(),
                 epoch,
@@ -2819,7 +2887,7 @@ mod tests {
 
         let manifest = CustodyOperatorManifest {
             custody_epoch: epoch,
-            backend: "zcash-pq-bonsai".to_string(),
+            backend: "orchard-frost".to_string(),
             network: "test".to_string(),
             threshold: 67,
             operators: operators.clone(),
@@ -2837,7 +2905,7 @@ mod tests {
         let coord_router = build_coordinator_router_with_manifest(
             vec![],
             0,
-            CustodyBackend::ZcashPqBonsai,
+            CustodyBackend::OrchardFrost,
             "test".to_string(),
             token.clone(),
             epoch,
@@ -2911,7 +2979,7 @@ mod tests {
         let rogue_router = build_signer_router_with_epoch_and_ledger(
             66,
             [0xFEu8; 32],
-            CustodyBackend::ZcashPqBonsai,
+            CustodyBackend::OrchardFrost,
             "test".to_string(),
             token.clone(),
             epoch,
@@ -2946,7 +3014,7 @@ mod tests {
         let honest_router = build_signer_router_with_epoch_and_ledger(
             66,
             signer_seeds[66],
-            CustodyBackend::ZcashPqBonsai,
+            CustodyBackend::OrchardFrost,
             "test".to_string(),
             token.clone(),
             epoch,
@@ -2964,7 +3032,7 @@ mod tests {
 
         let wd_req = SignWithdrawalReq {
             withdrawal_id: "wd-67-100".to_string(),
-            sighash_hex: "0123456789abcdef0123456789abcdef".to_string(),
+            sighash_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             asset: "TAZ".to_string(),
             amount: 500_000,
             destination_hash: "dest-charlie".to_string(),
@@ -3460,5 +3528,142 @@ mod tests {
             t.abort();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_p3_03_zcash_pq_manifest_rejects_missing_weight_pk_or_commitment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let urls = vec![
+            "http://127.0.0.1:19001".to_string(),
+            "http://127.0.0.1:19002".to_string(),
+        ];
+        let stakes = [60u64, 40];
+        let manifest = init_zcash_pq_bonsai_committee(&dir.path().to_path_buf(), &urls, &stakes, "testnet", 1, Some(6_667))
+            .expect("init committee");
+
+        // Missing stake_weight must return Err.
+        let mut no_stake = manifest.clone();
+        no_stake.operators[0].stake_weight = None;
+        assert!(build_coordinator_router_with_manifest(
+            vec![],
+            1,
+            CustodyBackend::ZcashPqBonsai,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            Some(no_stake),
+        )
+        .is_err());
+
+        // Missing zpq_bonsai_pk_hex must return Err.
+        let mut no_pk = manifest.clone();
+        no_pk.operators[0].zpq_bonsai_pk_hex = None;
+        assert!(build_coordinator_router_with_manifest(
+            vec![],
+            1,
+            CustodyBackend::ZcashPqBonsai,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            Some(no_pk),
+        )
+        .is_err());
+
+        // Missing zcash_pq_script_commitment_hex must return Err.
+        let mut no_commit = manifest;
+        no_commit.zcash_pq_script_commitment_hex = None;
+        assert!(build_coordinator_router_with_manifest(
+            vec![],
+            1,
+            CustodyBackend::ZcashPqBonsai,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            Some(no_commit),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_p3_12_partial_sign_rejects_short_sighash_up_front() {
+        let router = build_signer_router_with_epoch_and_ledger(
+            0,
+            [0x11u8; 32],
+            CustodyBackend::ZcashPqBonsai,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            None,
+        )
+        .expect("signer router");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/partial-sign"))
+            .bearer_auth("tok")
+            .json(&SignWithdrawalReq {
+                withdrawal_id: "wd-short-sh".to_string(),
+                sighash_hex: "0123456789abcdef0123456789abcdef".to_string(), // 16 bytes
+                asset: "TAZ".to_string(),
+                amount: 1000,
+                destination_hash: "dest".to_string(),
+            })
+            .send()
+            .await
+            .expect("req");
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        task.abort();
+    }
+
+    #[test]
+    fn test_p3_27e_manifest_rejects_mismatched_orchard_ak_and_ufvk() {
+        let sk = crate::zcash_scanner::generate_valid_orchard_sk();
+        let orchard_sk = Option::<orchard::keys::SpendingKey>::from(
+            orchard::keys::SpendingKey::from_bytes(sk),
+        )
+        .expect("valid sk");
+        let fvk = orchard::keys::FullViewingKey::from(&orchard_sk);
+        let ufvk = crate::zcash_scanner::encode_orchard_ufvk(&fvk, zcash_protocol::consensus::NetworkType::Test)
+            .expect("encode ufvk");
+        let mut wrong_ak = [0u8; 32];
+        wrong_ak.copy_from_slice(&fvk.to_bytes()[0..32]);
+        wrong_ak[0] ^= 0x01;
+
+        let (kp, commit) = derive_signer_identity(&[0x22u8; 32]);
+        let manifest = CustodyOperatorManifest {
+            custody_epoch: 1,
+            backend: CustodyBackend::OrchardFrost.as_str().to_string(),
+            network: "testnet".to_string(),
+            threshold: 1,
+            operators: vec![CustodyOperatorEntry {
+                signer_index: 0,
+                operator_name: "op0".to_string(),
+                url: "http://127.0.0.1:19100".to_string(),
+                bonsai_pk_hex: hex::encode(kp.pk.to_bytes()),
+                share_commitment_hex: hex::encode(commit),
+                pallas_vk_hex: None,
+                stake_weight: None,
+                zpq_bonsai_pk_hex: None,
+            }],
+            orchard_ufvk: Some(ufvk),
+            orchard_ak_hex: Some(hex::encode(wrong_ak)),
+            weighted_threshold_bps: None,
+            zcash_pq_script_commitment_hex: None,
+            zcash_pq_address: None,
+        };
+        assert!(build_coordinator_router_with_manifest(
+            vec![],
+            1,
+            CustodyBackend::OrchardFrost,
+            "testnet".to_string(),
+            Some("tok".to_string()),
+            1,
+            Some(manifest),
+        )
+        .is_err());
     }
 }

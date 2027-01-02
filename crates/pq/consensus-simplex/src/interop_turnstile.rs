@@ -90,6 +90,8 @@ pub enum InteropTurnstileError {
     OriginViolation { chain_id: u64, denom: String },
     #[error("duplicate global interop deposit nullifier: {0}")]
     DuplicateNullifier(String),
+    #[error("invalid global interop deposit nullifier hex: {0}")]
+    InvalidNullifier(String),
     #[error("unbacked UM return on chain_id {chain_id}: requested {requested}, exported balance {available}")]
     UnbackedUmReturn {
         chain_id: u64,
@@ -215,6 +217,7 @@ pub struct InteropTurnstile {
 }
 
 impl InteropTurnstile {
+    #[cfg(test)]
     pub fn load_or_init(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -323,6 +326,14 @@ impl InteropTurnstile {
                     cap: b.max_supply_micro,
                 });
             }
+            if current_epoch < b.epoch_window_id {
+                return Err(InteropTurnstileError::VelocityCapExceeded {
+                    bucket: key,
+                    used: b.epoch_minted_micro,
+                    amount,
+                    cap: b.max_epoch_mint_micro,
+                });
+            }
             let used = if current_epoch > b.epoch_window_id {
                 0
             } else {
@@ -389,6 +400,9 @@ impl InteropTurnstile {
         }
         validate_origin_allowlist(chain_id, denom)?;
         let nf = nullifier_hex.trim().to_ascii_lowercase();
+        if nf.len() != 64 || !nf.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(InteropTurnstileError::InvalidNullifier(nf));
+        }
         if self.claimed_nullifiers.contains(&nf) {
             return Err(InteropTurnstileError::DuplicateNullifier(nf.clone()));
         }
@@ -660,21 +674,23 @@ mod tests {
     #[test]
     fn commit_inbound_revalidates_paused_breaker_and_stale_epoch() {
         let mut ts = InteropTurnstile::default();
+        let nf_a = "aa".repeat(32);
+        let nf_b = "bb".repeat(32);
         // Paused chain rejected even with a well-formed nullifier.
         ts.paused_chains.insert(CHAIN_ID_ETH_SEPOLIA);
         assert!(matches!(
-            ts.commit_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 100, "aa", 1),
+            ts.commit_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 100, &nf_a, 1),
             Err(InteropTurnstileError::ChainPaused(_))
         ));
         // Zero amount rejected.
         assert!(matches!(
-            ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 0, "aa", 1),
+            ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 0, &nf_a, 1),
             Err(InteropTurnstileError::ZeroAmount)
         ));
         // Breaker-tripped bucket rejected.
         ts.trip_bucket_breaker(CHAIN_ID_TEMPO_MODERATO, "pathUSD", "test");
         assert!(matches!(
-            ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 100, "aa", 1),
+            ts.commit_inbound(CHAIN_ID_TEMPO_MODERATO, "pathUSD", 100, &nf_a, 1),
             Err(InteropTurnstileError::BreakerTripped { .. })
         ));
         // Stale epoch (current_epoch < bucket.epoch_window_id) rejected.
@@ -684,10 +700,49 @@ mod tests {
         b.max_supply_micro = 5_000;
         ts2.buckets.insert(bucket_key(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep"), b);
         assert!(matches!(
-            ts2.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, "bb", 4),
+            ts2.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, &nf_b, 4),
             Err(InteropTurnstileError::VelocityCapExceeded { .. })
         ));
         // Current epoch still succeeds on the fresh turnstile.
-        assert!(ts2.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, "bb", 5).is_ok());
+        assert!(ts2.commit_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, &nf_b, 5).is_ok());
+    }
+
+    #[test]
+    fn validate_inbound_rejects_stale_epoch_with_velocity_cap_exceeded() {
+        let mut ts = InteropTurnstile::default();
+        let mut b = BridgeBucket::new(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 5);
+        b.max_epoch_mint_micro = 500;
+        b.max_supply_micro = 5_000;
+        ts.buckets
+            .insert(bucket_key(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep"), b);
+        let pid = InteropProofId::VaultNonce {
+            vault: [0x33u8; 20],
+            nonce: 1,
+        };
+        assert!(matches!(
+            ts.validate_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, &pid, 4),
+            Err(InteropTurnstileError::VelocityCapExceeded { .. })
+        ));
+        assert!(ts
+            .validate_inbound(CHAIN_ID_BASE_SEPOLIA, "ETH.base-sep", 100, &pid, 5)
+            .is_ok());
+    }
+
+    #[test]
+    fn commit_inbound_rejects_invalid_nullifier_hex_without_mutating_state() {
+        let mut ts = InteropTurnstile::default();
+        let non_hex = format!("{}zz", "a".repeat(62));
+        let too_long = "a".repeat(66);
+        for bad in ["", "aa", "bb", non_hex.as_str(), too_long.as_str()] {
+            assert!(
+                matches!(
+                    ts.commit_inbound(CHAIN_ID_ETH_SEPOLIA, "ETH.sep", 100, bad, 1),
+                    Err(InteropTurnstileError::InvalidNullifier(_))
+                ),
+                "expected InvalidNullifier for '{bad}'"
+            );
+        }
+        assert!(ts.claimed_nullifiers.is_empty());
+        assert!(ts.buckets.is_empty());
     }
 }

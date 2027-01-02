@@ -79,6 +79,47 @@ theorem margin_offer_conservation
       omega
     · simp only [hle, ↓reduceIte, reduceCtorEq] at hstep
 
+/-- Offer accounting state extended with cumulative bad-debt write-downs
+    (terminal collateral-exhausted liquidation auctions never mint unbacked cash). -/
+structure OfferWithBadDebtState where
+  available : Nat
+  lent : Nat
+  writtenOff : Nat
+  initial : Nat
+  deriving DecidableEq, Repr
+
+/-- Conservation invariant including bad-debt write-downs:
+    `available + lent + writtenOff = initial`. -/
+def OfferBadDebtInv (o : OfferWithBadDebtState) : Prop :=
+  o.available + o.lent + o.writtenOff = o.initial
+
+/-- Terminal bad-debt write-down: release residual `origPrin` from `lent`,
+    restore ONLY `reserveCover ≤ origPrin` actually backed by the reserve buffer,
+    and record the shortfall `origPrin - reserveCover` as `writtenOff`. -/
+def badDebtWriteDown (o : OfferWithBadDebtState) (origPrin reserveCover : Nat) :
+    Option OfferWithBadDebtState :=
+  if origPrin ≤ o.lent ∧ reserveCover ≤ origPrin then
+    some ⟨o.available + reserveCover, o.lent - origPrin,
+          o.writtenOff + (origPrin - reserveCover), o.initial⟩
+  else
+    none
+
+/-- Terminal bad-debt write-down conserves principal strictly without minting unbacked cash. -/
+theorem bad_debt_write_down_conserves
+    {o o' : OfferWithBadDebtState}
+    (hinv : OfferBadDebtInv o)
+    (origPrin reserveCover : Nat)
+    (hstep : badDebtWriteDown o origPrin reserveCover = some o') :
+    OfferBadDebtInv o' ∧ o'.available ≤ o.available + reserveCover := by
+  unfold badDebtWriteDown at hstep
+  by_cases h : origPrin ≤ o.lent ∧ reserveCover ≤ origPrin
+  · simp only [h, and_self, ↓reduceIte, Option.some.injEq] at hstep
+    subst hstep
+    unfold OfferBadDebtInv at hinv ⊢
+    dsimp only
+    omega
+  · simp only [h, ↓reduceIte, reduceCtorEq] at hstep
+
 /-- Exact integer proof of Penumbra validator loop-staking slash immunity:
     With leverage `≤ 6.5x` (`notional * 10 ≤ margin * 65`), `margin > 0`, and
     `debt = notional - margin`, even after a worst-case `10%` misbehavior slash

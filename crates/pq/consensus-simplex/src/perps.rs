@@ -480,7 +480,7 @@ impl ShieldedPerpEngine {
             .iter()
             .position(|p| p.id == position_id && p.status == "open")
             .ok_or(PerpError::PositionNotFound(position_id))?;
-        let (pos_id, market_id, is_long, size_base_micro, entry_price_micro, notional_micro, cur_margin) = {
+        let (pos_id, market_id, is_long, size_base_micro, entry_price_micro, notional_micro, cur_margin, entry_funding_micro) = {
             let p = &self.positions[idx];
             (
                 p.id,
@@ -490,11 +490,39 @@ impl ShieldedPerpEngine {
                 p.entry_price_micro,
                 p.notional_micro,
                 p.margin_micro,
+                p.entry_funding_micro,
             )
         };
-        let new_margin = cur_margin
-            .checked_add(added_margin_micro)
-            .ok_or_else(|| PerpError::InvalidParams("margin overflow".into()))?;
+        let (max_leverage, mark_price_micro, cum_funding) = self
+            .markets
+            .get(&market_id)
+            .map(|m| (m.max_leverage, m.mark_price_micro.max(1), m.cumulative_funding_micro))
+            .unwrap_or((10, entry_price_micro.max(1), entry_funding_micro));
+        // Settle accrued funding into margin before applying added collateral.
+        let funding_delta = (cum_funding as i128) - (entry_funding_micro as i128);
+        let raw_funding: i128 = (notional_micro as i128)
+            .checked_mul(funding_delta)
+            .map(|v| v / MICRO)
+            .unwrap_or_else(|| {
+                if funding_delta >= 0 {
+                    (i128::MAX / 2) / MICRO
+                } else {
+                    (i128::MIN / 2) / MICRO
+                }
+            });
+        let funding_owed: i128 = if is_long { raw_funding } else { -raw_funding };
+        let new_margin_i128 = (cur_margin as i128)
+            .saturating_sub(funding_owed)
+            .saturating_add(added_margin_micro as i128);
+        if new_margin_i128 <= 0 {
+            return Err(PerpError::InvalidParams(
+                "added margin does not cover accrued funding".into(),
+            ));
+        }
+        if new_margin_i128 > u64::MAX as i128 {
+            return Err(PerpError::InvalidParams("margin overflow".into()));
+        }
+        let new_margin = new_margin_i128 as u64;
         let new_leverage = (notional_micro as f64) / (new_margin.max(1) as f64);
         let new_liq_bucket = compute_liq_bucket(
             is_long,
@@ -511,11 +539,6 @@ impl ShieldedPerpEngine {
         commit_input.extend_from_slice(&new_liq_bucket.to_le_bytes());
         commit_input.extend_from_slice(&blinding);
         let commitment = blake3_hash(b"penumbra2-perp-margin-v1", &commit_input);
-        let max_leverage = self
-            .markets
-            .get(&market_id)
-            .map(|m| m.max_leverage)
-            .unwrap_or(10);
         let proof = prove_and_verify_perp_hvzk(
             2,
             &market_id,
@@ -524,7 +547,7 @@ impl ShieldedPerpEngine {
             is_long,
             size_base_micro,
             entry_price_micro,
-            entry_price_micro,
+            mark_price_micro,
             new_margin,
             new_liq_bucket,
             max_leverage,
@@ -537,6 +560,10 @@ impl ShieldedPerpEngine {
 
         let pos = &mut self.positions[idx];
         pos.margin_micro = new_margin;
+        pos.entry_funding_micro = cum_funding;
+        pos.funding_paid_micro = pos
+            .funding_paid_micro
+            .saturating_add(funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
         pos.leverage_x = new_leverage;
         pos.liq_price_bucket_micro = new_liq_bucket;
         pos.position_commitment = proof.commitment;
@@ -745,11 +772,6 @@ impl ShieldedPerpEngine {
             if pos.market_id != market_id || pos.status != "open" {
                 continue;
             }
-            let breached = if pos.is_long {
-                mark <= pos.liq_price_bucket_micro
-            } else {
-                mark >= pos.liq_price_bucket_micro
-            };
             let delta_p: i128 = if pos.is_long {
                 (mark as i128) - (pos.entry_price_micro as i128)
             } else {
@@ -779,7 +801,7 @@ impl ShieldedPerpEngine {
             let funding_owed: i128 = if pos.is_long { raw_funding } else { -raw_funding };
             let equity: i128 = (pos.margin_micro as i128) + price_pnl - funding_owed;
             let maint: i128 = ((pos.notional_micro as u128) * (MAINTENANCE_MARGIN_BPS as u128) / 10_000) as i128;
-            if breached || equity <= maint {
+            if equity <= maint {
                 pos.status = "liquidated".to_string();
                 pos.realized_pnl_micro = -(pos.margin_micro.min(i64::MAX as u64) as i64);
                 pos.funding_paid_micro = funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
@@ -922,10 +944,12 @@ mod tests {
         assert!(compute_liq_bucket(true, large_entry, large_notional, large_margin) < large_entry);
         assert!(compute_liq_bucket(false, large_entry, large_notional, large_margin) > large_entry);
 
-        // 5. update_mark_and_sweep on margin > i64::MAX clamps realized_pnl_micro negative
+        // 5. update_mark_and_sweep on margin > i64::MAX (genuinely underwater!) clamps realized_pnl_micro negative
         let mut huge_pos = pos.clone();
         huge_pos.id = 999;
         huge_pos.margin_micro = (i64::MAX as u64) + 123;
+        huge_pos.entry_price_micro = 2_000_000;
+        huge_pos.size_base_micro = huge_pos.margin_micro; // notional = 2x margin -> mark 0.5x entry => equity == 0 <= maint
         huge_pos.liq_price_bucket_micro = 900_000;
         engine.positions.push(huge_pos);
         let liqs = engine.update_mark_and_sweep("SYN-USDC", 500_000).unwrap();
@@ -1020,5 +1044,39 @@ mod tests {
             eng.open_position_at("MICRO-USDC", false, 1_000_000, 2.0, 1, 1_000),
             Err(PerpError::InvalidParams(_))
         ));
+    }
+
+    #[test]
+    fn add_margin_settles_funding_and_sweep_gates_liq_on_equity() {
+        let mut eng = ShieldedPerpEngine::new();
+        eng.register_market("ADD-USDC", "ADD", "USDC", 1_000_000, 10, None);
+        let (pos, _) = eng
+            .open_position_at("ADD-USDC", true, 10_000_000, 5.0, 1, 1_000)
+            .unwrap();
+        let orig_bucket = pos.liq_price_bucket_micro;
+        // Accrue positive cumulative funding against longs and move mark above entry.
+        {
+            let m = eng.markets.get_mut("ADD-USDC").unwrap();
+            m.cumulative_funding_micro = 10_000; // 1% funding owed on notional
+            m.mark_price_micro = 1_100_000;
+        }
+        let expected_funding = ((pos.notional_micro as i128) * 10_000 / MICRO) as i64;
+        let updated = eng.add_margin(pos.id, 5_000_000).unwrap();
+        assert_eq!(updated.entry_funding_micro, 10_000);
+        assert_eq!(updated.funding_paid_micro, expected_funding);
+        assert_eq!(
+            updated.margin_micro,
+            (pos.margin_micro as i64 - expected_funding + 5_000_000) as u64
+        );
+        assert!(updated.proof_verified);
+
+        // Sweep at a mark below the stale bucket must NOT liquidate when equity > maint.
+        {
+            let p = eng.positions.iter_mut().find(|p| p.id == pos.id).unwrap();
+            p.liq_price_bucket_micro = orig_bucket.max(950_000);
+            p.margin_micro = p.notional_micro; // heavily over-collateralized (equity >> maint)
+        }
+        let liqs = eng.update_mark_and_sweep_at("ADD-USDC", 900_000, 2_000).unwrap();
+        assert!(liqs.is_empty(), "funded position with equity > maint must not be liquidated");
     }
 }

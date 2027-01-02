@@ -1678,13 +1678,21 @@ impl EncryptedMarketplace {
                     now_ms,
                     guild_id.as_deref(),
                 );
+                self.float_metrics.cooperative_fees_burned_um_micro = self
+                    .float_metrics
+                    .cooperative_fees_burned_um_micro
+                    .saturating_add(coop_fee_um);
                 let out = {
                     let order = self
                         .orders
                         .get_mut(order_id)
                         .ok_or_else(|| MarketError::OrderNotFound(order_id.to_string()))?;
                     order.status = MarketOrderStatus::Completed;
-                    order.settlement_path = Some("Tier0-AutoReleaseTimer-0%Fee".to_string());
+                    order.settlement_path = Some(if coop_fee_um == 0 {
+                        "Tier0-AutoReleaseTimer-0%Fee".to_string()
+                    } else {
+                        format!("Tier0-AutoReleaseTimer-{}bps", self.gov_config.cooperative_fee_bps)
+                    });
                     order.buyer_payout_bps = Some(0);
                     order.fee_burned_um_micro = coop_fee_um;
                     order.court_fee_um_micro = 0;
@@ -1694,6 +1702,7 @@ impl EncryptedMarketplace {
                 };
                 if let Some(vp) = self.vendors.get_mut(&vendor_id) {
                     vp.completed_trades += 1;
+                    vp.fees_burned_um_micro = vp.fees_burned_um_micro.saturating_add(coop_fee_um);
                 }
                 if let Some(gid) = guild_id.as_deref() {
                     if let Some(g) = self.guilds.get_mut(gid) {
@@ -1934,7 +1943,9 @@ impl EncryptedMarketplace {
         Ok(order.clone())
     }
 
-    /// Stake-weighted sortition with replacement from the separate Opt-In UM Juror pool.
+    /// Stake-weighted sortition with replacement using a deterministic fallback beacon.
+    /// Consensus callers should invoke [`Self::draw_jurors_with_beacon`] with unpredictable randomness.
+    #[allow(clippy::too_many_arguments)]
     fn draw_jurors(
         &mut self,
         order_id: &str,
@@ -1945,6 +1956,37 @@ impl EncryptedMarketplace {
         seller_label: &str,
         excluded_guild_id: Option<&str>,
         now_ms: u64,
+    ) -> Result<Vec<DrawnJurorSeat>, MarketError> {
+        let fallback_beacon = blake3_hash(
+            b"penumbra2-juror-beacon-fallback-v1",
+            format!("{order_id}|{subcourt_id}|{round}|{now_ms}").as_bytes(),
+        );
+        self.draw_jurors_with_beacon(
+            order_id,
+            subcourt_id,
+            round,
+            target_seats,
+            buyer_label,
+            seller_label,
+            excluded_guild_id,
+            now_ms,
+            fallback_beacon,
+        )
+    }
+
+    /// Stake-weighted sortition with replacement seeded by an unpredictable 32-byte consensus `beacon`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_jurors_with_beacon(
+        &mut self,
+        order_id: &str,
+        subcourt_id: &str,
+        round: u8,
+        target_seats: usize,
+        buyer_label: &str,
+        seller_label: &str,
+        excluded_guild_id: Option<&str>,
+        now_ms: u64,
+        beacon: Hash32,
     ) -> Result<Vec<DrawnJurorSeat>, MarketError> {
         let target_sc = if round >= 3 { "general" } else { subcourt_id };
         // Exclude conflicted guilds (listing guild + any guild containing buyer or seller)
@@ -2040,9 +2082,13 @@ impl EncryptedMarketplace {
         let mut draw_idx = 0usize;
         let mut assigned = 0usize;
         while assigned < target_seats && !eligible.is_empty() && remaining_weight > 0 {
-            let seed_msg = format!("{order_id}|{target_sc}|{round}|{draw_idx}|{now_ms}");
+            let mut seed_buf = Vec::with_capacity(96);
+            seed_buf.extend_from_slice(&beacon);
+            seed_buf.extend_from_slice(
+                format!("|{order_id}|{target_sc}|{round}|{draw_idx}|{now_ms}").as_bytes(),
+            );
             draw_idx += 1;
-            let digest = blake3_hash(b"penumbra2-juror-draw-v1", seed_msg.as_bytes());
+            let digest = blake3_hash(b"penumbra2-juror-draw-v2", &seed_buf);
             let mut pick_bytes = [0u8; 16];
             pick_bytes.copy_from_slice(&digest[..16]);
             let mut target = u128::from_le_bytes(pick_bytes) % remaining_weight;
@@ -3391,5 +3437,81 @@ mod tests {
             .draw_jurors("ord-g2", "general", 1, 3, "buyer", "seller-member", None, 101)
             .unwrap();
         assert!(seats2.iter().all(|s| s.juror_id != "guild-b-desk" && s.juror_id != "fellow-indep"));
+    }
+
+    #[test]
+    fn draw_jurors_with_beacon_uses_consensus_randomness_and_auto_settle_tracks_coop_fees() {
+        let mut mkt = EncryptedMarketplace::new(ZodaConfig { k: 67, n: 100 });
+        for i in 0..8 {
+            mkt.jurors.insert(
+                format!("j-{i}"),
+                JurorProfile {
+                    juror_id: format!("j-{i}"),
+                    handle: format!("j-{i}"),
+                    subcourts: vec!["general".to_string()],
+                    staked_um_micro: 10 * JUROR_SEAT_LOCK_UM,
+                    locked_um_micro: 0,
+                    cases_voted: 0,
+                    cases_coherent: 0,
+                    cases_slashed: 0,
+                    fees_earned_um_micro: 0,
+                    slashed_um_micro: 0,
+                    is_validator_desk: false,
+                    guild_id: None,
+                    active: true,
+                    registered_at_ms: 0,
+                },
+            );
+        }
+        let mut picks = std::collections::BTreeSet::new();
+        for b in 0u8..8 {
+            let mut m = mkt.clone();
+            let s = m
+                .draw_jurors_with_beacon(
+                    "ord-b",
+                    "general",
+                    1,
+                    3,
+                    "buyer",
+                    "seller",
+                    None,
+                    1_000,
+                    [b; 32],
+                )
+                .unwrap();
+            let ids: Vec<String> = s.into_iter().map(|x| x.juror_id).collect();
+            picks.insert(ids);
+        }
+        assert!(picks.len() > 1, "different beacons must produce varied juror draws");
+
+        // Verify auto_settle_expired updates cooperative_fees_burned_um_micro, vendor fees,
+        // and settlement_path label identically to confirm_delivery.
+        let mut m2 = EncryptedMarketplace::new(ZodaConfig { k: 67, n: 100 });
+        m2.gov_config.cooperative_fee_bps = 100; // 1%
+        m2.gov_config.free_under_um_micro = 0;
+        let t0 = 1_700_000_000_000u64;
+        let l = m2
+            .create_listing(sample_listing_params("AUTO-SETTLE-KEY"), t0)
+            .unwrap();
+        let r = m2
+            .buy_listing(&l.listing_id, "buyer".to_string(), t0 + 1_000)
+            .unwrap();
+        let vendor_id = r.order.vendor_id.clone();
+        let settled = m2
+            .auto_settle_expired(&r.order.order_id, r.order.inspection_deadline_ms + 1)
+            .unwrap();
+        assert!(settled.fee_burned_um_micro > 0);
+        assert_eq!(
+            m2.float_metrics.cooperative_fees_burned_um_micro,
+            settled.fee_burned_um_micro
+        );
+        assert_eq!(
+            m2.vendors[&vendor_id].fees_burned_um_micro,
+            settled.fee_burned_um_micro
+        );
+        assert_eq!(
+            settled.settlement_path.as_deref(),
+            Some("Tier0-AutoReleaseTimer-100bps")
+        );
     }
 }

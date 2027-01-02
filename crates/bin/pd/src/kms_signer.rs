@@ -136,7 +136,7 @@ pub(crate) fn validate_canonical_vote_payload(
             ),
         ));
     }
-    if decoded.round < 0 || (decoded.round as u32) != req.round {
+    if i32::try_from(decoded.round).is_err() || u32::try_from(decoded.round).ok() != Some(req.round) {
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
@@ -330,9 +330,47 @@ fn write_new_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn is_loopback_host_header(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .and_then(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then_some(p))
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some();
+    }
+    let (name, port_opt) = match h.rsplit_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (h, None),
+    };
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
 fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bool {
     let Some(expected) = expected_token.as_deref() else {
-        // In tokenless loopback mode, reject reverse-proxy and cross-origin browser requests.
+        // In tokenless loopback mode, enforce loopback Host (DNS-rebinding defense) and reject
+        // reverse-proxy and cross-origin browser requests.
+        let Some(host_val) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        if !is_loopback_host_header(host_val) {
+            return false;
+        }
         const PROXY_HEADERS: &[&str] = &[
             "x-forwarded-for",
             "forwarded",
@@ -368,7 +406,7 @@ fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bo
     bool::from(supplied_h.as_bytes().ct_eq(expected_h.as_bytes()))
 }
 
-fn load_or_create_ed25519_seed(path: &Path) -> Result<[u8; 32]> {
+fn load_or_create_ed25519_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     if path.exists() {
         #[cfg(unix)]
         {
@@ -392,10 +430,11 @@ fn load_or_create_ed25519_seed(path: &Path) -> Result<[u8; 32]> {
             hex::decode(raw.trim())
                 .with_context(|| format!("decode hex Ed25519 seed in {}", path.display()))?,
         );
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("KMS Ed25519 seed must be exactly 32 bytes"))?;
+        if bytes.len() != 32 {
+            return Err(anyhow!("KMS Ed25519 seed must be exactly 32 bytes"));
+        }
+        let mut arr = Zeroizing::new([0u8; 32]);
+        arr.copy_from_slice(bytes.as_slice());
         return Ok(arr);
     }
     if let Some(parent) = path.parent() {
@@ -408,7 +447,7 @@ fn load_or_create_ed25519_seed(path: &Path) -> Result<[u8; 32]> {
     OsRng.fill_bytes(&mut *seed);
     let hex_str = Zeroizing::new(format!("{}\n", hex::encode(*seed)));
     write_new_secret_file_0600(path, hex_str.as_bytes())?;
-    Ok(*seed)
+    Ok(seed)
 }
 
 fn load_watermark(path: &Path) -> Result<Option<KmsWatermark>> {
@@ -484,7 +523,8 @@ fn persist_watermark_atomic(path: &Path, wm: &KmsWatermark) -> Result<()> {
 /// Load or initialize a KMS Ed25519 key file (`chmod 0600`) and return its public key bytes.
 pub fn load_or_create_kms_pubkey(key_file: &Path) -> Result<[u8; 32]> {
     let seed = load_or_create_ed25519_seed(key_file)?;
-    let sk = SigningKey::from(seed);
+    let sk = SigningKey::from(*seed);
+    drop(seed);
     Ok(sk.verification_key().to_bytes())
 }
 
@@ -581,11 +621,12 @@ async fn kms_auth_middleware(
 
 pub fn build_kms_router(
     chain_id: String,
-    seed: [u8; 32],
+    seed: Zeroizing<[u8; 32]>,
     watermark_path: PathBuf,
     auth_token: Option<String>,
 ) -> Result<(Router, [u8; 32])> {
-    let signing_key = SigningKey::from(seed);
+    let signing_key = SigningKey::from(*seed);
+    drop(seed);
     let vk: VerificationKey = signing_key.verification_key();
     let vk_bytes = vk.to_bytes();
     let tm_pk = PublicKey::from_raw_ed25519(&vk_bytes)
@@ -685,7 +726,7 @@ mod tests {
         let token = Some("kms-secret".to_string());
         let (router, pk_bytes) = build_kms_router(
             "penumbra2-testnet".to_string(),
-            seed,
+            Zeroizing::new(seed),
             wm_path.clone(),
             token.clone(),
         )
@@ -903,7 +944,7 @@ mod tests {
         task.abort();
         let (router2, _) = build_kms_router(
             "penumbra2-testnet".to_string(),
-            seed,
+            Zeroizing::new(seed),
             wm_path,
             token,
         )
@@ -971,7 +1012,7 @@ mod tests {
         let wm_path = dir.path().join("hwm-mw.json");
         let (router, _pk) = build_kms_router(
             "penumbra2-testnet".to_string(),
-            [0x42u8; 32],
+            Zeroizing::new([0x42u8; 32]),
             wm_path,
             Some("kms-secret".to_string()),
         )
@@ -1124,5 +1165,115 @@ mod tests {
             transitions,
             equiv_blocked
         );
+    }
+
+    #[test]
+    fn test_kms_rejects_truncating_round_overflow() {
+        let chain_id = "penumbra2-round-check";
+        // 1 << 32 truncates to 0 as u32; must be rejected!
+        let sb_trunc = encode_test_canonical_vote(chain_id, 1, 1i64 << 32, 2, 0xAA);
+        let req_zero = KmsSignVoteReq {
+            chain_id: chain_id.to_string(),
+            height: 1,
+            round: 0,
+            vote_type: 2,
+            sign_bytes_hex: hex::encode(&sb_trunc),
+        };
+        assert_eq!(
+            validate_canonical_vote_payload(chain_id, &req_zero, &sb_trunc)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let sb_i32_over = encode_test_canonical_vote(chain_id, 1, (i32::MAX as i64) + 1, 2, 0xAA);
+        let req_i32_over = KmsSignVoteReq {
+            chain_id: chain_id.to_string(),
+            height: 1,
+            round: (i32::MAX as u32) + 1,
+            vote_type: 2,
+            sign_bytes_hex: hex::encode(&sb_i32_over),
+        };
+        assert_eq!(
+            validate_canonical_vote_payload(chain_id, &req_i32_over, &sb_i32_over)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let sb_neg = encode_test_canonical_vote(chain_id, 1, -1, 2, 0xAA);
+        assert_eq!(
+            validate_canonical_vote_payload(chain_id, &req_zero, &sb_neg)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn test_kms_tokenless_mode_enforces_loopback_host_header() {
+        let mut h = HeaderMap::new();
+        assert!(!check_bearer_auth(&h, &None)); // missing Host rejected
+        for ok_host in [
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "localhost",
+            "LOCALHOST:9000",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            h.insert("host", ok_host.parse().unwrap());
+            assert!(check_bearer_auth(&h, &None), "expected ok for {ok_host}");
+        }
+        for bad_host in [
+            "evil.com",
+            "evil.com:8080",
+            "127.0.0.1.evil.com",
+            "127.0.0.1:99999",
+            "127.0.0.1:abc",
+            "[::1].evil.com",
+            "[::1]:99999",
+            "[::2]:8080",
+            "127.0.0.2:8080",
+        ] {
+            h.insert("host", bad_host.parse().unwrap());
+            assert!(!check_bearer_auth(&h, &None), "expected reject for {bad_host}");
+        }
+
+        // End-to-end HTTP check against tokenless router.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wm_path = dir.path().join("tokenless-host.json");
+        let (router, _) = build_kms_router(
+            "penumbra2-testnet".to_string(),
+            Zeroizing::new([0x33u8; 32]),
+            wm_path,
+            None,
+        )
+        .expect("router");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let ok_resp = client
+            .get(format!("http://{addr}/pubkey"))
+            .send()
+            .await
+            .expect("ok resp");
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+        let rebind_resp = client
+            .get(format!("http://{addr}/pubkey"))
+            .header("host", "attacker.example:8080")
+            .send()
+            .await
+            .expect("rebind resp");
+        assert_eq!(rebind_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        task.abort();
     }
 }

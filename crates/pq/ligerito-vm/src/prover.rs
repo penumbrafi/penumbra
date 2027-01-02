@@ -689,8 +689,8 @@ where
     let queries = select_queries(policy, grind_bits)?;
     let mask_polys = if mode == ZkMode::Hvzk { m } else { 0 };
     let eff_grind = effective_grind_bits(policy, grind_bits);
-    let cm1 = select_cm_layout(n1_shape, mask_polys, queries, mode, eff_grind)?;
-    let cm2 = select_cm_layout(n2_shape, 0, queries, mode, eff_grind)?;
+    let cm1 = select_cm_layout(n1_shape, mask_polys, queries, mode, grind_bits)?;
+    let cm2 = select_cm_layout(n2_shape, 0, queries, mode, grind_bits)?;
     admit(&cm1.vcfg, eff_grind, policy)
         .map_err(|e| VmError::PcsError(format!("cm1 rejected by admission policy: {e:?}")))?;
     admit(&cm2.vcfg, eff_grind, policy)
@@ -893,10 +893,8 @@ where
                     ))
                 },
             )?;
-            if hvzk {
-                zeroize_slice(&mut poly2, T::zero());
-                zeroize_slice(&mut eval_u2, F::zero());
-            }
+            zeroize_slice(&mut poly2, T::zero());
+            zeroize_slice(&mut eval_u2, F::zero());
 
             let (rounds, finals_1, finals_2, r, s_mask, eval_mask_2, root2, w, eq_b1) = inner_aux;
             fs1.absorb_bytes(b"ligerito-vm-root2-bind", &root2);
@@ -935,12 +933,10 @@ where
     )
     .map_err(|e| VmError::PcsError(format!("{e:?}")));
 
-    if hvzk {
-        zeroize_slice(&mut poly1, T::zero());
-        zeroize_slice(&mut eval_u1, F::zero());
-        zeroize_slice(&mut mask_coeffs, [F::zero(); 3]);
-        cs.zeroize();
-    }
+    zeroize_slice(&mut poly1, T::zero());
+    zeroize_slice(&mut eval_u1, F::zero());
+    zeroize_slice(&mut mask_coeffs, [F::zero(); 3]);
+    cs.zeroize();
 
     let (pcs1, (pcs2, rounds, finals_1, finals_2, eval_mask_1, eval_mask_2)) = res?;
     Ok(VmProof {
@@ -986,11 +982,11 @@ pub fn verify_vm(
     let hvzk = proof.mode == ZkMode::Hvzk;
     let mask_polys = if hvzk { m } else { 0 };
     let eff_grind = effective_grind_bits(policy, proof.grind_bits);
-    let Ok(cm1) = select_cm_layout(n1_shape, mask_polys, queries, proof.mode, eff_grind)
+    let Ok(cm1) = select_cm_layout(n1_shape, mask_polys, queries, proof.mode, proof.grind_bits)
     else {
         return Ok(false);
     };
-    let Ok(cm2) = select_cm_layout(n2_shape, 0, queries, proof.mode, eff_grind) else {
+    let Ok(cm2) = select_cm_layout(n2_shape, 0, queries, proof.mode, proof.grind_bits) else {
         return Ok(false);
     };
     if cm1.log != proof.log1 || cm2.log != proof.log2 {
@@ -1156,8 +1152,18 @@ mod tests {
             );
             assert!(
                 ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, eff_grind).is_ok(),
-                "ZkLayout failed for log={log}"
+                "ZkLayout failed for log={log} with eff_grind"
+            );
+            assert!(
+                ZkLayout::for_config_with_grind(&vcfg, PUBLIC_ROWS, 12).is_ok(),
+                "ZkLayout failed for log={log} with raw grind_bits=12"
             );
         }
+        // select_cm_layout uses raw grind_bits (not Grover-halved eff_grind).
+        let cm = select_cm_layout(1024, 16, q, ZkMode::Hvzk, 12).expect("cm layout");
+        let expected_zk =
+            ZkLayout::for_config_with_grind(&cm.vcfg, PUBLIC_ROWS, 12).expect("raw zk layout");
+        assert_eq!(cm.zk.as_ref().unwrap().private_capacity(), expected_zk.private_capacity());
+        assert_eq!(cm.zk.as_ref().unwrap().data_cols(), expected_zk.data_cols());
     }
 }

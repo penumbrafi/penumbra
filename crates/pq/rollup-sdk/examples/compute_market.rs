@@ -29,6 +29,11 @@ async fn main() {
         .find(|w| w[0] == "--rpc")
         .map(|w| w[1].clone())
         .unwrap_or_else(|| "https://pq.penumbra2.rotko.net".to_string());
+    let chain_id = args
+        .windows(2)
+        .find(|w| w[0] == "--chain-id")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "penumbra-2-testnet".to_string());
     let rpc = rpc.trim_end_matches('/');
 
     let host_addr = PqSpendKey::from_seed([0x42u8; 32]).address(0).to_penumbra2_string();
@@ -140,6 +145,7 @@ async fn main() {
 
     // Block #1: SLA pass (drift 12,000 <= 15,000) -> pays 4.5 USDC.
     let blk1 = prepare_zk_rollup_block(
+        &chain_id,
         rollup_id,
         1,
         l1_h,
@@ -173,6 +179,7 @@ async fn main() {
 
     // Block #2: SLA violated (drift 20,000 > 15,000) -> payout MUST be 0.
     let blk2 = prepare_zk_rollup_block(
+        &chain_id,
         rollup_id,
         2,
         r1["l1_block_height"].as_u64().unwrap_or(l1_h) + 1,

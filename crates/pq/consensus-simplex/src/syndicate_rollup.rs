@@ -133,17 +133,25 @@ pub enum SettlementDecision {
 
 /// Evaluate whether a Syndicate Rollup should settle at `l1_height` under `policy`.
 ///
-/// Uses saturating elapsed-block arithmetic and `u128` fee amortization so extreme `u64` inputs
-/// never overflow or panic.
+/// Computes total estimated submission fee matching `debit_submit_block_fee`
+/// (`FeeMarket2dState::base_fee_um(1, da_bytes)`) and `rollup-sdk/src/pacer.rs`
+/// (`estimate_submit_block_fee_um`), using saturating elapsed-block arithmetic and `u128`
+/// fee amortization so extreme `u64` inputs never overflow or panic (`P2-11`).
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_settlement_policy(
     policy: SettlementPolicy,
     l1_height: u64,
     last_settled_l1_height: u64,
     pending_l2_txs: u64,
     current_prove_slot_price_um: u64,
+    da_bytes: usize,
+    da_kib_price_um: u64,
     max_fee_per_l2_tx_um: u64,
 ) -> SettlementDecision {
     let elapsed = l1_height.saturating_sub(last_settled_l1_height);
+    let da_kib = (da_bytes as u64).div_ceil(1024).max(1);
+    let estimated_fee_um =
+        current_prove_slot_price_um.saturating_add(da_kib.saturating_mul(da_kib_price_um));
     match policy {
         SettlementPolicy::EveryBlock => {
             if pending_l2_txs > 0 {
@@ -177,7 +185,7 @@ pub fn evaluate_settlement_policy(
                 return SettlementDecision::SkipIntervalWait;
             }
             if max_fee_per_l2_tx_um > 0
-                && (current_prove_slot_price_um as u128)
+                && (estimated_fee_um as u128)
                     > (max_fee_per_l2_tx_um as u128).saturating_mul(pending_l2_txs as u128)
             {
                 return SettlementDecision::SkipFeeDeferred;
@@ -4705,39 +4713,39 @@ mod tests {
     #[test]
     fn settlement_policy_every_block_and_every_n_blocks() {
         assert_eq!(
-            evaluate_settlement_policy(SettlementPolicy::EveryBlock, 10, 10, 0, 1_000, 10),
+            evaluate_settlement_policy(SettlementPolicy::EveryBlock, 10, 10, 0, 1_000, 0, 0, 10),
             SettlementDecision::SettleHeartbeat
         );
         assert_eq!(
-            evaluate_settlement_policy(SettlementPolicy::EveryBlock, 10, 10, 3, 1_000, 10),
+            evaluate_settlement_policy(SettlementPolicy::EveryBlock, 10, 10, 3, 1_000, 0, 0, 10),
             SettlementDecision::SettleActivity
         );
 
         let every3 = SettlementPolicy::EveryNBlocks { interval: 3 };
         assert_eq!(
-            evaluate_settlement_policy(every3, 10, 10, 5, 0, 0),
+            evaluate_settlement_policy(every3, 10, 10, 5, 0, 0, 0, 0),
             SettlementDecision::SkipIntervalWait
         );
         assert_eq!(
-            evaluate_settlement_policy(every3, 12, 10, 0, 0, 0),
+            evaluate_settlement_policy(every3, 12, 10, 0, 0, 0, 0, 0),
             SettlementDecision::SkipIntervalWait
         );
         assert_eq!(
-            evaluate_settlement_policy(every3, 13, 10, 0, 0, 0),
+            evaluate_settlement_policy(every3, 13, 10, 0, 0, 0, 0, 0),
             SettlementDecision::SettleHeartbeat
         );
         assert_eq!(
-            evaluate_settlement_policy(every3, 13, 10, 1, 9_999, 1),
+            evaluate_settlement_policy(every3, 13, 10, 1, 9_999, 0, 0, 1),
             SettlementDecision::SettleActivity
         );
         // Defensive handling when interval == 0 bypasses validation.
         let every0 = SettlementPolicy::EveryNBlocks { interval: 0 };
         assert_eq!(
-            evaluate_settlement_policy(every0, 10, 10, 0, 0, 0),
+            evaluate_settlement_policy(every0, 10, 10, 0, 0, 0, 0, 0),
             SettlementDecision::SettleHeartbeat
         );
         assert_eq!(
-            evaluate_settlement_policy(every0, 10, 10, 2, 0, 0),
+            evaluate_settlement_policy(every0, 10, 10, 2, 0, 0, 0, 0),
             SettlementDecision::SettleActivity
         );
     }
@@ -4748,25 +4756,25 @@ mod tests {
 
         // Zero pending L2 txs ALWAYS skips (never emits empty L1 blocks), even past max_idle_blocks.
         assert_eq!(
-            evaluate_settlement_policy(policy, 10, 10, 0, 0, 0),
+            evaluate_settlement_policy(policy, 10, 10, 0, 0, 0, 0, 0),
             SettlementDecision::SkipNoActivity
         );
         assert_eq!(
-            evaluate_settlement_policy(policy, 100, 10, 0, 0, 1_000),
+            evaluate_settlement_policy(policy, 100, 10, 0, 0, 0, 0, 1_000),
             SettlementDecision::SkipNoActivity
         );
         assert_eq!(
-            evaluate_settlement_policy(policy, 100, 10, 0, u64::MAX, 1),
+            evaluate_settlement_policy(policy, 100, 10, 0, u64::MAX, 0, 0, 1),
             SettlementDecision::SkipNoActivity
         );
 
         // Min interval pacing before max_idle_blocks.
         assert_eq!(
-            evaluate_settlement_policy(policy, 10, 10, 4, 100, 1_000),
+            evaluate_settlement_policy(policy, 10, 10, 4, 100, 0, 0, 1_000),
             SettlementDecision::SkipIntervalWait
         );
         assert_eq!(
-            evaluate_settlement_policy(policy, 12, 10, 4, 100, 1_000),
+            evaluate_settlement_policy(policy, 12, 10, 4, 100, 0, 0, 1_000),
             SettlementDecision::SkipIntervalWait
         );
 
@@ -4776,30 +4784,30 @@ mod tests {
         //   4 txs -> budget 1_000 == 1_000 -> settle
         //   10 txs -> budget 2_500 >= 1_000 -> settle
         assert_eq!(
-            evaluate_settlement_policy(policy, 13, 10, 3, 1_000, 250),
+            evaluate_settlement_policy(policy, 13, 10, 3, 1_000, 0, 0, 250),
             SettlementDecision::SkipFeeDeferred
         );
         assert_eq!(
-            evaluate_settlement_policy(policy, 13, 10, 4, 1_000, 250),
+            evaluate_settlement_policy(policy, 13, 10, 4, 1_000, 0, 0, 250),
             SettlementDecision::SettleActivity
         );
         assert_eq!(
-            evaluate_settlement_policy(policy, 13, 10, 10, 1_000, 250),
+            evaluate_settlement_policy(policy, 13, 10, 10, 1_000, 0, 0, 250),
             SettlementDecision::SettleActivity
         );
         // max_fee_per_l2_tx_um == 0 disables fee deferral.
         assert_eq!(
-            evaluate_settlement_policy(policy, 13, 10, 1, u64::MAX, 0),
+            evaluate_settlement_policy(policy, 13, 10, 1, u64::MAX, 0, 0, 0),
             SettlementDecision::SettleActivity
         );
 
         // max_idle_blocks heartbeat overrides severe fee spikes for bounded liveness.
         assert_eq!(
-            evaluate_settlement_policy(policy, 39, 10, 1, 1_000_000, 1),
+            evaluate_settlement_policy(policy, 39, 10, 1, 1_000_000, 0, 0, 1),
             SettlementDecision::SkipFeeDeferred
         );
         assert_eq!(
-            evaluate_settlement_policy(policy, 40, 10, 1, 1_000_000, 1),
+            evaluate_settlement_policy(policy, 40, 10, 1, 1_000_000, 0, 0, 1),
             SettlementDecision::SettleHeartbeat
         );
         // When min_interval_blocks == max_idle_blocks, heartbeat takes precedence over interval wait.
@@ -4808,8 +4816,76 @@ mod tests {
             max_idle_blocks: 5,
         };
         assert_eq!(
-            evaluate_settlement_policy(tight, 15, 10, 2, 1_000, 1),
+            evaluate_settlement_policy(tight, 15, 10, 2, 1_000, 0, 0, 1),
             SettlementDecision::SettleHeartbeat
+        );
+    }
+
+    #[test]
+    fn settlement_policy_da_fee_parity_with_fee_market() {
+        let mut fm = penumbra_pq_pool::FeeMarket2dState::default();
+        fm.config.enabled = true;
+        fm.prove_slot_price_um = 1_000;
+        fm.da_kib_price_um = 250;
+        let da_bytes = 2_049; // ceil(2049 / 1024) = 3 KiB -> fee = 1000 + 750 = 1750
+        assert_eq!(fm.base_fee_um(1, da_bytes), 1_750);
+
+        let policy = SettlementPolicy::default();
+        // With 1 tx and max_fee = 1_000: prove_slot alone fits, but prove_slot + DA (1_750) defers!
+        assert_eq!(
+            evaluate_settlement_policy(
+                policy,
+                15,
+                10,
+                1,
+                fm.prove_slot_price_um,
+                da_bytes,
+                fm.da_kib_price_um,
+                1_000,
+            ),
+            SettlementDecision::SkipFeeDeferred
+        );
+        // Exact budget 1_750 settles.
+        assert_eq!(
+            evaluate_settlement_policy(
+                policy,
+                15,
+                10,
+                1,
+                fm.prove_slot_price_um,
+                da_bytes,
+                fm.da_kib_price_um,
+                1_750,
+            ),
+            SettlementDecision::SettleActivity
+        );
+        // 0 bytes charges minimum 1 KiB (matching FeeMarket2dState::base_fee_um and pacer.rs).
+        assert_eq!(fm.base_fee_um(1, 0), 1_250);
+        assert_eq!(
+            evaluate_settlement_policy(
+                policy,
+                15,
+                10,
+                1,
+                fm.prove_slot_price_um,
+                0,
+                fm.da_kib_price_um,
+                1_249,
+            ),
+            SettlementDecision::SkipFeeDeferred
+        );
+        assert_eq!(
+            evaluate_settlement_policy(
+                policy,
+                15,
+                10,
+                1,
+                fm.prove_slot_price_um,
+                0,
+                fm.da_kib_price_um,
+                1_250,
+            ),
+            SettlementDecision::SettleActivity
         );
     }
 
@@ -4822,27 +4898,27 @@ mod tests {
 
         // l1_height < last_settled_l1_height saturates elapsed to 0.
         assert_eq!(
-            evaluate_settlement_policy(policy, 5, 10, 1, 100, 100),
+            evaluate_settlement_policy(policy, 5, 10, 1, 100, 0, 0, 100),
             SettlementDecision::SkipIntervalWait
         );
         // u64::MAX * u64::MAX fits in u128 without overflow and covers u64::MAX slot price.
         assert_eq!(
-            evaluate_settlement_policy(policy, 15, 10, u64::MAX, u64::MAX, u64::MAX),
+            evaluate_settlement_policy(policy, 15, 10, u64::MAX, u64::MAX, 0, 0, u64::MAX),
             SettlementDecision::SettleActivity
         );
         // u64::MAX * 1 == u64::MAX settles exactly.
         assert_eq!(
-            evaluate_settlement_policy(policy, 15, 10, 1, u64::MAX, u64::MAX),
+            evaluate_settlement_policy(policy, 15, 10, 1, u64::MAX, 0, 0, u64::MAX),
             SettlementDecision::SettleActivity
         );
         // u64::MAX > (u64::MAX - 1) * 1 defers.
         assert_eq!(
-            evaluate_settlement_policy(policy, 15, 10, 1, u64::MAX, u64::MAX - 1),
+            evaluate_settlement_policy(policy, 15, 10, 1, u64::MAX, 0, 0, u64::MAX - 1),
             SettlementDecision::SkipFeeDeferred
         );
         // u64::MAX elapsed hits heartbeat override.
         assert_eq!(
-            evaluate_settlement_policy(policy, u64::MAX, 0, 1, u64::MAX, 1),
+            evaluate_settlement_policy(policy, u64::MAX, 0, 1, u64::MAX, 0, 0, 1),
             SettlementDecision::SettleHeartbeat
         );
         // Max-idle = u64::MAX with elapsed < u64::MAX does not trigger heartbeat.
@@ -4851,7 +4927,7 @@ mod tests {
             max_idle_blocks: u64::MAX,
         };
         assert_eq!(
-            evaluate_settlement_policy(extreme_policy, u64::MAX - 1, 0, 1, u64::MAX, 1),
+            evaluate_settlement_policy(extreme_policy, u64::MAX - 1, 0, 1, u64::MAX, 0, 0, 1),
             SettlementDecision::SkipFeeDeferred
         );
 

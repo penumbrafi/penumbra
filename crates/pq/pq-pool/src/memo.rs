@@ -213,7 +213,7 @@ impl PqEncryptedMemo {
         if !ct_eq_32(&self.tag, &expected_tag) {
             return Err(MemoError::AuthFailed);
         }
-        let mut plain = self.ciphertext.clone();
+        let mut plain = zeroize::Zeroizing::new(self.ciphertext.clone());
         xor_keystream(key, &self.nonce, &mut plain);
         let msg_len = u16::from_le_bytes([plain[0], plain[1]]) as usize;
         if msg_len > self.tier.max_plaintext_bytes() {

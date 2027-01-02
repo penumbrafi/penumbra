@@ -138,6 +138,8 @@ pub enum AccidentalComputerError {
     HeaderDigestMismatch,
     #[error("header zoda_root does not match proof statement zoda_root")]
     HeaderZodaRootMismatch,
+    #[error("proof statement chain_id_hash does not match expected chain_id_hash")]
+    ChainIdMismatch,
     #[error("parent_hash mismatch against expected parent hash")]
     ParentHashMismatch,
     #[error("proof prev_app_hash does not match expected pre-execution app hash")]
@@ -757,12 +759,13 @@ pub fn verify_accidental_computer(
 /// binds it to `proof.zoda_binding` (closing the codeword-A vs codeword-B gap), validates all
 /// consensus header/state/time bindings, and verifies the `Release128` R1CS proof.
 ///
-/// Note for `replicated.rs` callers: also check `proof.statement.chain_id_hash` against the
-/// node's configured chain ID hash before accepting a proposal.
+/// Validates `expected_chain_id_hash` against `proof.statement.chain_id_hash` to block
+/// cross-chain proof replay (`P2-04`).
 ///
 /// Returns `proof.statement.post_app_hash` on success.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_accidental_computer_fast_path(
+    expected_chain_id_hash: Hash32,
     header: &SimplexBlockHeader,
     shard: &ZodaShard,
     expected_cfg: ZodaConfig,
@@ -771,6 +774,9 @@ pub fn verify_accidental_computer_fast_path(
     expected_parent_hash: Hash32,
     expected_slot_time_ms: u64,
 ) -> Result<Hash32, AccidentalComputerError> {
+    if proof.statement.chain_id_hash != expected_chain_id_hash {
+        return Err(AccidentalComputerError::ChainIdMismatch);
+    }
     if shard.original_len as u64 != header.da_payload_bytes {
         return Err(AccidentalComputerError::DaPayloadLengthMismatch {
             shard_original_len: shard.original_len,
@@ -914,6 +920,7 @@ mod tests {
 
         // Pair valid proof B with valid shard from codeword A -> MUST be rejected!
         let err = verify_accidental_computer_fast_path(
+            chain_id,
             &hdr_a,
             &enc_a.shards[0],
             cfg,
@@ -944,6 +951,7 @@ mod tests {
 
         // Baseline valid fast-path check passes.
         let got_post = verify_accidental_computer_fast_path(
+            chain_id,
             &hdr,
             &enc.shards[1],
             cfg,
@@ -955,11 +963,27 @@ mod tests {
         .expect("baseline fast-path verification must succeed");
         assert_eq!(got_post, post_app);
 
+        // 0. Wrong chain_id_hash rejected.
+        assert_eq!(
+            verify_accidental_computer_fast_path(
+                [0xAAu8; 32],
+                &hdr,
+                &enc.shards[1],
+                cfg,
+                &proof,
+                prev_app,
+                parent,
+                slot_ms,
+            ),
+            Err(AccidentalComputerError::ChainIdMismatch)
+        );
+
         // 1. Wrong height (header mutated -> height mismatch).
         let mut wrong_height_hdr = hdr.clone();
         wrong_height_hdr.height = 6;
         assert_eq!(
             verify_accidental_computer_fast_path(
+                chain_id,
                 &wrong_height_hdr,
                 &enc.shards[1],
                 cfg,
@@ -977,6 +1001,7 @@ mod tests {
         // 2. Wrong prev_app_hash.
         assert_eq!(
             verify_accidental_computer_fast_path(
+                chain_id,
                 &hdr,
                 &enc.shards[1],
                 cfg,
@@ -994,6 +1019,7 @@ mod tests {
         tampered_post.statement.post_app_hash[0] ^= 0x01;
         assert_eq!(
             verify_accidental_computer_fast_path(
+                chain_id,
                 &hdr,
                 &enc.shards[1],
                 cfg,
@@ -1012,6 +1038,7 @@ mod tests {
         // 4. Wrong parent_hash.
         assert_eq!(
             verify_accidental_computer_fast_path(
+                chain_id,
                 &hdr,
                 &enc.shards[1],
                 cfg,
@@ -1026,6 +1053,7 @@ mod tests {
         // 5. Wrong slot_time_ms.
         assert_eq!(
             verify_accidental_computer_fast_path(
+                chain_id,
                 &hdr,
                 &enc.shards[1],
                 cfg,
@@ -1182,6 +1210,7 @@ mod tests {
                         let decoded_proof = AccidentalComputerProof::from_bytes_bounded(&proof_bytes)
                             .expect("decode bounded proof");
                         match verify_accidental_computer_fast_path(
+                            chain_id,
                             &hdr,
                             shard,
                             cfg,
@@ -1319,6 +1348,7 @@ mod tests {
         // Cold and warm verifier cache paths both pass.
         assert_eq!(
             verify_accidental_computer_fast_path(
+                chain_id,
                 &hdr,
                 &enc.shards[0],
                 cfg,

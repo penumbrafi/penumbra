@@ -373,7 +373,7 @@ pub struct OrchardQrMetadata {
 /// Derive canonical Zcash Orchard `(ask, ak, OrchardQrMetadata)` from a 32-byte `sk`
 /// following Zcash Protocol Spec §4.2.3 (`ask != 0` and canonical `ỹ == 0` normalization on `ak`).
 pub fn derive_orchard_qr_keys(sk: &[u8; 32]) -> Option<(PallasS, PallasP, OrchardQrMetadata)> {
-    let ask_wide = orchard_prf_expand(sk, 0x06);
+    let ask_wide = zeroize::Zeroizing::new(orchard_prf_expand(sk, 0x06));
     let mut ask = PallasS::from_bytes_wide(&ask_wide);
     if ask == PallasS::zero() {
         return None;
@@ -387,8 +387,8 @@ pub fn derive_orchard_qr_keys(sk: &[u8; 32]) -> Option<(PallasS, PallasP, Orchar
     }
     let ak_bytes: Hash32 = ak.compress().as_ref().try_into().ok()?;
 
-    let nk_wide = orchard_prf_expand(sk, 0x07);
-    let rivk_wide = orchard_prf_expand(sk, 0x08);
+    let nk_wide = zeroize::Zeroizing::new(orchard_prf_expand(sk, 0x07));
+    let rivk_wide = zeroize::Zeroizing::new(orchard_prf_expand(sk, 0x08));
     // Zcash Protocol Spec §4.2.3:
     // - nk = ToBase(PRF_expand(sk, 0x07))  (reduce 512-bit LE mod Pallas base field p_P)
     // - rivk = ToScalar(PRF_expand(sk, 0x08)) (reduce 512-bit LE mod Pallas scalar field q_P)
@@ -422,16 +422,16 @@ pub fn sample_distributed_orchard_sk(num_contributors: usize) -> ([u8; 32], Pall
     let contributors = num_contributors.max(1);
     let mut rng = OsRng;
     loop {
-        let mut sk = [0u8; 32];
+        let mut sk = zeroize::Zeroizing::new([0u8; 32]);
         for _ in 0..contributors {
-            let mut part = [0u8; 32];
-            rng.fill_bytes(&mut part);
+            let mut part = zeroize::Zeroizing::new([0u8; 32]);
+            rng.fill_bytes(&mut *part);
             for i in 0..32 {
                 sk[i] ^= part[i];
             }
         }
         if let Some((ask, ak, meta)) = derive_orchard_qr_keys(&sk) {
-            return (sk, ask, ak, meta);
+            return (*sk, ask, ak, meta);
         }
     }
 }

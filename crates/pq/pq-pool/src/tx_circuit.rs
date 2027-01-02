@@ -396,11 +396,10 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
     let mut items: Vec<ValueItem> = Vec::new();
 
     let anchor_lc = [Lc::var(anchor[0]), Lc::var(anchor[1])];
-    assert_eq!(
-        public.auth_comms.len(),
-        nfs.len() + public.votes.len(),
-        "auth_comms must match spends + votes"
-    );
+    if public.auth_comms.len() != nfs.len() + public.votes.len() {
+        cs.enforce_eq(Lc::constant(F::one()), Lc::zero());
+        return;
+    }
     for (i, nf_pub) in nfs.iter().enumerate() {
         let sw = w.map(|w| &w.spends[i]);
         let owned = owned_note(cs, sw, &anchor_lc);
@@ -436,7 +435,10 @@ pub fn synthesize(cs: &mut Cs, public: &TxPublic, w: Option<&TxWitness>) {
         enforce_bits_eq(cs, &owned.bits, &const_bits(v.power as u128, 64));
         // asset ∈ allowed_assets: asset = Σ sel_k·allowed_k with strict one-hot selectors
         // (prefix-disjointness prevents char-2 odd-parity `[1, 1, 1]` forgery when len >= 3).
-        assert!(!v.allowed_assets.is_empty(), "vote needs at least one allowed asset");
+        if v.allowed_assets.is_empty() {
+            cs.enforce_eq(Lc::constant(F::one()), Lc::zero());
+            return;
+        }
         let mut sels = Vec::with_capacity(v.allowed_assets.len());
         let mut picked: DigestLc = [Lc::zero(), Lc::zero()];
         for a in &v.allowed_assets {
@@ -901,6 +903,29 @@ mod tests {
             cs.first_unsatisfied(&z).is_some(),
             "char-2 [1,1,1] multi-slot inflation MUST be rejected"
         );
+    }
+
+    #[test]
+    fn mismatched_auth_comms_and_empty_allowed_assets_return_unsat_without_panic() {
+        let base = transfer();
+        let mut bad_auth = base.public.clone();
+        bad_auth.auth_comms.clear();
+        let mut vcs = Cs::new_verifier();
+        synthesize(&mut vcs, &bad_auth, None);
+        assert_eq!(vcs.constraints.len(), 1);
+        let mut pcs = Cs::new_prover();
+        synthesize(&mut pcs, &bad_auth, Some(&base.witness));
+        assert!(!pcs.is_satisfied());
+
+        let vfix = vote();
+        let mut bad_vote = vfix.public.clone();
+        bad_vote.votes[0].allowed_assets.clear();
+        let mut pcs2 = Cs::new_prover();
+        synthesize(&mut pcs2, &bad_vote, Some(&vfix.witness));
+        assert!(!pcs2.is_satisfied());
+        let mut vcs2 = Cs::new_verifier();
+        synthesize(&mut vcs2, &bad_vote, None);
+        assert!(!vcs2.constraints.is_empty());
     }
 
     #[test]

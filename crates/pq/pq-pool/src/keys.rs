@@ -187,7 +187,12 @@ impl PqAddress {
             return Self::from_bytes(&raw);
         }
         let hex_part = trimmed.strip_prefix("penumbra2_")?;
-        if hex_part.len() != 2 * ADDRESS_BYTES {
+        if hex_part.len() != 2 * ADDRESS_BYTES || !hex_part.is_ascii() {
+            return None;
+        }
+        let has_lower = hex_part.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = hex_part.bytes().any(|b| b.is_ascii_uppercase());
+        if has_lower && has_upper {
             return None;
         }
         let mut raw = [0u8; ADDRESS_BYTES];
@@ -276,6 +281,14 @@ fn bech32m_encode(hrp: &str, payload: &[u8]) -> String {
 }
 
 fn bech32m_decode(expected_hrp: &str, s: &str) -> Option<Vec<u8>> {
+    if !s.is_ascii() {
+        return None;
+    }
+    let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return None;
+    }
     let lower = s.to_ascii_lowercase();
     let pos = lower.rfind('1')?;
     let hrp = &lower[..pos];
@@ -402,7 +415,8 @@ impl PqSpendKey {
         WotsKeyPair::derive(&self.spend_auth_seed, Domain::new(entity_id, epoch))
     }
 
-    /// Legacy deterministic per-note WOTS+C helper (delegates with zero nonce).
+    /// Test-only deterministic per-note WOTS+C helper (delegates with zero nonce).
+    #[cfg(test)]
     pub fn derive_note_wots(&self, note_cm: &NoteCommitment, epoch: u64) -> WotsKeyPair {
         self.derive_note_wots_with_nonce(note_cm, epoch, &[0u8; 16])
     }
@@ -627,5 +641,22 @@ mod address_v2_tests {
         // old 32-byte addresses and the all-zero burn key are refused
         assert_eq!(PqAddress::from_penumbra2_string(&format!("penumbra2_{}", "ab".repeat(32))), None);
         assert_eq!(PqAddress::from_bytes(&[[1u8; 16].as_slice(), &[0u8; 32]].concat()), None);
+
+        // Mixed-case bech32m and mixed-case penumbra2_<hex> MUST be rejected.
+        let b32 = a.to_bech32m_string();
+        assert_eq!(PqAddress::from_penumbra2_string(&b32.to_ascii_uppercase()), Some(a));
+        let mut mixed_b32 = b32.clone();
+        mixed_b32.replace_range(0..1, "P");
+        assert_eq!(PqAddress::from_penumbra2_string(&mixed_b32), None);
+
+        let hex_upper = format!("penumbra2_{}", hex["penumbra2_".len()..].to_ascii_uppercase());
+        assert_eq!(PqAddress::from_penumbra2_string(&hex_upper), Some(a));
+        let mut hex_mixed = format!("penumbra2_{}", hex["penumbra2_".len()..].to_ascii_lowercase());
+        if let Some(pos) = hex_mixed["penumbra2_".len()..].find(|c: char| c.is_ascii_alphabetic()) {
+            let idx = "penumbra2_".len() + pos;
+            let up = hex_mixed[idx..idx + 1].to_ascii_uppercase();
+            hex_mixed.replace_range(idx..idx + 1, &up);
+            assert_eq!(PqAddress::from_penumbra2_string(&hex_mixed), None);
+        }
     }
 }

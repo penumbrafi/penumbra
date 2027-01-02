@@ -555,6 +555,42 @@ fn u256_mul_u64_sat_le(a: &[u8; 32], factor: u64) -> [u8; 32] {
     u256_to_le(out)
 }
 
+fn check_trailing_digishield_work_bounds(
+    trailing_headers: &[ZcashBlockHeader],
+    min_net_work: Option<&[u8; 32]>,
+    fin_work: &[u8; 32],
+    required_trailing: usize,
+) -> Result<(), ZcashLightClientError> {
+    if trailing_headers.len() < required_trailing {
+        return Err(ZcashLightClientError::InsufficientTrailingHeaders {
+            required: required_trailing,
+            got: trailing_headers.len(),
+        });
+    }
+    if let Some(min_w) = min_net_work {
+        if u256_cmp_le(fin_work, min_w) == core::cmp::Ordering::Less {
+            return Err(ZcashLightClientError::PowTargetNotMet);
+        }
+    }
+    let mut prev_hdr_work: Option<[u8; 32]> = None;
+    for hdr in trailing_headers {
+        let w = block_work_from_bits(hdr.bits)?;
+        if let Some(min_w) = min_net_work {
+            if u256_cmp_le(&w, min_w) == core::cmp::Ordering::Less {
+                return Err(ZcashLightClientError::PowTargetNotMet);
+            }
+        }
+        if let Some(pw) = prev_hdr_work {
+            let max_drop_floor = u256_shr_le(&pw, 1); // Digishield step bound: <= 50% drop
+            if u256_cmp_le(&w, &max_drop_floor) == core::cmp::Ordering::Less {
+                return Err(ZcashLightClientError::PowTargetNotMet);
+            }
+        }
+        prev_hdr_work = Some(w);
+    }
+    Ok(())
+}
+
 fn check_node_work_span_bound(
     node: &Zip221NodeV2,
     max_block_work: &[u8; 32],
@@ -2305,36 +2341,12 @@ impl ZcashHeaderChain {
             ));
         }
         if self.verify_pow {
-            if let Some(ref min_w) = min_net_work {
-                if u256_cmp_le(&fin_work, min_w) == core::cmp::Ordering::Less {
-                    return Err(ZcashLightClientError::PowTargetNotMet);
-                }
-            }
-            let mut sample_works: Vec<[u8; 32]> = proof
-                .sampled_leaves
-                .iter()
-                .map(|s| s.leaf.subtree_total_work)
-                .collect();
-            sample_works.sort_by(|a, b| u256_cmp_le(a, b));
-            let ref_work = sample_works[sample_works.len() / 2];
-            let min_allowed_work = u256_shr_le(&ref_work, 1); // >= ref_work / 2
-            let mut prev_hdr_work: Option<[u8; 32]> = Some(ref_work);
-            for hdr in &proof.trailing_headers {
-                let w = block_work_from_bits(hdr.bits)?;
-                if u256_cmp_le(&w, &min_allowed_work) == core::cmp::Ordering::Less {
-                    return Err(ZcashLightClientError::PowTargetNotMet);
-                }
-                if let Some(pw) = prev_hdr_work {
-                    let max_drop_floor = u256_shr_le(&pw, 1); // Digishield step bound: <= 50% drop
-                    if u256_cmp_le(&w, &max_drop_floor) == core::cmp::Ordering::Less {
-                        return Err(ZcashLightClientError::PowTargetNotMet);
-                    }
-                }
-                prev_hdr_work = Some(w);
-            }
-            if u256_cmp_le(&fin_work, &min_allowed_work) == core::cmp::Ordering::Less {
-                return Err(ZcashLightClientError::PowTargetNotMet);
-            }
+            check_trailing_digishield_work_bounds(
+                &proof.trailing_headers,
+                min_net_work.as_ref(),
+                &fin_work,
+                min_trailing,
+            )?;
         }
         for step in &proof.finalized_path {
             check_node_work_span_bound(&step.sibling, &max_block_work, "finalized_path sibling")?;
@@ -3700,6 +3712,57 @@ mod tests {
         // Check work floor helper: ref_work / 4 strictly rejects PowLimit tail drop.
         assert_eq!(u256_shr_le(&[0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2)[0], 0x02);
         assert_eq!(u256_shr_le(&[0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1)[0], 0x80);
+
+        // P3-08: Digishield per-step bound starts at trailing_headers[0], rejects >2x single-step
+        // drops, enforces min_net_work and trailing coverage, and permits gradual >2x drift.
+        {
+            let mk_hdr = |bits: u32| ZcashBlockHeader {
+                version: 5,
+                prev_block_hash: [0u8; 32],
+                merkle_root: [0u8; 32],
+                block_commitments: [0u8; 32],
+                time: 1_710_000_000,
+                bits,
+                nonce: [0u8; 32],
+                solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+            };
+            let b_high = 0x1c10_0000u32;
+            let b_mid = 0x1c18_0000u32;
+            let b_low = 0x1c24_0000u32;
+            let b_drop_over_2x = 0x1c30_0000u32;
+            let w_low = block_work_from_bits(b_low).unwrap();
+            let w_high = block_work_from_bits(b_high).unwrap();
+            assert!(
+                u256_cmp_le(&w_low, &u256_shr_le(&w_high, 1)) == core::cmp::Ordering::Less,
+                "fixture b_low must be < w_high / 2"
+            );
+
+            // Gradual >2x cumulative decline (each step <= 50% drop) MUST succeed.
+            let gradual = vec![mk_hdr(b_high), mk_hdr(b_mid), mk_hdr(b_low)];
+            assert_eq!(
+                check_trailing_digishield_work_bounds(&gradual, Some(&w_low), &w_low, 3),
+                Ok(())
+            );
+
+            // Single-step >2x drop between trailing_headers[0] and trailing_headers[1] MUST fail.
+            let cliff = vec![mk_hdr(b_high), mk_hdr(b_drop_over_2x)];
+            assert_eq!(
+                check_trailing_digishield_work_bounds(&cliff, Some(&[0u8; 32]), &w_high, 2),
+                Err(ZcashLightClientError::PowTargetNotMet)
+            );
+
+            // Trailing coverage check rejects short trailing window.
+            assert!(matches!(
+                check_trailing_digishield_work_bounds(&gradual, None, &w_low, 4),
+                Err(ZcashLightClientError::InsufficientTrailingHeaders { required: 4, got: 3 })
+            ));
+
+            // Below min_net_work on finalized leaf or trailing header MUST fail.
+            assert_eq!(
+                check_trailing_digishield_work_bounds(&gradual, Some(&w_high), &w_low, 3),
+                Err(ZcashLightClientError::PowTargetNotMet)
+            );
+        }
 
         let mut missing_cp = valid_fly.clone();
         missing_cp.checkpoint_proof = None;

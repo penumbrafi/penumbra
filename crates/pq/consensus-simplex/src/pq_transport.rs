@@ -307,14 +307,16 @@ fn derive_pq5_hdr_keys(
     (hdr_aad, k_hdr_s2c, k_hdr_c2s)
 }
 
-fn derive_hdr_key(
+/// PQ4 header AAD and directional AEAD keys (`s2c` / `c2s`), matching PQ5 to prevent
+/// bidirectional header key reuse (`P2-05`).
+fn derive_pq4_hdr_keys(
     ss_pq: &[u8],
     ss_x25519: &[u8],
     server_ek: &[u8],
     server_x25519: &[u8],
     client_ct: &[u8],
     client_x25519: &[u8],
-) -> (Hash32, Zeroizing<Hash32>) {
+) -> (Hash32, Zeroizing<Hash32>, Zeroizing<Hash32>) {
     let mut h_in = Vec::with_capacity(
         server_ek.len() + server_x25519.len() + client_ct.len() + client_x25519.len(),
     );
@@ -327,8 +329,9 @@ fn derive_hdr_key(
     ikm.extend_from_slice(ss_pq);
     ikm.extend_from_slice(ss_x25519);
     ikm.extend_from_slice(&hdr_aad);
-    let k_hdr = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v4-hdr-key", &ikm));
-    (hdr_aad, k_hdr)
+    let k_hdr_s2c = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v4-hdr-key-s2c", &ikm));
+    let k_hdr_c2s = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v4-hdr-key-c2s", &ikm));
+    (hdr_aad, k_hdr_s2c, k_hdr_c2s)
 }
 
 fn derive_auth_session_keys(
@@ -577,7 +580,7 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ4 ClientFinish: {e}"))?;
 
-            let (hdr_aad, k_hdr) = derive_hdr_key(
+            let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq4_hdr_keys(
                 ss_pq.as_ref(),
                 &ss_x25519,
                 server_ek,
@@ -585,7 +588,8 @@ impl PqAuthSession {
                 ct_bytes,
                 &client_x_bytes,
             );
-            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+            let hdr_cipher_s2c = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_s2c));
+            let hdr_cipher_c2s = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_c2s));
 
             // 3. Read & verify ServerAuth encrypted `server_index || server_sig` BEFORE signing!
             // An unauthenticated MITM can never elicit a client Bonsai signature.
@@ -604,7 +608,7 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("read PQ4 ServerAuth body: {e}"))?;
 
-            let server_plain = hdr_cipher
+            let server_plain = hdr_cipher_s2c
                 .decrypt(
                     Nonce::from_slice(&seq_nonce(0)),
                     Payload {
@@ -663,9 +667,9 @@ impl PqAuthSession {
             let mut client_payload = Vec::with_capacity(4 + BONSAI_SIG_BYTES);
             client_payload.extend_from_slice(&my_index_u32.to_le_bytes());
             client_payload.extend_from_slice(&client_sig_bytes);
-            let enc_client = hdr_cipher
+            let enc_client = hdr_cipher_c2s
                 .encrypt(
-                    Nonce::from_slice(&seq_nonce(1)),
+                    Nonce::from_slice(&seq_nonce(0)),
                     Payload {
                         msg: &client_payload,
                         aad: &hdr_aad,
@@ -785,7 +789,7 @@ impl PqAuthSession {
                 |km| Ok(Zeroizing::new(km.to_vec())),
             )?;
 
-            let (hdr_aad, k_hdr) = derive_hdr_key(
+            let (hdr_aad, k_hdr_s2c, k_hdr_c2s) = derive_pq4_hdr_keys(
                 ss_pq.as_ref(),
                 &ss_x25519,
                 ek_bytes.as_ref(),
@@ -793,10 +797,11 @@ impl PqAuthSession {
                 client_ct,
                 client_x25519,
             );
-            let hdr_cipher = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr));
+            let hdr_cipher_s2c = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_s2c));
+            let hdr_cipher_c2s = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_c2s));
 
-            // 3. Server authenticates FIRST under `k_hdr` (`seq_nonce(0)`) so clients never sign
-            // for an unauthenticated MITM responder.
+            // 3. Server authenticates FIRST under directional `k_hdr_s2c` (`seq_nonce(0)`) so
+            // clients never sign for an unauthenticated MITM responder.
             let my_bonsai_pk = my_bonsai_kp.pk.to_bytes();
             let mut srv_auth_in = Vec::with_capacity(32 + 4 + BONSAI_PK_BYTES);
             srv_auth_in.extend_from_slice(&hdr_aad);
@@ -812,7 +817,7 @@ impl PqAuthSession {
             let mut server_payload = Vec::with_capacity(4 + BONSAI_SIG_BYTES);
             server_payload.extend_from_slice(&my_index_u32.to_le_bytes());
             server_payload.extend_from_slice(&server_sig_bytes);
-            let enc_srv = hdr_cipher
+            let enc_srv = hdr_cipher_s2c
                 .encrypt(
                     Nonce::from_slice(&seq_nonce(0)),
                     Payload {
@@ -836,7 +841,7 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ4 ServerAuth: {e}"))?;
 
-            // 4. Read & verify ClientAuth encrypted `client_index || client_sig` (`seq_nonce(1)`).
+            // 4. Read & verify ClientAuth encrypted `client_index || client_sig` under `k_hdr_c2s`.
             let mut clen_buf = [0u8; 4];
             stream
                 .read_exact(&mut clen_buf)
@@ -852,9 +857,9 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("read PQ4 ClientAuth body: {e}"))?;
 
-            let client_plain = hdr_cipher
+            let client_plain = hdr_cipher_c2s
                 .decrypt(
-                    Nonce::from_slice(&seq_nonce(1)),
+                    Nonce::from_slice(&seq_nonce(0)),
                     Payload {
                         msg: &c_enc,
                         aad: &hdr_aad,
@@ -1816,5 +1821,20 @@ mod tests {
         if let Ok(mut imp_sess) = imp_res {
             assert!(imp_sess.reader.recv_frame(1024).await.is_err());
         }
+    }
+
+    #[test]
+    fn test_pq4_hdr_keys_are_directional() {
+        let (aad, k_s2c, k_c2s) = derive_pq4_hdr_keys(
+            &[0x11; 32],
+            &[0x22; 32],
+            &[0x33; 16],
+            &[0x44; 32],
+            &[0x55; 16],
+            &[0x66; 32],
+        );
+        assert_ne!(k_s2c.as_slice(), k_c2s.as_slice());
+        assert_ne!(k_s2c.as_slice(), &aad);
+        assert_ne!(k_c2s.as_slice(), &aad);
     }
 }
