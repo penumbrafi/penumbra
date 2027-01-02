@@ -94,16 +94,63 @@ pub async fn migrate(
     };
     let (pq_pool_notes, pq_pool_root) =
         if let Some(bytes) = jmt_pool_bytes {
-            let restored = PqShieldedPool::from_postcard_compat(&bytes)
+            let mut restored = PqShieldedPool::from_postcard_compat(&bytes)
                 .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot — aborting upgrade"))?;
+            let jmt_compute_bytes = match initial_state
+                .nonverifiable_get_raw(b"pq_pool/compute_snapshot")
+                .await?
+            {
+                Some(b) => Some(b),
+                None => initial_state.get_raw("pq_pool/compute_snapshot").await?,
+            };
+            if let Some(cb) = jmt_compute_bytes {
+                restored.compute = penumbra_pq_pool::ComputeMarket::from_postcard_compat(&cb)
+                    .map_err(|e| anyhow!("cannot decode pq_pool/compute_snapshot: {e}"))?;
+            }
+            if let Some(pb) = initial_state
+                .nonverifiable_get_raw(b"pq_pool/da_pins_snapshot")
+                .await?
+            {
+                restored.da_pins =
+                    penumbra_pq_pool::postcard_from_bytes_exact::<penumbra_pq_pool::DaPinRegistry>(
+                        &pb,
+                    )
+                    .map_err(|e| anyhow!("cannot decode pq_pool/da_pins_snapshot: {e}"))?;
+            }
+            if let Some(gb) = initial_state
+                .nonverifiable_get_raw(b"pq_pool/gov_registry_snapshot")
+                .await?
+            {
+                restored.gov_registry =
+                    penumbra_pq_pool::GovProposalRegistry::from_postcard_compat(&gb)
+                        .map_err(|e| anyhow!("cannot decode pq_pool/gov_registry_snapshot: {e}"))?;
+            }
+            if let Some(fb) = initial_state
+                .nonverifiable_get_raw(b"pq_pool/fee_market_snapshot")
+                .await?
+            {
+                restored.fee_market =
+                    serde_json::from_slice::<penumbra_pq_pool::FeeMarket2dState>(&fb)
+                        .map_err(|e| anyhow!("cannot decode pq_pool/fee_market_snapshot: {e}"))?;
+            }
             let actual_root = restored.state_commitment();
+            let legacy_root = restored.legacy_state_commitment_v1();
             if let Some(expected_root) = initial_state.get_raw("pq_pool/state_root").await? {
+                let matched_v2 = expected_root.as_slice() == actual_root.as_slice();
+                let matched_v1 = expected_root.as_slice() == legacy_root.as_slice();
                 ensure!(
-                    expected_root.as_slice() == actual_root.as_slice(),
+                    matched_v2 || matched_v1,
                     "pq_pool/snapshot state_commitment mismatch: expected {}, got {}",
                     hex::encode(expected_root),
                     hex::encode(actual_root)
                 );
+                if matched_v1 && !matched_v2 {
+                    tracing::warn!(
+                        legacy_v1_root = %hex::encode(&expected_root),
+                        v2_root = %hex::encode(actual_root),
+                        "verified legacy v1 pq_pool/state_root during simplex-upgrade; next block will commit v2 root"
+                    );
+                }
             }
             (restored.state_tree.len(), Some(hex::encode(actual_root)))
         } else {

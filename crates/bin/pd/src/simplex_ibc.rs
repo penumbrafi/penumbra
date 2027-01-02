@@ -474,6 +474,7 @@ impl SimplexTendermintBridge {
                             info: val_info.clone(),
                         });
                     }
+                    out.sort_by_key(|v| v.slot_index);
                     Ok(out)
                 };
 
@@ -664,10 +665,10 @@ impl SimplexTendermintBridge {
             .try_into()
             .map_err(|e| anyhow!("invalid tendermint height {height}: {e}"))?;
 
-        let proposer = self
-            .validators
-            .get((height as usize) % self.validators.len())
-            .map(|v| v.info.address)
+        let canonical_vals = self.validator_set.validators();
+        let proposer = canonical_vals
+            .get((height as usize) % canonical_vals.len())
+            .map(|v| v.address)
             .unwrap_or(self.proposer_address);
 
         let header = Header {
@@ -1745,6 +1746,47 @@ mod tests {
         std::fs::write(&cp_path, serde_json::to_vec(&cp_none_mismatch)?)?;
         assert!(bridge.load_checkpoint(&cp_path).is_err());
         assert_eq!(bridge.last_committed_app_hash, orig_app_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn proposer_and_canonical_vote_identical_across_permutation_and_checkpoint_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cp_path = dir.path().join("simplex_ibc_checkpoint.json");
+
+        let specs: Vec<([u8; 32], u64, String)> = (0u8..4)
+            .map(|i| {
+                let mut seed = [0u8; 32];
+                seed[0] = i + 1;
+                seed[1] = 0xA5;
+                (seed, 100, format!("val-{i}"))
+            })
+            .collect();
+        let mut permuted_specs = specs.clone();
+        permuted_specs.reverse();
+
+        let bridge_a = SimplexTendermintBridge::from_validator_keys("penumbra-2-prop-det", specs.clone())?;
+        let bridge_b = SimplexTendermintBridge::from_validator_keys("penumbra-2-prop-det", permuted_specs)?;
+        let mut bridge_reloaded = SimplexTendermintBridge::from_validator_keys("penumbra-2-prop-det", specs)?;
+
+        bridge_a.save_checkpoint(&cp_path)?;
+        assert!(bridge_reloaded.load_checkpoint(&cp_path)?);
+
+        for h in [1u64, 2, 3, 4, 8, 9, 17, 48] {
+            let app_hash = [h as u8; 32];
+            let ts = 1_765_000_000_000 + h * 500;
+            let pa = bridge_a.prepare_finalized_block(h, ts, app_hash)?;
+            let pb = bridge_b.prepare_finalized_block(h, ts, app_hash)?;
+            let pr = bridge_reloaded.prepare_finalized_block(h, ts, app_hash)?;
+
+            assert_eq!(pa.header.proposer_address, pb.header.proposer_address, "height {h} permuted proposer");
+            assert_eq!(pa.block_hash, pb.block_hash, "height {h} permuted block_hash");
+            assert_eq!(pa.sign_bytes, pb.sign_bytes, "height {h} permuted sign_bytes");
+
+            assert_eq!(pa.header.proposer_address, pr.header.proposer_address, "height {h} reloaded proposer");
+            assert_eq!(pa.block_hash, pr.block_hash, "height {h} reloaded block_hash");
+            assert_eq!(pa.sign_bytes, pr.sign_bytes, "height {h} reloaded sign_bytes");
+        }
         Ok(())
     }
 }

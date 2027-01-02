@@ -1285,19 +1285,38 @@ async fn main() -> anyhow::Result<()> {
         RootCommand::CustodyInitCommittee {
             out_dir,
             urls,
+            backend,
             frost_threshold,
+            stakes,
+            threshold_bps,
             network,
             epoch,
             existing_vault,
         } => {
-            let manifest = pd::custody_daemon::init_orchard_zoda_committee(
-                &out_dir,
-                &urls,
-                frost_threshold,
-                &network,
-                epoch,
-                existing_vault.as_deref(),
-            )?;
+            let manifest = if backend.trim().eq_ignore_ascii_case("zcash-pq-bonsai") {
+                let effective_stakes = if stakes.is_empty() {
+                    vec![100u64; urls.len()]
+                } else {
+                    stakes
+                };
+                pd::custody_daemon::init_zcash_pq_bonsai_committee(
+                    &out_dir,
+                    &urls,
+                    &effective_stakes,
+                    &network,
+                    epoch,
+                    threshold_bps,
+                )?
+            } else {
+                pd::custody_daemon::init_orchard_zoda_committee(
+                    &out_dir,
+                    &urls,
+                    frost_threshold,
+                    &network,
+                    epoch,
+                    existing_vault.as_deref(),
+                )?
+            };
             println!("{}", serde_json::to_string_pretty(&manifest)?);
         }
         RootCommand::KmsSigner {

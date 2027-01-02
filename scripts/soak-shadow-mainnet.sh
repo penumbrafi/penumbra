@@ -117,31 +117,15 @@ for i in 0 1 2 3; do
 done
 KMS_KEYS_JSON+="]"
 echo "$KMS_KEYS_JSON" > "$WORKDIR/validator-kms-keys.json"
+chmod 0600 "$WORKDIR/validator-kms-keys.json"
 
-CUSTODY_OPS=()
-for i in 0 1 2; do
-  OP_JSON="$("$PD_BIN" custody-keygen \
-    --signer-index "$i" \
-    --share-file "$WORKDIR/custody${i}.share" \
-    --url "http://127.0.0.1:${CUSTODY_PORTS[$i]}" \
-    --operator-name "soak-op-${i}" \
-    --backend zcash-pq-bonsai \
-    --network test)"
-  CUSTODY_OPS+=("$OP_JSON")
-done
-cat > "$WORKDIR/custody-manifest.json" <<EOF
-{
-  "custody_epoch": 1,
-  "backend": "zcash-pq-bonsai",
-  "network": "test",
-  "threshold": 2,
-  "operators": [
-    ${CUSTODY_OPS[0]},
-    ${CUSTODY_OPS[1]},
-    ${CUSTODY_OPS[2]}
-  ]
-}
-EOF
+"$PD_BIN" custody-init-committee \
+  --backend zcash-pq-bonsai \
+  --out-dir "$WORKDIR/custody" \
+  --urls "http://127.0.0.1:${CUSTODY_PORTS[0]},http://127.0.0.1:${CUSTODY_PORTS[1]},http://127.0.0.1:${CUSTODY_PORTS[2]}" \
+  --stakes 100,100,100 \
+  --network testnet \
+  --epoch 1 > "$WORKDIR/custody-init.json"
 
 echo "=== [2/6] Launching 4 KMS signers + 3 custody nodes + 1 keyless coordinator ==="
 for i in 0 1 2 3; do
@@ -157,16 +141,17 @@ for i in 0 1 2; do
   PENUMBRA_CUSTODY_RPC_TOKEN="$CUSTODY_TOKEN" "$PD_BIN" custody-node \
     --signer-index "$i" \
     --bind "127.0.0.1:${CUSTODY_PORTS[$i]}" \
-    --share-file "$WORKDIR/custody${i}.share" \
+    --share-file "$WORKDIR/custody/operator-${i}.share.json" \
     --backend zcash-pq-bonsai \
-    --network test \
+    --network testnet \
     --epoch 1 >"$WORKDIR/custody${i}.log" 2>&1 &
   PIDS_CUSTODY+=("$!")
 done
 
 PENUMBRA_CUSTODY_RPC_TOKEN="$CUSTODY_TOKEN" "$PD_BIN" custody-coordinator \
   --bind "127.0.0.1:${COORD_PORT}" \
-  --manifest "$WORKDIR/custody-manifest.json" >"$WORKDIR/coord.log" 2>&1 &
+  --network testnet \
+  --manifest "$WORKDIR/custody/custody-manifest.json" >"$WORKDIR/coord.log" 2>&1 &
 PID_COORD="$!"
 
 # Wait for coordinator /info quorum_ready == true.
@@ -229,25 +214,37 @@ wait_height() {
 check_parity_and_faults() {
   local min_h="$1"
   python3 - "$min_h" "${RPC_PORTS[0]}" "${RPC_PORTS[1]}" "${RPC_PORTS[2]}" "${RPC_PORTS[3]}" <<'PY'
-import sys, json, urllib.request
+import sys, json, time, urllib.request, urllib.error
 min_h = int(sys.argv[1])
 ports = sys.argv[2:]
-statuses = []
-for p in ports:
-    st = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/upgrade/status", timeout=3).read())
-    fl = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/consensus/faults", timeout=3).read())
-    assert fl["count"] == 0, f"port {p} reported faults: {fl}"
-    assert st["height"] >= min_h, f"port {p} height {st['height']} < {min_h}"
-    statuses.append(st)
-# Compare app_hash at common minimum height via /ibc/v1/signed_header when available.
-common_h = min(s["height"] for s in statuses)
-headers = []
-for p in ports:
-    hd = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/ibc/v1/signed_header?height={common_h}", timeout=3).read())
-    headers.append(hd)
-app_hashes = {h["app_hash"] for h in headers}
-assert len(app_hashes) == 1, f"app_hash divergence at height {common_h}: {app_hashes}"
-print(f"PARITY_OK height={common_h} app_hash={next(iter(app_hashes))[:16]}... app_version={statuses[0]['app_version']} faults=0")
+deadline = time.time() + 15.0
+last_err = None
+while True:
+    statuses = []
+    for p in ports:
+        st = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/upgrade/status", timeout=3).read())
+        fl = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/consensus/faults", timeout=3).read())
+        assert fl["count"] == 0, f"port {p} reported faults: {fl}"
+        assert st["height"] >= min_h, f"port {p} height {st['height']} < {min_h}"
+        statuses.append(st)
+    # Compare app_hash at common minimum height via /ibc/v1/signed_header.
+    # Retry on HTTP 404 so a freshly BlockSynced validator can sign a live tip block above the KMS watermark.
+    common_h = min(s["height"] for s in statuses)
+    headers = []
+    try:
+        for p in ports:
+            hd = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{p}/ibc/v1/signed_header?height={common_h}", timeout=3).read())
+            headers.append(hd)
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and time.time() < deadline:
+            last_err = e
+            time.sleep(0.5)
+            continue
+        raise
+    app_hashes = {h["app_hash"] for h in headers}
+    assert len(app_hashes) == 1, f"app_hash divergence at height {common_h}: {app_hashes}"
+    print(f"PARITY_OK height={common_h} app_hash={next(iter(app_hashes))[:16]}... app_version={statuses[0]['app_version']} faults=0")
+    break
 PY
 }
 
@@ -258,9 +255,9 @@ done
 PHASE1_SUMMARY="$(check_parity_and_faults 8)"
 echo "Phase 1: $PHASE1_SUMMARY"
 
-# Verify external pinned PQ custody address via validator 0
-ZPQ_ADDR="$(curl -sf "http://127.0.0.1:${RPC_PORTS[0]}/escrow/zcash-address?recipient=soak-alice" | python3 -c 'import sys,json; print(json.load(sys.stdin)["unified_address"])')"
-[[ "$ZPQ_ADDR" == zpqtest1* ]] || { echo "ERROR: unexpected custody address: $ZPQ_ADDR" >&2; exit 1; }
+# Verify external pinned PQ custody address via the custody coordinator (public /escrow/zcash-address is unmounted in mainnet mode)
+ZPQ_ADDR="$(curl -sf -H "Authorization: Bearer $CUSTODY_TOKEN" "http://127.0.0.1:${COORD_PORT}/deposit-address?recipient=soak-alice" | python3 -c 'import sys,json; print(json.load(sys.stdin)["zcash_unified_address"])')"
+[[ "$ZPQ_ADDR" == tutest1* || "$ZPQ_ADDR" == zpqtest1* ]] || { echo "ERROR: unexpected custody address: $ZPQ_ADDR" >&2; exit 1; }
 echo "Pinned PQ custody address OK: $ZPQ_ADDR"
 
 # Verify KMS signed header & watermark advanced

@@ -251,6 +251,24 @@ impl DaPinRegistry {
         }
         Some(crate::keys::blake3_hash(b"penumbra2-da-pins-root-v2", &buf))
     }
+
+    /// Legacy pre-upgrade commitment formula (`penumbra2-da-pins-root-v1`) so nodes upgrading
+    /// from earlier snapshots can verify existing `pq_pool/state_root` values before rolling
+    /// forward to v2 on the next block.
+    pub fn legacy_commitment_v1(&self) -> Option<Hash32> {
+        if self.active.is_empty() && self.total_locked_deposit_uum == 0 {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(16 + self.active.len() * 80);
+        buf.extend_from_slice(&self.total_locked_deposit_uum.to_le_bytes());
+        buf.extend_from_slice(&(self.active.len() as u64).to_le_bytes());
+        for (id, rec) in &self.active {
+            buf.extend_from_slice(id);
+            buf.extend_from_slice(&rec.blob_hash);
+            buf.extend_from_slice(&rec.deposit_uum.to_le_bytes());
+        }
+        Some(crate::keys::blake3_hash(b"penumbra2-da-pins-root-v1", &buf))
+    }
 }
 
 /// Snapshot metadata for a protocol or Permanent Company (VOC) governance proposal.
@@ -476,6 +494,133 @@ impl GovProposalRegistry {
                 None => buf.push(0),
             }
             buf.push(c.fee_market_2d_enabled as u8);
+            buf.extend_from_slice(&c.config_version.to_le_bytes());
+        }
+        Some(crate::keys::blake3_hash(b"penumbra2-gov-registry-root-v1", &buf))
+    }
+
+    /// Deserialize `GovProposalRegistry` from postcard bytes, accepting both the current layout
+    /// and the pre-upgrade v1 `PqGovernanceConfig` layout while rejecting trailing bytes.
+    pub fn from_postcard_compat(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        match crate::postcard_from_bytes_exact::<Self>(bytes) {
+            Ok(reg) => Ok(reg),
+            Err(current_err) => {
+                #[derive(Deserialize)]
+                struct PqGovernanceConfigV1 {
+                    enable_staking_governance: bool,
+                    enable_dex_auctions: bool,
+                    enable_escrow: bool,
+                    enable_lending_margin: bool,
+                    enable_syndicates: bool,
+                    enable_compute_router: bool,
+                    enable_token_factory: bool,
+                    compute_auditor_bounty_bps: u64,
+                    compute_min_provider_bond_um: u64,
+                    compute_bf16_max_drift_ppm: u32,
+                    compute_fp8_max_drift_ppm: u32,
+                    compute_q4_max_drift_ppm: u32,
+                    token_factory_create_fee_um: u64,
+                    token_factory_max_epoch_spend_bps: u64,
+                    config_version: u64,
+                }
+                #[derive(Deserialize)]
+                struct GovProposalRegistryV1 {
+                    proposals: BTreeMap<u64, GovProposalSnapshot>,
+                    lqt_epoch_anchors: BTreeMap<u64, (Hash32, Hash32, u64)>,
+                    spent_nullifier_heights: BTreeMap<Nullifier, u64>,
+                    current_height: u64,
+                    config: PqGovernanceConfigV1,
+                }
+                let v1 = crate::postcard_from_bytes_exact::<GovProposalRegistryV1>(bytes)
+                    .map_err(|_| current_err)?;
+                Ok(Self {
+                    proposals: v1.proposals,
+                    lqt_epoch_anchors: v1.lqt_epoch_anchors,
+                    spent_nullifier_heights: v1.spent_nullifier_heights,
+                    current_height: v1.current_height,
+                    config: PqGovernanceConfig {
+                        enable_staking_governance: v1.config.enable_staking_governance,
+                        enable_dex_auctions: v1.config.enable_dex_auctions,
+                        enable_escrow: v1.config.enable_escrow,
+                        enable_lending_margin: v1.config.enable_lending_margin,
+                        enable_syndicates: v1.config.enable_syndicates,
+                        enable_compute_router: v1.config.enable_compute_router,
+                        enable_token_factory: v1.config.enable_token_factory,
+                        compute_auditor_bounty_bps: v1.config.compute_auditor_bounty_bps,
+                        compute_min_provider_bond_um: v1.config.compute_min_provider_bond_um,
+                        compute_bf16_max_drift_ppm: v1.config.compute_bf16_max_drift_ppm,
+                        compute_fp8_max_drift_ppm: v1.config.compute_fp8_max_drift_ppm,
+                        compute_q4_max_drift_ppm: v1.config.compute_q4_max_drift_ppm,
+                        token_factory_create_fee_um: v1.config.token_factory_create_fee_um,
+                        token_factory_max_epoch_spend_bps: v1
+                            .config
+                            .token_factory_max_epoch_spend_bps,
+                        max_block_pq_txs: default_max_block_pq_txs(),
+                        max_block_pq_bytes: default_max_block_pq_bytes(),
+                        ac_activation_epoch: None,
+                        fee_market_2d_enabled: false,
+                        config_version: v1.config.config_version,
+                    },
+                    snapshot_nf_trees: BTreeMap::new(),
+                    snapshot_tree_meta: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
+    /// Legacy pre-upgrade commitment formula (omits `snapshot_nf_root` and the 4 v2 config
+    /// fields) so nodes upgrading from earlier snapshots can verify existing `pq_pool/state_root`
+    /// values before rolling forward to the v2 commitment on the next block.
+    pub fn legacy_commitment_v1(&self) -> Option<Hash32> {
+        if self.proposals.is_empty()
+            && self.lqt_epoch_anchors.is_empty()
+            && self.spent_nullifier_heights.is_empty()
+            && self.config.config_version == 0
+        {
+            return None;
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(self.proposals.len() as u64).to_le_bytes());
+        for (id, p) in &self.proposals {
+            buf.extend_from_slice(&id.to_le_bytes());
+            buf.extend_from_slice(&p.snapshot_anchor);
+            buf.extend_from_slice(&p.start_height.to_le_bytes());
+            buf.extend_from_slice(&p.end_height.to_le_bytes());
+            if let Some(a) = p.eligible_asset {
+                buf.push(1);
+                buf.extend_from_slice(&a);
+            } else {
+                buf.push(0);
+            }
+        }
+        buf.extend_from_slice(&(self.lqt_epoch_anchors.len() as u64).to_le_bytes());
+        for (ep, (anchor, nf_root, h)) in &self.lqt_epoch_anchors {
+            buf.extend_from_slice(&ep.to_le_bytes());
+            buf.extend_from_slice(anchor);
+            buf.extend_from_slice(nf_root);
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+        buf.extend_from_slice(&(self.spent_nullifier_heights.len() as u64).to_le_bytes());
+        for (nf, h) in &self.spent_nullifier_heights {
+            buf.extend_from_slice(nf);
+            buf.extend_from_slice(&h.to_le_bytes());
+        }
+        if self.config.config_version > 0 {
+            let c = &self.config;
+            buf.push(c.enable_staking_governance as u8);
+            buf.push(c.enable_dex_auctions as u8);
+            buf.push(c.enable_escrow as u8);
+            buf.push(c.enable_lending_margin as u8);
+            buf.push(c.enable_syndicates as u8);
+            buf.push(c.enable_compute_router as u8);
+            buf.push(c.enable_token_factory as u8);
+            buf.extend_from_slice(&c.compute_auditor_bounty_bps.to_le_bytes());
+            buf.extend_from_slice(&c.compute_min_provider_bond_um.to_le_bytes());
+            buf.extend_from_slice(&c.compute_bf16_max_drift_ppm.to_le_bytes());
+            buf.extend_from_slice(&c.compute_fp8_max_drift_ppm.to_le_bytes());
+            buf.extend_from_slice(&c.compute_q4_max_drift_ppm.to_le_bytes());
+            buf.extend_from_slice(&c.token_factory_create_fee_um.to_le_bytes());
+            buf.extend_from_slice(&c.token_factory_max_epoch_spend_bps.to_le_bytes());
             buf.extend_from_slice(&c.config_version.to_le_bytes());
         }
         Some(crate::keys::blake3_hash(b"penumbra2-gov-registry-root-v1", &buf))
@@ -1451,6 +1596,33 @@ impl PqShieldedPool {
                 }
                 None => buf.push(0u8),
             }
+        }
+        crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
+    }
+
+    /// Legacy pre-upgrade `pq_pool/state_root` formula (omits `recorded_swap_commitments_digest`,
+    /// option tags, and `fee_market`, and uses `legacy_commitment_v1` for sub-registries).
+    pub fn legacy_state_commitment_v1(&self) -> Hash32 {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(&self.state_tree.root());
+        buf.extend_from_slice(&self.state_tree.len().to_le_bytes());
+        buf.extend_from_slice(&self.nullifiers.current_epoch.to_le_bytes());
+        buf.extend_from_slice(&self.nullifiers.historical_accumulator_root);
+        buf.extend_from_slice(&(self.spent_canonical_nullifiers.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.active_escrows.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.active_loan_offers.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.active_margin_positions.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.syndicate_treasuries.len() as u64).to_le_bytes());
+        buf.push(u8::from(self.legacy_v1_frozen));
+        buf.push(u8::from(self.turnstile_breaker_tripped));
+        if let Some(c) = self.compute.legacy_commitment_v1() {
+            buf.extend_from_slice(&c);
+        }
+        if let Some(c) = self.da_pins.legacy_commitment_v1() {
+            buf.extend_from_slice(&c);
+        }
+        if let Some(c) = self.gov_registry.legacy_commitment_v1() {
+            buf.extend_from_slice(&c);
         }
         crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
     }
@@ -3543,6 +3715,124 @@ mod tests {
             pool.apply_tx_preverified_deferred(&ibc_zero, policy, metrics),
             Err(PqPoolError::ZeroAmountFlow)
         ));
+    }
+
+    #[test]
+    fn gov_registry_postcard_compat_and_legacy_state_commitment_v1() {
+        #[derive(Serialize)]
+        struct PqGovernanceConfigV1 {
+            enable_staking_governance: bool,
+            enable_dex_auctions: bool,
+            enable_escrow: bool,
+            enable_lending_margin: bool,
+            enable_syndicates: bool,
+            enable_compute_router: bool,
+            enable_token_factory: bool,
+            compute_auditor_bounty_bps: u64,
+            compute_min_provider_bond_um: u64,
+            compute_bf16_max_drift_ppm: u32,
+            compute_fp8_max_drift_ppm: u32,
+            compute_q4_max_drift_ppm: u32,
+            token_factory_create_fee_um: u64,
+            token_factory_max_epoch_spend_bps: u64,
+            config_version: u64,
+        }
+        #[derive(Serialize)]
+        struct GovProposalRegistryV1 {
+            proposals: BTreeMap<u64, GovProposalSnapshot>,
+            lqt_epoch_anchors: BTreeMap<u64, (Hash32, Hash32, u64)>,
+            spent_nullifier_heights: BTreeMap<Nullifier, u64>,
+            current_height: u64,
+            config: PqGovernanceConfigV1,
+        }
+
+        let mut proposals = BTreeMap::new();
+        proposals.insert(
+            7,
+            GovProposalSnapshot {
+                proposal_id: 7,
+                snapshot_anchor: [0x11; 32],
+                snapshot_nf_root: [0x22; 32],
+                start_height: 100,
+                end_height: 200,
+                eligible_asset: Some([0x33; 32]),
+            },
+        );
+        let legacy = GovProposalRegistryV1 {
+            proposals,
+            lqt_epoch_anchors: BTreeMap::new(),
+            spent_nullifier_heights: BTreeMap::new(),
+            current_height: 42270,
+            config: PqGovernanceConfigV1 {
+                enable_staking_governance: true,
+                enable_dex_auctions: true,
+                enable_escrow: false,
+                enable_lending_margin: false,
+                enable_syndicates: true,
+                enable_compute_router: false,
+                enable_token_factory: true,
+                compute_auditor_bounty_bps: crate::compute::AUDITOR_BOUNTY_BPS,
+                compute_min_provider_bond_um: crate::compute::MIN_PROVIDER_BOND_UM,
+                compute_bf16_max_drift_ppm: 15_000,
+                compute_fp8_max_drift_ppm: 90_000,
+                compute_q4_max_drift_ppm: 250_000,
+                token_factory_create_fee_um: 10_000_000,
+                token_factory_max_epoch_spend_bps: 2_500,
+                config_version: 3,
+            },
+        };
+        let legacy_bytes = postcard::to_allocvec(&legacy).expect("encode legacy gov registry");
+        let decoded = GovProposalRegistry::from_postcard_compat(&legacy_bytes)
+            .expect("decode legacy v1 gov registry");
+        assert_eq!(decoded.current_height, 42270);
+        assert_eq!(decoded.config.config_version, 3);
+        assert_eq!(decoded.config.max_block_pq_txs, default_max_block_pq_txs());
+        assert_eq!(decoded.config.max_block_pq_bytes, default_max_block_pq_bytes());
+        assert_eq!(decoded.config.ac_activation_epoch, None);
+        assert!(!decoded.config.fee_market_2d_enabled);
+
+        // Current v2 payload also round-trips cleanly.
+        let mut current = decoded.clone();
+        current.config.max_block_pq_txs = 128;
+        current.config.fee_market_2d_enabled = true;
+        let current_bytes = postcard::to_allocvec(&current).expect("encode current gov registry");
+        let decoded_v2 = GovProposalRegistry::from_postcard_compat(&current_bytes)
+            .expect("decode current v2 gov registry");
+        assert_eq!(decoded_v2, current);
+
+        // Trailing garbage bytes must be rejected for both v1 and v2.
+        let mut bad_v1 = legacy_bytes.clone();
+        bad_v1.push(0xAA);
+        assert!(GovProposalRegistry::from_postcard_compat(&bad_v1).is_err());
+        let mut bad_v2 = current_bytes.clone();
+        bad_v2.push(0xBB);
+        assert!(GovProposalRegistry::from_postcard_compat(&bad_v2).is_err());
+
+        // Legacy v1 state_commitment matches the exact pre-upgrade formula and differs from v2.
+        let mut pool = PqShieldedPool::new();
+        pool.gov_registry = decoded;
+        let v1_root = pool.legacy_state_commitment_v1();
+        let v2_root = pool.state_commitment();
+        assert_ne!(v1_root, v2_root);
+
+        let mut expected_buf = Vec::new();
+        expected_buf.extend_from_slice(&pool.state_tree.root());
+        expected_buf.extend_from_slice(&pool.state_tree.len().to_le_bytes());
+        expected_buf.extend_from_slice(&pool.nullifiers.current_epoch.to_le_bytes());
+        expected_buf.extend_from_slice(&pool.nullifiers.historical_accumulator_root);
+        expected_buf.extend_from_slice(&(pool.spent_canonical_nullifiers.len() as u64).to_le_bytes());
+        expected_buf.extend_from_slice(&(pool.active_escrows.len() as u64).to_le_bytes());
+        expected_buf.extend_from_slice(&(pool.active_loan_offers.len() as u64).to_le_bytes());
+        expected_buf.extend_from_slice(&(pool.active_margin_positions.len() as u64).to_le_bytes());
+        expected_buf.extend_from_slice(&(pool.syndicate_treasuries.len() as u64).to_le_bytes());
+        expected_buf.push(u8::from(pool.legacy_v1_frozen));
+        expected_buf.push(u8::from(pool.turnstile_breaker_tripped));
+        if let Some(c) = pool.gov_registry.legacy_commitment_v1() {
+            expected_buf.extend_from_slice(&c);
+        }
+        let expected_v1 =
+            crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &expected_buf);
+        assert_eq!(v1_root, expected_v1);
     }
 }
 

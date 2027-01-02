@@ -647,7 +647,7 @@ pub enum RootCommand {
         #[clap(long)]
         manifest: Option<PathBuf>,
     },
-    /// Initialize a distributed Orchard + RedPallas FROST committee (`chmod 0600` per-operator share bundles + public manifest with real Bech32m `orchard_ufvk`).
+    /// Initialize a distributed custody committee (`orchard-frost` or `zcash-pq-bonsai`; `chmod 0600` per-operator share bundles + public manifest).
     CustodyInitCommittee {
         /// Output directory for `operator-<i>.share.json` (`0600`) and `custody-manifest.json`.
         #[clap(long)]
@@ -655,9 +655,18 @@ pub enum RootCommand {
         /// Comma-separated base URLs of the independent `pd custody-node` operator daemons.
         #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
         urls: Vec<String>,
-        /// RedPallas FROST signing threshold (`t` of `n`).
-        #[clap(long)]
+        /// Custody backend (`orchard-frost` or `zcash-pq-bonsai`).
+        #[clap(long, default_value = "orchard-frost")]
+        backend: String,
+        /// RedPallas FROST signing threshold (`t` of `n`, used for `orchard-frost`).
+        #[clap(long, default_value_t = 2)]
         frost_threshold: u32,
+        /// Comma-separated operator stake weights (used for `zcash-pq-bonsai`; defaults to 100 each).
+        #[clap(long, use_value_delimiter = true, value_delimiter = ',')]
+        stakes: Vec<u64>,
+        /// Optional weighted quorum threshold in basis points (used for `zcash-pq-bonsai`).
+        #[clap(long)]
+        threshold_bps: Option<u32>,
         /// Network label (`test` or `main`).
         #[clap(long, default_value = "test")]
         network: String,

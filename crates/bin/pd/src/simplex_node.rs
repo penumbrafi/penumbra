@@ -17986,7 +17986,7 @@ pub async fn run_simplex_node(
     let loaded_gov_registry: Option<penumbra_pq_pool::GovProposalRegistry> =
         match jmt_gov_registry_bytes {
             Some(bytes) => {
-                match penumbra_pq_pool::postcard_from_bytes_exact::<penumbra_pq_pool::GovProposalRegistry>(&bytes) {
+                match penumbra_pq_pool::GovProposalRegistry::from_postcard_compat(&bytes) {
                     Ok(reg) => Some(reg),
                     Err(e) => {
                         anyhow::bail!("cannot decode Cnidarium pq_pool/gov_registry_snapshot: {e}")
@@ -18035,7 +18035,24 @@ pub async fn run_simplex_node(
         }
         if let Some(expected_root) = jmt_root_bytes.as_deref() {
             let actual_root = restored.state_commitment();
-            if expected_root != actual_root.as_slice() {
+            let legacy_root = restored.legacy_state_commitment_v1();
+            if expected_root == actual_root.as_slice() {
+                tracing::info!(
+                    notes = restored.state_tree.len(),
+                    epoch = restored.nullifiers.current_epoch,
+                    "restored atomic penumbra-2 PqShieldedPool state from Cnidarium JMT"
+                );
+                restored
+            } else if expected_root == legacy_root.as_slice() {
+                tracing::warn!(
+                    legacy_v1_root = %hex::encode(expected_root),
+                    v2_root = %hex::encode(actual_root),
+                    notes = restored.state_tree.len(),
+                    epoch = restored.nullifiers.current_epoch,
+                    "upgraded legacy v1 pq_pool/state_root commitment to v2; next block will commit v2 root"
+                );
+                restored
+            } else {
                 let recovered_disk = std::fs::read(&pq_state_path)
                     .ok()
                     .and_then(|db| PqShieldedPool::from_postcard_compat(&db))
@@ -18054,7 +18071,10 @@ pub async fn run_simplex_node(
                         }
                         disk
                     })
-                    .filter(|disk| disk.state_commitment().as_slice() == expected_root);
+                    .filter(|disk| {
+                        disk.state_commitment().as_slice() == expected_root
+                            || disk.legacy_state_commitment_v1().as_slice() == expected_root
+                    });
                 if let Some(disk) = recovered_disk {
                     tracing::warn!(
                         expected = %hex::encode(expected_root),
@@ -18070,13 +18090,6 @@ pub async fn run_simplex_node(
                         hex::encode(actual_root),
                     );
                 }
-            } else {
-                tracing::info!(
-                    notes = restored.state_tree.len(),
-                    epoch = restored.nullifiers.current_epoch,
-                    "restored atomic penumbra-2 PqShieldedPool state from Cnidarium JMT"
-                );
-                restored
             }
         } else {
             tracing::info!(

@@ -20,6 +20,7 @@ mkdir -p "$TMP/ws/penumbra"
 rsync -a \
   --exclude='/target' \
   --exclude='/.git' \
+  --exclude='/.gamb' \
   --exclude='/docs' \
   --exclude='/fv/.lake' \
   --exclude='/qa' \
@@ -45,8 +46,9 @@ ssh "$HOST" "pct push $BUILD_CT /tmp/penumbra-pd.tgz /tmp/penumbra-pd.tgz && rm 
 echo "==> Deploying upgraded pd to $HOST CT $NODE_CT (with backups)"
 ssh "$HOST" "pct push $NODE_CT /tmp/pd.new /tmp/pd.new && rm -f /tmp/pd.new && pct exec $NODE_CT -- bash -c '
   set -e
-  [ -f /opt/penumbra2/pd.bak-20261214 ] || cp /opt/penumbra2/pd /opt/penumbra2/pd.bak-20261214
-  cp /opt/penumbra2/data-testnet/pq_pool_state.postcard /opt/penumbra2/data-testnet/pq_pool_state.postcard.bak-20261221
+  TS=\$(date +%Y%m%d-%H%M%S)
+  cp /opt/penumbra2/pd \"/opt/penumbra2/pd.bak-\${TS}\"
+  [ -f /opt/penumbra2/data-testnet/pq_pool_state.postcard ] && cp /opt/penumbra2/data-testnet/pq_pool_state.postcard \"/opt/penumbra2/data-testnet/pq_pool_state.postcard.bak-\${TS}\" || true
   chmod 0755 /tmp/pd.new
   systemctl stop penumbra2-pd
   mv /tmp/pd.new /opt/penumbra2/pd

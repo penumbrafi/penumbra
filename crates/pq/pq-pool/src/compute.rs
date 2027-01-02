@@ -511,6 +511,47 @@ impl ComputeMarket {
             .ok()
             .map(|bytes| blake3_hash(b"penumbra2-compute-market-v1", &bytes))
     }
+
+    /// Legacy pre-upgrade commitment formula (omits `used_hash_roots`) so nodes
+    /// upgrading from pre-audit snapshots can verify existing `pq_pool/state_root` values
+    /// before rolling forward to the v2 commitment on the next block.
+    pub fn legacy_commitment_v1(&self) -> Option<Hash32> {
+        if self.providers.is_empty()
+            && self.channels.is_empty()
+            && self.closed_channels.is_empty()
+            && self.models.is_empty()
+            && self.router_pool.total_lp_shares == 0
+            && self.router_pool.pool_cash_um == 0
+            && self.router_pool.total_burned_slash_um == 0
+            && self.slashed_zoda_roots.is_empty()
+        {
+            return None;
+        }
+        #[derive(Serialize)]
+        struct ComputeMarketCommitmentViewV1<'a> {
+            height: u64,
+            providers: &'a BTreeMap<Hash32, ComputeProvider>,
+            skus: &'a BTreeMap<Hash32, ComputeSku>,
+            channels: &'a BTreeMap<Hash32, ComputeChannel>,
+            closed_channels: &'a BTreeSet<Hash32>,
+            models: &'a BTreeMap<Hash32, ModelRecord>,
+            router_pool: &'a RouterPoolState,
+            slashed_zoda_roots: &'a BTreeSet<Hash32>,
+        }
+        let view = ComputeMarketCommitmentViewV1 {
+            height: 0,
+            providers: &self.providers,
+            skus: &self.skus,
+            channels: &self.channels,
+            closed_channels: &self.closed_channels,
+            models: &self.models,
+            router_pool: &self.router_pool,
+            slashed_zoda_roots: &self.slashed_zoda_roots,
+        };
+        postcard::to_allocvec(&view)
+            .ok()
+            .map(|bytes| blake3_hash(b"penumbra2-compute-market-v1", &bytes))
+    }
 }
 
 pub fn credits_value_um(credits: u64, price_um: u64) -> Option<u64> {
