@@ -193,7 +193,7 @@ fn build_shard_merkle(leaves: &[Hash32]) -> (Hash32, Vec<Vec<(Hash32, bool)>>) {
     (root, proofs)
 }
 
-fn zoda_meta_root(k: usize, n: usize, original_len: usize, merkle_root: &Hash32) -> Hash32 {
+pub(crate) fn zoda_meta_root(k: usize, n: usize, original_len: usize, merkle_root: &Hash32) -> Hash32 {
     let mut buf = [0u8; 56];
     buf[0..8].copy_from_slice(&(k as u64).to_le_bytes());
     buf[8..16].copy_from_slice(&(n as u64).to_le_bytes());
@@ -202,7 +202,7 @@ fn zoda_meta_root(k: usize, n: usize, original_len: usize, merkle_root: &Hash32)
     blake3_hash(b"penumbra2-zoda-meta-v2", &buf)
 }
 
-fn zoda_da_root(meta_root: &Hash32, check_polys: &[Vec<u32>]) -> Hash32 {
+pub(crate) fn zoda_da_root(meta_root: &Hash32, check_polys: &[Vec<u32>]) -> Hash32 {
     let mut pre = Vec::with_capacity(32 + 4 + check_polys.len() * 32);
     pre.extend_from_slice(meta_root);
     pre.extend_from_slice(&(check_polys.len() as u32).to_le_bytes());

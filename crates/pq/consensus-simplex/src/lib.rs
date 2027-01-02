@@ -3,6 +3,7 @@
 
 pub mod block_proof;
 pub mod block_proof_prover;
+pub mod accidental_computer;
 pub mod bsc_light_client;
 pub mod chat;
 pub mod cometbft_light_client;
@@ -45,6 +46,14 @@ pub use block_proof_prover::{
     AsyncBlockProver, BlockProofStore, LigeritoPqBatchV1Backend, LigeritoPqBatchV1Proof,
     BLOCK_PROOF_GRIND_BITS, BLOCK_PROOF_LOG_INV_RATE, DEFAULT_RETAIN_BLOCKS, D_BATCH_INIT,
     D_BATCH_TX, LIGERITO_PQ_BATCH_V1_DOMAIN, MAX_LIGERITO_PQ_BATCH_V1_BYTES,
+};
+pub use accidental_computer::{
+    accidental_computer_queries, decide_propose_mode, prove_accidental_computer,
+    verify_accidental_computer, verify_accidental_computer_fast_path, AccidentalComputerEpochConfig,
+    AccidentalComputerError, AccidentalComputerProof, AccidentalComputerStatement,
+    ProposeFallbackOutcome, ZodaTranscriptBinding, ACCIDENTAL_COMPUTER_DOMAIN,
+    ACCIDENTAL_COMPUTER_GRIND_BITS, ACCIDENTAL_COMPUTER_LOG_INV_RATE,
+    MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
 };
 pub use chat::{
     ChannelSnapshot, ChatError, ChatMessageView, OwnershipTierProof, TieredSyndicateChat,
