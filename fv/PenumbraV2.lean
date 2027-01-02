@@ -14,6 +14,7 @@ import PenumbraV2.PerpsSolvency
 import PenumbraV2.ProxyCapability
 import PenumbraV2.LaunchpadConservation
 import PenumbraV2.ComputeCustody
+import PenumbraV2.ComputeAuditor
 import PenumbraV2.ComputePropAmm
 import PenumbraV2.ComputeOpenRouter
 import PenumbraV2.TokenFactoryGovernance

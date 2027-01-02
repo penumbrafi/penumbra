@@ -268,3 +268,6 @@ import PenumbraV2
 #print axioms PenumbraV2.ComputeOpenRouter.failover_terminates_within_budget
 #print axioms PenumbraV2.ComputeOpenRouter.inflight_guard_release_conserves
 #print axioms PenumbraV2.ComputeOpenRouter.inflight_guard_settle_conserves_cap
+#print axioms PenumbraV2.ComputeAuditor.honest_provider_never_slashed
+#print axioms PenumbraV2.ComputeAuditor.slash_split_exact_conservation
+#print axioms PenumbraV2.ComputeAuditor.drift_cap_strict_ordering
