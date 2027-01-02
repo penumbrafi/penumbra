@@ -4,6 +4,137 @@ Consensus in Penumbra v2 is implemented by `penumbra-consensus-simplex`, a
 partially synchronous Simplex BFT protocol paired with ZODA erasure-coded data
 availability (DA) and stateless hash-based validator votes.
 
+## End-to-End Architecture in One Picture
+
+One matrix encoding drives **both** erasure-coded Data Availability and the
+Ligerito post-quantum block proof (the "Accidental Computer" insight): the
+leader encodes the block once into a systematic Reed-Solomon codeword over
+`GF(2^32)`, commits it to `zoda_root`, and every downstream component —
+compact shard-only proposals, async block proofs, consensus votes, post-finality
+execution, and cross-chain bridges — binds directly to that single commitment.
+
+```mermaid
+flowchart TB
+    subgraph S1["1. Mempool & Pre-Verify (2 s slot)"]
+        TXS["Clients submit v1 + v2 PQ txs"]
+        GOSSIP["TxGossip over PQ4 mesh (ML-KEM-768 + X25519)"]
+        PRE["PreverifyCache checks individual Ligerito HVZK proofs off critical path"]
+        TXS --> GOSSIP --> PRE
+    end
+
+    subgraph S2["2. Leader (view % n) - One Matrix, Two Jobs"]
+        PACK["Pack (slot_time_ms, v1_txs, pq_txs) into data matrix X in GF(2^32)^(k x m)"]
+        RS["Systematic MDS RS encode: Y = G * X (n rows, k data + parity)"]
+        MR["BLAKE3 shard Merkle root -> meta_root"]
+        CHK["4 Fiat-Shamir RS check polys Q_0..Q_3 (128-bit soundness) -> zoda_root"]
+        PACK --> RS --> MR --> CHK
+    end
+
+    subgraph S3["3a. Compact DA Path (PR #49 - ProposeCompact)"]
+        SHARD["Unicast peer i only: shard Y_i (1/k size) + ordered tx_ids"]
+        HIT["Mempool hit (0 RTT) - assemble locally"]
+        PULL["Miss -> bounded RequestProposalTxs (leader / peers)"]
+        REC["Timeout -> RequestShard + reconstruct_and_verify_for_config (any k)"]
+        SHARD --> HIT
+        SHARD --> PULL
+        PULL --> REC
+    end
+
+    subgraph S4["3b. Block Proof Path (GF(2^32) -> GF(2^128), Release128)"]
+        ASYNC["PR #51 Async (default, off critical path): LigeritoPqBatchV1 -> GET /block_proof/:height"]
+        AC["PR #52 Critical Path (epoch-gated): ZodaTranscriptBinding (meta_root, Q_0..Q_3, zoda_root)"]
+        FB["Timeout or oversize -> fallback to ProposeCompact"]
+        AC -.->|"budget exceeded"| FB
+    end
+
+    subgraph S5["4. Simplex BFT Consensus (nullify_timeout_ms = 1200..1500 ms)"]
+        VSH["Verify shard Y_i ONCE (verify_shard_for_config) + zoda_root binding"]
+        HWM1["fsync monotonic HWM"]
+        NOT["Broadcast NotarizeVote (368 B WOTS+C)"]
+        NQC["Quorum > 2/3 stake Notarize"]
+        HWM2["fsync HWM"]
+        FIN["Broadcast FinalizeFastVote (144 B preimage)"]
+        FQC["Quorum > 2/3 stake Finalize -> INSTANT FINALITY"]
+        NUL["Leader slow/offline -> fsync HWM -> NullifyVote (144 B) -> > 2/3 skips to view+1"]
+        FAULT["Both Nullify + Finalize in same view -> 144 B slashable NullifyFinalizeFault"]
+        VSH --> HWM1 --> NOT --> NQC --> HWM2 --> FIN --> FQC
+        HWM1 -.->|"timeout"| NUL
+        NUL -.->|"equivocation"| FAULT
+        FIN -.->|"equivocation"| FAULT
+    end
+
+    subgraph S6["5. Post-Finality Execution, State Roots & Bridges (PR #50)"]
+        EXEC["Lockstep v1 App + v2 PqShieldedPool + QMDB atomic WriteBatch"]
+        POST["Produces post_app_hash -> returned on commit_ack"]
+        NEXT["Anchored as prev_app_hash in Header(h+1).app_state_root"]
+        STMT["BlockProofStatement (prev -> post, zoda_root, pq_txs_root)"]
+        BR["no_std pq-bridge-verifier (Arbitrum Stylus / PolkaVM)"]
+        EXEC --> POST --> NEXT
+        POST --> STMT --> BR
+    end
+
+    PRE --> PACK
+    CHK --> SHARD
+    CHK --> ASYNC
+    CHK --> AC
+    HIT --> VSH
+    PULL --> VSH
+    REC --> VSH
+    AC -->|"zero full-block re-encode"| VSH
+    FB --> VSH
+    FQC --> EXEC
+    FQC --> ASYNC
+    NEXT -.->|"next slot"| PACK
+```
+
+### 2-Second Slot Timing Budget & Message Sequence
+
+The binding constraint is **not** `slot_ms` (2000 ms), it is
+`nullify_timeout_ms - rtt_p99 - peer_verify_ms` (~850-1150 ms): past that
+deadline, peers legally cast a `144 B` `NullifyVote` and advance to `view + 1`.
+
+```mermaid
+sequenceDiagram
+    participant L as "Leader (view % n)"
+    participant V as "Validator i"
+    participant P as "Peers (k..n)"
+    participant W as "Async Prover / Bridge"
+
+    Note over L,P: "Slot opens (t = 0 ms; proposer budget ~850-1150 ms inside 1200-1500 ms nullify_timeout_ms)"
+    L->>L: "Encode X -> Y = G*X (GF(2^32)), Q_0..Q_3, zoda_root"
+    L->>V: "ProposeCompact (header, slot_time_ms, tx_ids, shard Y_i ~1/k)"
+    L->>P: "ProposeCompact (header, slot_time_ms, tx_ids, shard Y_j ~1/k)"
+    V->>V: "verify_shard_for_config(Y_i) once"
+    alt "tx_id missing from local mempool"
+        V->>L: "RequestProposalTxs (bounded)"
+        L-->>V: "ProposalTxs (matched by tx_dedup_key)"
+    else "leader stalls after 150 ms"
+        V->>P: "RequestShard(view, header_digest)"
+        P-->>V: "ShardResponse (any k valid -> reconstruct_and_verify_for_config)"
+    end
+    V->>V: "fsync HWM"
+    V->>P: "NotarizeVote (368 B WOTS+C)"
+    P->>V: "NotarizeVote (368 B WOTS+C)"
+    Note over V,P: "> 2/3 stake Notarize reached"
+    V->>V: "fsync HWM"
+    V->>P: "FinalizeFastVote (144 B preimage)"
+    P->>V: "FinalizeFastVote (144 B preimage)"
+    Note over V,P: "> 2/3 stake Finalize -> Instant Finality"
+    V->>V: "Execute v1 + v2 + QMDB -> post_app_hash via commit_ack"
+    V-->>W: "Finalized block + post_app_hash (off critical path)"
+    W->>W: "Prove LigeritoPqBatchV1 (Release128) -> GET /block_proof/:height"
+    Note over V,P: "If leader misses nullify_timeout_ms: peers emit 144 B NullifyVote -> view + 1"
+```
+
+### Why One Codeword Does Both Jobs
+
+| Object | Math / Construction | Role in Consensus & Proofs |
+|---|---|---|
+| Data & codeword matrices (`X -> Y = G * X`) | Systematic MDS Reed-Solomon over `GF(2^32)`: `k` data rows plus `n - k` parity rows | DA sends only `1/k` per validator (`ProposeCompact`); any `k` shards reconstruct the block; the same codeword serves as the polynomial commitment witness |
+| RS check polynomials (`Q_0..Q_3`) | `4` independent Fiat-Shamir random linear combinations over `GF(2^32)` keyed by `meta_root` | `128-bit` proximity/consistency check in one shard pass (`verify_shard_for_config`) and bound into `zoda_root` (`ZodaTranscriptBinding`) to close codeword-A vs codeword-B gaps |
+| Tower lift (`GF(2^32) -> GF(2^128)`) | `{1, x, x^2, x^3}` basis embedding into `BinaryElem128` for Ligerito HVZK (`Release128`) | Reuses `GF(2^32)` field structure directly inside `LigeritoPqBatchV1` and epoch-gated Accidental Computer proofs without switching curves or fields |
+| Dual root & statement split (`prev_app_hash -> post_app_hash`) | `SimplexBlockHeader` stays wire-frozen (`penumbra2-simplex-header-v1`); `BlockProofStatement` binds both roots + `zoda_root` + `pq_txs_root` | Keeps `#![no_std]` `pq-bridge-verifier` compatible while giving async provers and critical-path proofs an unambiguous pre/post state transition statement |
+
 ## Block Header
 
 A `SimplexBlockHeader` commits to the block position, application state, and DA
