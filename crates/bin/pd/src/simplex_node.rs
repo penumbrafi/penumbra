@@ -2202,6 +2202,7 @@ struct PqHttpState {
     custody_rpc_token: Option<String>,
     replicated_handle: Option<penumbra_consensus_simplex::ReplicatedConsensusHandle>,
     observer_bootstrap_url: Option<String>,
+    block_proof_store: Option<Arc<penumbra_consensus_simplex::BlockProofStore>>,
     pq_submit: mpsc::UnboundedSender<PendingPqTx>,
     v1_submit: mpsc::Sender<(Vec<u8>, Option<oneshot::Sender<Result<(), String>>>)>,
     faucet_submit: mpsc::UnboundedSender<PendingFaucetMint>,
@@ -4462,6 +4463,59 @@ async fn handle_evm_withdrawal_proof(
         "packet_proof_hex": hex::encode(packet_proof_bytes),
         "verified_by_no_std_verifier": true,
     })))
+}
+
+fn format_block_proof_response(
+    env: &penumbra_consensus_simplex::BlockProofEnvelope,
+) -> Json<serde_json::Value> {
+    use base64::Engine as _;
+    let envelope_bytes = postcard::to_allocvec(env).unwrap_or_default();
+    let envelope_b64 = base64::engine::general_purpose::STANDARD.encode(&envelope_bytes);
+    let statement_digest_hex = hex::encode(env.statement.statement_digest());
+    Json(serde_json::json!({
+        "height": env.statement.height,
+        "statement_digest_hex": statement_digest_hex,
+        "proof_bytes_len": env.proof_bytes.len(),
+        "statement": env.statement,
+        "envelope_b64": envelope_b64,
+    }))
+}
+
+async fn handle_block_proof_latest(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let store = st.block_proof_store.as_ref().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "block prover disabled".to_string(),
+        )
+    })?;
+    let env = store.latest().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "no block proof available yet".to_string(),
+        )
+    })?;
+    Ok(format_block_proof_response(&env))
+}
+
+async fn handle_block_proof_by_height(
+    State(st): State<PqHttpState>,
+    Path(height): Path<u64>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let store = st.block_proof_store.as_ref().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "block prover disabled".to_string(),
+        )
+    })?;
+    let env = store.get(height).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("no block proof found for height {height}"),
+        )
+    })?;
+    Ok(format_block_proof_response(&env))
 }
 
 async fn handle_epoch_rotation_proof(
@@ -16865,6 +16919,7 @@ pub async fn run_simplex_node(
     observer_opts: Option<SimplexObserverOptions>,
     unsafe_devnet: bool,
     retention: cnidarium::RetentionPolicy,
+    block_prover: bool,
 ) -> Result<()> {
     let data_dir = match home {
         Some(h) => h,
@@ -18823,6 +18878,21 @@ pub async fn run_simplex_node(
     let driver_bridge = pq_bridge.clone();
     let driver_chain_id = chain_id.clone();
     let observer_opts_for_task = observer_opts.clone();
+    let (block_proof_store_for_http, driver_block_prover): (
+        Option<Arc<penumbra_consensus_simplex::BlockProofStore>>,
+        Option<penumbra_consensus_simplex::AsyncBlockProver>,
+    ) = if block_prover {
+        let store = Arc::new(penumbra_consensus_simplex::BlockProofStore::default());
+        let prover = penumbra_consensus_simplex::AsyncBlockProver::spawn(
+            Arc::new(penumbra_consensus_simplex::LigeritoPqBatchV1Backend),
+            Arc::clone(&store),
+        );
+        tracing::info!("async post-finality LigeritoPqBatchV1 block prover enabled (Release128)");
+        (Some(store), Some(prover))
+    } else {
+        (None, None)
+    };
+    let driver_chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", chain_id.as_bytes());
     tokio::spawn(async move {
         if let Some(obs) = observer_opts_for_task {
             use base64::Engine as _;
@@ -22372,6 +22442,7 @@ pub async fn run_simplex_node(
             let t_jmt_commit = Instant::now();
             let jmt_root = app.commit(driver_storage.clone()).await;
             let jmt_commit_ms = t_jmt_commit.elapsed().as_secs_f64() * 1000.0;
+            let block_prev_app_hash = last_app_hash;
             last_app_hash = jmt_root.0;
             current_height = next_height;
 
@@ -22652,6 +22723,37 @@ pub async fn run_simplex_node(
                 let active_entries = build_validator_public_entries(&p2p_active_identities, &[], &[]);
                 last_header_digest = p2p_header_digest;
                 let _ = commit_ack.send(qmdb_app_root);
+                if let Some(ref prover) = driver_block_prover {
+                    let stmt = penumbra_consensus_simplex::BlockProofStatement {
+                        chain_id_hash: driver_chain_id_hash,
+                        height: p2p_header.height,
+                        view: p2p_header.view,
+                        parent_hash: p2p_header.parent_hash,
+                        header_digest: p2p_header.digest(),
+                        zoda_root: p2p_header.zoda_root,
+                        slot_time_ms,
+                        prev_app_hash: block_prev_app_hash,
+                        post_app_hash: qmdb_app_root,
+                        v1_tx_count: included_v1_txs.len() as u32,
+                        pq_tx_count: included_pq_txs.len() as u32,
+                        v1_txs_root: penumbra_consensus_simplex::tx_list_root(
+                            penumbra_consensus_simplex::V1_TX_LIST_ROOT_DOMAIN,
+                            1,
+                            &included_v1_txs,
+                        ),
+                        pq_txs_root: penumbra_consensus_simplex::tx_list_root(
+                            penumbra_consensus_simplex::PQ_TX_LIST_ROOT_DOMAIN,
+                            2,
+                            &included_pq_txs,
+                        ),
+                        proof_kind: penumbra_consensus_simplex::BlockProofKind::LigeritoPqBatchV1,
+                    };
+                    let witness = penumbra_consensus_simplex::BlockProofWitness {
+                        v1_txs: included_v1_txs.clone(),
+                        pq_txs: included_pq_txs.clone(),
+                    };
+                    prover.submit(stmt, witness);
+                }
                 if !rejected_v1_keys.is_empty() || !rejected_pq_keys.is_empty() {
                     if let Some((ref h, _)) = replicated_driver {
                         h.evict_rejected_txs(
@@ -22783,6 +22885,37 @@ pub async fn run_simplex_node(
                     if let Err(e) = verify_finality_cert(&cert, &identities) {
                         tracing::error!(?e, "PQ Simplex finality cert failed");
                         continue;
+                    }
+                    if let Some(ref prover) = driver_block_prover {
+                        let stmt = penumbra_consensus_simplex::BlockProofStatement {
+                            chain_id_hash: driver_chain_id_hash,
+                            height: header.height,
+                            view: header.view,
+                            parent_hash: header.parent_hash,
+                            header_digest: header.digest(),
+                            zoda_root: header.zoda_root,
+                            slot_time_ms,
+                            prev_app_hash: block_prev_app_hash,
+                            post_app_hash: qmdb_app_root,
+                            v1_tx_count: included_v1_txs.len() as u32,
+                            pq_tx_count: included_pq_txs.len() as u32,
+                            v1_txs_root: penumbra_consensus_simplex::tx_list_root(
+                                penumbra_consensus_simplex::V1_TX_LIST_ROOT_DOMAIN,
+                                1,
+                                &included_v1_txs,
+                            ),
+                            pq_txs_root: penumbra_consensus_simplex::tx_list_root(
+                                penumbra_consensus_simplex::PQ_TX_LIST_ROOT_DOMAIN,
+                                2,
+                                &included_pq_txs,
+                            ),
+                            proof_kind: penumbra_consensus_simplex::BlockProofKind::LigeritoPqBatchV1,
+                        };
+                        let witness = penumbra_consensus_simplex::BlockProofWitness {
+                            v1_txs: included_v1_txs.clone(),
+                            pq_txs: included_pq_txs.clone(),
+                        };
+                        prover.submit(stmt, witness);
                     }
                     last_header_digest = header.digest();
                     let zroot = encoded_da.zoda_root;
@@ -23408,6 +23541,7 @@ pub async fn run_simplex_node(
         custody_rpc_token,
         replicated_handle: replicated_handle_for_http,
         observer_bootstrap_url: observer_bootstrap_url_for_http,
+        block_proof_store: block_proof_store_for_http,
         pq_submit: pq_tx_sender,
         v1_submit: v1_tx_sender_http,
         faucet_submit: faucet_sender,
@@ -23428,6 +23562,8 @@ pub async fn run_simplex_node(
         .route("/consensus/validators", get(handle_consensus_validators))
         .route("/consensus/bridge-status", get(handle_consensus_bridge_status))
         .route("/consensus/epoch-rotation/:epoch/proof", get(handle_epoch_rotation_proof))
+        .route("/block_proof/latest", get(handle_block_proof_latest))
+        .route("/block_proof/:height", get(handle_block_proof_by_height))
         .route("/consensus/faults", get(handle_consensus_faults))
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))

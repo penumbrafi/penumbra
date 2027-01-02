@@ -1,15 +1,204 @@
 use std::time::Instant;
 
 use penumbra_consensus_simplex::{
-    encode_block_da, reconstruct_and_verify, run_simplex_block_round, CustodyEpochInfo, PqPoolApp,
-    SimplexValidatorNode, ValidatorIdentity, ZodaConfig,
+    encode_block_da, reconstruct_and_verify, run_simplex_block_round, tx_list_root,
+    BlockProofBackend, BlockProofEnvelope, BlockProofKind, BlockProofStatement, BlockProofWitness,
+    CustodyEpochInfo,
+    LigeritoPqBatchV1Backend, PqPoolApp, SimplexValidatorNode, ValidatorIdentity, ZodaConfig,
+    PQ_TX_LIST_ROOT_DOMAIN, V1_TX_LIST_ROOT_DOMAIN,
 };
 use penumbra_pq_pool::{
     asset_id_from_denom, ExternalValueFlow, PqNote, PqShieldedPool, PqSpendKey, PqSwapBody,
     PqTransactionPlan, PqTxProver, SpendPlan,
 };
 
+fn read_vm_hwm_mb() -> f64 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 0.0;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: f64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            return kb / 1024.0;
+        }
+    }
+    0.0
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn run_block_proof_bench() {
+    const MAX_N: usize = 64;
+    const WARMUP: usize = 1;
+    const ITERS: usize = 5;
+    const SIZES: [usize; 4] = [1, 4, 16, 64];
+
+    println!("==========================================================================");
+    println!(" penumbra-2 Post-Finality LigeritoPqBatchV1 Block Proof Benchmark");
+    println!(" Policy: ligerito::AdmissionPolicy::Release128 (log_inv_rate=3, grind=0)");
+    println!(
+        " Queries: {}",
+        LigeritoPqBatchV1Backend::release128_queries().expect("release128 queries")
+    );
+    println!(" ZODA config: ZodaConfig::validators_7() (k=3, n=7)");
+    println!(" Iterations: {WARMUP} warmup + {ITERS} timed per tx_count");
+    println!(" Budget assumption: est_total_ms = zoda_encode_ms + prove_ms_p95 + 250.0 + verify_ms");
+    println!(" Go threshold: <= 0.75 * nullify_timeout_ms (900.0 ms @ 1200ms, 1125.0 ms @ 1500ms)");
+    println!("==========================================================================");
+
+    // Build 64 real PqTransactions using PqTxProver.
+    let um = asset_id_from_denom("upenumbra");
+    let alice = PqSpendKey::from_seed([0x42u8; 32]);
+    let bob = PqSpendKey::from_seed([0x43u8; 32]);
+    let prover = PqTxProver::new();
+    let mut pool = PqShieldedPool::new();
+    pool.set_turnstile_cap(um, 100_000_000);
+
+    let mut notes = Vec::with_capacity(MAX_N);
+    for i in 0..MAX_N {
+        let mut rho = [0u8; 32];
+        rho[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        let n = PqNote::new(um, 1000, alice.address(i as u32), rho);
+        let pos = pool.state_tree.insert(n.commitment());
+        notes.push((n, pos));
+    }
+    pool.valid_anchors.insert(pool.state_tree.root());
+
+    print!("Generating {MAX_N} real PqTransactions via PqTxProver... ");
+    let t_gen = Instant::now();
+    let mut all_txs: Vec<Vec<u8>> = Vec::with_capacity(MAX_N);
+    for (i, (note, pos)) in notes.into_iter().enumerate() {
+        let mut out_rho = [0x80u8; 32];
+        out_rho[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan {
+                note,
+                position: pos,
+            }],
+            outputs: vec![PqNote::new(um, 990, bob.address(i as u32), out_rho)],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::Fee {
+                asset_id: um,
+                amount: 10,
+            }],
+        };
+        let (tx, _) = prover.prove_tx(&plan, &pool.state_tree, &alice).unwrap();
+        all_txs.push(postcard::to_allocvec(&tx).unwrap());
+    }
+    println!("done in {:.2} s", t_gen.elapsed().as_secs_f64());
+
+    let backend = LigeritoPqBatchV1Backend;
+    let zoda_cfg = ZodaConfig::validators_7();
+
+    println!();
+    println!(
+        "| tx_count | constraints | wit_vars | payload_bytes | zoda_encode_ms | prove_ms_p50 | prove_ms_p95 | verify_ms | proof_bytes | peak_rss_mb | est_total_ms | % of 1200ms | % of 1500ms | verdict@1200 | verdict@1500 |"
+    );
+    println!(
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|"
+    );
+
+    for &n in &SIZES {
+        let pq_txs = all_txs[..n].to_vec();
+        let (constraints, wit_vars) = LigeritoPqBatchV1Backend::circuit_shape(n);
+        let da_payload = postcard::to_allocvec(&pq_txs).unwrap();
+        let payload_bytes = da_payload.len();
+
+        let t_zoda = Instant::now();
+        let enc = encode_block_da(&da_payload, zoda_cfg).unwrap();
+        let zoda_encode_ms = t_zoda.elapsed().as_secs_f64() * 1000.0;
+
+        let stmt = BlockProofStatement {
+            chain_id_hash: [0x01; 32],
+            height: 100 + n as u64,
+            view: 200 + n as u64,
+            parent_hash: [0x11; 32],
+            header_digest: [0x22; 32],
+            zoda_root: enc.zoda_root,
+            slot_time_ms: 1_700_000_000_000,
+            prev_app_hash: [0x33; 32],
+            post_app_hash: [0x44; 32],
+            v1_tx_count: 0,
+            pq_tx_count: n as u32,
+            v1_txs_root: tx_list_root(V1_TX_LIST_ROOT_DOMAIN, 1, &[]),
+            pq_txs_root: tx_list_root(PQ_TX_LIST_ROOT_DOMAIN, 2, &pq_txs),
+            proof_kind: BlockProofKind::LigeritoPqBatchV1,
+        };
+        let witness = BlockProofWitness {
+            v1_txs: Vec::new(),
+            pq_txs,
+        };
+
+        // Warmup
+        for _ in 0..WARMUP {
+            let proof_bytes = backend.prove(&stmt, &witness).expect("warmup prove failed");
+            let env = BlockProofEnvelope {
+                statement: stmt.clone(),
+                proof_bytes,
+            };
+            backend.verify(&env).expect("warmup verify failed");
+        }
+
+        // Timed runs
+        let mut prove_ms_samples = Vec::with_capacity(ITERS);
+        let mut verify_ms_samples = Vec::with_capacity(ITERS);
+        let mut proof_bytes_len = 0usize;
+
+        for _ in 0..ITERS {
+            let tp = Instant::now();
+            let proof_bytes = backend.prove(&stmt, &witness).expect("timed prove failed");
+            let prove_ms = tp.elapsed().as_secs_f64() * 1000.0;
+            let env = BlockProofEnvelope {
+                statement: stmt.clone(),
+                proof_bytes,
+            };
+
+            let tv = Instant::now();
+            backend.verify(&env).expect("timed verify failed");
+            let verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
+
+            prove_ms_samples.push(prove_ms);
+            verify_ms_samples.push(verify_ms);
+            proof_bytes_len = env.proof_bytes.len();
+        }
+        let proof_bytes = proof_bytes_len;
+
+        prove_ms_samples.sort_by(|a, b| a.total_cmp(b));
+        verify_ms_samples.sort_by(|a, b| a.total_cmp(b));
+
+        let prove_ms_p50 = percentile_sorted(&prove_ms_samples, 0.50);
+        let prove_ms_p95 = percentile_sorted(&prove_ms_samples, 0.95);
+        let verify_ms = percentile_sorted(&verify_ms_samples, 0.50);
+        let peak_rss_mb = read_vm_hwm_mb();
+        let est_total_ms = zoda_encode_ms + prove_ms_p95 + 250.0 + verify_ms;
+        let pct_1200 = est_total_ms / 1200.0 * 100.0;
+        let pct_1500 = est_total_ms / 1500.0 * 100.0;
+        let verdict_1200 = if est_total_ms <= 900.0 { "GO" } else { "NO-GO" };
+        let verdict_1500 = if est_total_ms <= 1125.0 { "GO" } else { "NO-GO" };
+
+        println!(
+            "| {n} | {constraints} | {wit_vars} | {payload_bytes} | {zoda_encode_ms:.2} | {prove_ms_p50:.2} | {prove_ms_p95:.2} | {verify_ms:.2} | {proof_bytes} | {peak_rss_mb:.1} | {est_total_ms:.2} | {pct_1200:.1}% | {pct_1500:.1}% | {verdict_1200} | {verdict_1500} |"
+        );
+    }
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "--block-proof") {
+        run_block_proof_bench();
+        return;
+    }
+
     println!("==========================================================================");
     println!(" penumbra-2 Post-Quantum Stack Benchmark");
     println!(" (Ligerito v0.9.0 HVZK + 272 B BLAKE3 WOTS+C + ZODA DA + Simplex BFT)");

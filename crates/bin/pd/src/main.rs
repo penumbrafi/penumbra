@@ -870,6 +870,7 @@ async fn main() -> anyhow::Result<()> {
             jmt_keep_versions,
             jmt_in_place,
             compact_proposals,
+            block_prover,
         } => {
             let file_cfg = match home.as_deref() {
                 Some(dir) => pd::simplex_join::SimplexNodeConfig::load_from_home(dir)?,
@@ -1031,6 +1032,7 @@ async fn main() -> anyhow::Result<()> {
                 observer_opts,
                 eff_unsafe_devnet,
                 eff_retention,
+                block_prover,
             )
             .await?;
         }

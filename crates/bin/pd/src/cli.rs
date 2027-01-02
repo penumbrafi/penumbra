@@ -393,6 +393,9 @@ pub enum RootCommand {
         /// instead of full block payloads on every peer unicast. Default `false` for rolling upgrades.
         #[clap(long, env = "PENUMBRA_COMPACT_PROPOSALS", default_value_t = false)]
         compact_proposals: bool,
+        /// Enable async post-finality `LigeritoPqBatchV1` block proof worker (`Release128`).
+        #[clap(long, env = "PENUMBRA_BLOCK_PROVER", default_value_t = false)]
+        block_prover: bool,
     },
     /// Run an isolated operator threshold custody signer holding ONLY this operator's OsRng share.
     CustodyNode {

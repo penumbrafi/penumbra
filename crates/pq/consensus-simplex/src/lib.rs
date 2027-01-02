@@ -2,6 +2,7 @@
 //! consensus + binary-field ZODA DA engine replacing Go CometBFT / `tower-abci`.
 
 pub mod block_proof;
+pub mod block_proof_prover;
 pub mod bsc_light_client;
 pub mod chat;
 pub mod cometbft_light_client;
@@ -39,6 +40,11 @@ pub use block_proof::{
     tx_list_root, BlockProofBackend, BlockProofEnvelope, BlockProofError, BlockProofKind,
     BlockProofStatement, BlockProofWitness, NoopBlockProofBackend, BLOCK_PROOF_STATEMENT_DOMAIN,
     MAX_BLOCK_PROOF_BYTES, PQ_TX_LIST_ROOT_DOMAIN, V1_TX_LIST_ROOT_DOMAIN,
+};
+pub use block_proof_prover::{
+    AsyncBlockProver, BlockProofStore, LigeritoPqBatchV1Backend, LigeritoPqBatchV1Proof,
+    BLOCK_PROOF_GRIND_BITS, BLOCK_PROOF_LOG_INV_RATE, DEFAULT_RETAIN_BLOCKS, D_BATCH_INIT,
+    D_BATCH_TX, LIGERITO_PQ_BATCH_V1_DOMAIN, MAX_LIGERITO_PQ_BATCH_V1_BYTES,
 };
 pub use chat::{
     ChannelSnapshot, ChatError, ChatMessageView, OwnershipTierProof, TieredSyndicateChat,
