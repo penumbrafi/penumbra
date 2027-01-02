@@ -73,13 +73,24 @@ pub struct BlockProofEnvelope {
     pub proof_bytes: Vec<u8>,
 }
 
+/// Deserialize a postcard value while rejecting any trailing unconsumed bytes.
+fn postcard_from_bytes_exact<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<T, postcard::Error> {
+    let (val, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(val)
+}
+
 /// Decode a bounded [`BlockProofEnvelope`] enforcing hard pre-decode and post-decode size caps.
 pub fn decode_block_proof_envelope_bytes(raw: &[u8]) -> Result<BlockProofEnvelope, VerifyError> {
     if raw.len() > MAX_BLOCK_PROOF_ENVELOPE_BYTES {
         return Err(VerifyError::PayloadTooLarge);
     }
     let env: BlockProofEnvelope =
-        postcard::from_bytes(raw).map_err(|_| VerifyError::CodecError)?;
+        postcard_from_bytes_exact(raw).map_err(|_| VerifyError::CodecError)?;
     if env.proof_bytes.len() > MAX_BLOCK_PROOF_BYTES {
         return Err(VerifyError::PayloadTooLarge);
     }
@@ -321,7 +332,7 @@ pub fn verify_bridge_packet_bytes(
         return Err(VerifyError::PayloadTooLarge);
     }
     let packet: BridgePacketProof =
-        postcard::from_bytes(payload).map_err(|_| VerifyError::CodecError)?;
+        postcard_from_bytes_exact(payload).map_err(|_| VerifyError::CodecError)?;
     verify_bridge_packet_against_app_root(&packet, validators, chain_id_hash)
 }
 

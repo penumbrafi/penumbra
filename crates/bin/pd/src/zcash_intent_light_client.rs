@@ -2827,6 +2827,16 @@ impl ZcashIntentEscrow {
             ));
         }
         let recipient_raw = extract_orchard_receiver_43(&input.dest_orchard_ua, self.network_type())?;
+        if self
+            .intents
+            .values()
+            .any(|existing| existing.dest_recipient_raw_43 == recipient_raw)
+        {
+            return Err(ZcashLightClientError::InvalidIntent(
+                "dest_orchard_ua has already been used by an existing intent; supply a fresh diversified Orchard UA"
+                    .to_string(),
+            ));
+        }
 
         let min_zcash_height = self.header_chain.tip_height;
         let nonce = self.next_nonce;
@@ -3165,19 +3175,14 @@ mod tests {
                 created_at_ms: 1_000,
             })
             .expect("register withdraw intent");
-        let replay_intent = escrow
-            .register_intent(RegisterZcashIntentInput {
-                pool: ZcashShieldedPool::Orchard,
-                direction: ZcashIntentDirection::WithdrawToZcash,
-                maker_pq_addr: alice_pq.clone(),
-                dest_orchard_ua: alice_ua.clone(),
-                required_taz_zat: 100_000_000,
-                escrow_asset: "UM".to_string(),
-                escrow_amount_micro: 1_000_000_000,
-                expiry_zcash_height: 110,
-                created_at_ms: 2_000,
-            })
-            .expect("register replay intent");
+        // Insert a duplicate-UA intent directly to verify settle_intent's CmxAlreadyConsumed
+        // defense-in-depth (register_intent itself rejects reused Orchard UAs).
+        let mut replay_intent = withdraw_intent.clone();
+        replay_intent.intent_id = "replay-intent-duplicate-ua".to_string();
+        replay_intent.created_at_ms = 2_000;
+        escrow
+            .intents
+            .insert(replay_intent.intent_id.clone(), replay_intent.clone());
 
         let valid_proof = OrchardPaymentProof {
             pool: ZcashShieldedPool::Orchard,
@@ -4079,21 +4084,7 @@ mod tests {
         base_chain.verify_pow = false;
         let mut base_escrow = ZcashIntentEscrow::new(base_chain, None);
         // Register intents at checkpoint height 100 before blocks 101..103 are mined.
-        let i0 = base_escrow
-            .register_intent(RegisterZcashIntentInput {
-                pool: ZcashShieldedPool::Orchard,
-                direction: ZcashIntentDirection::WithdrawToZcash,
-                maker_pq_addr: maker_pq.clone(),
-                dest_orchard_ua: ua_a.clone(),
-                required_taz_zat: 10_000,
-                escrow_asset: "UM".into(),
-                escrow_amount_micro: 100,
-                expiry_zcash_height: 103,
-                created_at_ms: 1,
-            })
-            .unwrap()
-            .intent_id;
-        let i1 = base_escrow
+        let i0_intent = base_escrow
             .register_intent(RegisterZcashIntentInput {
                 pool: ZcashShieldedPool::Orchard,
                 direction: ZcashIntentDirection::WithdrawToZcash,
@@ -4103,10 +4094,17 @@ mod tests {
                 escrow_asset: "UM".into(),
                 escrow_amount_micro: 100,
                 expiry_zcash_height: 103,
-                created_at_ms: 2,
+                created_at_ms: 1,
             })
-            .unwrap()
-            .intent_id;
+            .unwrap();
+        let i0 = i0_intent.intent_id.clone();
+        // Insert a second intent sharing raw_a directly to exercise CmxAlreadyConsumed
+        // defense-in-depth across the BFS state space (register_intent rejects reused UAs).
+        let mut i1_intent = i0_intent;
+        let i1 = "bfs-replay-intent-1".to_string();
+        i1_intent.intent_id = i1.clone();
+        i1_intent.created_at_ms = 2;
+        base_escrow.intents.insert(i1.clone(), i1_intent);
         advance_synthetic_header(&mut base_escrow.header_chain, 101, [0u8; 32]);
         // Per NU5/ZIP-221 semantics, block 102 commits block 101's anchor (anc0)
         // and block 103 commits block 102's anchor (anc1).
@@ -4409,25 +4407,21 @@ mod tests {
                 created_at_ms: 5_000,
             })
             .expect("register ironwood intent");
-        let iw_replay = escrow
-            .register_intent(RegisterZcashIntentInput {
-                pool: ZcashShieldedPool::Ironwood,
-                direction: ZcashIntentDirection::WithdrawToZcash,
-                maker_pq_addr: alice_pq.clone(),
-                dest_orchard_ua: alice_ua.clone(),
-                required_taz_zat: 25_000_000,
-                escrow_asset: "UM".to_string(),
-                escrow_amount_micro: 250_000_000,
-                expiry_zcash_height: 1018,
-                created_at_ms: 6_000,
-            })
-            .unwrap();
+        // Insert duplicate-UA Ironwood intent directly to exercise CmxAlreadyConsumed
+        // defense-in-depth (register_intent rejects reused Orchard UAs).
+        let mut iw_replay = iw_intent.clone();
+        iw_replay.intent_id = "ironwood-replay-duplicate-ua".to_string();
+        iw_replay.created_at_ms = 6_000;
+        escrow
+            .intents
+            .insert(iw_replay.intent_id.clone(), iw_replay.clone());
+        let (alice_ua_orchard, _) = make_orchard_ua_and_raw(0x11, 8);
         let orchard_intent = escrow
             .register_intent(RegisterZcashIntentInput {
                 pool: ZcashShieldedPool::Orchard,
                 direction: ZcashIntentDirection::WithdrawToZcash,
                 maker_pq_addr: alice_pq,
-                dest_orchard_ua: alice_ua,
+                dest_orchard_ua: alice_ua_orchard,
                 required_taz_zat: 25_000_000,
                 escrow_asset: "UM".to_string(),
                 escrow_amount_micro: 250_000_000,
@@ -5006,6 +5000,14 @@ mod tests {
         assert_eq!(intent.min_zcash_height, 510);
 
         // Changing tip_height changes intent_id because min_zcash_height is committed.
+        let raw_addr2 = fvk
+            .address_at(1u32, orchard::keys::Scope::External)
+            .to_raw_address_bytes();
+        let ua2 = crate::zcash_scanner::encode_orchard_ua(
+            raw_addr2,
+            zcash_protocol::consensus::NetworkType::Test,
+        )
+        .unwrap();
         escrow.next_nonce = 1;
         escrow.header_chain.tip_height = 511;
         let intent2 = escrow
@@ -5013,7 +5015,7 @@ mod tests {
                 pool: ZcashShieldedPool::Orchard,
                 direction: ZcashIntentDirection::DepositFromZcash,
                 maker_pq_addr: maker_addr,
-                dest_orchard_ua: ua,
+                dest_orchard_ua: ua2,
                 required_taz_zat: 1000,
                 escrow_asset: "upenumbra".to_string(),
                 escrow_amount_micro: 5000,
@@ -5134,5 +5136,61 @@ mod tests {
         assert_eq!(chain.min_confirmations, before_mc);
         assert_eq!(chain.verified_orchard_anchors.get(&555), Some(&orig_anchor));
         assert!(!chain.verified_orchard_anchors.contains_key(&999));
+    }
+
+    #[test]
+    fn test_register_intent_rejects_reused_orchard_ua() {
+        let chain = ZcashHeaderChain::from_checkpoint("testnet", 500, [0x11u8; 32], [0u8; 32], 1);
+        let mut escrow = ZcashIntentEscrow::new(chain, None);
+        let sk_maker = penumbra_pq_pool::PqSpendKey::from_seed([0xC3u8; 32]);
+        let maker_addr = sk_maker.address(0).to_penumbra2_string();
+        let (ua, _) = make_orchard_ua_and_raw(0x55, 0);
+        let (fresh_ua, _) = make_orchard_ua_and_raw(0x55, 1);
+
+        let first = escrow
+            .register_intent(RegisterZcashIntentInput {
+                pool: ZcashShieldedPool::Orchard,
+                direction: ZcashIntentDirection::WithdrawToZcash,
+                maker_pq_addr: maker_addr.clone(),
+                dest_orchard_ua: ua.clone(),
+                required_taz_zat: 10_000,
+                escrow_asset: "UM".to_string(),
+                escrow_amount_micro: 50_000,
+                expiry_zcash_height: 600,
+                created_at_ms: 1,
+            })
+            .expect("first registration succeeds");
+
+        // Reusing the exact same Orchard UA (even with different pool/amount/direction) MUST fail.
+        let err = escrow
+            .register_intent(RegisterZcashIntentInput {
+                pool: ZcashShieldedPool::Ironwood,
+                direction: ZcashIntentDirection::DepositFromZcash,
+                maker_pq_addr: maker_addr.clone(),
+                dest_orchard_ua: ua,
+                required_taz_zat: 20_000,
+                escrow_asset: "upenumbra".to_string(),
+                escrow_amount_micro: 90_000,
+                expiry_zcash_height: 700,
+                created_at_ms: 2,
+            })
+            .expect_err("reused Orchard UA must be rejected");
+        assert!(matches!(err, ZcashLightClientError::InvalidIntent(_)));
+
+        // A fresh diversified Orchard UA under the same viewing key succeeds.
+        let second = escrow
+            .register_intent(RegisterZcashIntentInput {
+                pool: ZcashShieldedPool::Orchard,
+                direction: ZcashIntentDirection::WithdrawToZcash,
+                maker_pq_addr: maker_addr,
+                dest_orchard_ua: fresh_ua,
+                required_taz_zat: 10_000,
+                escrow_asset: "UM".to_string(),
+                escrow_amount_micro: 50_000,
+                expiry_zcash_height: 600,
+                created_at_ms: 3,
+            })
+            .expect("fresh diversified UA succeeds");
+        assert_ne!(first.intent_id, second.intent_id);
     }
 }

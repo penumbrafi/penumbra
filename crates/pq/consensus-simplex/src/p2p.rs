@@ -550,8 +550,9 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         last_shard,
     ) = if let Some(ref db) = qmdb {
         if let Some(raw_cp) = db.get(b"checkpoint") {
-            let mut cp: PersistedCheckpoint = postcard::from_bytes(raw_cp)
-                .map_err(|e| format!("decode QMDB checkpoint: {e:?}"))?;
+            let mut cp: PersistedCheckpoint =
+                penumbra_pq_pool::postcard_from_bytes_exact(raw_cp)
+                    .map_err(|e| format!("decode QMDB checkpoint: {e:?}"))?;
             cp.app.policy = tx_policy;
             let shard = if cp.height > 0 {
                 db.load_zoda_shard(cp.height).ok().flatten()
@@ -690,15 +691,20 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
     let known_validator_ips: Arc<std::collections::HashSet<std::net::IpAddr>> = Arc::new(
         cfg.peers
             .iter()
-            .map(|a| a.ip())
+            .map(|a| a.ip().to_canonical())
             .filter(|ip| !ip.is_loopback())
             .collect(),
     );
-    let multi_loopback_cluster = cfg.peers.iter().filter(|a| a.ip().is_loopback()).count() > 1;
+    let multi_loopback_cluster = cfg
+        .peers
+        .iter()
+        .filter(|a| a.ip().to_canonical().is_loopback())
+        .count()
+        > 1;
     let loopback_exempt: Vec<std::net::IpAddr> = if multi_loopback_cluster {
         cfg.peers
             .iter()
-            .map(|a| a.ip())
+            .map(|a| a.ip().to_canonical())
             .filter(|ip| ip.is_loopback())
             .collect()
     } else {
@@ -724,7 +730,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         loop {
             match listener.accept().await {
                 Ok((stream, remote)) => {
-                    let remote_ip = remote.ip();
+                    let remote_ip = remote.ip().to_canonical();
                     let is_known_validator = known_validator_ips.contains(&remote_ip);
                     let (permit, _ip_guard) = if is_known_validator {
                         let Ok(p) = validator_handshake_sem.clone().try_acquire_owned() else {
@@ -806,7 +812,11 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                                     .await
                                 {
                                     Ok(buf) => {
-                                        if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
+                                        if let Ok(msg) =
+                                            penumbra_pq_pool::postcard_from_bytes_exact::<P2pMessage>(
+                                                &buf,
+                                            )
+                                        {
                                             if tx
                                                 .try_send(ActorCmd::Net {
                                                     from: peer_idx,
@@ -861,7 +871,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
         Some(p) if p.exists() => {
             let bytes = std::fs::read(p)
                 .map_err(|e| format!("read vote_wal {}: {e}", p.display()))?;
-            postcard::from_bytes(&bytes)
+            penumbra_pq_pool::postcard_from_bytes_exact(&bytes)
                 .map_err(|e| format!("decode vote_wal {}: {e:?}", p.display()))?
         }
         _ => PersistedVoteWal::default(),
@@ -1099,7 +1109,7 @@ impl SimplexP2pActor {
         tx_bytes: Vec<u8>,
         reply: oneshot::Sender<Result<P2pCommitInfo, String>>,
     ) {
-        if postcard::from_bytes::<PqTransaction>(&tx_bytes).is_err() {
+        if penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&tx_bytes).is_err() {
             let _ = reply.send(Err("invalid postcard PqTransaction".to_string()));
             return;
         }
@@ -1135,7 +1145,7 @@ impl SimplexP2pActor {
     fn handle_net(&mut self, from_peer: Option<usize>, msg: P2pMessage) {
         match msg {
             P2pMessage::TxGossip { tx_bytes } => {
-                if postcard::from_bytes::<PqTransaction>(&tx_bytes).is_ok() {
+                if penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&tx_bytes).is_ok() {
                     self.enqueue_mempool(tx_bytes);
                     if self.slot_ms == 0 {
                         self.on_clock_tick();
@@ -1361,7 +1371,9 @@ impl SimplexP2pActor {
                     if let Ok(payload) =
                         reconstruct_and_verify_for_config(&a.header.zoda_root, &shards, zoda_cfg)
                     {
-                        if let Ok(blobs) = postcard::from_bytes::<Vec<Vec<u8>>>(&payload) {
+                        if let Ok(blobs) =
+                            penumbra_pq_pool::postcard_from_bytes_exact::<Vec<Vec<u8>>>(&payload)
+                        {
                             if blobs.len() as u32 == a.header.tx_count {
                                 self.finish_assembled_proposal(
                                     a.header,
@@ -1789,7 +1801,7 @@ impl SimplexP2pActor {
         }
         for blob in &tx_blobs {
             let tx_first_pos = staged.pool.state_tree.len();
-            let out_count = postcard::from_bytes::<PqTransaction>(blob)
+            let out_count = penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(blob)
                 .map(|tx| tx.body.output_commitments.len())
                 .unwrap_or(0);
             if staged.deliver_tx(blob).is_err() {

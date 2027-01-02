@@ -26,6 +26,8 @@ pub const MLKEM768_EK_BYTES: usize = 1184;
 pub const MLKEM768_CT_BYTES: usize = 1088;
 /// Envelope prefix for diversified, `ek`-bound ML-KEM-768 encrypted memos.
 pub const MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC: [u8; 4] = *b"P2K2";
+/// Hard pre-decode cap on serialized `PqKemEncryptedMemo` envelopes (bytes).
+pub const MAX_KEM_MEMO_ENVELOPE_BYTES: usize = 16_384;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MemoError {
@@ -375,6 +377,9 @@ impl PqKemEncryptedMemo {
 
     /// Decode if and only if `raw` begins with `MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC` (`P2K2`).
     pub fn from_v2_envelope_bytes(raw: &[u8]) -> Option<Result<Self, MemoError>> {
+        if raw.len() > MAX_KEM_MEMO_ENVELOPE_BYTES {
+            return Some(Err(MemoError::CodecError));
+        }
         let rest = raw.strip_prefix(&MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC)?;
         Some(
             postcard::take_from_bytes::<Self>(rest)
@@ -420,6 +425,15 @@ mod tests {
         let decoded = PqKemEncryptedMemo::from_v2_envelope_bytes(&wire)
             .expect("magic present")
             .expect("decode v2");
+
+        // Oversized envelope rejected before postcard decoding.
+        let mut oversized = vec![0u8; MAX_KEM_MEMO_ENVELOPE_BYTES + 1];
+        oversized[..MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC.len()]
+            .copy_from_slice(&MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC);
+        assert_eq!(
+            PqKemEncryptedMemo::from_v2_envelope_bytes(&oversized),
+            Some(Err(MemoError::CodecError))
+        );
 
         // Trailing bytes after P2K2 envelope must be rejected.
         let mut wire_trailing = wire.clone();

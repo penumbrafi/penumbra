@@ -772,7 +772,7 @@ where
 
             let mut fs2 = fs1.clone();
             fs2.absorb_bytes(b"ligerito-vm-phase2-cm2", &[]);
-            let (pcs2, inner_aux) = prove_grinded_with_post_commit_linear_claims(
+            let res2 = prove_grinded_with_post_commit_linear_claims(
                 &cfg2,
                 &poly2,
                 fs2,
@@ -829,10 +829,12 @@ where
                                 .add(&eval_mask_poly(mask_coeffs[j], rj));
                         }
                         let fold = |buf: &mut Vec<F>| {
-                            let next: Vec<F> = (0..half)
-                                .map(|i| buf[2 * i].add(&rj.mul(&buf[2 * i + 1].add(&buf[2 * i]))))
-                                .collect();
-                            *buf = next;
+                            for i in 0..half {
+                                let u0 = buf[2 * i];
+                                buf[i] = u0.add(&rj.mul(&buf[2 * i + 1].add(&u0)));
+                            }
+                            zeroize_slice(&mut buf[half..], F::zero());
+                            buf.truncate(half);
                         };
                         fold(&mut te);
                         fold(&mut ta);
@@ -900,9 +902,10 @@ where
                         (rounds, finals_1, finals_2, r, s_mask, eval_mask_2, *root2, w, eq_b1),
                     ))
                 },
-            )?;
+            );
             zeroize_slice(&mut poly2, T::zero());
             zeroize_slice(&mut eval_u2, F::zero());
+            let (pcs2, inner_aux) = res2?;
 
             let (rounds, finals_1, finals_2, r, s_mask, eval_mask_2, root2, w, eq_b1) = inner_aux;
             fs1.absorb_bytes(b"ligerito-vm-root2-bind", &root2);

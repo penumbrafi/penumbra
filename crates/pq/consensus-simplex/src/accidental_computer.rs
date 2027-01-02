@@ -430,7 +430,7 @@ impl AccidentalComputerProof {
                 max: MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
             });
         }
-        let proof: Self = postcard::from_bytes(raw)
+        let proof: Self = penumbra_pq_pool::postcard_from_bytes_exact(raw)
             .map_err(|e| AccidentalComputerError::DecodeFailed(e.to_string()))?;
         if proof.r1cs_proof.pcs.len() > MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES {
             return Err(AccidentalComputerError::ProofTooLarge {
@@ -545,6 +545,9 @@ fn synthesize_ac_unified_prefix(
     rows: Option<&[TxBatchWitnessRow]>,
 ) -> (Vec<Lc>, Lc) {
     let pubs: [Lc; 23] = core::array::from_fn(|i| Lc::var(cs.public_input(pub_vals[i])));
+    // Bind public inputs directly to ProvisionalCommitment mode (0) and the exact witness row count.
+    cs.enforce_eq(pubs[22].clone(), Lc::zero());
+    cs.enforce_eq(pubs[14].clone(), Lc::constant(fe(pq_tx_count as u128)));
 
     // 1. ZODA transcript binding + codeword_digest constraints.
     let zoda_link_lc = gadgets::hash_elems(

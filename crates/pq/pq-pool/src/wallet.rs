@@ -150,8 +150,8 @@ impl PqWalletFile {
     }
 
     pub fn spend_key(&self) -> Result<PqSpendKey, String> {
-        let bytes = zeroize::Zeroizing::new(hex_decode_32(&self.seed_hex)?);
-        Ok(PqSpendKey::from_seed(*bytes))
+        let bytes = hex_decode_32_zeroizing(&self.seed_hex)?;
+        Ok(PqSpendKey::from_seed_ref(&*bytes))
     }
 
     pub fn default_address(&self) -> Result<PqAddress, String> {
@@ -267,7 +267,7 @@ impl PqWalletFile {
     }
 }
 
-pub fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
+pub fn hex_decode_32_zeroizing(s: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(format!(
             "expected 64 lowercase ASCII hex chars, got {} bytes",
@@ -279,7 +279,11 @@ pub fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
         out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
             .map_err(|_| format!("invalid hex at byte {i}"))?;
     }
-    Ok(*out)
+    Ok(out)
+}
+
+pub fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
+    hex_decode_32_zeroizing(s).map(|z| *z)
 }
 
 #[cfg(test)]

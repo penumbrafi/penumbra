@@ -336,7 +336,6 @@ impl Gf32ShamirVault {
             });
         }
         let active = &unique[..self.threshold as usize];
-        let lambdas = gf32_lagrange_at_zero(active)?;
 
         // Verify all active dealer shares against stored integrity digests and emit an explicit
         // complaint list if any dealer presents an unverifiable or corrupted share.
@@ -353,8 +352,9 @@ impl Gf32ShamirVault {
             )));
         }
 
-        // Each dealer i produces a ZodaVssCommitment-bound degree-(new_t - 1) deal for
-        // constant term λ_i(0) * share_i[w] over GF(2^32), evaluated at x = 1..=new_n.
+        // Each dealer i produces a ZodaVssCommitment-bound degree-(new_t - 1) deal for its
+        // unscaled prior-epoch share s_i (g_i(0) == s_i), evaluated at x = 1..=new_n.
+        // Lagrange weights λ_i(0) are applied aggregator-side inside `aggregate_verified_reshare_deals`.
         let vss_cfg = ZodaConfig {
             k: new_t as usize,
             n: new_n as usize,
@@ -364,14 +364,9 @@ impl Gf32ShamirVault {
             .map_err(|e| CustodyError::InvalidAllocation(format!("invalid ZODA-VSS config: {e}")))?;
 
         let mut deals = Vec::with_capacity(active.len());
-        for (&dealer_idx, &lam) in active.iter().zip(lambdas.iter()) {
+        for &dealer_idx in active {
             let dealer_words = &self.shares[&dealer_idx];
-            let mut scaled_words = [BinaryElem32::zero(); SK_WORDS];
-            for w in 0..SK_WORDS {
-                scaled_words[w] = lam.mul(&dealer_words[w]);
-            }
-            let dealer_secret = Zeroizing::new(gf32_words_to_sk(&scaled_words));
-            zeroize_gf32_elems(&mut scaled_words);
+            let dealer_secret = Zeroizing::new(gf32_words_to_sk(dealer_words));
             let deal = encode_vss(&*dealer_secret, vss_cfg).map_err(|e| {
                 CustodyError::QuantumRecoveryFailed(format!(
                     "ZODA-VSS reshare deal failed for dealer {dealer_idx}: {e}"
@@ -419,6 +414,27 @@ impl Gf32ShamirVault {
                 got: expected_dealers.len(),
             });
         }
+        if expected_dealers.len() > self.threshold as usize {
+            return Err(CustodyError::InvalidAllocation(
+                "reshare requires exact threshold-sized dealer set".into(),
+            ));
+        }
+        for &d in &expected_dealers {
+            if !self.share_digests.contains_key(&d) {
+                return Err(CustodyError::InvalidAllocation(format!(
+                    "unknown GF(2^32) dealer share index {d}"
+                )));
+            }
+        }
+        let active_sorted: Vec<u32> = expected_dealers.iter().copied().collect();
+        let lambdas = gf32_lagrange_at_zero(&active_sorted)?;
+        let lambda_by_dealer: BTreeMap<u32, BinaryElem32> = active_sorted
+            .iter()
+            .copied()
+            .zip(lambdas.into_iter())
+            .collect();
+        let interp_pts: Vec<u32> = (1..=new_t).collect();
+        let zero_weights = gf32_lagrange_at_zero(&interp_pts)?;
 
         let mut seen_dealers = BTreeSet::new();
         let mut complaints = Vec::new();
@@ -427,6 +443,21 @@ impl Gf32ShamirVault {
                 || !seen_dealers.insert(deal.dealer_index)
                 || !verify_reshare_deal(deal, new_t, new_n)
             {
+                complaints.push(deal.dealer_index);
+                continue;
+            }
+            // Verify g_i(0) matches the dealer's committed prior-epoch share digest.
+            let mut const_words = [BinaryElem32::zero(); SK_WORDS];
+            for (s_idx, &zw) in zero_weights.iter().enumerate() {
+                let shard = &deal.shards[s_idx];
+                for w in 0..SK_WORDS {
+                    const_words[w] =
+                        const_words[w].add(&zw.mul(&BinaryElem32::from(shard.secret_words[w])));
+                }
+            }
+            let actual_digest = hash_gf32_share(self.epoch, deal.dealer_index, &const_words);
+            zeroize_gf32_elems(&mut const_words);
+            if self.share_digests.get(&deal.dealer_index) != Some(&actual_digest) {
                 complaints.push(deal.dealer_index);
             }
         }
@@ -446,11 +477,12 @@ impl Gf32ShamirVault {
             .collect();
 
         for deal in deals {
+            let lam = lambda_by_dealer[&deal.dealer_index];
             for j in 1..=new_n {
                 let shard = &deal.shards[(j - 1) as usize];
                 if let Some(acc) = new_shares.get_mut(&j) {
                     for w in 0..SK_WORDS {
-                        acc[w] = acc[w].add(&BinaryElem32::from(shard.secret_words[w]));
+                        acc[w] = acc[w].add(&lam.mul(&BinaryElem32::from(shard.secret_words[w])));
                     }
                 }
             }
@@ -861,10 +893,12 @@ mod tests {
         let sk = [0xA5u8; 32];
         let vault = Gf32ShamirVault::split_secret(1, &sk, &alloc).expect("split");
 
-        // Build valid ZODA-VSS deals for dealers 1 and 2 matching new_t = 2, new_n = 4.
+        // Build valid ZODA-VSS deals for dealers 1 and 2 using their actual unscaled prior-epoch shares.
         let cfg = ZodaConfig { k: 2, n: 4 };
-        let d1 = encode_vss(&[0x11u8; 32], cfg).expect("d1");
-        let d2 = encode_vss(&[0x22u8; 32], cfg).expect("d2");
+        let s1 = gf32_words_to_sk(&vault.shares[&1]);
+        let s2 = gf32_words_to_sk(&vault.shares[&2]);
+        let d1 = encode_vss(&s1, cfg).expect("d1");
+        let d2 = encode_vss(&s2, cfg).expect("d2");
         let deals_ok = vec![
             Gf32ReshareDeal {
                 dealer_index: 1,
@@ -877,9 +911,14 @@ mod tests {
                 shards: d2.shards.clone(),
             },
         ];
-        assert!(vault
+        // Honest reshare must succeed and reconstruct the exact original sk.
+        let next_vault = vault
             .aggregate_verified_reshare_deals(2, &alloc_next, &[1, 2], &deals_ok)
-            .is_ok());
+            .expect("honest reshare");
+        assert_eq!(
+            *next_vault.reconstruct_from_shares(&[1, 3]).expect("reconstruct"),
+            sk
+        );
 
         // 1. Corrupted dealer sub-share MUST be rejected and recorded in complaints.
         let mut deals_bad_shard = deals_ok.clone();
@@ -893,8 +932,8 @@ mod tests {
         );
 
         // 2. High-degree dealer polynomial (k = new_t + 1 = 3 instead of 2) MUST be rejected.
-        let hi_deal = encode_vss(&[0x22u8; 32], ZodaConfig { k: 3, n: 4 }).expect("hi");
-        let mut deals_hi_deg = deals_ok;
+        let hi_deal = encode_vss(&s2, ZodaConfig { k: 3, n: 4 }).expect("hi");
+        let mut deals_hi_deg = deals_ok.clone();
         deals_hi_deg[1] = Gf32ReshareDeal {
             dealer_index: 2,
             commitment: hi_deal.commitment,
@@ -907,5 +946,43 @@ mod tests {
             err.to_string().contains("complaints=[2]"),
             "unexpected error: {err}"
         );
+
+        // 3. Valid ZODA-VSS deal with forged constant term g_2(0) != s_2 MUST be rejected with complaints=[2].
+        let mut forged_s2 = s2;
+        forged_s2[0] ^= 0xFF;
+        let forged_deal = encode_vss(&forged_s2, cfg).expect("forged");
+        let mut deals_forged_const = deals_ok.clone();
+        deals_forged_const[1] = Gf32ReshareDeal {
+            dealer_index: 2,
+            commitment: forged_deal.commitment,
+            shards: forged_deal.shards,
+        };
+        let err = vault
+            .aggregate_verified_reshare_deals(2, &alloc_next, &[1, 2], &deals_forged_const)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("complaints=[2]"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Over-threshold dealer set (len > self.threshold) MUST be rejected with InvalidAllocation.
+        let s3 = gf32_words_to_sk(&vault.shares[&3]);
+        let d3 = encode_vss(&s3, cfg).expect("d3");
+        let mut deals_over = deals_ok.clone();
+        deals_over.push(Gf32ReshareDeal {
+            dealer_index: 3,
+            commitment: d3.commitment,
+            shards: d3.shards,
+        });
+        assert!(matches!(
+            vault.aggregate_verified_reshare_deals(2, &alloc_next, &[1, 2, 3], &deals_over),
+            Err(CustodyError::InvalidAllocation(_))
+        ));
+
+        // 5. Unknown dealer ID MUST be rejected with InvalidAllocation.
+        assert!(matches!(
+            vault.aggregate_verified_reshare_deals(2, &alloc_next, &[1, 99], &deals_ok),
+            Err(CustodyError::InvalidAllocation(_))
+        ));
     }
 }

@@ -60,6 +60,7 @@ const EDDY_V2_DOMAIN_CT: &[u8] = b"penumbra2-eddy-v2-ct-v1";
 const EDDY_V2_DOMAIN_SK_COMMIT: &[u8] = b"penumbra2-eddy-v2-sk-commit-v1";
 const EDDY_V2_DOMAIN_SHARE_COMMIT: &[u8] = b"penumbra2-eddy-v2-share-commit-v1";
 const EDDY_V2_DOMAIN_SHARE_DIGEST: &[u8] = b"penumbra2-eddy-v2-share-digest-v1";
+#[cfg(test)]
 const EDDY_V2_DOMAIN_SMUDGE: &[u8] = b"penumbra2-eddy-v2-smudge-v1";
 
 /// Errors returned by `eddy-v2` validation, encryption, aggregation, share checks, and decryption.
@@ -325,7 +326,7 @@ impl EddyV2PublicKey {
 }
 
 /// Linear secret key share `s_j in Z_{2^64}^d` held by validator `validator_index`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EddyV2SecretKeyShare {
     pub validator_index: u32,
     pub epoch: u64,
@@ -336,6 +337,20 @@ pub struct EddyV2SecretKeyShare {
     pub s_j: Vec<u64>,
     /// Deterministic binding commitment to `(key_id, epoch, validator_index, s_j)`.
     pub share_commitment: Hash32,
+}
+
+impl std::fmt::Debug for EddyV2SecretKeyShare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EddyV2SecretKeyShare")
+            .field("validator_index", &self.validator_index)
+            .field("epoch", &self.epoch)
+            .field("key_id", &self.key_id)
+            .field("threshold", &self.threshold)
+            .field("total_validators", &self.total_validators)
+            .field("s_j", &"[REDACTED]")
+            .field("share_commitment", &self.share_commitment)
+            .finish()
+    }
 }
 
 impl Drop for EddyV2SecretKeyShare {
@@ -1136,6 +1151,8 @@ pub fn aggregate(
 }
 
 /// Derive a deterministic bounded smudging noise value in `[-smudge_bound, smudge_bound]`.
+/// Test-only: production threshold decryption MUST sample fresh smudging noise.
+#[cfg(test)]
 pub fn derive_deterministic_smudge(
     params: &EddyV2Params,
     share_commitment: &Hash32,
@@ -1895,6 +1912,9 @@ mod tests {
             keygen_simulated_for_tests(&params, 2, 2, 0, &mut rng).expect("keygen");
         let sk = sk_shares.pop().expect("share");
         assert_eq!(sk.s_j.len(), params.d);
+        let dbg = format!("{sk:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&format!("{:?}", sk.s_j)));
         drop(sk);
         drop(sk_shares);
     }

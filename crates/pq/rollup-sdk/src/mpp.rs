@@ -1270,8 +1270,8 @@ impl MppServer {
             _ => return Err(MppError::WrongPayload("expected charge payload")),
         };
         let note_raw = hex::decode(note_hex.trim()).map_err(|_| MppError::BadHex("note_postcard_hex"))?;
-        let note: PqNote =
-            postcard::from_bytes(&note_raw).map_err(|e| MppError::BadNote(format!("{e:?}")))?;
+        let note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&note_raw)
+            .map_err(|e| MppError::BadNote(format!("{e:?}")))?;
         let cm_hex = hex::encode(note.commitment());
         let expected_cm = onchain_commitment_hex.trim().to_ascii_lowercase();
         if cm_hex != expected_cm {

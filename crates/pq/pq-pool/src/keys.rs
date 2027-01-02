@@ -310,23 +310,30 @@ fn bech32m_decode(expected_hrp: &str, s: &str) -> Option<Vec<u8>> {
 }
 
 impl PqSpendKey {
-    /// Derive `spend_auth_seed`, incoming viewing key `ivk`, nullifier key `nk`, and `spend_tag`.
-    pub fn from_seed(seed: [u8; 32]) -> Self {
-        let spend_auth_seed = blake3_hash(b"penumbra2-wots-spend-seed", &seed);
+    /// Derive `spend_auth_seed`, incoming viewing key `ivk`, nullifier key `nk`, and `spend_tag`
+    /// from a borrowed 32-byte seed without requiring an extra by-value stack copy.
+    pub fn from_seed_ref(seed: &[u8; 32]) -> Self {
+        let spend_auth_seed = blake3_hash(b"penumbra2-wots-spend-seed", seed);
         // v2 keys (Vision-4): ask, nk from the seed; ivk = H(H(ask) ‖ nk), as proven in-circuit
-        let secrets = crate::tx_circuit::SpendSecrets::from_seed(&seed);
+        let secrets = crate::tx_circuit::SpendSecrets::from_seed(seed);
         let ivk = crate::vision::digest_to_bytes(secrets.ivk());
         let nk = crate::vision::digest_to_bytes(secrets.nk);
         let tag_full = blake3_hash(b"penumbra2-spend-tag", &spend_auth_seed);
         let mut spend_tag = [0u8; 16];
         spend_tag.copy_from_slice(&tag_full[..16]);
         Self {
-            seed,
+            seed: *seed,
             spend_auth_seed,
             ivk,
             nk,
             spend_tag,
         }
+    }
+
+    /// Derive `spend_auth_seed`, incoming viewing key `ivk`, nullifier key `nk`, and `spend_tag`.
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let seed = zeroize::Zeroizing::new(seed);
+        Self::from_seed_ref(&*seed)
     }
 
     /// Derive the unlinkable diversified `PqAddress` at `index`:

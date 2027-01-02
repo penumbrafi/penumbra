@@ -193,7 +193,7 @@ pub(crate) fn extract_witness_row(tx_bytes: &[u8]) -> Result<TxBatchWitnessRow, 
         });
     }
 
-    let tx: PqTransaction = postcard::from_bytes(tx_bytes)
+    let tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(tx_bytes)
         .map_err(|e| BlockProofError::Codec(format!("decode PqTransaction: {e:?}")))?;
     let (inflow, outflow, fee) = extract_tx_flows(&tx)?;
     let nf_root = hash_list_of_hashes(b"penumbra2-block-proof-nfs-v1", &tx.body.nullifiers);
@@ -639,9 +639,11 @@ impl BlockProofBackend for LigeritoPqBatchV1Backend {
             )));
         }
 
-        // Pre-decode bound is already validated above before calling postcard::from_bytes.
-        let payload: LigeritoPqBatchV1Proof = postcard::from_bytes(&env.proof_bytes)
-            .map_err(|e| BlockProofError::Codec(format!("decode LigeritoPqBatchV1Proof: {e:?}")))?;
+        // Pre-decode bound is already validated above before calling postcard_from_bytes_exact.
+        let payload: LigeritoPqBatchV1Proof =
+            penumbra_pq_pool::postcard_from_bytes_exact(&env.proof_bytes).map_err(|e| {
+                BlockProofError::Codec(format!("decode LigeritoPqBatchV1Proof: {e:?}"))
+            })?;
 
         if payload.r1cs_proof.grind_bits != BLOCK_PROOF_GRIND_BITS
             || payload.r1cs_proof.log_inv_rate != BLOCK_PROOF_LOG_INV_RATE

@@ -545,10 +545,13 @@ fn atomic_write_private_json(path: &std::path::Path, bytes: &[u8]) -> Result<()>
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+        #[cfg(unix)]
+        {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            std::fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
     })();

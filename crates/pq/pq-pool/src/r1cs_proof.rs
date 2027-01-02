@@ -973,11 +973,13 @@ pub(crate) fn prove_split_grinded_with_rate(
     let b_u = random_nonzero_f(&mut rng);
     let b_v = random_f(&mut rng);
     let b_w = b_u.mul(&b_v);
-    for &bv in &[b_a, b_b, b_u, b_v, b_w] {
+    let mut blind_vals = [b_a, b_b, b_u, b_v, b_w];
+    for &bv in &blind_vals {
         for limb in decompose(bv) {
             limbs.push(T::from(limb));
         }
     }
+    zeroize_slice(&mut blind_vals, F::zero());
 
     // 4. Sample zerocheck masking polynomial R(X) coefficients (c_{ℓ,0}, c_{ℓ,2}, c_{ℓ,3}).
     let mut mask_coeffs: Vec<[F; 3]> = (0..m)
@@ -1180,6 +1182,7 @@ pub(crate) fn prove_split_grinded_with_rate(
                     let u0 = t[2 * i];
                     t[i] = u0.add(&rj.mul(&t[2 * i + 1].add(&u0)));
                 }
+                zeroize_slice(&mut t[half..], F::zero());
                 t.truncate(half);
             }
             if half >= 2048 {
@@ -1519,11 +1522,13 @@ pub(crate) fn prove_with_cfg(
     let b_u = random_nonzero_f(&mut rng);
     let b_v = random_f(&mut rng);
     let b_w = b_u.mul(&b_v);
-    for &bv in &[b_a, b_b, b_u, b_v, b_w] {
+    let mut blind_vals = [b_a, b_b, b_u, b_v, b_w];
+    for &bv in &blind_vals {
         for limb in decompose(bv) {
             limbs.push(T::from(limb));
         }
     }
+    zeroize_slice(&mut blind_vals, F::zero());
     let mask_coeffs: Vec<[F; 3]> = (0..m)
         .map(|_| [random_f(&mut rng), random_f(&mut rng), random_f(&mut rng)])
         .collect();

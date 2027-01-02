@@ -58,6 +58,24 @@ structure GrandpaState where
 def GrandpaInv (s : GrandpaState) : Prop :=
   s.authCount > 0 ∧ s.totalWeight > 0
 
+/-- Exact verification `set_id` selected at `polkadot_light_client.rs:898-905`:
+    only `relay_num > eff` (strictly after `effective_block`) verifies against `set_id + 1`;
+    `relay_num == eff` verifies against the current `set_id` and rotates afterward. -/
+def grandpaVerifySetId (s : GrandpaState) (isBootstrap : Bool) (relayBlock : Nat) : Nat :=
+  match s.pendingEffective with
+  | some eff => if !isBootstrap && relayBlock > eff then s.setId + 1 else s.setId
+  | none => s.setId
+
+theorem grandpa_verify_set_at_effective_uses_current (s : GrandpaState) (eff : Nat)
+    (hp : s.pendingEffective = some eff) :
+    grandpaVerifySetId s false eff = s.setId := by
+  simp [grandpaVerifySetId, hp]
+
+theorem grandpa_verify_set_after_effective_uses_next (s : GrandpaState) (eff relayBlock : Nat)
+    (hp : s.pendingEffective = some eff) (hgt : relayBlock > eff) :
+    grandpaVerifySetId s false relayBlock = s.setId + 1 := by
+  simp [grandpaVerifySetId, hp, hgt]
+
 inductive GrandpaStep : Bool → GrandpaState → GrandpaState → Prop where
   | bootstrap (s : GrandpaState) (relayBlock nextAuthCount nextTotalWeight : Nat)
       (hcnt : nextAuthCount > 0)
@@ -75,6 +93,14 @@ inductive GrandpaStep : Bool → GrandpaState → GrandpaState → Prop where
       (hposDelay : delay > 0) :
       GrandpaStep false s { s with
         pendingEffective := some (relayBlock + delay)
+        finalizedRelayBlock := relayBlock }
+  | forcedChangePreempt (s : GrandpaState) (relayBlock oldEff median delay : Nat)
+      (hadv : relayBlock > s.finalizedRelayBlock)
+      (hpending : s.pendingEffective = some oldEff)
+      (hnotReady : relayBlock < oldEff)
+      (hfuture : median + delay > relayBlock) :
+      GrandpaStep false s { s with
+        pendingEffective := some (median + delay)
         finalizedRelayBlock := relayBlock }
   | activatePending (s : GrandpaState) (relayBlock eff nextAuthCount nextTotalWeight : Nat)
       (hadv : relayBlock > s.finalizedRelayBlock)
@@ -98,6 +124,29 @@ inductive GrandpaStep : Bool → GrandpaState → GrandpaState → Prop where
         totalWeight := nextTotalWeight
         pendingEffective := none
         finalizedRelayBlock := relayBlock }
+  | immediateRotateDelayZero (s : GrandpaState) (relayBlock nextAuthCount nextTotalWeight : Nat)
+      (hadv : relayBlock > s.finalizedRelayBlock)
+      (hnone : s.pendingEffective = none)
+      (hcnt : nextAuthCount > 0)
+      (hwt : nextTotalWeight > 0) :
+      GrandpaStep false s { s with
+        setId := s.setId + 1
+        authCount := nextAuthCount
+        totalWeight := nextTotalWeight
+        pendingEffective := none
+        finalizedRelayBlock := relayBlock }
+  | activateAndImmediateRotate (s : GrandpaState) (relayBlock eff nextAuthCount nextTotalWeight : Nat)
+      (hadv : relayBlock > s.finalizedRelayBlock)
+      (hpending : s.pendingEffective = some eff)
+      (heff : relayBlock ≥ eff)
+      (hcnt : nextAuthCount > 0)
+      (hwt : nextTotalWeight > 0) :
+      GrandpaStep false s { s with
+        setId := s.setId + 2
+        authCount := nextAuthCount
+        totalWeight := nextTotalWeight
+        pendingEffective := none
+        finalizedRelayBlock := relayBlock }
 
 theorem grandpa_step_preserves_inv {isBootstrap : Bool} {s s' : GrandpaState}
     (hinv : GrandpaInv s) (hstep : GrandpaStep isBootstrap s s') :
@@ -109,10 +158,38 @@ theorem grandpa_step_preserves_inv {isBootstrap : Bool} {s s' : GrandpaState}
     exact ⟨hinv, fun _ => hadv⟩
   | scheduleDelayed s _ _ hadv _ _ =>
     exact ⟨hinv, fun _ => hadv⟩
+  | forcedChangePreempt s _ _ _ _ hadv _ _ _ =>
+    exact ⟨hinv, fun _ => hadv⟩
   | activatePending s _ _ _ _ hadv _ _ hcnt hwt =>
     exact ⟨⟨hcnt, hwt⟩, fun _ => hadv⟩
   | scheduleAndRotate s _ _ _ hadv hcnt hwt =>
     exact ⟨⟨hcnt, hwt⟩, fun _ => hadv⟩
+  | immediateRotateDelayZero s _ _ _ hadv _ hcnt hwt =>
+    exact ⟨⟨hcnt, hwt⟩, fun _ => hadv⟩
+  | activateAndImmediateRotate s _ _ _ _ hadv _ _ hcnt hwt =>
+    exact ⟨⟨hcnt, hwt⟩, fun _ => hadv⟩
+
+theorem grandpa_set_id_monotone {isBootstrap : Bool} {s s' : GrandpaState}
+    (hstep : GrandpaStep isBootstrap s s') :
+    s.setId ≤ s'.setId := by
+  cases hstep <;> dsimp only <;> omega
+
+theorem grandpa_double_rotation_advances_by_two
+    (s : GrandpaState) (relayBlock eff nextAuthCount nextTotalWeight : Nat)
+    (hadv : relayBlock > s.finalizedRelayBlock)
+    (hpending : s.pendingEffective = some eff)
+    (heff : relayBlock ≥ eff)
+    (hcnt : nextAuthCount > 0)
+    (hwt : nextTotalWeight > 0) :
+    let s' : GrandpaState := { s with
+      setId := s.setId + 2
+      authCount := nextAuthCount
+      totalWeight := nextTotalWeight
+      pendingEffective := none
+      finalizedRelayBlock := relayBlock }
+    GrandpaStep false s s' ∧ s'.setId = s.setId + 2 ∧ s'.pendingEffective = none := by
+  exact ⟨GrandpaStep.activateAndImmediateRotate s relayBlock eff nextAuthCount nextTotalWeight
+           hadv hpending heff hcnt hwt, rfl, rfl⟩
 
 /-- Budget epoch transition matching `maybe_pay_header_bounty`/`maybe_pay_packet_bounty`:
     stale epochs (`epoch < s.budgetEpoch`) return `0` without resetting `epochSpent`. -/

@@ -177,9 +177,20 @@ pub fn packet_replay_id(chain_id: u64, sequence: u64) -> Hash32 {
     blake3_hash(b"penumbra2-bridge-seq-v1", &buf)
 }
 
+/// Deserialize a postcard value while rejecting any trailing unconsumed bytes.
+pub fn postcard_from_bytes_exact<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<T, postcard::Error> {
+    let (val, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(val)
+}
+
 fn validate_next_validators(value: &[u8]) -> Result<Vec<ValidatorEntry>, ContractError> {
     let new_validators: Vec<ValidatorEntry> =
-        postcard::from_bytes(value).map_err(|_| ContractError::CodecError)?;
+        postcard_from_bytes_exact(value).map_err(|_| ContractError::CodecError)?;
     if new_validators.is_empty() {
         return Err(ContractError::EmptyValidatorSet);
     }
@@ -287,7 +298,7 @@ pub fn call_settle_packet_bytes(
     payload: &[u8],
 ) -> Result<(Vec<u8>, SettledPacket), ContractError> {
     let mut state: BridgeVaultState =
-        postcard::from_bytes(state_bytes).map_err(|_| ContractError::CodecError)?;
+        postcard_from_bytes_exact(state_bytes).map_err(|_| ContractError::CodecError)?;
     let settled = state.settle_outbound_packet(payload)?;
     let next_state = postcard::to_allocvec(&state).map_err(|_| ContractError::CodecError)?;
     Ok((next_state, settled))
@@ -567,7 +578,7 @@ pub fn call_rotate_epoch_bytes(
     rotation_bytes: &[u8],
 ) -> Result<(Vec<u8>, u64), ContractError> {
     let mut state: BridgeVaultState =
-        postcard::from_bytes(state_bytes).map_err(|_| ContractError::CodecError)?;
+        postcard_from_bytes_exact(state_bytes).map_err(|_| ContractError::CodecError)?;
     let new_epoch = state.rotate_validator_set_bytes(rotation_bytes)?;
     let next_state = postcard::to_allocvec(&state).map_err(|_| ContractError::CodecError)?;
     Ok((next_state, new_epoch))

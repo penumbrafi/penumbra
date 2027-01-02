@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures::stream::{self, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,9 +64,19 @@ struct ZcashRelayerCache {
 }
 
 impl ZcashRelayerCache {
-    fn load(path: &Path) -> Option<Self> {
-        let raw = std::fs::read(path).ok()?;
-        postcard::from_bytes(&raw).ok()
+    fn load(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read(path) {
+            Ok(raw) => {
+                let (cache, trailing): (Self, _) = postcard::take_from_bytes(&raw)
+                    .map_err(|e| anyhow!("decode cache {}: {e:?}", path.display()))?;
+                if !trailing.is_empty() {
+                    bail!("trailing bytes in cache {}", path.display());
+                }
+                Ok(Some(cache))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read cache {}", path.display())),
+        }
     }
 
     fn save_atomic(&self, path: &Path) -> Result<()> {
@@ -106,8 +116,12 @@ impl ZcashRelayerCache {
             let _ = std::fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
         }
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+        #[cfg(unix)]
+        {
+            let dir = std::fs::File::open(parent)
+                .with_context(|| format!("open dir {} for fsync", parent.display()))?;
+            dir.sync_all()
+                .with_context(|| format!("fsync dir {}", parent.display()))?;
         }
         Ok(())
     }
@@ -644,11 +658,11 @@ async fn run_one_flyclient_pass(
         )
         .await?;
         let has_ironwood = ts0.pointer("/ironwood/commitments/finalRoot").is_some();
-        let loaded = opts
-            .state_file
-            .as_deref()
-            .and_then(ZcashRelayerCache::load)
-            .filter(|c| {
+        let loaded = match opts.state_file.as_deref() {
+            Some(path) => ZcashRelayerCache::load(path)?,
+            None => None,
+        }
+        .filter(|c| {
                 c.chain == meta.chain
                     && c.branch_id == meta.branch_id
                     && c.epoch_start == meta.epoch_start

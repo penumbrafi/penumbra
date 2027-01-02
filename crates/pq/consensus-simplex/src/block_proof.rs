@@ -157,8 +157,8 @@ impl BlockProofEnvelope {
                 got: raw.len(),
             });
         }
-        let env: Self =
-            postcard::from_bytes(raw).map_err(|e| BlockProofError::Codec(format!("{e:?}")))?;
+        let env: Self = penumbra_pq_pool::postcard_from_bytes_exact(raw)
+            .map_err(|e| BlockProofError::Codec(format!("{e:?}")))?;
         env.validate_bounds()?;
         Ok(env)
     }

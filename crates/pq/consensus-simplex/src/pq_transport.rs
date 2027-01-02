@@ -22,7 +22,7 @@ use penumbra_pq_pool::{blake3_hash, Hash32};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
 const MAGIC_SERVER_HELLO: [u8; 4] = *b"PQ2T";
@@ -50,6 +50,11 @@ const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tighter read timeout for the unauthenticated `ClientFinish` message before heavy
 /// ML-KEM decapsulation or Bonsai/ML-DSA signing.
 const PQ_PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Read timeout for the encrypted body of an authenticated stream frame after its length prefix.
+const PQ_FRAME_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Global cap on concurrent unauthenticated server-side signature operations during PQ4/PQ5 handshakes.
+static PRE_AUTH_SIGN_SEM: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(8));
 const PQ_FRAME_PAD_BUCKET: usize = 256;
 /// Default maximum concurrent pre-auth handshakes allowed from a single source IP.
 pub const MAX_CONCURRENT_HANDSHAKES_PER_IP: usize = 4;
@@ -70,7 +75,7 @@ impl PerIpHandshakeLimiter {
         Self {
             counts: std::sync::Mutex::new(std::collections::HashMap::new()),
             max_per_ip,
-            exempt_ips: exempt_ips.into_iter().collect(),
+            exempt_ips: exempt_ips.into_iter().map(|ip| ip.to_canonical()).collect(),
         }
     }
 
@@ -78,6 +83,7 @@ impl PerIpHandshakeLimiter {
         self: &std::sync::Arc<Self>,
         ip: std::net::IpAddr,
     ) -> Option<PerIpHandshakeGuard> {
+        let ip = ip.to_canonical();
         if self.exempt_ips.contains(&ip) {
             return Some(PerIpHandshakeGuard {
                 limiter: self.clone(),
@@ -100,6 +106,7 @@ impl PerIpHandshakeLimiter {
 
     #[cfg(test)]
     fn active_count(&self, ip: std::net::IpAddr) -> usize {
+        let ip = ip.to_canonical();
         self.counts
             .lock()
             .ok()
@@ -588,10 +595,13 @@ impl PqAuthReader {
             }
         }
         let mut ct_buf = vec![0u8; ct_len];
-        self.reader
-            .read_exact(&mut ct_buf)
-            .await
-            .map_err(|e| format!("read PQ stream body: {e}"))?;
+        tokio::time::timeout(
+            PQ_FRAME_BODY_READ_TIMEOUT,
+            self.reader.read_exact(&mut ct_buf),
+        )
+        .await
+        .map_err(|_| "read PQ stream body timed out".to_string())?
+        .map_err(|e| format!("read PQ stream body: {e}"))?;
         let seq = self.seq;
         let next_seq = self
             .seq
@@ -951,12 +961,20 @@ impl PqAuthSession {
             srv_auth_in.extend_from_slice(&my_index_u32.to_le_bytes());
             srv_auth_in.extend_from_slice(&my_bonsai_pk);
             let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v4-server-auth", &srv_auth_in);
+            let _sign_permit = tokio::time::timeout(
+                PQ_PRE_AUTH_READ_TIMEOUT,
+                PRE_AUTH_SIGN_SEM.acquire(),
+            )
+            .await
+            .map_err(|_| "PQ4 pre-auth sign semaphore timed out".to_string())?
+            .map_err(|_| "PQ4 pre-auth sign semaphore closed".to_string())?;
             let kp_clone = my_bonsai_kp.clone();
             let server_sig_bytes = tokio::task::spawn_blocking(move || {
                 kp_clone.sign_deterministic(&server_auth_msg).to_bytes()
             })
             .await
             .map_err(|_| "server Bonsai sign task panicked".to_string())?;
+            drop(_sign_permit);
             let mut server_payload = Vec::with_capacity(4 + BONSAI_SIG_BYTES);
             server_payload.extend_from_slice(&my_index_u32.to_le_bytes());
             server_payload.extend_from_slice(&server_sig_bytes);
@@ -986,19 +1004,25 @@ impl PqAuthSession {
 
             // 4. Read & verify ClientAuth encrypted `client_index || client_sig` under `k_hdr_c2s`.
             let mut clen_buf = [0u8; 4];
-            stream
-                .read_exact(&mut clen_buf)
-                .await
-                .map_err(|e| format!("read PQ4 ClientAuth len: {e}"))?;
+            tokio::time::timeout(
+                PQ_PRE_AUTH_READ_TIMEOUT,
+                stream.read_exact(&mut clen_buf),
+            )
+            .await
+            .map_err(|_| "read PQ4 ClientAuth len timed out".to_string())?
+            .map_err(|e| format!("read PQ4 ClientAuth len: {e}"))?;
             let clen = u32::from_le_bytes(clen_buf) as usize;
             if clen != 4 + BONSAI_SIG_BYTES + 16 {
                 return Err(format!("unexpected PQ4 ClientAuth len: {clen}"));
             }
             let mut c_enc = vec![0u8; clen];
-            stream
-                .read_exact(&mut c_enc)
-                .await
-                .map_err(|e| format!("read PQ4 ClientAuth body: {e}"))?;
+            tokio::time::timeout(
+                PQ_PRE_AUTH_READ_TIMEOUT,
+                stream.read_exact(&mut c_enc),
+            )
+            .await
+            .map_err(|_| "read PQ4 ClientAuth body timed out".to_string())?
+            .map_err(|e| format!("read PQ4 ClientAuth body: {e}"))?;
 
             let client_plain = hdr_cipher_c2s
                 .decrypt(
@@ -1080,8 +1104,9 @@ impl MlDsa65KeyPair {
     /// Deterministically derive an `ML-DSA-65` transport identity keypair from a 32-byte seed.
     pub fn from_seed(seed: &[u8; 32]) -> Self {
         let rnd = Zeroizing::new(blake3_hash(b"penumbra2-mldsa65-transport-v1", seed));
-        let seed_arr = ml_dsa::Seed::from(*rnd);
+        let mut seed_arr = ml_dsa::Seed::from(*rnd);
         let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed_arr);
+        seed_arr.zeroize();
         let vk = sk.expanded_key().verifying_key();
         Self { sk, vk }
     }
@@ -1253,10 +1278,12 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ5 ClientFinish: {e}"))?;
 
-            let ss_x_arr: [u8; X25519_PK_LEN] = ss_x25519
-                .as_slice()
-                .try_into()
-                .map_err(|_| "PQ5 ss_x25519 len mismatch".to_string())?;
+            let ss_x_arr: Zeroizing<[u8; X25519_PK_LEN]> = Zeroizing::new(
+                ss_x25519
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "PQ5 ss_x25519 len mismatch".to_string())?,
+            );
             let server_ek_arr: [u8; ML_KEM_768_EK_LEN] = server_ek
                 .try_into()
                 .map_err(|_| "PQ5 server ek len mismatch".to_string())?;
@@ -1274,7 +1301,7 @@ impl PqAuthSession {
                 ct_bytes,
                 &client_x_arr,
                 ss_pq.as_ref(),
-                &ss_x_arr,
+                &*ss_x_arr,
             );
             let hdr_cipher_s2c = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_s2c));
             let hdr_cipher_c2s = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_c2s));
@@ -1472,10 +1499,12 @@ impl PqAuthSession {
                 |km| Ok(Zeroizing::new(km.to_vec())),
             )?;
 
-            let ss_x_arr: [u8; X25519_PK_LEN] = ss_x25519
-                .as_slice()
-                .try_into()
-                .map_err(|_| "PQ5 ss_x25519 len mismatch".to_string())?;
+            let ss_x_arr: Zeroizing<[u8; X25519_PK_LEN]> = Zeroizing::new(
+                ss_x25519
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "PQ5 ss_x25519 len mismatch".to_string())?,
+            );
             let server_ek_arr: [u8; ML_KEM_768_EK_LEN] = ek_bytes
                 .as_ref()
                 .try_into()
@@ -1494,7 +1523,7 @@ impl PqAuthSession {
                 client_ct,
                 &client_x_arr,
                 ss_pq.as_ref(),
-                &ss_x_arr,
+                &*ss_x_arr,
             );
             let hdr_cipher_s2c = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_s2c));
             let hdr_cipher_c2s = ChaCha20Poly1305::new(Key::from_slice(&*k_hdr_c2s));
@@ -1506,11 +1535,19 @@ impl PqAuthSession {
             srv_auth_in.extend_from_slice(&my_index_u32.to_le_bytes());
             srv_auth_in.extend_from_slice(&my_pk);
             let server_auth_msg = blake3_hash(b"penumbra2-pq-p2p-v5-server-auth", &srv_auth_in);
+            let _sign_permit = tokio::time::timeout(
+                PQ_PRE_AUTH_READ_TIMEOUT,
+                PRE_AUTH_SIGN_SEM.acquire(),
+            )
+            .await
+            .map_err(|_| "PQ5 pre-auth sign semaphore timed out".to_string())?
+            .map_err(|_| "PQ5 pre-auth sign semaphore closed".to_string())?;
             let kp_clone = my_kp.clone();
             let server_sig = tokio::task::spawn_blocking(move || kp_clone.sign(&server_auth_msg))
                 .await
                 .map_err(|_| "server ML-DSA-65 sign panicked".to_string())?
                 .map_err(|e| format!("server ML-DSA-65 sign failed: {e}"))?;
+            drop(_sign_permit);
             let mut server_payload = Vec::with_capacity(4 + ML_DSA_65_SIG_BYTES);
             server_payload.extend_from_slice(&my_index_u32.to_le_bytes());
             server_payload.extend_from_slice(&server_sig);
@@ -1539,19 +1576,25 @@ impl PqAuthSession {
                 .map_err(|e| format!("flush PQ5 ServerAuth: {e}"))?;
 
             let mut clen_buf = [0u8; 4];
-            stream
-                .read_exact(&mut clen_buf)
-                .await
-                .map_err(|e| format!("read PQ5 ClientAuth len: {e}"))?;
+            tokio::time::timeout(
+                PQ_PRE_AUTH_READ_TIMEOUT,
+                stream.read_exact(&mut clen_buf),
+            )
+            .await
+            .map_err(|_| "read PQ5 ClientAuth len timed out".to_string())?
+            .map_err(|e| format!("read PQ5 ClientAuth len: {e}"))?;
             let clen = u32::from_le_bytes(clen_buf) as usize;
             if clen != 4 + ML_DSA_65_SIG_BYTES + 16 {
                 return Err(format!("unexpected PQ5 ClientAuth len: {clen}"));
             }
             let mut c_enc = vec![0u8; clen];
-            stream
-                .read_exact(&mut c_enc)
-                .await
-                .map_err(|e| format!("read PQ5 ClientAuth body: {e}"))?;
+            tokio::time::timeout(
+                PQ_PRE_AUTH_READ_TIMEOUT,
+                stream.read_exact(&mut c_enc),
+            )
+            .await
+            .map_err(|_| "read PQ5 ClientAuth body timed out".to_string())?
+            .map_err(|e| format!("read PQ5 ClientAuth body: {e}"))?;
             let client_plain = hdr_cipher_c2s
                 .decrypt(
                     Nonce::from_slice(&seq_nonce(0)),
@@ -2109,6 +2152,42 @@ mod tests {
         drop(guards_b);
         assert_eq!(limiter.active_count(ip_b), 0);
         drop(guards_v);
+    }
+
+    #[test]
+    fn test_per_ip_handshake_limiter_canonicalizes_v4_mapped_v6() {
+        let lo_v4: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let lo_mapped: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let doc_v4: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let doc_mapped: std::net::IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+
+        let limiter = std::sync::Arc::new(PerIpHandshakeLimiter::new(2, [lo_v4]));
+        // Exemption keyed by IPv4 also applies to its IPv4-mapped IPv6 form.
+        let mut lo_guards = Vec::new();
+        for _ in 0..4 {
+            lo_guards.push(limiter.try_acquire(lo_mapped).expect("mapped loopback exempt"));
+        }
+        assert_eq!(limiter.active_count(lo_v4), 0);
+        assert_eq!(limiter.active_count(lo_mapped), 0);
+        drop(lo_guards);
+
+        // Non-exempt IPv4 and its IPv4-mapped IPv6 form share the exact same bucket.
+        let g1 = limiter.try_acquire(doc_v4).expect("slot 1 via v4");
+        let g2 = limiter.try_acquire(doc_mapped).expect("slot 2 via mapped v6");
+        assert!(
+            limiter.try_acquire(doc_v4).is_none(),
+            "v4 must be capped by slots held via ::ffff:v4"
+        );
+        assert!(
+            limiter.try_acquire(doc_mapped).is_none(),
+            "::ffff:v4 must share the same canonical bucket as v4"
+        );
+        assert_eq!(limiter.active_count(doc_v4), 2);
+        assert_eq!(limiter.active_count(doc_mapped), 2);
+        drop(g1);
+        assert_eq!(limiter.active_count(doc_v4), 1);
+        drop(g2);
+        assert_eq!(limiter.active_count(doc_mapped), 0);
     }
 
     #[tokio::test]

@@ -98,13 +98,13 @@ pub fn classify_speed_tier(tokens: u64, elapsed_ms: u64) -> SpeedTier {
     if elapsed_ms == 0 {
         return SpeedTier::Slow;
     }
-    // Integer tokens-per-second: tokens * 1000 / elapsed_ms.
-    let tps = (tokens as u128 * 1_000) / elapsed_ms as u128;
-    if tps < 20 {
+    // Integer milli-tokens-per-second matching `compute::speed_tier_from_milli_tps`.
+    let milli_tps = ((tokens as u128 * 1_000_000) / elapsed_ms as u128).min(u64::MAX as u128) as u64;
+    if milli_tps < crate::compute::SPEED_TIER_ECONOMY_MTPS {
         SpeedTier::Slow
-    } else if tps < 60 {
+    } else if milli_tps < crate::compute::SPEED_TIER_FAST_MTPS {
         SpeedTier::Standard
-    } else if tps < 150 {
+    } else if milli_tps < crate::compute::SPEED_TIER_TURBO_MTPS {
         SpeedTier::Fast
     } else {
         SpeedTier::Ultra

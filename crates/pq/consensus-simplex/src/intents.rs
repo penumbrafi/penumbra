@@ -266,8 +266,21 @@ impl DexIntentStore {
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, path)?;
-            if let Ok(dir) = std::fs::File::open(parent_dir) {
-                let _ = dir.sync_all();
+            let dir_path = if parent_dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent_dir
+            };
+            #[cfg(unix)]
+            {
+                let dir = std::fs::File::open(dir_path)?;
+                dir.sync_all()?;
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(dir) = std::fs::File::open(dir_path) {
+                    let _ = dir.sync_all();
+                }
             }
             Ok(())
         })();

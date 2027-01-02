@@ -157,11 +157,30 @@ pub fn evm_address_from_signing_key(sk: &SigningKey) -> [u8; 20] {
 }
 
 fn load_signing_key(path: &Path) -> Result<SigningKey> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("open minter key file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat minter key file {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing to load non-regular minter key file {}", path.display());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::metadata(path)
-            .with_context(|| format!("stat minter key file {}", path.display()))?;
         let mode = meta.permissions().mode();
         if mode & 0o077 != 0 {
             bail!(
@@ -171,17 +190,16 @@ fn load_signing_key(path: &Path) -> Result<SigningKey> {
             );
         }
     }
-    let raw = zeroize::Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("read minter key file {}", path.display()))?,
-    );
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    file.read_to_string(&mut raw)
+        .with_context(|| format!("read minter key file {}", path.display()))?;
     let bytes = zeroize::Zeroizing::new(hex_to_bytes(raw.trim()).context("decode minter key hex")?);
     if bytes.len() != 32 {
         bail!("minter key must be 32 bytes hex");
     }
     let mut arr = zeroize::Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&bytes);
-    SigningKey::from_bytes((&*arr).into()).map_err(|e| anyhow!("invalid secp256k1 key: {e}"))
+    SigningKey::from_bytes((&*arr).into()).map_err(|_| anyhow!("invalid secp256k1 key"))
 }
 
 fn load_inflight_journal(path: &Path) -> Result<std::collections::BTreeSet<u64>> {
@@ -815,6 +833,7 @@ pub async fn relay_wum_once(
                     );
                 }
 
+                let mut current_vals = pinned_vals;
                 while verifier_epoch < proof_doc.simplex_epoch {
                     let next_epoch = verifier_epoch.saturating_add(1);
                     let rot_url = format!("{base}/consensus/epoch-rotation/{next_epoch}/proof");
@@ -835,6 +854,68 @@ pub async fn relay_wum_once(
                     }
                     let rot_bytes = hex_to_bytes(&rot_doc.rotation_proof_hex)
                         .context("decode rotation_proof_hex")?;
+                    let (rot_pkt, rot_trailing): (
+                        penumbra_pq_bridge_verifier::BridgePacketProof,
+                        _,
+                    ) = postcard::take_from_bytes(&rot_bytes).map_err(|e| {
+                        anyhow!("decode rotation BridgePacketProof for epoch {next_epoch}: {e:?}")
+                    })?;
+                    if !rot_trailing.is_empty() {
+                        bail!("trailing bytes in rotation BridgePacketProof for epoch {next_epoch}");
+                    }
+                    let expected_epoch_key = format!("consensus/epochs/{next_epoch}");
+                    if rot_pkt.key != expected_epoch_key.as_bytes() {
+                        bail!(
+                            "epoch rotation proof key mismatch for epoch {next_epoch}: expected {expected_epoch_key}"
+                        );
+                    }
+                    let (_rot_hdr, _rot_key, rot_val) =
+                        penumbra_pq_bridge_verifier::verify_bridge_packet_bytes(
+                            &rot_bytes,
+                            &current_vals,
+                            &penumbra_chain_id_hash,
+                        )
+                        .map_err(|e| {
+                            anyhow!(
+                                "epoch rotation proof verification failed for epoch {next_epoch}: {e:?}"
+                            )
+                        })?;
+                    let (next_vals, val_trailing): (
+                        Vec<penumbra_pq_bridge_verifier::ValidatorEntry>,
+                        _,
+                    ) = postcard::take_from_bytes(&rot_val).map_err(|e| {
+                        anyhow!("decode rotated validator set for epoch {next_epoch}: {e:?}")
+                    })?;
+                    if !val_trailing.is_empty() {
+                        bail!("trailing bytes in rotated validator set for epoch {next_epoch}");
+                    }
+                    if next_vals.is_empty() {
+                        bail!("rotated validator set for epoch {next_epoch} is empty");
+                    }
+                    let mut seen_ids = std::collections::BTreeSet::new();
+                    let mut total_stake: u128 = 0;
+                    for v in &next_vals {
+                        if v.voting_power == 0 {
+                            bail!(
+                                "rotated validator set for epoch {next_epoch} contains zero voting_power"
+                            );
+                        }
+                        if !seen_ids.insert(v.validator_id) {
+                            bail!(
+                                "rotated validator set for epoch {next_epoch} contains duplicate validator_id"
+                            );
+                        }
+                        total_stake = total_stake
+                            .checked_add(v.voting_power as u128)
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "rotated validator set stake overflow for epoch {next_epoch}"
+                                )
+                            })?;
+                    }
+                    if total_stake == 0 {
+                        bail!("rotated validator set for epoch {next_epoch} has zero total stake");
+                    }
                     let rot_calldata = encode_polkavm_rotate_call(&rot_bytes);
                     let rot_tx = send_contract_tx(
                         client,
@@ -854,6 +935,7 @@ pub async fn relay_wum_once(
                         tx = %rot_tx,
                         "rotated Paseo PolkaVM verifier epoch"
                     );
+                    current_vals = next_vals;
                     verifier_epoch = next_epoch;
                 }
 

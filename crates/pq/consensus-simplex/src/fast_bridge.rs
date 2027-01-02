@@ -200,11 +200,11 @@ impl FastBridgeStore {
 
     /// Strictly load from disk; returns an empty store only when the file does not exist.
     pub fn load_strict(path: &Path) -> Result<Self, FastBridgeError> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let bytes = std::fs::read(path)
-            .map_err(|e| FastBridgeError::Io(format!("read {}: {e}", path.display())))?;
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(FastBridgeError::Io(format!("read {}: {e}", path.display()))),
+        };
         serde_json::from_slice(&bytes)
             .map_err(|e| FastBridgeError::Io(format!("decode {}: {e}", path.display())))
     }

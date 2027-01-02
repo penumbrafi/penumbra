@@ -116,7 +116,7 @@ fn lenient_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> 
 fn decode_note_dto(note_json: &str) -> Result<(WasmNoteDto, PqNote), JsValue> {
     let mut dto: WasmNoteDto = serde_json::from_str(note_json).map_err(err_js)?;
     let raw = hex::decode(&dto.note_hex).map_err(err_js)?;
-    let note: PqNote = postcard::from_bytes(&raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&raw).map_err(|e| err_js(format!("{e:?}")))?;
     dto.amount = note.amount;
     Ok((dto, note))
 }
@@ -274,7 +274,7 @@ pub fn pq_prove_send(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let recipient = decode_address(to_addr)?;
 
     if amount == 0 {
@@ -378,7 +378,7 @@ pub fn pq_prove_lp_ladder(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
 
     let per_level = amount / (levels as u64);
     if per_level == 0 {
@@ -479,7 +479,7 @@ pub fn pq_prove_swap(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     if amount == 0 {
         return Err(err_js("swap amount must be > 0"));
     }
@@ -568,7 +568,7 @@ pub fn pq_prove_withdraw(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     if amount == 0 {
         return Err(err_js("withdrawal amount must be > 0"));
     }
@@ -657,7 +657,7 @@ pub fn pq_prove_delegate(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let total_needed = amount
         .checked_add(fee)
         .ok_or_else(|| err_js("amount + fee overflow"))?;
@@ -808,7 +808,7 @@ pub fn pq_select_nm_witness_from_bucket(
         let Ok(raw) = hex::decode(w_hex.trim()) else {
             continue;
         };
-        let Ok(w) = postcard::from_bytes::<penumbra_pq_pool::tree::NullifierNonMembershipWitness>(&raw)
+        let Ok(w) = penumbra_pq_pool::postcard_from_bytes_exact::<penumbra_pq_pool::tree::NullifierNonMembershipWitness>(&raw)
         else {
             continue;
         };
@@ -847,10 +847,10 @@ pub fn pq_prove_gov_vote_with_snapshot(
     let sk = PqSpendKey::from_seed(seed);
     let (_dto, del_note) = decode_note_dto(delegation_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let nm_raw = hex::decode(nm_witness_hex.trim()).map_err(err_js)?;
     let nm_witness: penumbra_pq_pool::tree::NullifierNonMembershipWitness =
-        postcard::from_bytes(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
+        penumbra_pq_pool::postcard_from_bytes_exact(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
     let vote_nullifier = sk.derive_gov_vote_nullifier(proposal_id, &del_note.commitment());
     let voting_power = del_note.amount;
@@ -920,10 +920,10 @@ pub fn pq_prove_lqt_vote_with_snapshot(
     let sk = PqSpendKey::from_seed(seed);
     let (_dto, del_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let nm_raw = hex::decode(nm_witness_hex.trim()).map_err(err_js)?;
     let nm_witness: penumbra_pq_pool::tree::NullifierNonMembershipWitness =
-        postcard::from_bytes(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
+        penumbra_pq_pool::postcard_from_bytes_exact(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let validator_id = blake3_hash(b"penumbra2-validator-id", validator_label.trim().as_bytes());
     let lqt_scope_id = 0x4C51_5400_0000_0000u64 ^ epoch_index;
     let vote_nullifier = sk.derive_gov_vote_nullifier(lqt_scope_id, &del_note.commitment());
@@ -1019,10 +1019,10 @@ pub fn pq_prove_company_vote_with_snapshot(
     let sk = PqSpendKey::from_seed(seed);
     let (_dto, share_note) = decode_note_dto(share_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let nm_raw = hex::decode(nm_witness_hex.trim()).map_err(err_js)?;
     let nm_witness: penumbra_pq_pool::tree::NullifierNonMembershipWitness =
-        postcard::from_bytes(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
+        penumbra_pq_pool::postcard_from_bytes_exact(&nm_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let share_asset_id = share_note.asset_id;
     let scope = penumbra_pq_pool::COMPANY_VOTE_SCOPE_BASE ^ proposal_id;
     let vote_nullifier = sk.derive_gov_vote_nullifier(scope, &share_note.commitment());
@@ -1090,7 +1090,7 @@ pub fn pq_prove_undelegate(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, del_note) = decode_note_dto(delegation_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     if amount == 0 || del_note.amount < amount {
         return Err(err_js("invalid undelegate amount"));
     }
@@ -1171,7 +1171,7 @@ pub fn pq_prove_dutch_auction(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let total_needed = amount
         .checked_add(fee)
         .ok_or_else(|| err_js("amount + fee overflow"))?;
@@ -1261,7 +1261,7 @@ pub fn pq_prove_position_close(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, opened_note) = decode_note_dto(opened_nft_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let closed_id = lpnft_closed_asset_id(&position_id);
     let closed_note = PqNote::new(closed_id, 1, sk.address(0), random_32());
     let opened_id = lpnft_opened_asset_id(&position_id);
@@ -1324,7 +1324,7 @@ pub fn pq_prove_position_withdraw(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, closed_note) = decode_note_dto(closed_nft_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let closed_id = lpnft_closed_asset_id(&position_id);
     let wd_id = lpnft_withdrawn_asset_id(&position_id);
     let a1 = asset_id_from_denom(asset_1);
@@ -1403,11 +1403,12 @@ pub fn pq_prove_ibc_withdraw(
     if amount == 0 {
         return Err(err_js("IBC withdrawal amount must be > 0"));
     }
-    let sk = PqSpendKey::from_seed(hex_decode_32(seed_hex.trim()).map_err(err_js)?);
+    let seed = penumbra_pq_pool::hex_decode_32_zeroizing(seed_hex.trim()).map_err(err_js)?;
+    let sk = PqSpendKey::from_seed_ref(&*seed);
     let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let total_needed = amount
         .checked_add(fee)
         .ok_or_else(|| err_js("amount + fee overflow"))?;
@@ -1509,7 +1510,7 @@ pub fn pq_prove_escrow_open(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let total_needed = amount
         .checked_add(fee)
         .ok_or_else(|| err_js("amount + fee overflow"))?;
@@ -1607,7 +1608,7 @@ pub fn pq_prove_escrow_release(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, nft_note) = decode_note_dto(escrow_nft_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let asset_id = asset_id_from_denom(asset_denom);
 
     let mut outputs = Vec::new();
@@ -1763,7 +1764,7 @@ pub fn pq_prove_loan_offer_open(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, spend_note) = decode_note_dto(note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let total_needed = amount
         .checked_add(fee)
         .ok_or_else(|| err_js("amount + fee overflow"))?;
@@ -1853,7 +1854,7 @@ pub fn pq_prove_loan_offer_cancel(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, nft_note) = decode_note_dto(nft_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let asset_id = asset_id_from_denom(asset_denom);
     let refund_note = PqNote::new(asset_id, refund_amount, sk.address(0), random_32());
     let plan = PqTransactionPlan {
@@ -1912,7 +1913,7 @@ pub fn pq_prove_margin_open(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, col_note) = decode_note_dto(collateral_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let total_needed = collateral_amount
         .checked_add(fee)
         .ok_or_else(|| err_js("collateral + fee overflow"))?;
@@ -2003,7 +2004,7 @@ pub fn pq_prove_margin_close(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, nft_note) = decode_note_dto(pos_nft_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let payout_asset_id = asset_id_from_denom(payout_asset_denom);
 
     let mut outputs = Vec::new();
@@ -2067,7 +2068,7 @@ pub fn pq_prove_syndicate_subscribe(
     let sk = PqSpendKey::from_seed(seed);
     let (dto, quote_note) = decode_note_dto(quote_note_json)?;
     let path_raw = hex::decode(witness_hex.trim()).map_err(err_js)?;
-    let path: MerklePath = postcard::from_bytes(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_raw).map_err(|e| err_js(format!("{e:?}")))?;
     let total_needed = quote_amount
         .checked_add(fee)
         .ok_or_else(|| err_js("quote + fee overflow"))?;
@@ -2224,7 +2225,7 @@ pub fn pq_try_decrypt_note_memo_range(
             if let Ok(plain) = kem_memo.decrypt_with_ivk_diversified(sk.ivk(), &div, &expected_cm) {
                 if let Ok(payload) = serde_json::from_slice::<EncryptedNotePayload>(&plain) {
                     if let Ok(note_raw) = hex::decode(&payload.note_hex) {
-                        if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
+                        if let Ok(note) = penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&note_raw) {
                             if note.commitment() == expected_cm && sk.owns_address(&note.address) {
                                 let safe_denom =
                                     if asset_id_from_denom(&payload.denom) == note.asset_id {
@@ -2250,7 +2251,7 @@ pub fn pq_try_decrypt_note_memo_range(
 
     // 2. Fallback: symmetric self-send / historical memo scanning.
     let memo: PqEncryptedMemo =
-        postcard::from_bytes(&memo_bytes).map_err(|e| err_js(format!("memo decode: {e:?}")))?;
+        penumbra_pq_pool::postcard_from_bytes_exact(&memo_bytes).map_err(|e| err_js(format!("memo decode: {e:?}")))?;
 
     let mut candidate_keys: Vec<[u8; 32]> = Vec::with_capacity(1 + scan_limit as usize);
     candidate_keys.push(*sk.ivk());
@@ -2262,7 +2263,7 @@ pub fn pq_try_decrypt_note_memo_range(
         if let Ok(plain) = memo.decrypt(&key, &expected_cm) {
             if let Ok(payload) = serde_json::from_slice::<EncryptedNotePayload>(&plain) {
                 if let Ok(note_raw) = hex::decode(&payload.note_hex) {
-                    if let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) {
+                    if let Ok(note) = penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&note_raw) {
                         if note.commitment() == expected_cm && sk.owns_address(&note.address) {
                             let safe_denom = if asset_id_from_denom(&payload.denom) == note.asset_id {
                                 payload.denom
@@ -2409,7 +2410,7 @@ pub fn pq_prove_multi_send(
 
     for (dto, w_hex) in dtos.iter().zip(witness_hexes.iter()) {
         let raw = hex::decode(&dto.note_hex).map_err(err_js)?;
-        let note: PqNote = postcard::from_bytes(&raw).map_err(|e| err_js(format!("{e:?}")))?;
+        let note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&raw).map_err(|e| err_js(format!("{e:?}")))?;
         if let Some(aid) = asset_id_opt {
             if aid != note.asset_id {
                 return Err(err_js("all multi-send inputs must share the same asset_id"));
@@ -2422,7 +2423,7 @@ pub fn pq_prove_multi_send(
             .ok_or_else(|| err_js("input sum overflow"))?;
         let w_bytes = hex::decode(w_hex.trim()).map_err(err_js)?;
         let path: MerklePath =
-            postcard::from_bytes(&w_bytes).map_err(|e| err_js(format!("witness: {e:?}")))?;
+            penumbra_pq_pool::postcard_from_bytes_exact(&w_bytes).map_err(|e| err_js(format!("witness: {e:?}")))?;
         spends.push(SpendPlan {
             note,
             position: dto.position,
@@ -2504,7 +2505,7 @@ pub fn pq_prove_multi_send(
 #[wasm_bindgen]
 pub fn pq_verify_tx_standalone(tx_hex: &str, anchor_hex: &str) -> Result<String, JsValue> {
     let raw = hex::decode(tx_hex.trim()).map_err(err_js)?;
-    let tx: PqTransaction = postcard::from_bytes(&raw).map_err(|e| err_js(format!("{e:?}")))?;
+    let tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(&raw).map_err(|e| err_js(format!("{e:?}")))?;
     let anchor = hex_decode_32(anchor_hex.trim()).map_err(err_js)?;
     let mut anchors = BTreeSet::new();
     anchors.insert(anchor);

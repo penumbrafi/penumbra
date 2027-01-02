@@ -28,8 +28,11 @@ use penumbra_pq_pool::eddy_v2::{
     EddyV2Params, EddyV2PublicKey, MAX_EDDY_SHARE_BYTES,
 };
 use penumbra_pq_pool::{blake3_hash, Hash32};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Hard pre-decode cap on `ReplicatedWireMsg::FlowDecryptShare.share_bytes`.
 pub const MAX_FLOW_DECRYPT_SHARE_WIRE_BYTES: usize = MAX_EDDY_SHARE_BYTES;
@@ -128,19 +131,48 @@ impl SplitMix64 {
     }
 }
 
+/// Exact integer rational comparison of failure rates `a = (fail_a, trials_a)` vs
+/// `b = (fail_b, trials_b)` without floating-point rounding or `u64` overflow.
+/// If `trials == 0`, the rate is treated as `0`.
+fn cmp_failure_rate(a: (usize, usize), b: (usize, usize)) -> std::cmp::Ordering {
+    let (fa, ta) = (a.0 as u128, a.1 as u128);
+    let (fb, tb) = (b.0 as u128, b.1 as u128);
+    match (ta == 0, tb == 0) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if fb == 0 {
+                std::cmp::Ordering::Equal
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, true) => {
+            if fa == 0 {
+                std::cmp::Ordering::Equal
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, false) => (fa * tb).cmp(&(fb * ta)),
+    }
+}
+
 /// Try up to `max_attempts` distinct uncached `threshold`-sized subsets:
 /// 1. Earliest `threshold` arrived shares (canonical fast path when no share is poisoned);
 /// 2. Newest `threshold` arrived shares (evades early poisoned low-index shares);
 /// 3. Disjoint `threshold`-sized arrival chunks;
-/// 4. Leave-one-out replacements on the earliest window, capped to `max_attempts / 4` so the
-///    remaining budget is reserved for multi-drop / suspicion-weighted / seeded search;
-/// 5. Suspicion-weighted multi-drop subsets (excluding highest-failure-count shares first)
-///    followed by deterministic session-seeded fallback combinations and bounded DFS.
+/// 4. Leave-one-out replacements on the earliest window (rotated by a per-collector offset
+///    derived from `session_seed` and `len`), capped to `max_attempts / 4` so the remaining
+///    budget is reserved for multi-drop / suspicion-weighted / seeded search;
+/// 5. Suspicion-weighted multi-drop subsets (ranking by exact rational failure rate so
+///    highest-suspicion shares are excluded first) followed by deterministic session-seeded
+///    fallback combinations and bounded DFS.
 fn collect_candidate_subsets_by_arrival(
     arrival_order: &[u32],
     threshold: usize,
     failed_subsets: &BTreeSet<Vec<u32>>,
     failure_counts: &BTreeMap<u32, usize>,
+    trial_counts: &BTreeMap<u32, usize>,
     session_seed: [u8; 32],
     max_attempts: usize,
 ) -> Vec<(Vec<u32>, Vec<u32>)> {
@@ -210,13 +242,18 @@ fn collect_candidate_subsets_by_arrival(
     }
 
     // 4. Leave-one-out replacements using newest extra shares on the earliest window,
-    //    explicitly capped at `max_attempts / 4` so multi-drop/suspicion search keeps 3/4 budget.
+    //    starting from a per-collector rotated offset so no arrival position is shielded,
+    //    and explicitly capped at `max_attempts / 4` so multi-drop/suspicion search keeps 3/4 budget.
+    let rot = (u64::from_le_bytes(session_seed[0..8].try_into().unwrap()) as usize
+        ^ len.wrapping_mul(31))
+        % threshold;
     let loo_cap = (out.len() + (max_attempts / 4)).min(max_attempts);
     'loo: for extra in (threshold..len).rev() {
-        for drop_idx in 0..threshold {
+        for step in 0..threshold {
             if out.len() >= loo_cap {
                 break 'loo;
             }
+            let drop_idx = (rot + step) % threshold;
             let mut sub: Vec<u32> = arrival_order[..threshold].to_vec();
             sub[drop_idx] = arrival_order[extra];
             push_candidate(sub, failed_subsets, &mut queued, &mut out, loo_cap);
@@ -226,16 +263,24 @@ fn collect_candidate_subsets_by_arrival(
         return out;
     }
 
-    // 5a. Suspicion-weighted multi-drop search: rank ascending by failure participation count
-    //     (breaking ties by preferring newer arrivals), so highest-suspicion shares sit in the
-    //     tail and are excluded first.
-    let mut ranked: Vec<(usize, usize, u32)> = arrival_order
+    // 5a. Suspicion-weighted multi-drop search: rank ascending by exact rational failure rate
+    //     `fail_count / trial_count` (breaking ties by preferring newer arrivals), so
+    //     highest-suspicion shares sit in the tail and are excluded first.
+    let mut ranked: Vec<(usize, usize, usize, u32)> = arrival_order
         .iter()
         .enumerate()
-        .map(|(pos, &idx)| (failure_counts.get(&idx).copied().unwrap_or(0), len - pos, idx))
+        .map(|(pos, &idx)| {
+            let fails = failure_counts.get(&idx).copied().unwrap_or(0);
+            let trials = trial_counts.get(&idx).copied().unwrap_or(0);
+            (fails, trials, len - pos, idx)
+        })
         .collect();
-    ranked.sort_unstable();
-    let by_suspicion: Vec<u32> = ranked.into_iter().map(|(_, _, idx)| idx).collect();
+    ranked.sort_unstable_by(|a, b| {
+        cmp_failure_rate((a.0, a.1), (b.0, b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let by_suspicion: Vec<u32> = ranked.into_iter().map(|(_, _, _, idx)| idx).collect();
     push_candidate(
         by_suspicion[..threshold].to_vec(),
         failed_subsets,
@@ -248,12 +293,15 @@ fn collect_candidate_subsets_by_arrival(
     // pair inside `by_suspicion[..threshold]` with lower-suspicion/extra shares from the tail.
     if threshold >= 2 && len >= threshold + 2 {
         let mut drops = 0usize;
+        let mut probes = 0usize;
         let max_multi = ((max_attempts - out.len()) / 2).max(1);
+        let max_probes = max_attempts.saturating_mul(16);
         'multi: for d1 in (0..threshold).rev() {
             for d2 in (0..d1).rev() {
-                if out.len() >= max_attempts || drops >= max_multi {
+                if out.len() >= max_attempts || drops >= max_multi || probes >= max_probes {
                     break 'multi;
                 }
+                probes += 1;
                 let e1 = by_suspicion[threshold + (drops % (len - threshold))];
                 let e2 = by_suspicion[threshold + ((drops + 1) % (len - threshold))];
                 if e1 == e2 {
@@ -370,6 +418,8 @@ pub enum RevealError {
     OversizedShare { got: usize, max: usize },
     #[error("no reveal session registered for epoch={epoch} height={height}")]
     UnknownSession { epoch: u64, height: u64 },
+    #[error("reveal session already registered with different ciphertext for epoch={epoch} height={height}")]
+    SessionAlreadyRegistered { epoch: u64, height: u64 },
     #[error("pair cap ({max}) exceeded for epoch={epoch} height={height}")]
     TooManyPairsForHeight { epoch: u64, height: u64, max: usize },
     #[error("invalid reveal threshold {threshold} for {committee_size} validators")]
@@ -431,6 +481,8 @@ pub struct RevealSessionSpec {
 #[derive(Clone, Debug)]
 struct RevealSession {
     epoch: u64,
+    height: u64,
+    pair_digest: Hash32,
     pk: EddyV2PublicKey,
     agg_ct: EddyV2Ciphertext,
     ct_digest: Hash32,
@@ -447,6 +499,8 @@ struct RevealSession {
     failed_subsets_order: VecDeque<Vec<u32>>,
     /// Per-validator participation count in failed decryption subsets (for suspicion weighting).
     failure_counts: BTreeMap<u32, usize>,
+    /// Per-validator trial participation count (paired with `failure_counts` for rational rate).
+    trial_counts: BTreeMap<u32, usize>,
     /// Cached exact batch sum `W` once `threshold` valid shares have been combined.
     recovered_sum: Option<u64>,
 }
@@ -458,34 +512,66 @@ impl RevealSession {
         }
         for &idx in &sorted_key {
             *self.failure_counts.entry(idx).or_insert(0) += 1;
+            *self.trial_counts.entry(idx).or_insert(0) += 1;
         }
         while self.failed_subsets.len() >= MAX_FAILED_SUBSET_CACHE {
             let Some(oldest) = self.failed_subsets_order.pop_front() else {
                 break;
             };
             self.failed_subsets.remove(&oldest);
+            for &idx in &oldest {
+                if let Some(cnt) = self.failure_counts.get_mut(&idx) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        self.failure_counts.remove(&idx);
+                    }
+                }
+                if let Some(tcnt) = self.trial_counts.get_mut(&idx) {
+                    *tcnt = tcnt.saturating_sub(1);
+                    if *tcnt == 0 {
+                        self.trial_counts.remove(&idx);
+                    }
+                }
+            }
         }
         self.failed_subsets.insert(sorted_key.clone());
         self.failed_subsets_order.push_back(sorted_key);
     }
 
-    fn session_seed(&self) -> Hash32 {
-        let mut buf = [0u8; 40];
-        buf[..32].copy_from_slice(&self.ct_digest);
-        buf[32..40].copy_from_slice(&self.epoch.to_le_bytes());
-        blake3_hash(b"penumbra2-eddy-v2-reveal-seed-v1", &buf)
+    fn session_seed(&self, collector_secret: &[u8; 32]) -> Hash32 {
+        let mut buf = Zeroizing::new([0u8; 112]);
+        buf[0..32].copy_from_slice(collector_secret);
+        buf[32..64].copy_from_slice(&self.ct_digest);
+        buf[64..72].copy_from_slice(&self.epoch.to_le_bytes());
+        buf[72..80].copy_from_slice(&self.height.to_le_bytes());
+        buf[80..112].copy_from_slice(&self.pair_digest);
+        blake3_hash(b"penumbra2-eddy-v2-reveal-seed-v2", &*buf)
     }
 }
 
 /// Bounded post-finality streaming collector for `FlowDecryptShare` messages.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FlowDecryptCollector {
     config: EddyV2EpochConfig,
+    collector_secret: Zeroizing<[u8; 32]>,
     max_heights: usize,
     max_pairs_per_height: usize,
     sessions: BTreeMap<(u64, u64, Hash32), RevealSession>,
     /// Ordered set of active `(epoch, height)` keys for deterministic oldest-height eviction.
     tracked_heights: BTreeSet<(u64, u64)>,
+}
+
+impl std::fmt::Debug for FlowDecryptCollector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlowDecryptCollector")
+            .field("config", &self.config)
+            .field("collector_secret", &"[REDACTED]")
+            .field("max_heights", &self.max_heights)
+            .field("max_pairs_per_height", &self.max_pairs_per_height)
+            .field("sessions_len", &self.sessions.len())
+            .field("tracked_heights_len", &self.tracked_heights.len())
+            .finish()
+    }
 }
 
 impl FlowDecryptCollector {
@@ -498,14 +584,24 @@ impl FlowDecryptCollector {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_secret(config: EddyV2EpochConfig, secret: [u8; 32]) -> Self {
+        let mut c = Self::new(config);
+        c.collector_secret = Zeroizing::new(secret);
+        c
+    }
+
     /// Create a new collector with explicit height/pair retention caps (used in tests).
     pub fn with_limits(
         config: EddyV2EpochConfig,
         max_heights: usize,
         max_pairs_per_height: usize,
     ) -> Self {
+        let mut collector_secret = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *collector_secret);
         Self {
             config,
+            collector_secret,
             max_heights: max_heights.max(1),
             max_pairs_per_height: max_pairs_per_height.max(1),
             sessions: BTreeMap::new(),
@@ -602,27 +698,36 @@ impl FlowDecryptCollector {
             });
         }
 
+        let ct_digest = spec.agg_ct.digest();
         let key = (spec.epoch, spec.height, spec.pair_digest);
-        if !self.sessions.contains_key(&key) {
-            let pair_count = self
-                .sessions
-                .keys()
-                .filter(|&&(ep, h, _)| ep == spec.epoch && h == spec.height)
-                .count();
-            if pair_count >= self.max_pairs_per_height {
-                return Err(RevealError::TooManyPairsForHeight {
-                    epoch: spec.epoch,
-                    height: spec.height,
-                    max: self.max_pairs_per_height,
-                });
+        if let Some(existing) = self.sessions.get(&key) {
+            if existing.ct_digest == ct_digest {
+                return Ok(());
             }
+            return Err(RevealError::SessionAlreadyRegistered {
+                epoch: spec.epoch,
+                height: spec.height,
+            });
+        }
+        let pair_count = self
+            .sessions
+            .keys()
+            .filter(|&&(ep, h, _)| ep == spec.epoch && h == spec.height)
+            .count();
+        if pair_count >= self.max_pairs_per_height {
+            return Err(RevealError::TooManyPairsForHeight {
+                epoch: spec.epoch,
+                height: spec.height,
+                max: self.max_pairs_per_height,
+            });
         }
 
-        let ct_digest = spec.agg_ct.digest();
         self.sessions.insert(
             key,
             RevealSession {
                 epoch: spec.epoch,
+                height: spec.height,
+                pair_digest: spec.pair_digest,
                 pk: spec.pk,
                 agg_ct: spec.agg_ct,
                 ct_digest,
@@ -634,6 +739,7 @@ impl FlowDecryptCollector {
                 failed_subsets: BTreeSet::new(),
                 failed_subsets_order: VecDeque::new(),
                 failure_counts: BTreeMap::new(),
+                trial_counts: BTreeMap::new(),
                 recovered_sum: None,
             },
         );
@@ -746,12 +852,13 @@ impl FlowDecryptCollector {
             .iter()
             .map(|(&idx, &c)| (idx, c))
             .collect();
-        let session_seed = session.session_seed();
+        let session_seed = session.session_seed(&self.collector_secret);
         let candidate_subsets = collect_candidate_subsets_by_arrival(
             &session.arrival_order,
             session.threshold,
             &session.failed_subsets,
             &session.failure_counts,
+            &session.trial_counts,
             session_seed,
             MAX_REVEAL_SUBSET_ATTEMPTS,
         );
@@ -781,6 +888,10 @@ impl FlowDecryptCollector {
                 Ok(sum) => {
                     recovered = Some(sum);
                     break;
+                }
+                Err(e @ EddyV2Error::InvalidParams(_)) => {
+                    // Configuration/parameter errors are not attributable to validator shares.
+                    last_err = Some(e);
                 }
                 Err(e) => {
                     session.record_failed_subset(sorted_key);
@@ -1737,7 +1848,208 @@ mod tests {
         assert_eq!(session.failed_subsets.len(), MAX_FAILED_SUBSET_CACHE);
         assert!(session.failed_subsets.contains(&vec![0]));
         assert!(!session.failed_subsets.contains(&vec![5]));
-        // Failure counts tracked participation.
-        assert_eq!(session.failure_counts.get(&0), Some(&2));
+        // Exact conservation: evicted entries have their counts decremented and removed at 0.
+        assert_eq!(session.failure_counts.get(&0), Some(&1));
+        assert_eq!(session.trial_counts.get(&0), Some(&1));
+        assert_eq!(session.failure_counts.get(&5), None);
+        assert_eq!(session.trial_counts.get(&5), None);
+        assert_eq!(session.failure_counts.len(), MAX_FAILED_SUBSET_CACHE);
+        assert_eq!(session.trial_counts.len(), MAX_FAILED_SUBSET_CACHE);
+    }
+
+    #[test]
+    fn collector_secret_varies_probe_sequence_and_is_redacted_in_debug() {
+        let epoch = 4u64;
+        let height = 10u64;
+        let pair = test_pair();
+        let (pk, _sk, agg_ct, commitments, _sum, _rng) =
+            setup_4node_t3_fixture(0xE4_00A1, epoch, &[10]);
+        let cfg = EddyV2EpochConfig {
+            activation_epoch: Some(epoch),
+        };
+        let c1 = FlowDecryptCollector::new_with_secret(cfg, [0x11; 32]);
+        let c2 = FlowDecryptCollector::new_with_secret(cfg, [0x22; 32]);
+        assert!(format!("{c1:?}").contains("[REDACTED]"));
+
+        let mut c1 = c1;
+        let mut c2 = c2;
+        for c in [&mut c1, &mut c2] {
+            c.register_session(RevealSessionSpec {
+                epoch,
+                height,
+                pair_digest: pair,
+                pk: pk.clone(),
+                agg_ct: agg_ct.clone(),
+                threshold: 3,
+                share_commitments: commitments.clone(),
+                combine_mode: ShareCombineMode::LagrangeDynamic,
+            })
+            .unwrap();
+        }
+        let s1 = c1.sessions.get(&(epoch, height, pair)).unwrap();
+        let s2 = c2.sessions.get(&(epoch, height, pair)).unwrap();
+        let seed1 = s1.session_seed(&c1.collector_secret);
+        let seed2 = s2.session_seed(&c2.collector_secret);
+        assert_ne!(seed1, seed2);
+
+        let arrival: Vec<u32> = (0..16).collect();
+        let empty_set = BTreeSet::new();
+        let empty_map = BTreeMap::new();
+        let p1 = collect_candidate_subsets_by_arrival(&arrival, 8, &empty_set, &empty_map, &empty_map, seed1, 32);
+        let p2 = collect_candidate_subsets_by_arrival(&arrival, 8, &empty_set, &empty_map, &empty_map, seed2, 32);
+        assert_ne!(p1, p2);
+    }
+
+    #[test]
+    fn suspicion_ranking_uses_rational_failure_rate_and_rotates_loo_offset() {
+        // Validator 0: 1 failure / 10 trials (10%), Validator 1: 1 failure / 2 trials (50%).
+        let arrival: Vec<u32> = vec![0, 1, 2, 3, 4, 5];
+        let mut fails = BTreeMap::new();
+        let mut trials = BTreeMap::new();
+        fails.insert(0, 1);
+        trials.insert(0, 10);
+        fails.insert(1, 1);
+        trials.insert(1, 2);
+        let empty_set = BTreeSet::new();
+
+        // Mark early/newest/disjoint chunks as already failed so Step 5a runs cleanly.
+        let mut failed = empty_set;
+        failed.insert(vec![0, 1, 2]);
+        failed.insert(vec![3, 4, 5]);
+        let cands = collect_candidate_subsets_by_arrival(&arrival, 3, &failed, &fails, &trials, [0x33; 32], 32);
+        // Step 5a must exclude validator 1 (50%) ahead of validator 0 (10%)!
+        let pos_drop1 = cands.iter().position(|(_, k)| !k.contains(&1) && k.contains(&0));
+        assert!(pos_drop1.is_some());
+
+        // Check that Step 4 leave-one-out drop_idx rotates across different seeds (no shielding).
+        let mut first_dropped = BTreeSet::new();
+        for seed_byte in 0u8..32 {
+            let cs = collect_candidate_subsets_by_arrival(
+                &arrival,
+                3,
+                &failed,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                [seed_byte; 32],
+                8,
+            );
+            // First candidate after skipped Steps 1-3 is the first Step 4 LOO replacement on [0,1,2].
+            if let Some((_, k)) = cs.first() {
+                for idx in 0..3u32 {
+                    if !k.contains(&idx) {
+                        first_dropped.insert(idx);
+                    }
+                }
+            }
+        }
+        assert!(first_dropped.len() > 1, "LOO drop_idx should rotate across seeds, got {first_dropped:?}");
+    }
+
+    #[test]
+    fn register_session_preserves_matching_and_rejects_conflicting_ct() {
+        let epoch = 5u64;
+        let height = 12u64;
+        let pair = test_pair();
+        let (pk, sk_shares, agg_ct, commitments, _sum, mut rng) =
+            setup_4node_t3_fixture(0xE4_00B2, epoch, &[42]);
+        let mut collector = FlowDecryptCollector::new(EddyV2EpochConfig {
+            activation_epoch: Some(epoch),
+        });
+        let spec = RevealSessionSpec {
+            epoch,
+            height,
+            pair_digest: pair,
+            pk: pk.clone(),
+            agg_ct: agg_ct.clone(),
+            threshold: 3,
+            share_commitments: commitments.clone(),
+            combine_mode: ShareCombineMode::LagrangeDynamic,
+        };
+        collector.register_session(spec.clone()).unwrap();
+
+        let s0 = pre_decrypt_with_rng(&pk.params, &sk_shares[0], &agg_ct, &mut rng)
+            .unwrap()
+            .to_postcard_bytes()
+            .unwrap();
+        assert!(matches!(
+            collector.admit_share_bytes(Some(0), epoch, height, pair, &s0),
+            Ok(RevealOutcome::Admitted { valid_count: 1, .. })
+        ));
+
+        // Duplicate registration with identical ciphertext preserves collected shares.
+        collector.register_session(spec).unwrap();
+        assert_eq!(collector.valid_share_count(epoch, height, &pair), 1);
+
+        // Conflicting ciphertext for the same (epoch, height, pair_digest) is rejected.
+        let mut other_ct = agg_ct;
+        other_ct.c2 = other_ct.c2.wrapping_add(1);
+        let conflict = RevealSessionSpec {
+            epoch,
+            height,
+            pair_digest: pair,
+            pk,
+            agg_ct: other_ct,
+            threshold: 3,
+            share_commitments: commitments,
+            combine_mode: ShareCombineMode::LagrangeDynamic,
+        };
+        assert_eq!(
+            collector.register_session(conflict),
+            Err(RevealError::SessionAlreadyRegistered { epoch, height })
+        );
+        assert_eq!(collector.valid_share_count(epoch, height, &pair), 1);
+    }
+
+    #[test]
+    fn invalid_params_decrypt_error_does_not_increment_failure_counts() {
+        let epoch = 6u64;
+        let height = 13u64;
+        let pair = test_pair();
+        let (pk, sk_shares, agg_ct, commitments, _sum, mut rng) =
+            setup_4node_t3_fixture(0xE4_00C3, epoch, &[7]);
+        let mut collector = FlowDecryptCollector::new(EddyV2EpochConfig {
+            activation_epoch: Some(epoch),
+        });
+        collector
+            .register_session(RevealSessionSpec {
+                epoch,
+                height,
+                pair_digest: pair,
+                pk: pk.clone(),
+                agg_ct: agg_ct.clone(),
+                threshold: 3,
+                share_commitments: commitments,
+                combine_mode: ShareCombineMode::LagrangeDynamic,
+            })
+            .unwrap();
+        // Force InvalidParams("scaled delta exceeds u64") by setting delta = u64::MAX.
+        collector
+            .sessions
+            .get_mut(&(epoch, height, pair))
+            .unwrap()
+            .pk
+            .params
+            .delta = u64::MAX;
+
+        // Use non-contiguous indices [0, 1, 3] so common_den = 3 and 3 * u64::MAX overflows u64.
+        for (pos, idx) in [0usize, 1, 3].into_iter().enumerate() {
+            let wire = pre_decrypt_with_rng(&pk.params, &sk_shares[idx], &agg_ct, &mut rng)
+                .unwrap()
+                .to_postcard_bytes()
+                .unwrap();
+            let res = collector.admit_share_bytes(Some(idx), epoch, height, pair, &wire);
+            if pos < 2 {
+                assert!(matches!(res, Ok(RevealOutcome::Admitted { .. })));
+            } else {
+                assert!(
+                    matches!(res, Err(RevealError::DecryptFailed(EddyV2Error::InvalidParams(_)))),
+                    "unexpected result: {res:?}"
+                );
+            }
+        }
+        let session = collector.sessions.get(&(epoch, height, pair)).unwrap();
+        assert!(session.failure_counts.is_empty());
+        assert!(session.trial_counts.is_empty());
+        assert!(session.failed_subsets.is_empty());
     }
 }

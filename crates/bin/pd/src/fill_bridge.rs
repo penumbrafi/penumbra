@@ -180,32 +180,57 @@ fn encrypt_note_memo(key: &[u8; 32], denom: &str, note: &PqNote) -> Result<Strin
 }
 
 fn load_or_create_seed(path: &Path) -> Result<[u8; 32]> {
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(path)
-                .with_context(|| format!("stat seed file {}", path.display()))?
-                .permissions()
-                .mode();
-            if (mode & 0o077) != 0 {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    match opts.open(path) {
+        Ok(mut file) => {
+            let meta = file
+                .metadata()
+                .with_context(|| format!("stat seed file {}", path.display()))?;
+            if !meta.file_type().is_file() {
                 return Err(anyhow::anyhow!(
-                    "seed file {} has insecure permissions {:04o}; expected 0600",
-                    path.display(),
-                    mode & 0o777
+                    "refusing to load non-regular seed file {}",
+                    path.display()
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = meta.permissions().mode();
+                if (mode & 0o077) != 0 {
+                    return Err(anyhow::anyhow!(
+                        "seed file {} has insecure permissions {:04o}; expected 0600",
+                        path.display(),
+                        mode & 0o777
+                    ));
+                }
+            }
+            let mut raw = zeroize::Zeroizing::new(String::new());
+            file.read_to_string(&mut raw)
+                .with_context(|| format!("read seed file {}", path.display()))?;
+            let bytes = zeroize::Zeroizing::new(
+                hex_to_bytes(raw.trim()).map_err(|_| anyhow::anyhow!("invalid seed file hex"))?,
+            );
+            let arr = zeroize::Zeroizing::new(
+                <[u8; 32]>::try_from(bytes.as_slice())
+                    .map_err(|_| anyhow::anyhow!("seed file must contain 32-byte hex"))?,
+            );
+            return Ok(*arr);
         }
-        let raw = zeroize::Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read seed file {}", path.display()))?,
-        );
-        let bytes = zeroize::Zeroizing::new(hex_to_bytes(raw.trim())?);
-        let arr = zeroize::Zeroizing::new(
-            <[u8; 32]>::try_from(bytes.as_slice())
-                .map_err(|_| anyhow::anyhow!("seed file must contain 32-byte hex"))?,
-        );
-        return Ok(*arr);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("open seed file {}", path.display()));
+        }
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

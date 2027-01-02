@@ -206,6 +206,17 @@ pub fn verify_qmdb_inclusion(
     Ok(())
 }
 
+/// Deserialize a postcard value while rejecting any trailing unconsumed bytes.
+fn postcard_from_bytes_exact<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<T, postcard::Error> {
+    let (val, rest) = postcard::take_from_bytes(bytes)?;
+    if !rest.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(val)
+}
+
 /// Bounded decode + verify helper for raw postcard-encoded [`QmdbInclusionProof`] bytes.
 pub fn verify_qmdb_inclusion_bytes(
     expected_qmdb_root: &Hash32,
@@ -217,6 +228,6 @@ pub fn verify_qmdb_inclusion_bytes(
         return Err(VerifyError::PayloadTooLarge);
     }
     let proof: QmdbInclusionProof =
-        postcard::from_bytes(proof_bytes).map_err(|_| VerifyError::CodecError)?;
+        postcard_from_bytes_exact(proof_bytes).map_err(|_| VerifyError::CodecError)?;
     verify_qmdb_inclusion(expected_qmdb_root, key, value, &proof)
 }

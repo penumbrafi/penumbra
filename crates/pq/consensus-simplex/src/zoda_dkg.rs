@@ -440,7 +440,7 @@ pub struct DkgCommitment {
 }
 
 /// One validator's private share from a single dealer + BLAKE3 Merkle inclusion proof.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DkgShard {
     pub dealer_id: u32,
     /// 1-based exceptional evaluation point index (`1..=n`).
@@ -453,21 +453,44 @@ pub struct DkgShard {
     pub merkle_proof: Vec<(Hash32, bool)>,
 }
 
+impl std::fmt::Debug for DkgShard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DkgShard")
+            .field("dealer_id", &self.dealer_id)
+            .field("share_index", &self.share_index)
+            .field("secret_evals", &"[REDACTED]")
+            .field("blind_evals", &"[REDACTED]")
+            .field("merkle_proof_len", &self.merkle_proof.len())
+            .finish()
+    }
+}
+
 impl Drop for DkgShard {
     fn drop(&mut self) {
         zeroize_gr64(&mut self.secret_evals);
+        zeroize_gr64(&mut self.blind_evals);
     }
 }
 
 /// Complete dealer output: public commitment + `n` per-validator shards.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DkgDeal {
     pub commitment: DkgCommitment,
     pub shards: Vec<DkgShard>,
 }
 
+impl std::fmt::Debug for DkgDeal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DkgDeal")
+            .field("commitment", &self.commitment)
+            .field("shards", &"[REDACTED]")
+            .field("shards_len", &self.shards.len())
+            .finish()
+    }
+}
+
 /// Aggregated committee state after disqualifying invalid dealers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitteeKeyShares {
     pub config: DkgConfig,
     /// Verified dealers included in the committee sum (sorted).
@@ -476,6 +499,18 @@ pub struct CommitteeKeyShares {
     pub disqualified_dealers: Vec<u32>,
     /// Aggregated threshold share for each validator index `1..=n`.
     pub shares: BTreeMap<usize, Vec<Gr64>>,
+}
+
+impl std::fmt::Debug for CommitteeKeyShares {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommitteeKeyShares")
+            .field("config", &self.config)
+            .field("accepted_dealers", &self.accepted_dealers)
+            .field("disqualified_dealers", &self.disqualified_dealers)
+            .field("shares", &"[REDACTED]")
+            .field("shares_len", &self.shares.len())
+            .finish()
+    }
 }
 
 impl Drop for CommitteeKeyShares {
@@ -960,6 +995,10 @@ pub fn aggregate_committee(
 
     for deal in deals {
         let dealer_id = deal.commitment.dealer_id;
+        // Ignore out-of-range dealer IDs so unauthenticated callers cannot grow `disqualified_set`.
+        if (dealer_id as usize) > cfg.n {
+            continue;
+        }
         if seen_dealers.contains(&dealer_id) {
             // Duplicate deal after an accepted deal from same dealer: ignore.
             continue;
@@ -1082,6 +1121,9 @@ pub fn apply_zero_offset_refresh(
 
     for deal in offset_deals {
         let did = deal.commitment.dealer_id;
+        if (did as usize) > refresh_cfg.n {
+            continue;
+        }
         if seen.contains(&did) {
             continue;
         }
@@ -1511,14 +1553,14 @@ mod tests {
             secret_dim: 2,
         };
         let secret = vec![77u64, 88u64];
-        let honest = deal_secret_with_seed(5, &secret, cfg, [0x55; 32]).unwrap();
+        let honest = deal_secret_with_seed(4, &secret, cfg, [0x55; 32]).unwrap();
         let mut spoof = honest.clone();
         spoof.shards[0].secret_evals[0] = spoof.shards[0].secret_evals[0].add(&Gr64::ONE);
         assert!(!verify_deal(&spoof, &cfg));
         assert!(verify_deal(&honest, &cfg));
 
         let comm = aggregate_committee(&[spoof, honest], cfg).unwrap();
-        assert_eq!(comm.accepted_dealers, vec![5]);
+        assert_eq!(comm.accepted_dealers, vec![4]);
         assert!(comm.disqualified_dealers.is_empty());
 
         let subset: Vec<(usize, Vec<Gr64>)> = vec![1, 2, 3]
@@ -1529,10 +1571,10 @@ mod tests {
 
         // Same invariant holds for apply_zero_offset_refresh.
         let refresh_cfg = DkgConfig { epoch: 1, ..cfg };
-        let honest_off = deal_zero_offset(5, refresh_cfg).unwrap();
-        let spoof_off = deal_secret(5, &[42, 0], refresh_cfg).unwrap();
+        let honest_off = deal_zero_offset(4, refresh_cfg).unwrap();
+        let spoof_off = deal_secret(4, &[42, 0], refresh_cfg).unwrap();
         let refreshed = apply_zero_offset_refresh(&comm, &[spoof_off, honest_off], 1).unwrap();
-        assert_eq!(refreshed.accepted_dealers, vec![5]);
+        assert_eq!(refreshed.accepted_dealers, vec![4]);
         assert!(refreshed.disqualified_dealers.is_empty());
         let subset_after: Vec<(usize, Vec<Gr64>)> = vec![1, 3, 4]
             .into_iter()
@@ -1630,5 +1672,35 @@ mod tests {
             assert!(share.iter().all(|e| *e == Gr64::ZERO));
         }
         drop(comm);
+    }
+
+    #[test]
+    fn debug_redacts_secret_dkg_structures_and_ignores_oob_dealers() {
+        let cfg = DkgConfig {
+            epoch: 1,
+            k: 2,
+            n: 3,
+            secret_dim: 2,
+        };
+        let deal = deal_secret_with_seed(1, &[0xDEAD_BEEF_1234_5678, 0xCAFE_BABE_8765_4321], cfg, [0x77; 32]).unwrap();
+        let shard = &deal.shards[0];
+        let shard_dbg = format!("{shard:?}");
+        assert!(shard_dbg.contains("[REDACTED]"));
+        assert!(!shard_dbg.contains(&format!("{:?}", shard.secret_evals[0])));
+        assert!(!shard_dbg.contains(&format!("{:?}", shard.blind_evals[0])));
+
+        let deal_dbg = format!("{deal:?}");
+        assert!(deal_dbg.contains("[REDACTED]"));
+
+        // Out-of-range dealer IDs (cfg.n + 1 and u32::MAX) are ignored without growing disqualified_dealers.
+        let oob1 = deal_secret_with_seed(4, &[1, 2], cfg, [0x11; 32]).unwrap();
+        let oob2 = deal_secret_with_seed(u32::MAX, &[3, 4], cfg, [0x22; 32]).unwrap();
+        let comm = aggregate_committee(&[oob1, oob2, deal], cfg).unwrap();
+        assert_eq!(comm.accepted_dealers, vec![1]);
+        assert!(comm.disqualified_dealers.is_empty());
+
+        let comm_dbg = format!("{comm:?}");
+        assert!(comm_dbg.contains("[REDACTED]"));
+        assert!(!comm_dbg.contains(&format!("{:?}", comm.shares[&1][0])));
     }
 }

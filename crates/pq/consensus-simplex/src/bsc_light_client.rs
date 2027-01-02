@@ -800,8 +800,21 @@ impl BscLightClientStore {
             return Err(BscLcError::Io(format!("rename: {e}")));
         }
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(dir) = std::fs::File::open(parent) {
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            #[cfg(unix)]
+            {
+                let dir = std::fs::File::open(dir_path)
+                    .map_err(|e| BscLcError::Io(format!("open dir {}: {e}", dir_path.display())))?;
+                dir.sync_all()
+                    .map_err(|e| BscLcError::Io(format!("sync dir {}: {e}", dir_path.display())))?;
+            }
+            #[cfg(not(unix))]
+            {
+                if let Ok(dir) = std::fs::File::open(dir_path) {
                     let _ = dir.sync_all();
                 }
             }

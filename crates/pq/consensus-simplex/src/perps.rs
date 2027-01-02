@@ -676,9 +676,34 @@ impl ShieldedPerpEngine {
                     (i128::MIN / 2) / MICRO
                 }
             });
+        let (max_leverage, insurance_avail) = {
+            let m = self
+                .markets
+                .get(&market_id)
+                .ok_or_else(|| PerpError::MarketNotFound(market_id.clone()))?;
+            (m.max_leverage, m.insurance_fund_micro)
+        };
         let funding_owed: i128 = if pos.is_long { raw_funding } else { -raw_funding };
+        let (effective_funding_owed, insurance_debit, uncovered_rebate, collected_funding): (
+            i128,
+            u64,
+            u64,
+            u64,
+        ) = if funding_owed < 0 {
+            let rebate = (-funding_owed).unsigned_abs().min(u64::MAX as u128) as u64;
+            let paid = rebate.min(insurance_avail);
+            let uncovered = rebate.saturating_sub(paid);
+            (-(paid as i128), paid, uncovered, 0)
+        } else {
+            let avail_for_funding = ((pos.margin_micro as i128) + price_pnl).max(0);
+            let collected = funding_owed
+                .min(avail_for_funding)
+                .unsigned_abs()
+                .min(u64::MAX as u128) as u64;
+            (funding_owed, 0, 0, collected)
+        };
         let max_loss = -(pos.margin_micro as i128);
-        let raw_pnl = price_pnl - funding_owed;
+        let raw_pnl = price_pnl - effective_funding_owed;
         let clamped_pnl = raw_pnl.max(max_loss);
         let payout = ((pos.margin_micro as i128) + clamped_pnl).clamp(0, u64::MAX as i128) as u64;
 
@@ -691,13 +716,6 @@ impl ShieldedPerpEngine {
         commit_input.extend_from_slice(&payout.to_le_bytes());
         commit_input.extend_from_slice(&blinding);
         let commitment = blake3_hash(b"penumbra2-perp-close-v1", &commit_input);
-        let max_leverage = {
-            let m = self
-                .markets
-                .get(&market_id)
-                .ok_or_else(|| PerpError::MarketNotFound(market_id.clone()))?;
-            m.max_leverage
-        };
         let proof = prove_and_verify_perp_hvzk(
             3,
             &pos.market_id,
@@ -720,7 +738,7 @@ impl ShieldedPerpEngine {
         pos.realized_pnl_micro = clamped_pnl.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         pos.funding_paid_micro = pos
             .funding_paid_micro
-            .saturating_add(funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+            .saturating_add(effective_funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
         pos.payout_micro = payout;
         pos.status = if clamped_pnl <= max_loss && raw_pnl < max_loss {
             "liquidated".to_string()
@@ -737,6 +755,16 @@ impl ShieldedPerpEngine {
         let result = pos.clone();
 
         if let Some(mkt) = self.markets.get_mut(&market_id) {
+            if insurance_debit > 0 {
+                mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_sub(insurance_debit);
+            }
+            if uncovered_rebate > 0 {
+                mkt.bad_debt_micro = mkt.bad_debt_micro.saturating_add(uncovered_rebate);
+            }
+            if collected_funding > 0 {
+                mkt.insurance_fund_micro =
+                    mkt.insurance_fund_micro.saturating_add(collected_funding);
+            }
             if raw_pnl < max_loss {
                 let bad_debt = (max_loss - raw_pnl).unsigned_abs().min(u64::MAX as u128) as u64;
                 let prev_insurance = mkt.insurance_fund_micro;
@@ -1211,5 +1239,21 @@ mod tests {
         assert!(eng.markets["BD-USDC"].bad_debt_micro > 0);
         let remaining = eng.socialize_bad_debt("BD-USDC").unwrap();
         assert_eq!(remaining, eng.markets["BD-USDC"].bad_debt_micro);
+
+        // close_position_at MUST cap negative funding payouts to insurance_fund_micro and debit it.
+        let (rx_pos, _) = eng
+            .open_position_at("BD-USDC", false, 10_000_000, 5.0, 2, 4_000_000)
+            .unwrap();
+        {
+            let m = eng.markets.get_mut("BD-USDC").unwrap();
+            m.insurance_fund_micro = 500;
+            m.bad_debt_micro = 0;
+            m.cumulative_funding_micro = m.cumulative_funding_micro.saturating_add(200_000);
+        }
+        let closed = eng.close_position_at(rx_pos.id, 4_000_000).unwrap();
+        // notional = 10_000_000 * 5x = 50_000_000; raw rebate = 50_000_000 * 200_000 / 1_000_000 = 10_000_000; only 500 is backed!
+        assert_eq!(closed.payout_micro, rx_pos.margin_micro + 500);
+        assert_eq!(eng.markets["BD-USDC"].insurance_fund_micro, 0);
+        assert_eq!(eng.markets["BD-USDC"].bad_debt_micro, 9_999_500);
     }
 }

@@ -52,30 +52,174 @@ theorem mainnet_policy_blocks_public_mint (tx : TxKind) (hpub : isPublicSubmit t
   | consensusLegacyMigrateMint _ => simp [isPublicSubmit] at hpub
   | consensusExternalBridgeMint _ => simp [isPublicSubmit] at hpub
 
-/-- Abstract state of the `InteropTurnstile` pre-pool admission manhole. -/
+/-- Abstract asset bucket distinguishing native `upenumbra` returns from wrapped foreign assets. -/
+inductive InteropAssetKind
+  | nativeUm
+  | wrappedForeign
+  deriving DecidableEq
+
+/-- Abstract state of the `InteropTurnstile` pre-pool admission manhole mirroring
+    `crates/pq/consensus-simplex/src/interop_turnstile.rs` (`exported_um_by_chain`,
+    per-bucket circuit breaker, and rolling epoch velocity cap). -/
 structure InteropTurnstileState where
   claimedNullifiers : List Nat
   bridgePaused : Bool
+  bucketBreakerTripped : Bool
   bridgeSupplyCap : Nat
   bridgedSupply : Nat
+  exportedUmByChain : Nat
+  nativeUmTotalReturned : Nat
+  epochWindowId : Nat
+  epochMinted : Nat
+  maxEpochMint : Nat
 
-/-- Transition validity invariant for `InteropTurnstile`. -/
+/-- Transition validity invariant for `InteropTurnstile`:
+    wrapped foreign supply stays within `bridgeSupplyCap`, and rolling per-epoch minting stays
+    within `maxEpochMint`. Native `upenumbra` returns are bounded by `exportedUmByChain` and
+    `maxEpochMint` rather than a lifetime `bridgeSupplyCap`. -/
 def InteropTurnstileState.inv (t : InteropTurnstileState) : Prop :=
-  t.bridgedSupply ≤ t.bridgeSupplyCap
+  t.bridgedSupply ≤ t.bridgeSupplyCap ∧
+  t.epochMinted ≤ t.maxEpochMint
 
-/-- Pre-pool `InteropTurnstile` admission step: guards `bridgePaused = false`,
-    `0 < amt`, nullifier uniqueness, and `bridgedSupply + amt ≤ bridgeSupplyCap`. -/
+/-- Pre-pool `InteropTurnstile` admission step:
+    - `admitBridgeMint` (wrapped foreign assets): enforces pause, breaker, nullifier uniqueness,
+      `0 < amt`, `bridgedSupply + amt ≤ bridgeSupplyCap`, and rolling epoch velocity cap.
+    - `recordOutboundExport`: records real outbound native `upenumbra` into `exportedUmByChain`.
+    - `admitNativeUmReturn`: enforces pause, breaker, nullifier uniqueness, `0 < amt`,
+      `amt ≤ exportedUmByChain`, and rolling epoch velocity cap WITHOUT incrementing `bridgedSupply`
+      (matching P4-R4-03).
+    - `pause` / `tripBreaker`: halt further mints/returns. -/
 inductive TurnstileStep : InteropTurnstileState → InteropTurnstileState → Nat → Nat → Prop
-  | admitBridgeMint (t : InteropTurnstileState) (nf amt : Nat)
+  | admitBridgeMint (t : InteropTurnstileState) (nf amt epoch : Nat)
       (hnotPaused : t.bridgePaused = false)
+      (hnotTripped : t.bucketBreakerTripped = false)
       (hfresh : nf ∉ t.claimedNullifiers)
       (hpos : 0 < amt)
-      (hcap : t.bridgedSupply + amt ≤ t.bridgeSupplyCap) :
+      (hcap : t.bridgedSupply + amt ≤ t.bridgeSupplyCap)
+      (hepochGe : epoch ≥ t.epochWindowId)
+      (hvel : (if epoch > t.epochWindowId then 0 else t.epochMinted) + amt ≤ t.maxEpochMint) :
       TurnstileStep t { t with
         claimedNullifiers := nf :: t.claimedNullifiers
-        bridgedSupply := t.bridgedSupply + amt } nf amt
+        bridgedSupply := t.bridgedSupply + amt
+        epochWindowId := if epoch > t.epochWindowId then epoch else t.epochWindowId
+        epochMinted := (if epoch > t.epochWindowId then 0 else t.epochMinted) + amt } nf amt
+  | recordOutboundExport (t : InteropTurnstileState) (nf amt : Nat)
+      (hnotPaused : t.bridgePaused = false)
+      (hpos : 0 < amt) :
+      TurnstileStep t { t with exportedUmByChain := t.exportedUmByChain + amt } nf amt
+  | admitNativeUmReturn (t : InteropTurnstileState) (nf amt epoch : Nat)
+      (hnotPaused : t.bridgePaused = false)
+      (hnotTripped : t.bucketBreakerTripped = false)
+      (hfresh : nf ∉ t.claimedNullifiers)
+      (hpos : 0 < amt)
+      (hbacked : amt ≤ t.exportedUmByChain)
+      (hepochGe : epoch ≥ t.epochWindowId)
+      (hvel : (if epoch > t.epochWindowId then 0 else t.epochMinted) + amt ≤ t.maxEpochMint) :
+      TurnstileStep t { t with
+        claimedNullifiers := nf :: t.claimedNullifiers
+        exportedUmByChain := t.exportedUmByChain - amt
+        nativeUmTotalReturned := t.nativeUmTotalReturned + amt
+        epochWindowId := if epoch > t.epochWindowId then epoch else t.epochWindowId
+        epochMinted := (if epoch > t.epochWindowId then 0 else t.epochMinted) + amt } nf amt
   | pause (t : InteropTurnstileState) (nf amt : Nat) :
       TurnstileStep t { t with bridgePaused := true } nf amt
+  | tripBreaker (t : InteropTurnstileState) (nf amt : Nat) :
+      TurnstileStep t { t with bucketBreakerTripped := true } nf amt
+
+/-- Every `TurnstileStep` preserves `InteropTurnstileState.inv`. -/
+theorem turnstile_step_preserves_inv {t t' : InteropTurnstileState} {nf amt : Nat}
+    (hinv : t.inv) (hstep : TurnstileStep t t' nf amt) : t'.inv := by
+  obtain ⟨hbc, hvel_old⟩ := hinv
+  cases hstep with
+  | admitBridgeMint _ _ _ _ _ _ _ hcap _ hvel => exact ⟨hcap, hvel⟩
+  | recordOutboundExport _ _ _ _ => exact ⟨hbc, hvel_old⟩
+  | admitNativeUmReturn _ _ _ _ _ _ _ _ _ hvel => exact ⟨hbc, hvel⟩
+  | pause _ _ => exact ⟨hbc, hvel_old⟩
+  | tripBreaker _ _ => exact ⟨hbc, hvel_old⟩
+
+/-- Native `upenumbra` returns conserve backing (`exportedUmByChain` decreases by exact `amt`)
+    and never pollute the wrapped foreign `bridgedSupply` bucket. -/
+theorem turnstile_native_um_return_bounded_by_export
+    (t : InteropTurnstileState) (nf amt epoch : Nat)
+    (hnotPaused : t.bridgePaused = false)
+    (hnotTripped : t.bucketBreakerTripped = false)
+    (hfresh : nf ∉ t.claimedNullifiers)
+    (hpos : 0 < amt)
+    (hbacked : amt ≤ t.exportedUmByChain)
+    (hepochGe : epoch ≥ t.epochWindowId)
+    (hvel : (if epoch > t.epochWindowId then 0 else t.epochMinted) + amt ≤ t.maxEpochMint) :
+    let t' : InteropTurnstileState := { t with
+      claimedNullifiers := nf :: t.claimedNullifiers
+      exportedUmByChain := t.exportedUmByChain - amt
+      nativeUmTotalReturned := t.nativeUmTotalReturned + amt
+      epochWindowId := if epoch > t.epochWindowId then epoch else t.epochWindowId
+      epochMinted := (if epoch > t.epochWindowId then 0 else t.epochMinted) + amt }
+    TurnstileStep t t' nf amt ∧
+    amt ≤ t.exportedUmByChain ∧
+    t'.exportedUmByChain + amt = t.exportedUmByChain ∧
+    t'.bridgedSupply = t.bridgedSupply := by
+  refine ⟨TurnstileStep.admitNativeUmReturn t nf amt epoch hnotPaused hnotTripped hfresh hpos
+            hbacked hepochGe hvel, hbacked, ?_, rfl⟩
+  dsimp only
+  omega
+
+/-- Even when cumulative `nativeUmTotalReturned` already equals or exceeds `bridgeSupplyCap`,
+    a backed native `upenumbra` return within the epoch velocity cap is still admitted. -/
+theorem turnstile_native_um_return_allows_exceeding_supply_cap
+    (t : InteropTurnstileState) (nf amt epoch : Nat)
+    (hnotPaused : t.bridgePaused = false)
+    (hnotTripped : t.bucketBreakerTripped = false)
+    (hfresh : nf ∉ t.claimedNullifiers)
+    (hpos : 0 < amt)
+    (hbacked : amt ≤ t.exportedUmByChain)
+    (hrollover : epoch > t.epochWindowId)
+    (hvelAmt : amt ≤ t.maxEpochMint)
+    (hoverCap : t.nativeUmTotalReturned + amt > t.bridgeSupplyCap) :
+    let t' : InteropTurnstileState := { t with
+      claimedNullifiers := nf :: t.claimedNullifiers
+      exportedUmByChain := t.exportedUmByChain - amt
+      nativeUmTotalReturned := t.nativeUmTotalReturned + amt
+      epochWindowId := epoch
+      epochMinted := amt }
+    TurnstileStep t t' nf amt ∧
+    t'.nativeUmTotalReturned > t'.bridgeSupplyCap ∧
+    t'.bridgedSupply = t.bridgedSupply := by
+  have hvel : (if epoch > t.epochWindowId then 0 else t.epochMinted) + amt ≤ t.maxEpochMint := by
+    simp [hrollover, hvelAmt]
+  have hstep : TurnstileStep t { t with
+      claimedNullifiers := nf :: t.claimedNullifiers
+      exportedUmByChain := t.exportedUmByChain - amt
+      nativeUmTotalReturned := t.nativeUmTotalReturned + amt
+      epochWindowId := epoch
+      epochMinted := amt } nf amt := by
+    simpa [hrollover] using
+      TurnstileStep.admitNativeUmReturn t nf amt epoch hnotPaused hnotTripped hfresh hpos
+        hbacked (Nat.le_of_lt hrollover) hvel
+  exact ⟨hstep, hoverCap, rfl⟩
+
+/-- Outbound export strictly increases `exportedUmByChain` without altering `bridgedSupply`. -/
+theorem turnstile_export_increases_backing
+    (t : InteropTurnstileState) (nf amt : Nat)
+    (hnotPaused : t.bridgePaused = false) (hpos : 0 < amt) :
+    let t' : InteropTurnstileState := { t with exportedUmByChain := t.exportedUmByChain + amt }
+    TurnstileStep t t' nf amt ∧
+    t'.exportedUmByChain = t.exportedUmByChain + amt ∧
+    t'.bridgedSupply = t.bridgedSupply :=
+  ⟨TurnstileStep.recordOutboundExport t nf amt hnotPaused hpos, rfl, rfl⟩
+
+/-- When a bucket circuit breaker is tripped, no admission or return can proceed. -/
+theorem turnstile_breaker_blocks_mints {t t' : InteropTurnstileState} {nf amt : Nat}
+    (htripped : t.bucketBreakerTripped = true)
+    (hstep : TurnstileStep t t' nf amt) :
+    t'.claimedNullifiers = t.claimedNullifiers ∧
+    t'.bridgedSupply = t.bridgedSupply ∧
+    t'.nativeUmTotalReturned = t.nativeUmTotalReturned := by
+  cases hstep with
+  | admitBridgeMint _ _ _ _ hnt => exact absurd (htripped.symm.trans hnt) (by decide)
+  | recordOutboundExport => exact ⟨rfl, rfl, rfl⟩
+  | admitNativeUmReturn _ _ _ _ hnt => exact absurd (htripped.symm.trans hnt) (by decide)
+  | pause => exact ⟨rfl, rfl, rfl⟩
+  | tripBreaker => exact ⟨rfl, rfl, rfl⟩
 
 /-- Abstract shielded pool state tracking nullifiers, turnstile caps, freeze flag, and supplies.
     At runtime the bridge admission boundary is split across two layers:
@@ -148,16 +292,22 @@ def TwoLayerState.inv (st : TwoLayerState) : Prop :=
 /-- Accepted two-layer bridge mint: first admitted by `InteropTurnstile`, then applied by
     `PqShieldedPool` (each independently rejecting `amt = 0` and duplicate nullifiers). -/
 inductive TwoLayerBridgeMint : TwoLayerState → TwoLayerState → Nat → Nat → Prop
-  | mint (st : TwoLayerState) (t' : InteropTurnstileState) (nf amt : Nat)
+  | mint (st : TwoLayerState) (t' : InteropTurnstileState) (nf amt epoch : Nat)
       (ht : TurnstileStep st.turnstile t' nf amt)
       (htNotPaused : st.turnstile.bridgePaused = false)
+      (htNotTripped : st.turnstile.bucketBreakerTripped = false)
       (htPos : 0 < amt)
       (htCap : st.turnstile.bridgedSupply + amt ≤ st.turnstile.bridgeSupplyCap)
+      (htEpochGe : epoch ≥ st.turnstile.epochWindowId)
+      (htVel : (if epoch > st.turnstile.epochWindowId then 0 else st.turnstile.epochMinted) + amt
+               ≤ st.turnstile.maxEpochMint)
       (hpFresh : nf ∉ st.pool.spentNullifiers)
       (hpPos : 0 < amt)
       (htEq : t' = { st.turnstile with
         claimedNullifiers := nf :: st.turnstile.claimedNullifiers
-        bridgedSupply := st.turnstile.bridgedSupply + amt }) :
+        bridgedSupply := st.turnstile.bridgedSupply + amt
+        epochWindowId := if epoch > st.turnstile.epochWindowId then epoch else st.turnstile.epochWindowId
+        epochMinted := (if epoch > st.turnstile.epochWindowId then 0 else st.turnstile.epochMinted) + amt }) :
       TwoLayerBridgeMint st
         { turnstile := t'
           pool := { st.pool with
@@ -173,10 +323,9 @@ theorem two_layer_bridge_mint_preserves_inv {st st' : TwoLayerState} {nf amt : N
     st'.inv ∧ 0 < amt := by
   obtain ⟨_htinv, ⟨hcum, hepoch, _hbc⟩, hpauseEq, hcapEq, hsupEq⟩ := hinv
   cases hstep with
-  | mint _ _ _ _ _ htPos htCap _ _ htEq =>
+  | mint _ _ _ _ _ _ _ htPos htCap _ htVel _ _ htEq =>
     subst htEq
-    refine ⟨⟨?_, ⟨hcum, hepoch, ?_⟩, hpauseEq, hcapEq, ?_⟩, htPos⟩
-    · exact htCap
+    refine ⟨⟨⟨htCap, htVel⟩, ⟨hcum, hepoch, ?_⟩, hpauseEq, hcapEq, ?_⟩, htPos⟩
     · rw [← hsupEq, ← hcapEq]; exact htCap
     · simp [hsupEq]
 
@@ -187,7 +336,7 @@ theorem two_layer_rejects_zero_bridge_mint {st st' : TwoLayerState} {nf : Nat} :
     ¬ TwoLayerBridgeMint st st' nf 0 := by
   intro hstep
   cases hstep with
-  | mint _ _ _ _ _ htPos _ _ _ _ => exact Nat.lt_irrefl 0 htPos
+  | mint _ _ _ _ _ _ _ htPos _ _ _ _ _ _ => exact Nat.lt_irrefl 0 htPos
 
 /-- **Monotonic Nullifier Invariant (`double_spend_impossible`):**
     A previously spent nullifier can never be re-spent in a `spend` or `externalBridgeMint` step. -/

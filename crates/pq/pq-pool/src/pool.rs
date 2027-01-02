@@ -915,7 +915,7 @@ impl PqShieldedPool {
     /// Deserialize `PqShieldedPool` from postcard bytes, falling back seamlessly to older
     /// snapshot layouts so live testnet notes are never lost across upgrades.
     pub fn from_postcard_compat(bytes: &[u8]) -> Option<Self> {
-        if let Ok(v7) = postcard::from_bytes::<Self>(bytes) {
+        if let Ok(v7) = crate::postcard_from_bytes_exact::<Self>(bytes) {
             return Some(v7);
         }
         #[derive(Deserialize)]
@@ -961,7 +961,7 @@ impl PqShieldedPool {
             anchor_history: VecDeque<Hash32>,
             min_security_profile: SecurityProfile,
         }
-        if let Ok(v6) = postcard::from_bytes::<PqShieldedPoolV6>(bytes) {
+        if let Ok(v6) = crate::postcard_from_bytes_exact::<PqShieldedPoolV6>(bytes) {
             return Some(Self {
                 state_tree: v6.state_tree,
                 nullifiers: v6.nullifiers,
@@ -1050,7 +1050,7 @@ impl PqShieldedPool {
             anchor_history: VecDeque<Hash32>,
             min_security_profile: SecurityProfile,
         }
-        if let Ok(v5) = postcard::from_bytes::<PqShieldedPoolV5>(bytes) {
+        if let Ok(v5) = crate::postcard_from_bytes_exact::<PqShieldedPoolV5>(bytes) {
             return Some(Self {
                 state_tree: v5.state_tree,
                 nullifiers: v5.nullifiers,
@@ -1136,7 +1136,7 @@ impl PqShieldedPool {
             anchor_history: VecDeque<Hash32>,
             min_security_profile: SecurityProfile,
         }
-        if let Ok(v4) = postcard::from_bytes::<PqShieldedPoolV4>(bytes) {
+        if let Ok(v4) = crate::postcard_from_bytes_exact::<PqShieldedPoolV4>(bytes) {
             return Some(Self {
                 state_tree: v4.state_tree,
                 nullifiers: v4.nullifiers,
@@ -1216,7 +1216,7 @@ impl PqShieldedPool {
             next_ibcv1_sequence: BTreeMap<String, u64>,
             legacy_v1_frozen: bool,
         }
-        if let Ok(v3) = postcard::from_bytes::<PqShieldedPoolV3>(bytes) {
+        if let Ok(v3) = crate::postcard_from_bytes_exact::<PqShieldedPoolV3>(bytes) {
             return Some(Self {
                 state_tree: v3.state_tree,
                 nullifiers: v3.nullifiers,
@@ -1291,7 +1291,7 @@ impl PqShieldedPool {
             active_auctions: BTreeMap<Hash32, DutchAuctionRecord>,
             withdrawn_auctions: BTreeSet<Hash32>,
         }
-        if let Ok(v2) = postcard::from_bytes::<PqShieldedPoolV2>(bytes) {
+        if let Ok(v2) = crate::postcard_from_bytes_exact::<PqShieldedPoolV2>(bytes) {
             return Some(Self {
                 state_tree: v2.state_tree,
                 nullifiers: v2.nullifiers,
@@ -1358,7 +1358,7 @@ impl PqShieldedPool {
             pending_ibcv2_packets: Vec<PendingIbcV2Packet>,
             next_ibcv2_sequence: u64,
         }
-        postcard::from_bytes::<PqShieldedPoolV1>(bytes)
+        crate::postcard_from_bytes_exact::<PqShieldedPoolV1>(bytes)
             .ok()
             .map(|v1| Self {
                 state_tree: v1.state_tree,
@@ -3104,7 +3104,12 @@ impl PqShieldedPool {
         buf.extend_from_slice(&self.swap_outputs.root());
         buf.extend_from_slice(&self.nullifiers.current_epoch.to_le_bytes());
         buf.extend_from_slice(&self.recorded_swap_commitments_digest());
-        for opt in [self.da_pins.commitment(), self.gov_registry.commitment()] {
+        for opt in [
+            self.compute.commitment(),
+            self.da_pins.commitment(),
+            self.gov_registry.commitment(),
+            self.fee_market.commitment(),
+        ] {
             match opt {
                 Some(c) => {
                     buf.push(1u8);

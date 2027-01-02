@@ -206,4 +206,174 @@ theorem replicated_hwm_prune_only_after_fsync (floor cutoff : Nat) :
   simp [commitPruneAfterFsync]
   omega
 
+/-- Canonical IP address tag modeling `std::net::IpAddr::to_canonical` (collapsing IPv4-mapped
+    IPv6 `::ffff:a.b.c.d` into its canonical IPv4 bucket `a.b.c.d`). -/
+inductive CanonicalIp where
+  | v4 (addr : Nat)
+  | v6 (addr : Nat)
+  deriving DecidableEq, Repr
+
+/-- Incoming socket IP before canonicalization. -/
+inductive RawIp where
+  | v4 (addr : Nat)
+  | v4MappedV6 (addr : Nat)
+  | v6 (addr : Nat)
+  deriving DecidableEq, Repr
+
+def toCanonical : RawIp → CanonicalIp
+  | .v4 a => .v4 a
+  | .v4MappedV6 a => .v4 a
+  | .v6 a => .v6 a
+
+/-- Per-source-IP concurrent pre-auth handshake cap matching `PerIpHandshakeLimiter` in
+    `pq_transport.rs`. Counts and exemptions are keyed strictly by `CanonicalIp`. -/
+structure PerIpPermitState where
+  maxPerIp : Nat
+  exempt   : CanonicalIp → Bool
+  counts   : CanonicalIp → Nat
+
+def tryAcquirePerIp (s : PerIpPermitState) (raw : RawIp) : Option PerIpPermitState :=
+  let ip := toCanonical raw
+  if s.exempt ip then
+    some s
+  else if s.counts ip ≥ s.maxPerIp then
+    none
+  else
+    some { s with counts := fun k => if k = ip then s.counts ip + 1 else s.counts k }
+
+def releasePerIp (s : PerIpPermitState) (raw : RawIp) : PerIpPermitState :=
+  let ip := toCanonical raw
+  if s.exempt ip then
+    s
+  else
+    { s with counts := fun k => if k = ip then s.counts ip - 1 else s.counts k }
+
+/-- 12. IPv4-mapped IPv6 (`::ffff:a.b.c.d`) and IPv4 (`a.b.c.d`) share the exact same canonical
+        key, acquire bucket, and release bucket in `PerIpPermitState`. -/
+theorem per_ip_mapped_v6_shares_canonical_bucket (s : PerIpPermitState) (a : Nat) :
+    toCanonical (.v4MappedV6 a) = toCanonical (.v4 a) ∧
+    tryAcquirePerIp s (.v4MappedV6 a) = tryAcquirePerIp s (.v4 a) ∧
+    releasePerIp s (.v4MappedV6 a) = releasePerIp s (.v4 a) :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- 13. Non-exempt IPs are strictly capped at `maxPerIp` and never affect other canonical buckets. -/
+theorem per_ip_limiter_enforces_cap_and_isolates_others
+    (s s' : PerIpPermitState) (raw : RawIp)
+    (hex : s.exempt (toCanonical raw) = false) :
+    (s.counts (toCanonical raw) ≥ s.maxPerIp → tryAcquirePerIp s raw = none) ∧
+    (tryAcquirePerIp s raw = some s' →
+      s'.counts (toCanonical raw) = s.counts (toCanonical raw) + 1 ∧
+      s'.counts (toCanonical raw) ≤ s.maxPerIp ∧
+      ∀ other : CanonicalIp, other ≠ toCanonical raw → s'.counts other = s.counts other) := by
+  constructor
+  · intro hge
+    simp [tryAcquirePerIp, hex, hge]
+  · intro hok
+    unfold tryAcquirePerIp at hok
+    simp only [hex, Bool.false_eq_true, ↓reduceIte] at hok
+    split at hok
+    · cases hok
+    · next hlt =>
+      injection hok with heq
+      subst heq
+      refine ⟨by simp, by simp; omega, ?_⟩
+      intro other hne
+      simp [hne]
+
+/-- 14. Releasing an acquired non-exempt per-IP slot restores every canonical bucket count. -/
+theorem per_ip_release_restores_count
+    (s s' : PerIpPermitState) (raw : RawIp)
+    (hex : s.exempt (toCanonical raw) = false)
+    (hok : tryAcquirePerIp s raw = some s')
+    (k : CanonicalIp) :
+    (releasePerIp s' raw).counts k = s.counts k := by
+  unfold tryAcquirePerIp at hok
+  simp only [hex, Bool.false_eq_true, ↓reduceIte] at hok
+  split at hok
+  · cases hok
+  · injection hok with heq
+    subst heq
+    unfold releasePerIp
+    simp only [hex, Bool.false_eq_true, ↓reduceIte]
+    by_cases hk : k = toCanonical raw
+    · subst hk; simp
+    · simp [hk]
+
+/-- Decaying consecutive-violation rate limiter matching `PeerRateLimiter` in `pq_transport.rs`. -/
+structure RateLimiterState where
+  consecutiveViolations : Nat
+  maxViolations         : Nat
+  deriving DecidableEq, Repr
+
+def shouldDisconnect (rl : RateLimiterState) : Bool :=
+  decide (rl.consecutiveViolations ≥ rl.maxViolations)
+
+def stepRateLimiter (rl : RateLimiterState) (withinBudget : Bool) : Bool × RateLimiterState :=
+  if withinBudget then
+    (true, { rl with consecutiveViolations := rl.consecutiveViolations - 1 })
+  else
+    (false, { rl with consecutiveViolations := rl.consecutiveViolations + 1 })
+
+/-- Pre-allocation frame receive gate matching `PqAuthReader::recv_frame_rate_limited`. -/
+structure RecvFrameResult where
+  allocatedBytes : Nat
+  accepted       : Bool
+  disconnect     : Bool
+  nextLimiter    : RateLimiterState
+  deriving DecidableEq, Repr
+
+def recvFrameRateLimited
+    (maxFrameBytes : Nat) (rl : RateLimiterState) (ctLen : Nat) (withinBudget : Bool) :
+    RecvFrameResult :=
+  if ctLen < 16 || ctLen > maxFrameBytes then
+    { allocatedBytes := 0, accepted := false, disconnect := false, nextLimiter := rl }
+  else
+    let (allowed, nextRl) := stepRateLimiter rl withinBudget
+    if !allowed then
+      { allocatedBytes := 0
+      , accepted := false
+      , disconnect := shouldDisconnect nextRl
+      , nextLimiter := nextRl }
+    else
+      { allocatedBytes := ctLen
+      , accepted := true
+      , disconnect := false
+      , nextLimiter := nextRl }
+
+/-- 15. Any frame rejected by `recvFrameRateLimited` allocates zero buffer bytes. -/
+theorem recv_frame_rate_limited_no_alloc_when_rejected
+    (maxFrameBytes : Nat) (rl : RateLimiterState) (ctLen : Nat) (withinBudget : Bool)
+    (hrej : (recvFrameRateLimited maxFrameBytes rl ctLen withinBudget).accepted = false) :
+    (recvFrameRateLimited maxFrameBytes rl ctLen withinBudget).allocatedBytes = 0 := by
+  unfold recvFrameRateLimited at hrej ⊢
+  cases hlen : (ctLen < 16 || ctLen > maxFrameBytes)
+  · simp only [hlen, Bool.false_eq_true, ↓reduceIte] at hrej ⊢
+    cases wb : withinBudget
+    · simp [stepRateLimiter]
+    · simp [wb, stepRateLimiter] at hrej
+  · simp
+
+/-- 16. Good frames decay `consecutiveViolations` by `saturating_sub(1)` (never resetting in one
+        frame when `≥ 2`), and rate-limited in-bounds frames increment by 1 without allocating. -/
+theorem recv_frame_rate_limited_decay_and_disconnect
+    (maxFrameBytes : Nat) (rl : RateLimiterState) (ctLen : Nat)
+    (hlo : 16 ≤ ctLen) (hhi : ctLen ≤ maxFrameBytes) :
+    (stepRateLimiter rl true).2.consecutiveViolations = rl.consecutiveViolations - 1 ∧
+    (rl.consecutiveViolations ≥ 2 →
+      (stepRateLimiter rl true).2.consecutiveViolations ≥ 1) ∧
+    recvFrameRateLimited maxFrameBytes rl ctLen false =
+      { allocatedBytes := 0
+      , accepted := false
+      , disconnect := decide (rl.consecutiveViolations + 1 ≥ rl.maxViolations)
+      , nextLimiter := { rl with consecutiveViolations := rl.consecutiveViolations + 1 } } := by
+  have h1 : decide (ctLen < 16) = false := decide_eq_false (by omega)
+  have h2 : decide (ctLen > maxFrameBytes) = false := decide_eq_false (by omega)
+  have hlenf : (decide (ctLen < 16) || decide (ctLen > maxFrameBytes)) = false := by
+    rw [h1, h2]; rfl
+  refine ⟨rfl, ?_, ?_⟩
+  · intro hge2
+    simp only [stepRateLimiter, ↓reduceIte]
+    omega
+  · simp [recvFrameRateLimited, hlenf, stepRateLimiter, shouldDisconnect]
+
 end PenumbraV2.TransportAndReplicated

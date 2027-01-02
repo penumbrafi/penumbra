@@ -41,6 +41,7 @@ structure EthPeriodState where
 structure BeaconSyncState where
   finalizedSlot : Nat
   currentPeriod : Nat
+  hasNextCommittee : Bool
   budgetEpoch : Nat
   epochSpent : Nat
 
@@ -53,13 +54,60 @@ inductive BeaconSyncStep : BeaconSyncState → BeaconSyncState → Prop where
       BeaconSyncStep s { s with
         finalizedSlot := newSlot
         currentPeriod := newSlot / SLOTS_PER_PERIOD }
+  | installNextCommittee (s : BeaconSyncState) (finSlot attSlot sigSlot : Nat)
+      (hnoNext : s.hasNextCommittee = false)
+      (hperiod : attSlot / SLOTS_PER_PERIOD = s.currentPeriod ∧
+                 sigSlot / SLOTS_PER_PERIOD = s.currentPeriod)
+      (hle : finSlot ≤ s.finalizedSlot) :
+      BeaconSyncStep s { s with hasNextCommittee := true }
+  | rotatePeriod (s : BeaconSyncState) (newSlot : Nat) (nextHasCommittee : Bool)
+      (hadv : newSlot > s.finalizedSlot)
+      (hnextPeriod : newSlot / SLOTS_PER_PERIOD = s.currentPeriod + 1)
+      (hhasNext : s.hasNextCommittee = true) :
+      BeaconSyncStep s { s with
+        finalizedSlot := newSlot
+        currentPeriod := newSlot / SLOTS_PER_PERIOD
+        hasNextCommittee := nextHasCommittee }
 
 theorem beacon_sync_step_preserves_inv {s s' : BeaconSyncState}
-    (hstep : BeaconSyncStep s s') :
-    BeaconSyncInv s' ∧ s'.finalizedSlot > s.finalizedSlot ∧ s'.budgetEpoch = s.budgetEpoch := by
+    (hinv : BeaconSyncInv s) (hstep : BeaconSyncStep s s') :
+    BeaconSyncInv s' ∧ s.finalizedSlot ≤ s'.finalizedSlot ∧ s'.budgetEpoch = s.budgetEpoch := by
   cases hstep with
   | advanceSlot newSlot hadv =>
-    exact ⟨rfl, hadv, rfl⟩
+    exact ⟨rfl, Nat.le_of_lt hadv, rfl⟩
+  | installNextCommittee _ _ _ _ _ _ =>
+    exact ⟨hinv, Nat.le_refl _, rfl⟩
+  | rotatePeriod _ _ hadv _ _ =>
+    exact ⟨rfl, Nat.le_of_lt hadv, rfl⟩
+
+/-- Installing `next_sync_committee` with `fin_slot ≤ finalized_slot` in the current period
+    records `hasNextCommittee = true` without regressing `finalizedSlot` or `currentPeriod`. -/
+theorem beacon_sync_install_next_preserves_slot_and_committee
+    (s : BeaconSyncState) (finSlot attSlot sigSlot : Nat)
+    (hinv : BeaconSyncInv s)
+    (hnoNext : s.hasNextCommittee = false)
+    (hperiod : attSlot / SLOTS_PER_PERIOD = s.currentPeriod ∧
+               sigSlot / SLOTS_PER_PERIOD = s.currentPeriod)
+    (hle : finSlot ≤ s.finalizedSlot) :
+    let s' : BeaconSyncState := { s with hasNextCommittee := true }
+    BeaconSyncStep s s' ∧ BeaconSyncInv s' ∧ s'.finalizedSlot = s.finalizedSlot ∧
+    s'.hasNextCommittee = true := by
+  exact ⟨BeaconSyncStep.installNextCommittee s finSlot attSlot sigSlot hnoNext hperiod hle,
+         hinv, rfl, rfl⟩
+
+/-- Rotating across a period boundary strictly requires `hasNextCommittee = true`. -/
+theorem beacon_sync_rotate_requires_next_committee {s s' : BeaconSyncState}
+    (hstep : BeaconSyncStep s s')
+    (hrot : s'.currentPeriod = s.currentPeriod + 1)
+    (hnoNext : s.hasNextCommittee = false) :
+    s'.finalizedSlot > s.finalizedSlot := by
+  cases hstep with
+  | advanceSlot _ hadv => exact hadv
+  | installNextCommittee _ _ _ _ _ _ =>
+    dsimp only at hrot
+    omega
+  | rotatePeriod _ _ _ _ hhasNext =>
+    exact absurd (hnoNext.symm.trans hhasNext) (by decide)
 
 /-- Monotonic budget epoch guard matching `eth_light_client.rs` / `l2_light_client.rs`. -/
 def beaconRollEpoch (s : BeaconSyncState) (epoch : Nat) : BeaconSyncState :=

@@ -126,7 +126,7 @@ pub fn decrypt_margin_terms_p2k2(
         .ok_or(MemoError::CodecError)??;
     let plain = env.decrypt_with_ivk_diversified(ivk, diversifier, expected_terms_hash)?;
     let terms: MarginTermsEnvelope =
-        postcard::from_bytes(&plain).map_err(|_| MemoError::CodecError)?;
+        crate::postcard_from_bytes_exact(&plain).map_err(|_| MemoError::CodecError)?;
     if vault_terms_hash(terms.apr_bps, terms.maint_bps, terms.window_blocks) != *expected_terms_hash
     {
         return Err(MemoError::AuthFailed);

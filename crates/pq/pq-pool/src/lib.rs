@@ -78,7 +78,18 @@ pub use tx::{
     UnsignedPqTransaction, COMPANY_VOTE_SCOPE_BASE, LQT_SCOPE_BASE, MAX_LIGERITO_PROOF_BYTES,
     MAX_TX_EXTERNAL_FLOWS, MAX_TX_OUTPUTS, MAX_TX_SPENDS, MAX_TX_SWAPS,
 };
-pub use wallet::{hex_decode_32, PqWalletFile, TrackedNote};
+pub use wallet::{hex_decode_32, hex_decode_32_zeroizing, PqWalletFile, TrackedNote};
+
+/// Strictly deserialize a value with postcard, rejecting any trailing unconsumed bytes.
+pub fn postcard_from_bytes_exact<'a, T: serde::Deserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<T, postcard::Error> {
+    let (val, trailing) = postcard::take_from_bytes::<T>(bytes)?;
+    if !trailing.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(val)
+}
 
 #[cfg(test)]
 mod tests {

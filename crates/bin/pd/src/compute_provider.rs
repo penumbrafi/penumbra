@@ -9,7 +9,6 @@
 //! protected by the per-request cap and by switching providers, not by verification.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -233,24 +232,76 @@ impl Drop for InFlightGuard {
 }
 
 fn save_book_atomic(state_path: &std::path::Path, book: &ProviderBook) -> std::io::Result<()> {
+    save_book_atomic_impl(state_path, book, true)
+}
+
+fn save_book_atomic_impl(
+    state_path: &std::path::Path,
+    book: &ProviderBook,
+    create_parent: bool,
+) -> std::io::Result<()> {
+    use rand::RngCore as _;
     use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let bytes = serde_json::to_vec_pretty(book)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if let Some(dir) = state_path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let parent = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if create_parent {
+        std::fs::create_dir_all(parent)?;
     }
-    let tmp = state_path.with_extension("json.tmp");
+    let file_name = state_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("provider_state.json");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand_nonce = rand::rngs::OsRng.next_u64();
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp.{}.{seq}.{rand_nonce:016x}",
+        std::process::id()
+    ));
+
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.mode(0o600).custom_flags(O_NOFOLLOW);
     }
     let mut file = opts.open(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, state_path)
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, state_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Inject `"stream_options": { "include_usage": true }` when streaming if missing.
@@ -462,22 +513,7 @@ impl Prov {
     }
 
     fn save(&self, book: &ProviderBook) -> Result<(), Err> {
-        let tmp = self.state_path.with_extension("tmp");
-        let bytes = serde_json::to_vec_pretty(book)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("serialize state: {e}")))?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("open tmp state: {e}")))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .and_then(|_| std::fs::rename(&tmp, &self.state_path))
+        save_book_atomic_impl(&self.state_path, book, false)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("save state: {e}")))
     }
 

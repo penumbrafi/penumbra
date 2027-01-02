@@ -89,8 +89,8 @@ impl ConsensusApp for PqPoolApp {
     }
 
     fn deliver_tx(&mut self, tx_bytes: &[u8]) -> Result<(), String> {
-        let tx: PqTransaction =
-            postcard::from_bytes(tx_bytes).map_err(|e| format!("decode tx: {e:?}"))?;
+        let tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(tx_bytes)
+            .map_err(|e| format!("decode tx: {e:?}"))?;
         self.pool
             .apply_tx_with_policy(&tx, self.policy)
             .map_err(|e| e.to_string())?;

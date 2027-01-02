@@ -14,9 +14,10 @@ use core::panic::PanicInfo;
 
 use pallet_revive_uapi::{CallFlags, HostFn, HostFnImpl, ReturnFlags, StorageFlags};
 use penumbra_pq_bridge_contract::{
-    call_rotate_epoch_bytes, rotate_from_finalized_header, settle_from_finalized_header,
-    verify_and_accumulate_chunk, verify_packet_stateless, verify_packet_stateless_with_root,
-    BridgeVaultState, PendingHeaderAcc, QmdbPacketArgs, SettledPacket, VoteChunk,
+    call_rotate_epoch_bytes, postcard_from_bytes_exact, rotate_from_finalized_header,
+    settle_from_finalized_header, verify_and_accumulate_chunk, verify_packet_stateless,
+    verify_packet_stateless_with_root, BridgeVaultState, PendingHeaderAcc, QmdbPacketArgs,
+    SettledPacket, VoteChunk,
 };
 use penumbra_pq_bridge_verifier::blake3_hash;
 
@@ -105,7 +106,10 @@ fn validate_initial_state_inner(state_bytes: &[u8]) -> Result<(), ()> {
     if state_bytes.is_empty() || state_bytes.len() > MAX_STATE_BYTES {
         return Err(());
     }
-    let state = postcard::from_bytes::<BridgeVaultState>(state_bytes).map_err(|_| ())?;
+    let state = postcard_from_bytes_exact::<BridgeVaultState>(state_bytes).map_err(|_| ())?;
+    if state.chain_id_hash == [0u8; 32] {
+        return Err(());
+    }
     if !state.processed_packets.is_empty() {
         return Err(());
     }
@@ -176,7 +180,7 @@ fn load_acc(epoch: u64, chain_id_hash: &[u8; 32], header_digest: &[u8; 32]) -> O
     if len == 0 {
         return None;
     }
-    postcard::from_bytes(&backing[..len]).ok()
+    postcard_from_bytes_exact(&backing[..len]).ok()
 }
 
 fn store_acc(epoch: u64, chain_id_hash: &[u8; 32], header_digest: &[u8; 32], acc: &PendingHeaderAcc) {
@@ -429,7 +433,7 @@ fn mint_wum_after_cei(wum_callee: &[u8; 20], settled: &SettledPacket, qmdb_root:
 }
 
 fn exec_settle(state_bytes: &[u8], payload: &[u8]) -> ! {
-    let Ok(state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
+    let Ok(state): Result<BridgeVaultState, _> = postcard_from_bytes_exact(state_bytes) else {
         revert();
     };
     match verify_packet_stateless(&state, payload) {
@@ -444,7 +448,7 @@ fn exec_settle(state_bytes: &[u8], payload: &[u8]) -> ! {
 fn exec_rotate(state_bytes: &[u8], rot_bytes: &[u8]) -> ! {
     match call_rotate_epoch_bytes(state_bytes, rot_bytes) {
         Ok((next_state, new_epoch)) => {
-            if let Ok(parsed) = postcard::from_bytes::<BridgeVaultState>(&next_state) {
+            if let Ok(parsed) = postcard_from_bytes_exact::<BridgeVaultState>(&next_state) {
                 store_state_compact(&parsed);
             } else {
                 revert();
@@ -466,7 +470,7 @@ fn exec_settle_and_mint_wum(state_bytes: &[u8], body: &[u8]) -> ! {
     };
     let proof_bytes = &body[20..];
 
-    let Ok(state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
+    let Ok(state): Result<BridgeVaultState, _> = postcard_from_bytes_exact(state_bytes) else {
         revert();
     };
     let Ok((settled, qmdb_root)) = verify_packet_stateless_with_root(&state, proof_bytes) else {
@@ -479,13 +483,13 @@ fn exec_settle_and_mint_wum(state_bytes: &[u8], body: &[u8]) -> ! {
 /// Calldata: `0x05 || postcard(VoteChunk)`.
 /// Returns 17 bytes: `not_power (u64 LE) || fin_power (u64 LE) || finalized (u8)`.
 fn exec_accumulate_chunk(state_bytes: &[u8], body: &[u8]) -> ! {
-    let Ok(state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
+    let Ok(state): Result<BridgeVaultState, _> = postcard_from_bytes_exact(state_bytes) else {
         revert();
     };
     if state.paused {
         revert();
     }
-    let Ok(chunk): Result<VoteChunk, _> = postcard::from_bytes(body) else {
+    let Ok(chunk): Result<VoteChunk, _> = postcard_from_bytes_exact(body) else {
         revert();
     };
     let Ok(digest) = chunk.header.digest_for_chain(&state.chain_id_hash) else {
@@ -523,13 +527,13 @@ fn exec_settle_chunked_and_mint_wum(state_bytes: &[u8], body: &[u8]) -> ! {
     let Ok(header_digest): Result<[u8; 32], _> = body[20..52].try_into() else {
         revert();
     };
-    let Ok(state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
+    let Ok(state): Result<BridgeVaultState, _> = postcard_from_bytes_exact(state_bytes) else {
         revert();
     };
     let Some(acc) = load_acc(state.epoch, &state.chain_id_hash, &header_digest) else {
         revert();
     };
-    let Ok(args): Result<QmdbPacketArgs, _> = postcard::from_bytes(&body[52..]) else {
+    let Ok(args): Result<QmdbPacketArgs, _> = postcard_from_bytes_exact(&body[52..]) else {
         revert();
     };
     let Ok(settled) = settle_from_finalized_header(&state, &acc, &args) else {
@@ -548,13 +552,13 @@ fn exec_rotate_chunked(state_bytes: &[u8], body: &[u8]) -> ! {
     let Ok(header_digest): Result<[u8; 32], _> = body[..32].try_into() else {
         revert();
     };
-    let Ok(mut state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
+    let Ok(mut state): Result<BridgeVaultState, _> = postcard_from_bytes_exact(state_bytes) else {
         revert();
     };
     let Some(acc) = load_acc(state.epoch, &state.chain_id_hash, &header_digest) else {
         revert();
     };
-    let Ok(args): Result<QmdbPacketArgs, _> = postcard::from_bytes(&body[32..]) else {
+    let Ok(args): Result<QmdbPacketArgs, _> = postcard_from_bytes_exact(&body[32..]) else {
         revert();
     };
     let Ok(new_epoch) = rotate_from_finalized_header(&mut state, &acc, &args) else {
@@ -567,7 +571,7 @@ fn exec_rotate_chunked(state_bytes: &[u8], body: &[u8]) -> ! {
 /// Read-only state summary:
 /// `chain_id (u64 LE) || epoch (u64 LE) || validators.len() (u32 LE) || processed_count (u32 LE) || paused (u8)` (25 bytes).
 fn exec_get_info(state_bytes: &[u8]) -> ! {
-    let Ok(state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
+    let Ok(state): Result<BridgeVaultState, _> = postcard_from_bytes_exact(state_bytes) else {
         revert();
     };
     let processed_count = load_processed_count() as u32;

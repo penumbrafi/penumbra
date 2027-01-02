@@ -305,7 +305,14 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
                     )
                     .await
                     {
-                        Ok(nv) => nv.pointer("/result").map(|r| json!({ "validators": validators_json_for_tendermint(r) })),
+                        Ok(nv) => match nv.pointer("/result") {
+                            Some(r) => json!({ "validators": validators_json_for_tendermint(r) }),
+                            None => {
+                                tracing::warn!(nonce, height = got_n + 1, "Injective next_validators response missing /result; skipping update");
+                                all_ok = false;
+                                continue;
+                            }
+                        },
                         Err(e) => {
                             tracing::warn!(nonce, height = got_n + 1, error = %e, "Injective next_validators fetch failed; skipping update");
                             all_ok = false;

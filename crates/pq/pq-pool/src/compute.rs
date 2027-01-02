@@ -90,13 +90,20 @@ pub fn precision_tier_max_drift_ppm(tier: u8) -> Option<u32> {
     }
 }
 
-/// Objective on-chain throughput tier badge from sustained milli-tok/s (`3=turbo >=80`, `2=fast >=40`, `1=economy >=15`).
+/// Shared throughput tier thresholds in milli-tokens per second (`3=turbo`, `2=fast`, `1=economy`).
+pub const SPEED_TIER_ECONOMY_MTPS: u64 = 20_000;
+pub const SPEED_TIER_FAST_MTPS: u64 = 60_000;
+pub const SPEED_TIER_TURBO_MTPS: u64 = 150_000;
+/// Maximum allowed auditor bounty share of slashed bond (`5_000 bps = 50%`).
+pub const MAX_AUDITOR_BOUNTY_BPS: u64 = 5_000;
+
+/// Objective on-chain throughput tier badge from sustained milli-tok/s (`3=turbo >=150`, `2=fast >=60`, `1=economy >=20`).
 pub fn speed_tier_from_milli_tps(milli_tps: u64) -> u8 {
-    if milli_tps >= 80_000 {
+    if milli_tps >= SPEED_TIER_TURBO_MTPS {
         3
-    } else if milli_tps >= 40_000 {
+    } else if milli_tps >= SPEED_TIER_FAST_MTPS {
         2
-    } else if milli_tps >= 15_000 {
+    } else if milli_tps >= SPEED_TIER_ECONOMY_MTPS {
         1
     } else {
         0
@@ -320,6 +327,9 @@ pub struct ComputeMarket {
     /// ZODA roots already penalized via `ComputeZodaSlash` (prevents duplicate slashing per root).
     #[serde(default)]
     pub slashed_zoda_roots: BTreeSet<Hash32>,
+    /// All PayWord `hash_root` values ever used by open or closed channels (prevents post-close replay).
+    #[serde(default)]
+    pub used_hash_roots: BTreeSet<Hash32>,
     /// Ephemeral consensus-hook authorization map for `ComputeZodaSlash`:
     /// `(provider_id, zoda_root) -> (declared_tier, measured_drift_ppm, slash_bps)`.
     /// Pinning `slash_bps` prevents self-slash griefing (`slash_bps = 1` escape hatch).
@@ -346,7 +356,47 @@ pub struct ComputeMarket {
 
 impl ComputeMarket {
     pub fn effective_auditor_bounty_bps(&self) -> u64 {
-        self.gov_auditor_bounty_bps.unwrap_or(AUDITOR_BOUNTY_BPS)
+        self.gov_auditor_bounty_bps
+            .unwrap_or(AUDITOR_BOUNTY_BPS)
+            .min(MAX_AUDITOR_BOUNTY_BPS)
+    }
+
+    /// Decode `ComputeMarket` strictly rejecting trailing bytes, falling back to the legacy
+    /// layout (without `used_hash_roots`) so existing snapshots migrate cleanly.
+    pub fn from_postcard_compat(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        if let Ok(v2) = crate::postcard_from_bytes_exact::<Self>(bytes) {
+            return Ok(v2);
+        }
+        #[derive(Deserialize)]
+        struct ComputeMarketV1 {
+            height: u64,
+            providers: BTreeMap<Hash32, ComputeProvider>,
+            skus: BTreeMap<Hash32, ComputeSku>,
+            channels: BTreeMap<Hash32, ComputeChannel>,
+            closed_channels: BTreeSet<Hash32>,
+            models: BTreeMap<Hash32, ModelRecord>,
+            router_pool: RouterPoolState,
+            slashed_zoda_roots: BTreeSet<Hash32>,
+        }
+        let v1 = crate::postcard_from_bytes_exact::<ComputeMarketV1>(bytes)?;
+        let used_hash_roots = v1.channels.values().map(|c| c.hash_root).collect();
+        Ok(Self {
+            height: v1.height,
+            providers: v1.providers,
+            skus: v1.skus,
+            channels: v1.channels,
+            closed_channels: v1.closed_channels,
+            models: v1.models,
+            router_pool: v1.router_pool,
+            slashed_zoda_roots: v1.slashed_zoda_roots,
+            used_hash_roots,
+            authorized_zoda_slashes: BTreeMap::new(),
+            authorized_slot_hashes: BTreeMap::new(),
+            authorized_speed_zoda_roots: BTreeSet::new(),
+            gov_auditor_bounty_bps: None,
+            gov_min_provider_bond_um: None,
+            gov_drift_ppm: None,
+        })
     }
 
     pub fn effective_min_provider_bond_um(&self) -> u64 {
@@ -428,6 +478,7 @@ impl ComputeMarket {
             && self.router_pool.pool_cash_um == 0
             && self.router_pool.total_burned_slash_um == 0
             && self.slashed_zoda_roots.is_empty()
+            && self.used_hash_roots.is_empty()
         {
             return None;
         }
@@ -443,6 +494,7 @@ impl ComputeMarket {
             models: &'a BTreeMap<Hash32, ModelRecord>,
             router_pool: &'a RouterPoolState,
             slashed_zoda_roots: &'a BTreeSet<Hash32>,
+            used_hash_roots: &'a BTreeSet<Hash32>,
         }
         let view = ComputeMarketCommitmentView {
             height: 0,
@@ -453,6 +505,7 @@ impl ComputeMarket {
             models: &self.models,
             router_pool: &self.router_pool,
             slashed_zoda_roots: &self.slashed_zoda_roots,
+            used_hash_roots: &self.used_hash_roots,
         };
         postcard::to_allocvec(&view)
             .ok()
@@ -571,7 +624,9 @@ impl ComputeMarket {
                 if self.channels.contains_key(channel_id) || self.closed_channels.contains(channel_id) {
                     return Err(bad("channel id already used"));
                 }
-                if self.channels.values().any(|c| c.hash_root == *hash_root) {
+                if self.used_hash_roots.contains(hash_root)
+                    || self.channels.values().any(|c| c.hash_root == *hash_root)
+                {
                     return Err(bad("channel hash_root already in use"));
                 }
                 if *channel_nft_id != channel_nft_asset_id(channel_id) {
@@ -918,6 +973,7 @@ impl ComputeMarket {
                 }
             }
             F::ComputeChannelOpen { channel_id, sku_id, credits, hash_root, expiry_height, .. } => {
+                self.used_hash_roots.insert(*hash_root);
                 self.channels.insert(
                     *channel_id,
                     ComputeChannel {
@@ -947,6 +1003,7 @@ impl ComputeMarket {
             }
             F::ComputeChannelClose { channel_id, .. } => {
                 if let Some(c) = self.channels.remove(channel_id) {
+                    self.used_hash_roots.insert(c.hash_root);
                     if c.settled_units.is_none() {
                         let provider = self.skus.get(&c.sku_id).map(|s| s.provider_id);
                         if let Some(p) = provider.and_then(|id| self.providers.get_mut(&id)) {
@@ -1727,7 +1784,7 @@ mod tests {
             )
             .expect("speed attest");
         let n2_pos = s_out[0].1;
-        assert_eq!(net.pool.compute.providers[&pid].verified_speed_tier, 3); // Turbo
+        assert_eq!(net.pool.compute.providers[&pid].verified_speed_tier, 2); // Fast (>=60, <150 tok/s)
 
         // 5. Replay attack (mismatched batch_session_id) MUST fail closed!
         let n3_bad = net.note(nft3, 1, &prov);
@@ -2799,5 +2856,29 @@ mod tests {
             channel_nft_id: channel_nft_asset_id(&cid2),
         };
         assert!(m.check(&open2_dup_root, &um).is_err());
+        // Closing cid1 MUST NOT allow replaying its hash_root in a new channel.
+        let close1 = F::ComputeChannelClose {
+            channel_id: cid1,
+            channel_nft_id: channel_nft_asset_id(&cid1),
+            credit_asset_id: credit_asset_id(&sid),
+            credits_back: 10,
+        };
+        m.apply(&close1);
+        assert!(m.used_hash_roots.contains(&root));
+        assert!(m.check(&open2_dup_root, &um).is_err());
+    }
+
+    #[test]
+    fn speed_tiers_and_bounty_cap_match_auditor_spec() {
+        assert_eq!(speed_tier_from_milli_tps(19_999), 0);
+        assert_eq!(speed_tier_from_milli_tps(20_000), 1);
+        assert_eq!(speed_tier_from_milli_tps(59_999), 1);
+        assert_eq!(speed_tier_from_milli_tps(60_000), 2);
+        assert_eq!(speed_tier_from_milli_tps(149_999), 2);
+        assert_eq!(speed_tier_from_milli_tps(150_000), 3);
+
+        let mut m = ComputeMarket::default();
+        m.gov_auditor_bounty_bps = Some(9_500);
+        assert_eq!(m.effective_auditor_bounty_bps(), MAX_AUDITOR_BOUNTY_BPS);
     }
 }

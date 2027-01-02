@@ -387,8 +387,8 @@ impl PqClient {
             .map_err(|e| format!("parse witness {pos}: {e}"))?;
         let anchor = hex32(&dto.anchor_root)?;
         let path_bytes = hex::decode(dto.path_hex.trim()).map_err(|e| format!("path hex: {e}"))?;
-        let path: MerklePath =
-            postcard::from_bytes(&path_bytes).map_err(|e| format!("decode MerklePath: {e:?}"))?;
+        let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_bytes)
+            .map_err(|e| format!("decode MerklePath: {e:?}"))?;
         Ok((anchor, dto.epoch, path))
     }
 
@@ -466,8 +466,8 @@ impl PqClient {
             return Err("devnet_faucet returned ok=false".to_string());
         }
         let note_bytes = hex::decode(resp.note_hex.trim()).map_err(|e| format!("note hex: {e}"))?;
-        let note: PqNote =
-            postcard::from_bytes(&note_bytes).map_err(|e| format!("decode PqNote: {e:?}"))?;
+        let note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&note_bytes)
+            .map_err(|e| format!("decode PqNote: {e:?}"))?;
         Ok((note, resp.position))
     }
 
@@ -503,8 +503,8 @@ impl PqClient {
         let mut out = Vec::with_capacity(resp.refunded.len());
         for r in resp.refunded {
             let note_bytes = hex::decode(r.note_hex.trim()).map_err(|e| format!("refund hex: {e}"))?;
-            let note: PqNote =
-                postcard::from_bytes(&note_bytes).map_err(|e| format!("decode refund PqNote: {e:?}"))?;
+            let note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&note_bytes)
+                .map_err(|e| format!("decode refund PqNote: {e:?}"))?;
             out.push((r.denom, note, r.position));
         }
         Ok((resp.closed, out))
@@ -3471,7 +3471,7 @@ async fn execute_real_swap(
     let mut settled_summary = Vec::new();
     for out_dto in resp.swap_output_notes {
         if let Ok(raw) = hex::decode(out_dto.note_hex.trim()) {
-            if let Ok(note) = postcard::from_bytes::<PqNote>(&raw) {
+            if let Ok(note) = penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&raw) {
                 if out_dto.denom.eq_ignore_ascii_case(cfg.base_denom) {
                     settled_summary.push(format!("{:.4} {}", note.amount as f64 / base_unit as f64, cfg.base_symbol));
                     taker.base_notes.push((note, out_dto.position));
@@ -5490,7 +5490,7 @@ async fn run_dex_intent_arena_task(
                                 resp.get("solver_payout_position").and_then(|v| v.as_u64()),
                             ) {
                                 if let Ok(raw) = hex::decode(pn_hex) {
-                                    if let Ok(pn) = postcard::from_bytes::<PqNote>(&raw) {
+                                    if let Ok(pn) = penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&raw) {
                                         notes_recv.push((pn, pos));
                                     }
                                 }

@@ -483,7 +483,7 @@ impl QmdbStore {
                         }
                         return Err(QmdbError::CorruptedRecord(offset));
                     }
-                    let ops: Vec<QmdbOp> = postcard::from_bytes(payload)
+                    let ops: Vec<QmdbOp> = penumbra_pq_pool::postcard_from_bytes_exact(payload)
                         .map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
                     for op in ops {
                         Self::apply_in_mem(&mut index, &mut mmr, &mut bitmap, &mut next_loc, op)?;
@@ -507,7 +507,7 @@ impl QmdbStore {
                     }
                     return Err(QmdbError::CorruptedRecord(offset));
                 }
-                let op: QmdbOp = postcard::from_bytes(payload)
+                let op: QmdbOp = penumbra_pq_pool::postcard_from_bytes_exact(payload)
                     .map_err(|e| QmdbError::Codec(format!("{e:?}")))?;
                 Self::apply_in_mem(&mut index, &mut mmr, &mut bitmap, &mut next_loc, op)?;
                 offset = end;
@@ -830,8 +830,21 @@ impl QmdbStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
-        if let Ok(dir_f) = File::open(&self.dir) {
-            let _ = dir_f.sync_all();
+        let dir_path = if self.dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            self.dir.as_path()
+        };
+        #[cfg(unix)]
+        {
+            let dir_f = File::open(dir_path)?;
+            dir_f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(dir_f) = File::open(dir_path) {
+                let _ = dir_f.sync_all();
+            }
         }
         self.log_file = reopened;
         let reclaimed = self.total_log_bytes.saturating_sub(new_bytes);
@@ -881,8 +894,21 @@ impl QmdbStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }
-        if let Ok(dir_f) = File::open(&self.shards_dir) {
-            let _ = dir_f.sync_all();
+        let shards_dir_path = if self.shards_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            self.shards_dir.as_path()
+        };
+        #[cfg(unix)]
+        {
+            let dir_f = File::open(shards_dir_path)?;
+            dir_f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(dir_f) = File::open(shards_dir_path) {
+                let _ = dir_f.sync_all();
+            }
         }
         if max_retained_shards > 0 && height > max_retained_shards as u64 {
             let cutoff = height - max_retained_shards as u64;
@@ -910,7 +936,7 @@ impl QmdbStore {
         }
         let mut raw = Vec::new();
         File::open(path)?.read_to_end(&mut raw)?;
-        let shard: ZodaShard = match postcard::from_bytes(&raw) {
+        let shard: ZodaShard = match penumbra_pq_pool::postcard_from_bytes_exact(&raw) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(height, error = ?e, "ignoring undecodable or legacy ZODA shard");

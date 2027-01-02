@@ -1254,7 +1254,7 @@ pub fn encode_rollup_consensus_tx(tx: &RollupConsensusTx) -> Result<Vec<u8>, Str
 pub fn decode_rollup_consensus_tx(bytes: &[u8]) -> Option<Result<RollupConsensusTx, String>> {
     let body = bytes.strip_prefix(&ROLLUP_CONSENSUS_TX_MAGIC)?;
     Some(
-        postcard::from_bytes::<RollupConsensusTx>(body)
+        penumbra_pq_pool::postcard_from_bytes_exact::<RollupConsensusTx>(body)
             .map_err(|e| format!("decode RollupConsensusTx: {e:?}")),
     )
 }
@@ -1522,7 +1522,7 @@ impl SyndicateRollupStore {
     /// - V2 (current 8-field `PendingCollatorUnbond`, no `bond_denom`/`bond_asset_id_hex`)
     /// - V1 (legacy 5-field `PendingCollatorUnbond`, no `bond_denom`/`bond_asset_id_hex`)
     pub fn from_postcard_compat(bytes: &[u8]) -> Result<Self, String> {
-        if let Ok(store) = postcard::from_bytes::<Self>(bytes) {
+        if let Ok(store) = penumbra_pq_pool::postcard_from_bytes_exact::<Self>(bytes) {
             return Ok(store);
         }
         #[derive(Deserialize)]
@@ -1563,7 +1563,9 @@ impl SyndicateRollupStore {
         struct SyndicateRollupStoreV2 {
             rollups: BTreeMap<String, SyndicateRollupRecordV2>,
         }
-        if let Ok(v2) = postcard::from_bytes::<SyndicateRollupStoreV2>(bytes) {
+        if let Ok(v2) =
+            penumbra_pq_pool::postcard_from_bytes_exact::<SyndicateRollupStoreV2>(bytes)
+        {
             let mut rollups = BTreeMap::new();
             for (k, r) in v2.rollups {
                 rollups.insert(
@@ -1658,7 +1660,7 @@ impl SyndicateRollupStore {
         struct SyndicateRollupStoreV1 {
             rollups: BTreeMap<String, SyndicateRollupRecordV1>,
         }
-        let v1: SyndicateRollupStoreV1 = postcard::from_bytes(bytes)
+        let v1: SyndicateRollupStoreV1 = penumbra_pq_pool::postcard_from_bytes_exact(bytes)
             .map_err(|e| format!("decode SyndicateRollupStore (current & V1 postcard): {e:?}"))?;
         let mut rollups = BTreeMap::new();
         for (k, r) in v1.rollups {

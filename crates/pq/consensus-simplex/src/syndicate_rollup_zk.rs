@@ -779,7 +779,7 @@ pub fn verify_rollup_zk_proof(
             proof_bytes.len()
         ));
     }
-    let decoded: RollupZkProof = postcard::from_bytes(proof_bytes)
+    let decoded: RollupZkProof = penumbra_pq_pool::postcard_from_bytes_exact(proof_bytes)
         .map_err(|e| format!("failed to decode rollup ZK proof: {e:?}"))?;
     match decoded {
         RollupZkProof::LigeritoRv32i(p) => {

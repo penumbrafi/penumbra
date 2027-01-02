@@ -232,8 +232,21 @@ pub(crate) fn atomic_write_private(path: &std::path::Path, bytes: &[u8]) -> std:
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+        let dir_path = if parent.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            parent
+        };
+        #[cfg(unix)]
+        {
+            let dir = std::fs::File::open(dir_path)?;
+            dir.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(dir) = std::fs::File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
         }
         Ok(())
     })();

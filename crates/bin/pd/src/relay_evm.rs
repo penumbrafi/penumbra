@@ -108,7 +108,7 @@ pub fn hex_to_bytes(s: &str) -> Result<Vec<u8>> {
     if stripped.is_empty() {
         return Ok(Vec::new());
     }
-    hex::decode(stripped).with_context(|| format!("invalid hex '{t}'"))
+    hex::decode(stripped).context("invalid hex string")
 }
 
 fn hex_to_u128(s: &str) -> Result<u128> {

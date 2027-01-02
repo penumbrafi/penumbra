@@ -1109,7 +1109,7 @@ impl PersistedReplicatedHwm {
     /// Decode current `PersistedReplicatedHwm` (V5), V4 (without `pending_epoch_schedules`),
     /// V3 (without `proposed_views`), V2, or V1.
     pub fn from_postcard_compat(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        if let Ok(v5) = postcard::from_bytes::<Self>(bytes) {
+        if let Ok(v5) = penumbra_pq_pool::postcard_from_bytes_exact::<Self>(bytes) {
             return Ok(v5);
         }
         #[derive(Deserialize)]
@@ -1128,7 +1128,9 @@ impl PersistedReplicatedHwm {
             voting_powers: Vec<u64>,
             proposed_views: BTreeMap<u64, bool>,
         }
-        if let Ok(v4) = postcard::from_bytes::<PersistedReplicatedHwmV4>(bytes) {
+        if let Ok(v4) =
+            penumbra_pq_pool::postcard_from_bytes_exact::<PersistedReplicatedHwmV4>(bytes)
+        {
             return Ok(Self {
                 last_committed_height: v4.last_committed_height,
                 last_committed_view: v4.last_committed_view,
@@ -1161,7 +1163,9 @@ impl PersistedReplicatedHwm {
             pruned_below_view: u64,
             voting_powers: Vec<u64>,
         }
-        if let Ok(v3) = postcard::from_bytes::<PersistedReplicatedHwmV3>(bytes) {
+        if let Ok(v3) =
+            penumbra_pq_pool::postcard_from_bytes_exact::<PersistedReplicatedHwmV3>(bytes)
+        {
             return Ok(Self {
                 last_committed_height: v3.last_committed_height,
                 last_committed_view: v3.last_committed_view,
@@ -1193,7 +1197,9 @@ impl PersistedReplicatedHwm {
             epoch_registrations: BTreeMap<u64, BTreeMap<usize, SerializableValidatorId>>,
             pruned_below_view: u64,
         }
-        if let Ok(v2) = postcard::from_bytes::<PersistedReplicatedHwmV2>(bytes) {
+        if let Ok(v2) =
+            penumbra_pq_pool::postcard_from_bytes_exact::<PersistedReplicatedHwmV2>(bytes)
+        {
             return Ok(Self {
                 last_committed_height: v2.last_committed_height,
                 last_committed_view: v2.last_committed_view,
@@ -1224,7 +1230,7 @@ impl PersistedReplicatedHwm {
             signed_nullifies: BTreeMap<u64, bool>,
             epoch_registrations: BTreeMap<u64, BTreeMap<usize, SerializableValidatorId>>,
         }
-        let v1 = postcard::from_bytes::<PersistedReplicatedHwmV1>(bytes)?;
+        let v1 = penumbra_pq_pool::postcard_from_bytes_exact::<PersistedReplicatedHwmV1>(bytes)?;
         Ok(Self {
             last_committed_height: v1.last_committed_height,
             last_committed_view: v1.last_committed_view,
@@ -1485,7 +1491,8 @@ pub fn select_pq_mempool_batch(
             medium.push(b.as_slice());
             continue;
         }
-        let Ok(tx) = postcard::from_bytes::<penumbra_pq_pool::PqTransaction>(b) else {
+        let Ok(tx) = penumbra_pq_pool::postcard_from_bytes_exact::<penumbra_pq_pool::PqTransaction>(b)
+        else {
             continue;
         };
         let Ok(tier) = fm.check_tx_fee(&tx, b.len(), um_asset_id) else {
@@ -1563,6 +1570,15 @@ fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Aborts a spawned reader task automatically when dropped (including on cancellation or panic).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Persistent mutually Bonsai-authenticated PQ connection pool (one long-lived encrypted
 /// `ML-KEM-768 + X25519 + ChaCha20-Poly1305` stream per validator peer with automatic reconnect).
 struct PeerOutboxPool {
@@ -1593,8 +1609,7 @@ impl PeerOutboxPool {
             let inbound_tx = net_tx.clone();
             let limiters = peer_limiters.clone();
             tokio::spawn(async move {
-                let mut writer: Option<(crate::pq_transport::PqAuthWriter, tokio::task::AbortHandle)> =
-                    None;
+                let mut writer: Option<(crate::pq_transport::PqAuthWriter, AbortOnDrop)> = None;
                 // Eagerly establish the persistent Bonsai-authenticated PQ3 stream on startup so
                 // view 0 doesn't pay cold handshake latency during the first slot!
                 for pre_attempt in 0..3u32 {
@@ -1633,7 +1648,9 @@ impl PeerOutboxPool {
                                     {
                                         Ok(buf) => {
                                             if let Ok(msg) =
-                                                postcard::from_bytes::<ReplicatedWireMsg>(&buf)
+                                                penumbra_pq_pool::postcard_from_bytes_exact::<
+                                                    ReplicatedWireMsg,
+                                                >(&buf)
                                             {
                                                 if r_tx
                                                     .try_send(DriverCmd::Net {
@@ -1660,11 +1677,7 @@ impl PeerOutboxPool {
                                     }
                                 }
                             });
-                            if let Some((_, old_abort)) =
-                                writer.replace((w, reader_handle.abort_handle()))
-                            {
-                                old_abort.abort();
-                            }
+                            let _ = writer.replace((w, AbortOnDrop(reader_handle.abort_handle())));
                             break;
                         }
                     }
@@ -1711,9 +1724,9 @@ impl PeerOutboxPool {
                                             {
                                                 Ok(buf) => {
                                                     if let Ok(msg) =
-                                                        postcard::from_bytes::<ReplicatedWireMsg>(
-                                                            &buf,
-                                                        )
+                                                        penumbra_pq_pool::postcard_from_bytes_exact::<
+                                                            ReplicatedWireMsg,
+                                                        >(&buf)
                                                     {
                                                         if r_tx
                                                             .try_send(DriverCmd::Net {
@@ -1740,11 +1753,8 @@ impl PeerOutboxPool {
                                             }
                                         }
                                     });
-                                    if let Some((_, old_abort)) =
-                                        writer.replace((w, reader_handle.abort_handle()))
-                                    {
-                                        old_abort.abort();
-                                    }
+                                    let _ = writer
+                                        .replace((w, AbortOnDrop(reader_handle.abort_handle())));
                                 }
                             }
                         }
@@ -1760,10 +1770,8 @@ impl PeerOutboxPool {
                                     break;
                                 }
                                 _ => {
-                                    // Drop stale stream and abort its reader task before reconnecting.
-                                    if let Some((_, old_abort)) = writer.take() {
-                                        old_abort.abort();
-                                    }
+                                    // Drop stale stream; AbortOnDrop aborts its reader task.
+                                    writer.take();
                                 }
                             }
                         }
@@ -1773,9 +1781,7 @@ impl PeerOutboxPool {
                         tracing::debug!(peer = peer_idx, %addr, "peer unreachable for persistent PQ3 frame");
                     }
                 }
-                if let Some((_, old_abort)) = writer.take() {
-                    old_abort.abort();
-                }
+                writer.take();
             });
             senders.push(Some(tx));
         }
@@ -2001,7 +2007,9 @@ pub async fn spawn_replicated_simplex_driver(
             paths.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
             for path in paths.into_iter().take(MAX_INMEM_ARCHIVE_BLOCKS) {
                 if let Ok(raw) = std::fs::read(path) {
-                    if let Ok(blk) = postcard::from_bytes::<ArchivedReplicatedBlock>(&raw) {
+                    if let Ok(blk) =
+                        penumbra_pq_pool::postcard_from_bytes_exact::<ArchivedReplicatedBlock>(&raw)
+                    {
                         block_archive.insert(blk.header.height, blk);
                     }
                 }
@@ -2027,7 +2035,10 @@ pub async fn spawn_replicated_simplex_driver(
                 let p = bdir.join(format!("{:012}.postcard", cfg.initial_height));
                 std::fs::read(p)
                     .ok()
-                    .and_then(|raw| postcard::from_bytes::<ArchivedReplicatedBlock>(&raw).ok())
+                    .and_then(|raw| {
+                        penumbra_pq_pool::postcard_from_bytes_exact::<ArchivedReplicatedBlock>(&raw)
+                            .ok()
+                    })
                     .filter(|blk| blk.header.height == cfg.initial_height)
             })
         });
@@ -2138,15 +2149,20 @@ pub async fn spawn_replicated_simplex_driver(
     let known_validator_ips: Arc<HashSet<std::net::IpAddr>> = Arc::new(
         cfg.peers
             .iter()
-            .map(|a| a.ip())
+            .map(|a| a.ip().to_canonical())
             .filter(|ip| !ip.is_loopback())
             .collect(),
     );
-    let multi_loopback_cluster = cfg.peers.iter().filter(|a| a.ip().is_loopback()).count() > 1;
+    let multi_loopback_cluster = cfg
+        .peers
+        .iter()
+        .filter(|a| a.ip().to_canonical().is_loopback())
+        .count()
+        > 1;
     let loopback_exempt: Vec<std::net::IpAddr> = if multi_loopback_cluster {
         cfg.peers
             .iter()
-            .map(|a| a.ip())
+            .map(|a| a.ip().to_canonical())
             .filter(|ip| ip.is_loopback())
             .collect()
     } else {
@@ -2178,7 +2194,7 @@ pub async fn spawn_replicated_simplex_driver(
                 res = listener.accept() => {
                     match res {
                         Ok((stream, remote)) => {
-                            let remote_ip = remote.ip();
+                            let remote_ip = remote.ip().to_canonical();
                             let is_known_validator = known_validator_ips.contains(&remote_ip);
                             let (permit, _ip_guard) = if is_known_validator {
                                 let Ok(p) = validator_handshake_sem.clone().try_acquire_owned() else {
@@ -2266,7 +2282,11 @@ pub async fn spawn_replicated_simplex_driver(
                                         .await
                                     {
                                         Ok(buf) => {
-                                            if let Ok(msg) = postcard::from_bytes::<ReplicatedWireMsg>(&buf) {
+                                            if let Ok(msg) =
+                                                penumbra_pq_pool::postcard_from_bytes_exact::<
+                                                    ReplicatedWireMsg,
+                                                >(&buf)
+                                            {
                                                 if tx
                                                     .try_send(DriverCmd::Net {
                                                         from_peer: Some(peer_idx),
@@ -2943,6 +2963,11 @@ impl ReplicatedSimplexActor {
                 self.last_header_digest = pending.header_digest;
                 self.last_app_hash = new_app_hash;
                 self.last_slot_time_ms = pending.slot_time_ms;
+                let prev_hwm_height = self.hwm.last_committed_height;
+                let prev_hwm_view = self.hwm.last_committed_view;
+                let prev_hwm_digest = self.hwm.last_header_digest;
+                let prev_hwm_slot_time = self.hwm.last_slot_time_ms;
+                let prev_hwm_nullified = self.hwm.nullified_slots;
                 self.hwm.last_committed_height = self.height;
                 self.hwm.last_committed_view = pending.view;
                 self.hwm.last_header_digest = self.last_header_digest;
@@ -2974,14 +2999,21 @@ impl ReplicatedSimplexActor {
                     .committed_block_tx
                     .send((archived_for_notify, new_app_hash));
                 self.maybe_rollover_epoch();
+                let prev_hwm_epoch = self.hwm.epoch_index;
                 self.hwm.epoch_index = self.epoch_index;
                 if let Err(e) = self.persist_hwm_fsync() {
+                    self.hwm.last_committed_height = prev_hwm_height;
+                    self.hwm.last_committed_view = prev_hwm_view;
+                    self.hwm.last_header_digest = prev_hwm_digest;
+                    self.hwm.last_slot_time_ms = prev_hwm_slot_time;
+                    self.hwm.nullified_slots = prev_hwm_nullified;
+                    self.hwm.epoch_index = prev_hwm_epoch;
                     tracing::error!(
                         validator = self.my_index,
                         height = self.height,
                         view = pending.view,
                         error = %e,
-                        "persist_hwm_fsync failed after block commit; skipping view pruning to preserve anti-equivocation history"
+                        "persist_hwm_fsync failed after block commit; rolled back in-memory HWM and skipping view pruning to preserve anti-equivocation history"
                     );
                 } else {
                     self.prune_old_views(pending.view);
@@ -3633,7 +3665,9 @@ impl ReplicatedSimplexActor {
             } else if let Some(ref bdir) = self.blocks_dir {
                 let p = bdir.join(format!("{h:012}.postcard"));
                 if let Ok(raw) = std::fs::read(&p) {
-                    if let Ok(blk) = postcard::from_bytes::<ArchivedReplicatedBlock>(&raw) {
+                    if let Ok(blk) =
+                        penumbra_pq_pool::postcard_from_bytes_exact::<ArchivedReplicatedBlock>(&raw)
+                    {
                         blocks.push(blk);
                         continue;
                     }
@@ -4085,7 +4119,10 @@ impl ReplicatedSimplexActor {
                 {
                     res.is_ok()
                 } else {
-                    postcard::from_bytes::<penumbra_pq_pool::PqTransaction>(&tx_bytes).is_ok()
+                    penumbra_pq_pool::postcard_from_bytes_exact::<penumbra_pq_pool::PqTransaction>(
+                        &tx_bytes,
+                    )
+                    .is_ok()
                 };
                 if !structurally_valid {
                     return false;
@@ -5274,6 +5311,14 @@ impl ReplicatedSimplexActor {
             return;
         }
         let header_digest = header.digest_for_chain(&self.chain_id_hash);
+        if let Some(&seen) = self.seen_compact_digest_by_view.get(&header.view) {
+            if seen != header_digest {
+                return;
+            }
+        } else {
+            self.seen_compact_digest_by_view
+                .insert(header.view, header_digest);
+        }
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
         self.finish_assembled_proposal(header, slot_time_ms, v1_txs, pq_txs, shard);
@@ -5426,6 +5471,15 @@ impl ReplicatedSimplexActor {
             AcPostStateMode::ProvisionalCommitment,
         )
         .map_err(|e| format!("fast-path verification failed: {e}"))?;
+        let expected_post_app_hash = ac_pending_post_app_hash(
+            &self.last_app_hash,
+            &header.zoda_root,
+            slot_time_ms,
+            &proof.statement.state_diff_root,
+        );
+        if proof.statement.post_app_hash != expected_post_app_hash {
+            return Err("AC post_app_hash mismatch".to_string());
+        }
         verify_state_diff_sidecar(&proof.statement.state_diff_root, state_diff_bytes)
             .map_err(|e| format!("state_diff sidecar mismatch: {e}"))?;
         Ok(expected_pq_txs_root)
@@ -5897,7 +5951,9 @@ impl ReplicatedSimplexActor {
             return;
         };
         let Ok((rec_slot_time, rec_v1, rec_pq)) =
-            postcard::from_bytes::<(u64, Vec<Vec<u8>>, Vec<Vec<u8>>)>(&payload)
+            penumbra_pq_pool::postcard_from_bytes_exact::<(u64, Vec<Vec<u8>>, Vec<Vec<u8>>)>(
+                &payload,
+            )
         else {
             return;
         };
@@ -6232,13 +6288,15 @@ impl ReplicatedSimplexActor {
             self.view = view + 1;
             self.view_entered_at_ms = now_unix_ms();
             self.maybe_rollover_epoch();
+            let prev_hwm_epoch_after_rollover = self.hwm.epoch_index;
             self.hwm.epoch_index = self.epoch_index;
             if let Err(e) = self.persist_hwm_fsync() {
+                self.hwm.epoch_index = prev_hwm_epoch_after_rollover;
                 tracing::error!(
                     validator = self.my_index,
                     nullified_view = view,
                     error = %e,
-                    "failed to persist epoch_index after nullify advance; skipping view pruning"
+                    "failed to persist epoch_index after nullify advance; rolled back in-memory HWM and skipping view pruning"
                 );
             } else {
                 self.prune_old_views(view);
@@ -10115,16 +10173,88 @@ mod tests {
             0
         );
 
-        // 3. Tampered batch_vision_root or total_fees MUST fail verify_resolved_ac_proof.
+        // 3. Tampered batch_vision_root, total_fees, or post_app_hash MUST fail verify_resolved_ac_proof.
         let mut bad_bvr_proof = proof.clone();
         bad_bvr_proof.statement.batch_vision_root[0] ^= 1;
         assert!(actor
             .verify_resolved_ac_proof(&hdr, slot, &shard, &bad_bvr_proof, &[], Some(&sd))
             .is_err());
-        let mut bad_fee_proof = proof;
+        let mut bad_fee_proof = proof.clone();
         bad_fee_proof.statement.total_fees = bad_fee_proof.statement.total_fees.saturating_add(1);
         assert!(actor
             .verify_resolved_ac_proof(&hdr, slot, &shard, &bad_fee_proof, &[], Some(&sd))
             .is_err());
+        let mut bad_post_proof = proof;
+        bad_post_proof.statement.post_app_hash[0] ^= 1;
+        assert!(actor
+            .verify_resolved_ac_proof(&hdr, slot, &shard, &bad_post_proof, &[], Some(&sd))
+            .is_err());
+    }
+
+    #[test]
+    fn test_propose_compact_locks_view_against_conflicting_full_propose() {
+        let chain_id = blake3_hash(b"compact-full-lock", b"v1");
+        let (mut actor, _, prev_app_hash) =
+            mk_ac_test_actor(1, chain_id, AccidentalComputerEpochConfig::default());
+        let tx_a = b"rep-lock-a".to_vec();
+        let tx_b = b"rep-lock-b".to_vec();
+        let key_a = tx_dedup_key(1, &tx_a);
+        let slot_time_ms = actor.slot_open_ms(0).max(actor.last_slot_time_ms + 1);
+        let da_a = encode_replicated_da_payload(slot_time_ms, &[tx_a], &[]).unwrap();
+        let enc_a = encode_block_da(&da_a, actor.zoda_cfg).unwrap();
+        let hdr_a = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: actor.last_header_digest,
+            app_state_root: prev_app_hash,
+            zoda_root: enc_a.zoda_root,
+            da_payload_bytes: da_a.len() as u64,
+            tx_count: 1,
+        };
+        let digest_a = hdr_a.digest_for_chain(&chain_id);
+
+        actor.handle_propose_compact(
+            Some(0),
+            hdr_a,
+            slot_time_ms,
+            vec![key_a],
+            vec![],
+            enc_a.shards[1].clone(),
+        );
+        assert_eq!(
+            actor.seen_compact_digest_by_view.get(&0).copied(),
+            Some(digest_a)
+        );
+
+        let da_b = encode_replicated_da_payload(slot_time_ms, &[tx_b.clone()], &[]).unwrap();
+        let enc_b = encode_block_da(&da_b, actor.zoda_cfg).unwrap();
+        let hdr_b = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: actor.last_header_digest,
+            app_state_root: prev_app_hash,
+            zoda_root: enc_b.zoda_root,
+            da_payload_bytes: da_b.len() as u64,
+            tx_count: 1,
+        };
+        let digest_b = hdr_b.digest_for_chain(&chain_id);
+        assert_ne!(digest_a, digest_b);
+
+        actor.handle_propose(
+            Some(0),
+            hdr_b,
+            slot_time_ms,
+            vec![tx_b],
+            vec![],
+            enc_b.shards[1].clone(),
+        );
+        assert!(
+            !actor.received_shards.contains_key(&(0, digest_b)),
+            "conflicting full Propose(v, D2) must be rejected after ProposeCompact(v, D1)"
+        );
+        assert_eq!(
+            actor.seen_compact_digest_by_view.get(&0).copied(),
+            Some(digest_a)
+        );
     }
 }

@@ -786,6 +786,9 @@ struct PqBridgeState {
     proxy_registry: EscrowProxyRegistry,
     proxy_signers: BTreeMap<usize, (Hash32, SimplexValidatorNode)>,
     proxy_view: u64,
+    proxy_state_path: PathBuf,
+    proxy_master_secret: zeroize::Zeroizing<[u8; 32]>,
+    proxy_chain_id_hash: Hash32,
     zec_rooms: BTreeMap<String, ZcashNestedEscrowRoom>,
     btc_rooms: BTreeMap<String, BitcoinNestedEscrowRoom>,
     room_records: BTreeMap<String, EscrowRoomDto>,
@@ -1301,7 +1304,7 @@ fn load_compute_market_legacy_file(
     compute_state_path: &std::path::Path,
 ) -> Result<Option<penumbra_pq_pool::ComputeMarket>> {
     match std::fs::read(compute_state_path) {
-        Ok(bytes) => match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
+        Ok(bytes) => match penumbra_pq_pool::ComputeMarket::from_postcard_compat(&bytes) {
             Ok(m) => Ok(Some(m)),
             // never start an empty market over a file we could not read: credits would lose backing
             Err(e) => anyhow::bail!("cannot decode {}: {e}", compute_state_path.display()),
@@ -1392,16 +1395,27 @@ struct PersistedSimplexEpochState {
     epoch_rotation_proofs_hex: BTreeMap<u64, String>,
 }
 
-fn load_simplex_epoch_state(path: &std::path::Path) -> Option<(u64, BTreeMap<u64, Vec<u8>>)> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let parsed: PersistedSimplexEpochState = serde_json::from_str(&raw).ok()?;
+fn load_simplex_epoch_state(
+    path: &std::path::Path,
+) -> Result<Option<(u64, BTreeMap<u64, Vec<u8>>)>> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let parsed: PersistedSimplexEpochState = serde_json::from_str(&raw)
+        .with_context(|| format!("cannot decode {}", path.display()))?;
     let mut proofs = BTreeMap::new();
     for (epoch, h) in parsed.epoch_rotation_proofs_hex {
-        if let Ok(bytes) = hex::decode(h.trim()) {
-            proofs.insert(epoch, bytes);
-        }
+        let bytes = hex::decode(h.trim()).with_context(|| {
+            format!(
+                "invalid hex for epoch rotation proof {epoch} in {}",
+                path.display()
+            )
+        })?;
+        proofs.insert(epoch, bytes);
     }
-    Some((parsed.last_view, proofs))
+    Ok(Some((parsed.last_view, proofs)))
 }
 
 /// Crash-recovery write-ahead log persisted before `app.commit()` so a crash between
@@ -3898,52 +3912,278 @@ async fn handle_escrow_zcash_address(
     }))
 }
 
-/// Allocate a strictly monotonic WOTS+C proxy view (NEVER wraps `% 32` / NEVER reuses a one-time key!)
-/// and refresh each authorized proxy's subtree / epoch tree cleanly across 32-view and 128-view boundaries.
-fn sign_proxy_quorum_monotonic(
-    g: &mut PqBridgeState,
+const PROXY_SIGNER_STATE_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedProxySignerEntry {
+    seed: [u8; 32],
+    base_view: u64,
+    upper_depth: usize,
+    generation: u64,
+}
+
+impl std::fmt::Debug for PersistedProxySignerEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedProxySignerEntry")
+            .field("seed", &"<redacted>")
+            .field("base_view", &self.base_view)
+            .field("upper_depth", &self.upper_depth)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl Drop for PersistedProxySignerEntry {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.seed.zeroize();
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedProxySignerState {
+    version: u32,
+    master_secret: [u8; 32],
+    proxy_view: u64,
+    signers: BTreeMap<usize, PersistedProxySignerEntry>,
+}
+
+impl std::fmt::Debug for PersistedProxySignerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedProxySignerState")
+            .field("version", &self.version)
+            .field("master_secret", &"<redacted>")
+            .field("proxy_view", &self.proxy_view)
+            .field("signers", &self.signers)
+            .finish()
+    }
+}
+
+impl Drop for PersistedProxySignerState {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.master_secret.zeroize();
+        for entry in self.signers.values_mut() {
+            entry.seed.zeroize();
+        }
+    }
+}
+
+fn derive_proxy_seed(
+    master_secret: &[u8; 32],
+    chain_id_hash: &Hash32,
+    tag: &[u8],
+    validator_index: usize,
+    epoch_or_gen: u64,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    use rand::RngCore as _;
+    let mut salt = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let mut buf =
+        zeroize::Zeroizing::new(Vec::with_capacity(32 + 32 + 32 + 4 + tag.len() + 8 + 8));
+    buf.extend_from_slice(&salt);
+    buf.extend_from_slice(master_secret);
+    buf.extend_from_slice(chain_id_hash);
+    buf.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+    buf.extend_from_slice(tag);
+    buf.extend_from_slice(&(validator_index as u64).to_le_bytes());
+    buf.extend_from_slice(&epoch_or_gen.to_le_bytes());
+    zeroize::Zeroizing::new(blake3_hash(b"penumbra2-proxy-seed-v2", &buf))
+}
+
+fn load_proxy_signer_state(
+    path: &std::path::Path,
+) -> Result<Option<PersistedProxySignerState>, String> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open proxy signer state {}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat proxy signer state {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "refusing to load non-regular proxy signer state {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode();
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "refusing to load proxy signer state {} with insecure permissions {:04o}; require 0600",
+                path.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("read proxy signer state {}: {e}", path.display()))?;
+    let (state, trailing): (PersistedProxySignerState, _) =
+        postcard::take_from_bytes(&bytes)
+            .map_err(|e| format!("decode proxy signer state {}: {e:?}", path.display()))?;
+    if !trailing.is_empty() {
+        return Err(format!(
+            "trailing bytes in proxy signer state {}",
+            path.display()
+        ));
+    }
+    if state.version != PROXY_SIGNER_STATE_VERSION {
+        return Err(format!(
+            "unsupported proxy signer state version {} in {}",
+            state.version,
+            path.display()
+        ));
+    }
+    if state.proxy_view < penumbra_consensus_simplex::ESCROW_VIEW_BIT
+        || state.proxy_view >= (1u64 << 63)
+    {
+        return Err(format!(
+            "proxy_view {:#x} out of reserved escrow domain in {}",
+            state.proxy_view,
+            path.display()
+        ));
+    }
+    Ok(Some(state))
+}
+
+fn save_proxy_signer_state(
+    path: &std::path::Path,
+    state: &PersistedProxySignerState,
+) -> Result<(), String> {
+    let bytes = zeroize::Zeroizing::new(
+        postcard::to_allocvec(state)
+            .map_err(|e| format!("encode proxy signer state: {e:?}"))?,
+    );
+    atomic_write_fsync_mode(path, &bytes, true)
+}
+
+fn snapshot_proxy_signer_state(
+    master_secret: &[u8; 32],
+    proxy_view: u64,
+    proxy_signers: &BTreeMap<usize, (Hash32, SimplexValidatorNode)>,
+    proxy_registry: &EscrowProxyRegistry,
+) -> PersistedProxySignerState {
+    let signers = proxy_signers
+        .iter()
+        .map(|(&idx, (seed, node))| {
+            let generation = proxy_registry
+                .vaults
+                .get(&idx)
+                .map(|v| v.current_generation)
+                .unwrap_or(0);
+            let entry = PersistedProxySignerEntry {
+                seed: *seed,
+                base_view: node.epoch_tree().epoch_base_view,
+                upper_depth: node.public_identity().registration.upper_depth as usize,
+                generation,
+            };
+            (idx, entry)
+        })
+        .collect();
+    PersistedProxySignerState {
+        version: PROXY_SIGNER_STATE_VERSION,
+        master_secret: *master_secret,
+        proxy_view,
+        signers,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_proxy_quorum_inner(
+    proxy_state_path: &std::path::Path,
+    proxy_master_secret: &[u8; 32],
+    proxy_chain_id_hash: &Hash32,
+    proxy_view: &mut u64,
+    proxy_signers: &mut BTreeMap<usize, (Hash32, SimplexValidatorNode)>,
+    proxy_registry: &mut EscrowProxyRegistry,
     indices: &[usize],
     digest: &Hash32,
-) -> (u64, Vec<(usize, penumbra_consensus_simplex::NotarizeVote)>, u64) {
+) -> Result<(u64, Vec<(usize, penumbra_consensus_simplex::NotarizeVote)>, u64), String> {
     const PROXY_UPPER_DEPTH: usize = 2; // 4 subtrees * 32 views = 128 views per proxy EpochTree
     const PROXY_EPOCH_VIEWS: u64 = 128;
 
-    assert!(
-        g.proxy_view >= penumbra_consensus_simplex::ESCROW_VIEW_BIT
-            && (g.proxy_view & (1u64 << 63)) == 0,
-        "proxy_view out of reserved escrow domain: {:#x}",
-        g.proxy_view
-    );
-    let view = g.proxy_view;
-    let seq = g.proxy_view & !penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    let prev_proxy_view = *proxy_view;
+    if prev_proxy_view < penumbra_consensus_simplex::ESCROW_VIEW_BIT
+        || (prev_proxy_view & (1u64 << 63)) != 0
+    {
+        return Err(format!(
+            "proxy_view out of reserved escrow domain: {prev_proxy_view:#x}"
+        ));
+    }
+    let view = prev_proxy_view;
+    let seq = prev_proxy_view & !penumbra_consensus_simplex::ESCROW_VIEW_BIT;
     let next_seq = seq
         .checked_add(1)
-        .expect("proxy_view sequence overflow");
-    assert!(
-        next_seq < penumbra_consensus_simplex::ESCROW_VIEW_BIT,
-        "proxy_view sequence exhausted escrow domain: {next_seq:#x}"
-    );
-    g.proxy_view = next_seq | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
-    let base_view = ((seq / 32) * 32) | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+        .ok_or_else(|| "proxy_view sequence overflow".to_string())?;
+    if next_seq >= penumbra_consensus_simplex::ESCROW_VIEW_BIT {
+        return Err(format!(
+            "proxy_view sequence exhausted escrow domain: {next_seq:#x}"
+        ));
+    }
+    let next_proxy_view = next_seq | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    let base_view = ((seq / 128) * 128) | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
 
-    let mut sigs = Vec::with_capacity(indices.len());
-    let mut signed_power = 0u64;
+    // Stage any required epoch-tree rotations so we can persist BEFORE signing and roll back on error.
+    let mut rotated_backups: Vec<(usize, Hash32, SimplexValidatorNode)> = Vec::new();
     for &idx in indices {
-        if let Some((seed, node)) = g.proxy_signers.get_mut(&idx) {
-            // Rotate the proxy's EpochTree cleanly before exceeding its 128-view capacity
+        if let Some((seed, node)) = proxy_signers.get_mut(&idx) {
             let tree_base = node.epoch_tree().epoch_base_view;
             let tree_end = tree_base.saturating_add(PROXY_EPOCH_VIEWS);
             if view < tree_base || view >= tree_end {
-                let new_seed = blake3_hash(
-                    b"penumbra2-proxy-epoch-rotate",
-                    format!("{idx}:{view}").as_bytes(),
+                let new_seed = derive_proxy_seed(
+                    proxy_master_secret,
+                    proxy_chain_id_hash,
+                    b"epoch-rotate",
+                    idx,
+                    view,
                 );
-                *seed = new_seed;
-                *node = SimplexValidatorNode::new(idx, new_seed, base_view, PROXY_UPPER_DEPTH);
+                let new_node = SimplexValidatorNode::new(idx, *new_seed, base_view, PROXY_UPPER_DEPTH);
+                let old_seed = std::mem::replace(seed, *new_seed);
+                let old_node = std::mem::replace(node, new_node);
+                rotated_backups.push((idx, old_seed, old_node));
             }
+        }
+    }
+
+    *proxy_view = next_proxy_view;
+    let snapshot =
+        snapshot_proxy_signer_state(proxy_master_secret, *proxy_view, proxy_signers, proxy_registry);
+    if let Err(e) = save_proxy_signer_state(proxy_state_path, &snapshot) {
+        *proxy_view = prev_proxy_view;
+        for (idx, old_seed, old_node) in rotated_backups.into_iter().rev() {
+            if let Some((seed, node)) = proxy_signers.get_mut(&idx) {
+                *seed = old_seed;
+                *node = old_node;
+            }
+        }
+        return Err(format!("persist proxy signer state before signing failed: {e}"));
+    }
+
+    // Only sign with WOTS+C slots AFTER the monotonic proxy_view and any rotated seeds are durably fsynced.
+    let mut sigs = Vec::with_capacity(indices.len());
+    let mut signed_power = 0u64;
+    for &idx in indices {
+        if let Some((_, node)) = proxy_signers.get_mut(&idx) {
             let vote = node.sign_notarize_digest(view, digest);
             // Sync active NFT's EpochRegistration cleanly
-            if let Some(vault) = g.proxy_registry.vaults.get_mut(&idx) {
+            if let Some(vault) = proxy_registry.vaults.get_mut(&idx) {
                 signed_power = signed_power.saturating_add(vault.voting_power);
                 if let Some(nft) = vault.active_nft.as_mut() {
                     let pub_id = node.public_identity();
@@ -3955,7 +4195,27 @@ fn sign_proxy_quorum_monotonic(
             sigs.push((idx, vote));
         }
     }
-    (view, sigs, signed_power)
+    Ok((view, sigs, signed_power))
+}
+
+/// Allocate a strictly monotonic WOTS+C proxy view (NEVER wraps `% 32` / NEVER reuses a one-time key!)
+/// and refresh each authorized proxy's subtree / epoch tree cleanly across 32-view and 128-view boundaries.
+/// Persists state durably with 0600 permissions BEFORE signing; rolls back on persistence failure.
+fn sign_proxy_quorum_monotonic(
+    g: &mut PqBridgeState,
+    indices: &[usize],
+    digest: &Hash32,
+) -> Result<(u64, Vec<(usize, penumbra_consensus_simplex::NotarizeVote)>, u64), String> {
+    sign_proxy_quorum_inner(
+        &g.proxy_state_path,
+        &g.proxy_master_secret,
+        &g.proxy_chain_id_hash,
+        &mut g.proxy_view,
+        &mut g.proxy_signers,
+        &mut g.proxy_registry,
+        indices,
+        digest,
+    )
 }
 
 async fn handle_escrow_deposit(
@@ -4039,7 +4299,8 @@ async fn handle_escrow_deposit(
                 .is_authorized(i, EscrowProxyScope::DEPOSIT_WATCH, epoch)
         })
         .collect();
-    let (view, sigs, signed_power) = sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest);
+    let (view, sigs, signed_power) = sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let cert = DepositQuorumCert {
         attestation: att,
         view,
@@ -4324,7 +4585,8 @@ async fn handle_escrow_room_settle(
                     .is_authorized(i, EscrowProxyScope::DISPUTE_JUDGE, epoch)
             })
             .collect();
-        let (view, sigs, _) = sign_proxy_quorum_monotonic(&mut g, &judges, &digest);
+        let (view, sigs, _) = sign_proxy_quorum_monotonic(&mut g, &judges, &digest)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let verdict = DisputeVerdictCert {
             claim,
             view,
@@ -4375,11 +4637,16 @@ async fn handle_escrow_proxy_rotate(
         .get(&req.validator_index)
         .map(|v| v.current_generation + 1)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "validator vault not found".to_string()))?;
-    let seed = blake3_hash(
-        b"penumbra2-rotated-proxy-seed",
-        format!("{}:{}", req.validator_index, next_gen).as_bytes(),
+    let seed = derive_proxy_seed(
+        &g.proxy_master_secret,
+        &g.proxy_chain_id_hash,
+        b"operator-rotate",
+        req.validator_index,
+        next_gen,
     );
-    let hot_node = SimplexValidatorNode::new(req.validator_index, seed, 0, 2);
+    let seq = g.proxy_view & !penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    let base_view = ((seq / 128) * 128) | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    let hot_node = SimplexValidatorNode::new(req.validator_index, *seed, base_view, 2);
     let scope = EscrowProxyScope::new(
         req.scope_bits
             .unwrap_or(EscrowProxyScope::OPERATOR_DEFAULT.0),
@@ -4387,6 +4654,27 @@ async fn handle_escrow_proxy_rotate(
     let label = req
         .operator_label
         .unwrap_or_else(|| format!("escrow-proxy-v{}-gen{}", req.validator_index, next_gen));
+    let mut snapshot = snapshot_proxy_signer_state(
+        &g.proxy_master_secret,
+        g.proxy_view,
+        &g.proxy_signers,
+        &g.proxy_registry,
+    );
+    snapshot.signers.insert(
+        req.validator_index,
+        PersistedProxySignerEntry {
+            seed: *seed,
+            base_view,
+            upper_depth: 2,
+            generation: next_gen,
+        },
+    );
+    save_proxy_signer_state(&g.proxy_state_path, &snapshot).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("persist rotated proxy signer state failed: {e}"),
+        )
+    })?;
     g.proxy_registry
         .mint_operator_nft(
             req.validator_index,
@@ -4397,7 +4685,7 @@ async fn handle_escrow_proxy_rotate(
             label,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    g.proxy_signers.insert(req.validator_index, (seed, hot_node));
+    g.proxy_signers.insert(req.validator_index, (*seed, hot_node));
     Ok(Json(build_escrow_info(&g)))
 }
 
@@ -4917,7 +5205,8 @@ async fn handle_evm_deposit(
                 .is_authorized(i, EscrowProxyScope::DEPOSIT_WATCH, epoch)
         })
         .collect();
-    let (view, sigs, signed_power) = sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest);
+    let (view, sigs, signed_power) = sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let cert = DepositQuorumCert {
         attestation: att,
         view,
@@ -6334,18 +6623,21 @@ fn persist_closed_dex_reserves(g: &PqBridgeState) {
     }
 }
 
-fn load_gov_proposals(path: &std::path::Path) -> BTreeMap<u64, GovProposalRecord> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return default_testnet_gov_proposals();
+fn load_gov_proposals(path: &std::path::Path) -> Result<BTreeMap<u64, GovProposalRecord>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(default_testnet_gov_proposals());
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
-    let Ok(list) = serde_json::from_slice::<Vec<GovProposalRecord>>(&bytes) else {
-        return default_testnet_gov_proposals();
-    };
+    let list = serde_json::from_slice::<Vec<GovProposalRecord>>(&bytes)
+        .with_context(|| format!("cannot decode {}", path.display()))?;
     let mut map = default_testnet_gov_proposals();
     for p in list {
         map.insert(p.id, p);
     }
-    map
+    Ok(map)
 }
 
 fn save_gov_proposals(
@@ -6718,8 +7010,10 @@ async fn handle_lqt_vote_witness_bucket(
         && !g.pool.gov_registry.lqt_epoch_anchors.contains_key(&q.epoch)
     {
         let start_h = g.height.max(1);
+        let prev_gov_registry = g.pool.gov_registry.clone();
         g.pool.register_lqt_epoch_snapshot(q.epoch, start_h);
         if let Err(e) = save_gov_vote_snapshots(&g) {
+            g.pool.gov_registry = prev_gov_registry;
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Failed to persist LQT epoch snapshot: {e}"),
@@ -6924,6 +7218,8 @@ async fn handle_gov_create_proposal(
         proposer,
         payload: req.payload,
     };
+    let prev_gov_registry = g.pool.gov_registry.clone();
+    let prev_gov_tallies = g.pool.gov_tallies.clone();
     g.gov_proposals.insert(next_id, rec.clone());
     // Register consensus snapshot anchor (v1-parity shielded voting window) for the new proposal.
     let start_height = g.height.max(1);
@@ -6934,12 +7230,18 @@ async fn handle_gov_create_proposal(
         None,
     );
     if let Err(e) = save_gov_vote_snapshots(&g) {
+        g.gov_proposals.remove(&next_id);
+        g.pool.gov_registry = prev_gov_registry;
+        g.pool.gov_tallies = prev_gov_tallies;
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to persist governance vote snapshot: {e}"),
         ));
     }
     if let Err(e) = save_gov_proposals(&g.gov_proposals_path, &g.gov_proposals) {
+        g.gov_proposals.remove(&next_id);
+        g.pool.gov_registry = prev_gov_registry;
+        g.pool.gov_tallies = prev_gov_tallies;
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to persist proposal: {e}"),
@@ -17133,7 +17435,7 @@ pub async fn run_simplex_node(
     reject_mainnet_consensus_env_overrides(mainnet_mode)?;
     let simplex_epoch_state_path = data_dir.join("simplex_epoch_state.json");
     let persisted_simplex_epoch = if p2p_opts.is_none() && observer_opts.is_none() {
-        load_simplex_epoch_state(&simplex_epoch_state_path)
+        load_simplex_epoch_state(&simplex_epoch_state_path)?
     } else {
         None
     };
@@ -17432,25 +17734,98 @@ pub async fn run_simplex_node(
     let stake_allocation = StakeWeightedAllocation::from_stakes(&stake_pairs, 100)
         .map_err(|e| anyhow!("stake allocation: {e}"))?;
 
+    let proxy_state_path = data_dir.join("proxy_signers_state.postcard");
+    let persisted_proxy = load_proxy_signer_state(&proxy_state_path)
+        .map_err(|e| anyhow!("load proxy signer state: {e}"))?;
     let mut proxy_registry = EscrowProxyRegistry::new();
     let mut proxy_signers = BTreeMap::new();
-    for (i, &stake) in default_stakes.iter().enumerate() {
-        let root_id = identities[i].validator_id;
-        proxy_registry.register_validator_vault(i, root_id, stake);
-        let hot_seed = blake3_hash(b"penumbra2-initial-proxy-seed", &(i as u64).to_le_bytes());
-        let hot_node = SimplexValidatorNode::new(i, hot_seed, 0, 2);
-        proxy_registry
-            .mint_operator_nft(
-                i,
-                EscrowProxyScope::OPERATOR_DEFAULT,
-                hot_node.public_identity(),
-                0,
-                None,
-                format!("escrow-box-{i}"),
-            )
-            .map_err(|e| anyhow!("mint initial EscrowOperatorNFT #{i}: {e}"))?;
-        proxy_signers.insert(i, (hot_seed, hot_node));
-    }
+    let (proxy_master_secret, proxy_view) = match persisted_proxy {
+        Some(persisted) => {
+            let master_secret = zeroize::Zeroizing::new(persisted.master_secret);
+            let restored_view = persisted.proxy_view;
+            for (i, &stake) in default_stakes.iter().enumerate() {
+                let root_id = identities[i].validator_id;
+                proxy_registry.register_validator_vault(i, root_id, stake);
+                let entry = persisted.signers.get(&i).ok_or_else(|| {
+                    anyhow!(
+                        "persisted proxy signer #{i} missing from {}",
+                        proxy_state_path.display()
+                    )
+                })?;
+                let hot_seed = zeroize::Zeroizing::new(entry.seed);
+                let hot_node =
+                    SimplexValidatorNode::new(i, *hot_seed, entry.base_view, entry.upper_depth);
+                proxy_registry
+                    .mint_operator_nft(
+                        i,
+                        EscrowProxyScope::OPERATOR_DEFAULT,
+                        hot_node.public_identity(),
+                        0,
+                        None,
+                        format!("escrow-box-{i}"),
+                    )
+                    .map_err(|e| anyhow!("restore EscrowOperatorNFT #{i}: {e}"))?;
+                if entry.generation >= 1 {
+                    if let Some(vault) = proxy_registry.vaults.get_mut(&i) {
+                        vault.current_generation = entry.generation;
+                        if let Some(nft) = vault.active_nft.as_mut() {
+                            nft.generation = entry.generation;
+                        }
+                    }
+                }
+                proxy_signers.insert(i, (*hot_seed, hot_node));
+            }
+            (master_secret, restored_view)
+        }
+        None => {
+            use rand::RngCore as _;
+            let mut master_secret = zeroize::Zeroizing::new([0u8; 32]);
+            rand::rngs::OsRng.fill_bytes(&mut *master_secret);
+            let initial_proxy_view = penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+            let mut init_entries = BTreeMap::new();
+            for (i, &stake) in default_stakes.iter().enumerate() {
+                let root_id = identities[i].validator_id;
+                proxy_registry.register_validator_vault(i, root_id, stake);
+                let hot_seed = derive_proxy_seed(
+                    &master_secret,
+                    &startup_chain_id_hash,
+                    b"initial",
+                    i,
+                    0,
+                );
+                let hot_node = SimplexValidatorNode::new(i, *hot_seed, initial_proxy_view, 2);
+                proxy_registry
+                    .mint_operator_nft(
+                        i,
+                        EscrowProxyScope::OPERATOR_DEFAULT,
+                        hot_node.public_identity(),
+                        0,
+                        None,
+                        format!("escrow-box-{i}"),
+                    )
+                    .map_err(|e| anyhow!("mint initial EscrowOperatorNFT #{i}: {e}"))?;
+                init_entries.insert(
+                    i,
+                    PersistedProxySignerEntry {
+                        seed: *hot_seed,
+                        base_view: initial_proxy_view,
+                        upper_depth: 2,
+                        generation: 1,
+                    },
+                );
+                proxy_signers.insert(i, (*hot_seed, hot_node));
+            }
+            let init_state = PersistedProxySignerState {
+                version: PROXY_SIGNER_STATE_VERSION,
+                master_secret: *master_secret,
+                proxy_view: initial_proxy_view,
+                signers: init_entries,
+            };
+            save_proxy_signer_state(&proxy_state_path, &init_state)
+                .map_err(|e| anyhow!("persist initial proxy signer state: {e}"))?;
+            (master_secret, initial_proxy_view)
+        }
+    };
 
     tracing::info!(
         validators,
@@ -17596,10 +17971,15 @@ pub async fn run_simplex_node(
 
     let pq_state_path = data_dir.join("pq_pool_state.postcard");
     let migration_mints_path = data_dir.join("pq_migration_mints.json");
-    let restored_migration_mints: Vec<MigrationMintDto> = std::fs::read(&migration_mints_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let restored_migration_mints: Vec<MigrationMintDto> = match std::fs::read(&migration_mints_path) {
+        Ok(b) => serde_json::from_slice(&b)
+            .with_context(|| format!("cannot decode {}", migration_mints_path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot read {}", migration_mints_path.display()));
+        }
+    };
     let compute_state_path = data_dir.join("compute_market.postcard");
     // P0-C Atomic Recovery: prefer Cnidarium's JMT-committed `pq_pool/snapshot` + `pq_pool/compute_snapshot`
     // (written inside the exact same RocksDB WriteBatch as `Header.app_hash` & `pq_pool/state_root`)
@@ -17655,7 +18035,7 @@ pub async fn run_simplex_node(
                 .map_err(|e| anyhow::anyhow!("{e}"))?
         };
     let loaded_compute: Option<penumbra_pq_pool::ComputeMarket> = if let Some(bytes) = jmt_compute_bytes {
-        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
+        match penumbra_pq_pool::ComputeMarket::from_postcard_compat(&bytes) {
             Ok(m) => Some(m),
             Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/compute_snapshot: {e}"),
         }
@@ -18311,10 +18691,15 @@ pub async fn run_simplex_node(
         .map_err(|e| anyhow!("open evm qmdb: {e}"))?;
     let evm_withdrawals_path = data_dir.join("evm_withdrawals.json");
     let restored_evm_withdrawals: Vec<EvmWithdrawReceiptDto> =
-        std::fs::read_to_string(&evm_withdrawals_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        match std::fs::read_to_string(&evm_withdrawals_path) {
+            Ok(s) => serde_json::from_str(&s)
+                .with_context(|| format!("cannot decode {}", evm_withdrawals_path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("cannot read {}", evm_withdrawals_path.display()));
+            }
+        };
     let restored_evm_next_seq: u64 = evm_qmdb
         .get(b"ibcv2/meta/next_seq")
         .and_then(|v| v.try_into().ok())
@@ -18334,10 +18719,23 @@ pub async fn run_simplex_node(
         k: stake_allocation.threshold as usize,
         n: stake_allocation.total_shares as usize,
     };
-    let marketplace = match std::fs::read(&market_state_path)
-        .ok()
-        .and_then(|bytes| postcard::from_bytes::<EncryptedMarketplace>(&bytes).ok())
-    {
+    let marketplace = match std::fs::read(&market_state_path) {
+        Ok(bytes) => {
+            let (restored, trailing): (EncryptedMarketplace, _) =
+                postcard::take_from_bytes(&bytes).map_err(|e| {
+                    anyhow!("cannot decode {}: {e:?}", market_state_path.display())
+                })?;
+            if !trailing.is_empty() {
+                anyhow::bail!("trailing bytes in {}", market_state_path.display());
+            }
+            Some(restored)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot read {}", market_state_path.display()));
+        }
+    };
+    let marketplace = match marketplace {
         Some(restored) => {
             tracing::info!(
                 path = %market_state_path.display(),
@@ -18793,7 +19191,10 @@ pub async fn run_simplex_node(
         security_budget,
         proxy_registry,
         proxy_signers,
-        proxy_view: penumbra_consensus_simplex::ESCROW_VIEW_BIT,
+        proxy_view,
+        proxy_state_path,
+        proxy_master_secret,
+        proxy_chain_id_hash: startup_chain_id_hash,
         zec_rooms: BTreeMap::new(),
         btc_rooms: BTreeMap::new(),
         room_records: BTreeMap::new(),
@@ -18871,29 +19272,59 @@ pub async fn run_simplex_node(
         archived_blocks: BTreeMap::new(),
         verified_blocks: 0,
         pq_dex_positions_path: data_dir.join("pq_dex_positions.json"),
-        pq_dex_positions: std::fs::read_to_string(data_dir.join("pq_dex_positions.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, String>>(&s).ok())
-            .map(|m| {
-                m.into_iter()
-                    .filter_map(|(k, v)| {
-                        let kb: [u8; 32] = hex::decode(k).ok()?.try_into().ok()?;
-                        let vb: [u8; 32] = hex::decode(v).ok()?.try_into().ok()?;
-                        Some((kb, vb))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        pq_dex_positions: {
+            let dex_pos_path = data_dir.join("pq_dex_positions.json");
+            match std::fs::read_to_string(&dex_pos_path) {
+                Ok(s) => {
+                    let m: HashMap<String, String> = serde_json::from_str(&s)
+                        .with_context(|| format!("cannot decode {}", dex_pos_path.display()))?;
+                    let mut out = HashMap::with_capacity(m.len());
+                    for (k, v) in m {
+                        let kb: [u8; 32] = hex::decode(&k)
+                            .with_context(|| {
+                                format!("invalid hex key in {}", dex_pos_path.display())
+                            })?
+                            .try_into()
+                            .map_err(|_| {
+                                anyhow!("invalid key length in {}", dex_pos_path.display())
+                            })?;
+                        let vb: [u8; 32] = hex::decode(&v)
+                            .with_context(|| {
+                                format!("invalid hex value in {}", dex_pos_path.display())
+                            })?
+                            .try_into()
+                            .map_err(|_| {
+                                anyhow!("invalid value length in {}", dex_pos_path.display())
+                            })?;
+                        out.insert(kb, vb);
+                    }
+                    out
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("cannot read {}", dex_pos_path.display()));
+                }
+            }
+        },
         closed_dex_reserves_path: data_dir.join("closed_dex_reserves.json"),
-        closed_dex_reserves: std::fs::read_to_string(data_dir.join("closed_dex_reserves.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default(),
+        closed_dex_reserves: {
+            let closed_res_path = data_dir.join("closed_dex_reserves.json");
+            match std::fs::read_to_string(&closed_res_path) {
+                Ok(s) => serde_json::from_str(&s)
+                    .with_context(|| format!("cannot decode {}", closed_res_path.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("cannot read {}", closed_res_path.display()));
+                }
+            }
+        },
         pow_faucet_challenges: HashMap::new(),
         pow_faucet_verified_total: 0,
         pow_faucet_dripped_um_micro: 0,
         gov_proposals_path: data_dir.join("gov_proposals.json"),
-        gov_proposals: load_gov_proposals(&data_dir.join("gov_proposals.json")),
+        gov_proposals: load_gov_proposals(&data_dir.join("gov_proposals.json"))?,
         gov_vote_snapshots_path: data_dir.join("gov_vote_snapshots.postcard"),
         eth_lc_path: data_dir.join("eth_light_client.json"),
         eth_lc: {
@@ -23716,7 +24147,7 @@ pub async fn run_simplex_node(
                         })
                         .collect();
                     let (view, sigs, signed_power) =
-                        sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest);
+                        sign_proxy_quorum_monotonic(&mut g, &authorized_indices, &digest)?;
                     let cert = DepositQuorumCert {
                         attestation: att,
                         view,
@@ -24349,8 +24780,9 @@ mod pacer_tests {
         proofs.insert(3, vec![0xde, 0xad, 0xbe, 0xef]);
 
         persist_simplex_epoch_state(&tmp, 1721, &proofs);
-        let (loaded_view, loaded_proofs) =
-            load_simplex_epoch_state(&tmp).expect("load persisted simplex epoch state");
+        let (loaded_view, loaded_proofs) = load_simplex_epoch_state(&tmp)
+            .expect("load persisted simplex epoch state")
+            .expect("simplex epoch state present");
         let _ = std::fs::remove_file(&tmp);
 
         assert_eq!(loaded_view, 1721);
@@ -24812,5 +25244,211 @@ mod pacer_tests {
         let ok_file = dir.path().join("ok.bin");
         atomic_write_fsync(&ok_file, b"hello").expect("atomic write");
         assert_eq!(std::fs::read(&ok_file).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn proxy_signer_seed_entropy_persistence_and_fail_closed() {
+        let chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", b"penumbra-2-test");
+        let master = [0x42u8; 32];
+
+        // (a) derive_proxy_seed mixes OS entropy so identical public inputs produce distinct seeds.
+        let s1 = derive_proxy_seed(&master, &chain_id_hash, b"initial", 0, 0);
+        let s2 = derive_proxy_seed(&master, &chain_id_hash, b"initial", 0, 0);
+        assert_ne!(*s1, *s2, "derive_proxy_seed must use fresh OS entropy per call");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("proxy_signers_state.postcard");
+
+        // Missing file returns Ok(None).
+        assert!(load_proxy_signer_state(&state_path).expect("missing").is_none());
+
+        // (b) proxy_view persists monotonically across save/load so WOTS+C slots are never reused.
+        let initial_view = penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+        let node0 = SimplexValidatorNode::new(0, *s1, initial_view, 2);
+        let mut proxy_registry = EscrowProxyRegistry::new();
+        proxy_registry.register_validator_vault(0, node0.public_identity().validator_id, 100);
+        proxy_registry
+            .mint_operator_nft(
+                0,
+                EscrowProxyScope::OPERATOR_DEFAULT,
+                node0.public_identity(),
+                0,
+                None,
+                "box-0",
+            )
+            .expect("mint nft");
+        let mut proxy_signers = BTreeMap::new();
+        proxy_signers.insert(0, (*s1, node0));
+        let mut proxy_view = initial_view;
+        let digest = blake3_hash(b"test-digest", b"msg");
+
+        let (v1, sigs1, p1) = sign_proxy_quorum_inner(
+            &state_path,
+            &master,
+            &chain_id_hash,
+            &mut proxy_view,
+            &mut proxy_signers,
+            &mut proxy_registry,
+            &[0],
+            &digest,
+        )
+        .expect("first sign persists then signs");
+        assert_eq!(v1, initial_view);
+        assert_eq!(sigs1.len(), 1);
+        assert_eq!(p1, 100);
+        assert_eq!(proxy_view, initial_view + 1);
+
+        let loaded = load_proxy_signer_state(&state_path)
+            .expect("load saved state")
+            .expect("state present");
+        assert_eq!(loaded.version, PROXY_SIGNER_STATE_VERSION);
+        assert_eq!(loaded.proxy_view, initial_view + 1);
+        assert_eq!(loaded.signers.get(&0).expect("signer 0").seed, *s1);
+
+        // Redacted Debug never exposes secret bytes.
+        let dbg_str = format!("{loaded:?}");
+        assert!(dbg_str.contains("<redacted>"));
+        assert!(!dbg_str.contains(&format!("{:?}", master)));
+
+        // Next sign after simulated restart uses restored proxy_view (never reuses slot v1).
+        let mut restored_view = loaded.proxy_view;
+        let (v2, sigs2, _) = sign_proxy_quorum_inner(
+            &state_path,
+            &loaded.master_secret,
+            &chain_id_hash,
+            &mut restored_view,
+            &mut proxy_signers,
+            &mut proxy_registry,
+            &[0],
+            &digest,
+        )
+        .expect("second sign uses monotonic restored view");
+        assert_eq!(v2, v1 + 1);
+        assert_eq!(sigs2.len(), 1);
+        assert_eq!(restored_view, v1 + 2);
+
+        // (c) Symlink, loose permissions (0o644), and corrupt state files fail closed.
+        let bad_corrupt = dir.path().join("corrupt.postcard");
+        std::fs::write(&bad_corrupt, b"not-valid-postcard").expect("write corrupt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bad_corrupt, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        assert!(load_proxy_signer_state(&bad_corrupt).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let loose = dir.path().join("loose.postcard");
+            std::fs::copy(&state_path, &loose).expect("copy");
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            assert!(
+                load_proxy_signer_state(&loose).is_err(),
+                "0o644 proxy signer state must fail closed"
+            );
+
+            let link = dir.path().join("link.postcard");
+            std::os::unix::fs::symlink(&state_path, &link).expect("symlink");
+            assert!(
+                load_proxy_signer_state(&link).is_err(),
+                "symlink proxy signer state must fail closed"
+            );
+        }
+
+        // Trailing bytes must fail closed.
+        let mut with_trailing = std::fs::read(&state_path).expect("read valid");
+        with_trailing.push(0xff);
+        let trailing_path = dir.path().join("trailing.postcard");
+        std::fs::write(&trailing_path, &with_trailing).expect("write trailing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&trailing_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        assert!(load_proxy_signer_state(&trailing_path).is_err());
+
+        // (d) Unwritable proxy_state_path fails closed without advancing proxy_view or signing.
+        let view_before = restored_view;
+        let orig_root = proxy_signers.get(&0).unwrap().1.public_identity().epoch_root;
+        // Put view across epoch boundary so rotation rollback is also exercised.
+        let unwritable_path = dir.path(); // directory path cannot be atomically replaced by file rename
+        let err = sign_proxy_quorum_inner(
+            unwritable_path,
+            &master,
+            &chain_id_hash,
+            &mut restored_view,
+            &mut proxy_signers,
+            &mut proxy_registry,
+            &[0],
+            &digest,
+        )
+        .expect_err("unwritable proxy_state_path must fail closed");
+        assert!(err.contains("persist proxy signer state before signing failed"));
+        assert_eq!(restored_view, view_before, "proxy_view must not advance on persist error");
+        assert_eq!(
+            proxy_signers.get(&0).unwrap().1.public_identity().epoch_root,
+            orig_root,
+            "proxy signer must be unchanged/rolled back on persist error"
+        );
+
+        // Also test fail-closed rollback when a rotation actually occurs (view = initial_view + 200).
+        let mut rot_view = initial_view + 200;
+        let err_rot = sign_proxy_quorum_inner(
+            unwritable_path,
+            &master,
+            &chain_id_hash,
+            &mut rot_view,
+            &mut proxy_signers,
+            &mut proxy_registry,
+            &[0],
+            &digest,
+        )
+        .expect_err("unwritable proxy_state_path during rotation must fail closed");
+        assert!(err_rot.contains("persist proxy signer state before signing failed"));
+        assert_eq!(rot_view, initial_view + 200);
+        assert_eq!(
+            proxy_signers.get(&0).unwrap().1.public_identity().epoch_root,
+            orig_root,
+            "rotated proxy signer must roll back on persist error"
+        );
+    }
+
+    #[test]
+    fn round23_batch_d_loaders_fail_closed_on_corrupt_and_non_notfound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Missing files succeed with empty/default.
+        assert!(load_simplex_epoch_state(&dir.path().join("missing-epoch.json"))
+            .expect("missing epoch state")
+            .is_none());
+        assert!(!load_gov_proposals(&dir.path().join("missing-gov.json"))
+            .expect("missing gov proposals")
+            .is_empty());
+
+        // Corrupt JSON fails closed.
+        let bad_epoch = dir.path().join("bad-epoch.json");
+        std::fs::write(&bad_epoch, b"{not-json").unwrap();
+        assert!(load_simplex_epoch_state(&bad_epoch).is_err());
+
+        let bad_gov = dir.path().join("bad-gov.json");
+        std::fs::write(&bad_gov, b"{not-json").unwrap();
+        assert!(load_gov_proposals(&bad_gov).is_err());
+
+        // Invalid hex in epoch proofs fails closed.
+        let bad_hex_epoch = dir.path().join("bad-hex-epoch.json");
+        std::fs::write(
+            &bad_hex_epoch,
+            br#"{"last_view":10,"epoch_rotation_proofs_hex":{"1":"zz"}}"#,
+        )
+        .unwrap();
+        assert!(load_simplex_epoch_state(&bad_hex_epoch).is_err());
+
+        // Non-NotFound I/O errors fail closed.
+        assert!(load_simplex_epoch_state(dir.path()).is_err());
+        assert!(load_gov_proposals(dir.path()).is_err());
     }
 }

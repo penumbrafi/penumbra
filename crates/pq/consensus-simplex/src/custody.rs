@@ -299,6 +299,14 @@ pub struct ZcashFrostCommittee {
     qr_vault: Option<Gf32ShamirVault>,
 }
 
+impl Drop for ZcashFrostCommittee {
+    fn drop(&mut self) {
+        for share in self.shares.values_mut() {
+            CurveScalar::zeroize(share);
+        }
+    }
+}
+
 fn redpallas_challenge(r: &PallasP, pk: &PallasP, msg: &[u8]) -> PallasS {
     let mut h = blake2b_simd::Params::new()
         .hash_length(64)
@@ -661,41 +669,54 @@ impl ZcashFrostCommittee {
         let lambdas = compute_lagrange_coefficients::<PallasS>(active)
             .map_err(|e| CustodyError::Frostito(format!("{e:?}")))?;
 
-        // Round 1: per-signer nonces & commitments
-        let mut nonces = Vec::with_capacity(active.len());
+        // Round 1: per-signer nonces & commitments wrapped in a drop guard so all nonces are
+        // zeroized on any exit or error path.
+        struct PallasNonceGuard(Vec<PallasS>);
+        impl Drop for PallasNonceGuard {
+            fn drop(&mut self) {
+                for k in &mut self.0 {
+                    CurveScalar::zeroize(k);
+                }
+            }
+        }
+        let mut nonces = PallasNonceGuard(Vec::with_capacity(active.len()));
         let mut r_agg = PallasP::identity();
         for _ in active {
-            let k = PallasS::random(&mut rng);
+            let mut k = PallasS::random(&mut rng);
             let r_i = PallasP::generator().mul_scalar(&k);
             r_agg = r_agg.add(&r_i);
-            nonces.push(k);
+            nonces.0.push(k);
+            CurveScalar::zeroize(&mut k);
         }
 
-        // Round 2: RedPallas challenge & partial signature shares (zeroize nonces immediately after use)
+        // Round 2: RedPallas challenge & partial signature shares (zeroize nonces and partials immediately after use)
         let c = redpallas_challenge(&r_agg, &self.group_key, sighash);
         let mut s_agg = PallasS::zero();
-        for ((&idx, lam), k_i) in active.iter().zip(lambdas.iter()).zip(nonces.iter_mut()) {
+        for ((&idx, lam), k_i) in active.iter().zip(lambdas.iter()).zip(nonces.0.iter_mut()) {
             let x_i = self.shares.get(&idx).ok_or_else(|| {
                 CustodyError::InvalidAllocation(format!("missing Zcash share index {idx}"))
             })?;
             // s_i = k_i + c * lambda_i * x_i
-            let s_i = k_i.add(&c.mul(&lam.mul(x_i)));
-            *k_i = PallasS::zero();
+            let mut s_i = k_i.add(&c.mul(&lam.mul(x_i)));
+            CurveScalar::zeroize(k_i);
             s_agg = s_agg.add(&s_i);
+            CurveScalar::zeroize(&mut s_i);
         }
-        nonces.clear();
+        nonces.0.clear();
 
         // Independent Schnorr verification: s·G == R + c·Y
         let lhs = PallasP::generator().mul_scalar(&s_agg);
         let rhs = r_agg.add(&self.group_key.mul_scalar(&c));
         let verified = lhs == rhs;
         if !verified {
+            CurveScalar::zeroize(&mut s_agg);
             return Err(CustodyError::InvalidSignature);
         }
 
         let mut sig_bytes = Vec::with_capacity(64);
         sig_bytes.extend_from_slice(r_agg.compress().as_ref());
         sig_bytes.extend_from_slice(&s_agg.to_bytes());
+        CurveScalar::zeroize(&mut s_agg);
 
         Ok(FrostCustodySignature {
             chain: CustodyChain::ZcashOrchard,
@@ -739,6 +760,15 @@ pub struct BitcoinTaprootCommittee {
     pub pq_tapleaf: Option<Bip341PqTapLeaf>,
     /// Optional stake-weighted `GF(2^32)` Shamir vault holding the 32-byte PQ recovery preimage `sk`.
     qr_vault: Option<Gf32ShamirVault>,
+}
+
+impl Drop for BitcoinTaprootCommittee {
+    fn drop(&mut self) {
+        for share in self.shares.values_mut() {
+            CurveScalar::zeroize(share);
+        }
+        self.key_packages.clear();
+    }
 }
 
 impl BitcoinTaprootCommittee {
@@ -1045,7 +1075,15 @@ impl BitcoinTaprootCommittee {
         }
         let active = &unique[..self.threshold as usize];
         let mut rng = OsRng;
-        let mut nonces = BTreeMap::new();
+        struct TaprootNonceGuard(BTreeMap<tr::Identifier, tr::round1::SigningNonces>);
+        impl Drop for TaprootNonceGuard {
+            fn drop(&mut self) {
+                for n in self.0.values_mut() {
+                    n.zeroize();
+                }
+            }
+        }
+        let mut nonces = TaprootNonceGuard(BTreeMap::new());
         let mut commitments = BTreeMap::new();
 
         for &idx in active {
@@ -1054,7 +1092,7 @@ impl BitcoinTaprootCommittee {
             })?;
             let id = *kp.identifier();
             let (n, c) = tr::round1::commit(kp.signing_share(), &mut rng);
-            nonces.insert(id, n);
+            nonces.0.insert(id, n);
             commitments.insert(id, c);
         }
 
@@ -1066,8 +1104,9 @@ impl BitcoinTaprootCommittee {
                 CustodyError::InvalidAllocation(format!("missing Bitcoin key package {idx}"))
             })?;
             let id = *kp.identifier();
-            let share = tr::round2::sign_with_tweak(&signing_package, &nonces[&id], kp, merkle_root)
-                .map_err(|e| CustodyError::ZfFrost(format!("{e:?}")))?;
+            let share =
+                tr::round2::sign_with_tweak(&signing_package, &nonces.0[&id], kp, merkle_root)
+                    .map_err(|e| CustodyError::ZfFrost(format!("{e:?}")))?;
             sig_shares.insert(id, share);
         }
 
@@ -1451,16 +1490,28 @@ pub fn frost_pallas_round2_sign(
                 "own share_index {share_index} missing from commitment set"
             ))
         })?;
-    let d_s = PallasS::from_canonical_bytes(&r1_secret.d)
-        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 d scalar".into()))?;
-    let e_s = PallasS::from_canonical_bytes(&r1_secret.e)
-        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 e scalar".into()))?;
-    let s_i = PallasS::from_canonical_bytes(pallas_share_bytes)
-        .ok_or_else(|| CustodyError::InvalidAllocation("invalid Pallas share scalar".into()))?;
+    struct ZeroizingPallasScalar(PallasS);
+    impl Drop for ZeroizingPallasScalar {
+        fn drop(&mut self) {
+            CurveScalar::zeroize(&mut self.0);
+        }
+    }
+    let d_s = ZeroizingPallasScalar(
+        PallasS::from_canonical_bytes(&r1_secret.d)
+            .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 d scalar".into()))?,
+    );
+    let e_s = ZeroizingPallasScalar(
+        PallasS::from_canonical_bytes(&r1_secret.e)
+            .ok_or_else(|| CustodyError::InvalidAllocation("invalid Round 1 e scalar".into()))?,
+    );
+    let s_i = ZeroizingPallasScalar(
+        PallasS::from_canonical_bytes(pallas_share_bytes)
+            .ok_or_else(|| CustodyError::InvalidAllocation("invalid Pallas share scalar".into()))?,
+    );
 
     // Verify our secret nonces match our committed points in the signing package.
-    let my_d_pub = PallasP::generator().mul_scalar(&d_s);
-    let my_e_pub = PallasP::generator().mul_scalar(&e_s);
+    let my_d_pub = PallasP::generator().mul_scalar(&d_s.0);
+    let my_e_pub = PallasP::generator().mul_scalar(&e_s.0);
     if my_d_pub.compress().as_ref() != sorted[pos].d_pub
         || my_e_pub.compress().as_ref() != sorted[pos].e_pub
     {
@@ -1476,8 +1527,13 @@ pub fn frost_pallas_round2_sign(
     let lambdas = compute_lagrange_coefficients::<PallasS>(&indices)
         .map_err(|e| CustodyError::Frostito(format!("{e:?}")))?;
 
-    let z_i = d_s.add(&rhos[pos].mul(&e_s)).add(&c.mul(&lambdas[pos].mul(&s_i)));
-    Ok(z_i.to_bytes())
+    let mut z_i = d_s
+        .0
+        .add(&rhos[pos].mul(&e_s.0))
+        .add(&c.mul(&lambdas[pos].mul(&s_i.0)));
+    let out = z_i.to_bytes();
+    CurveScalar::zeroize(&mut z_i);
+    Ok(out)
 }
 
 /// Independently verify one operator's Round 2 RedPallas partial signature against their pinned
