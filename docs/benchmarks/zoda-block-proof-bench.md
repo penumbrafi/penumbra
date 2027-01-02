@@ -51,6 +51,41 @@ It does **NOT** recursively verify individual transaction R1CS proofs, v1 Groth1
 - Peak RSS stays modest: `46.2 MiB` (`n=1..4`), `105.9 MiB` (`n=16`), `367.9 MiB` (`n=64`).
 - ZODA DA encoding cost grows linearly with the ungrinded ~200 KiB/tx payload size: `10.00 ms` at `n=1` (`205 KiB`) vs `602.32 ms` at `n=64` (`13.0 MiB`).
 
+## Issue #52 Milestone 1 Optimization Results (`--release`)
+
+Measured on `penumbra2-pq-upgrade` (`3e187bf1c` baseline vs ZODA column-parallel + `r1cs`/`r1cs_proof` optimizations) on `atomman` (`CARGO_TARGET_DIR=/steam/rotko/penumbra-pr52-target`, `cargo run --release -p penumbra-pq-bench -- --block-proof`).
+
+### Optimizations Applied (100% Bit-Identical Protocol & Proofs)
+1. **`crates/pq/consensus-simplex/src/zoda.rs`:** Tiled parity shard generation across `(parity_row, col_chunk)`, parallelized `check_polys` generation across `(m, 16-word-aligned col_chunk)` with XOR reduction, and parallelized `verify_shard` check loops (verified bit-identical on a 600 KiB payload).
+2. **`crates/pq/pq-pool/src/r1cs.rs`:** Exact pre-allocation of `shape_digest()` buffer (avoiding repeated Vec doublings) and `c == F::one()` fast path in `first_unsatisfied()`.
+3. **`crates/pq/pq-pool/src/r1cs_proof.rs`:** 3-thread `A/B/C` parallelism + `c == F::one()` skip in `matrix_weights` and `ta/tb/tc` row evaluation, plus pre-allocated parallel `linear_claims` (`claims[0..3]`).
+
+### Unoptimized Baseline (`3e187bf1c`, load average `8.94, 7.43, 7.97`)
+
+| tx_count | constraints | wit_vars | payload_bytes | zoda_encode_ms | prove_ms_p50 | prove_ms_p95 | verify_ms | proof_bytes | peak_rss_mb | est_total_ms | % of 1200ms | % of 1500ms | verdict@1200 | verdict@1500 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 1 | 5181 | 4218 | 204186 | 13.48 | 35.08 | 40.42 | 8.84 | 98701 | 45.4 | 312.73 | 26.1% | 20.8% | GO | GO |
+| 4 | 15219 | 12552 | 812682 | 47.22 | 76.03 | 83.22 | 24.78 | 113386 | 46.3 | 405.22 | 33.8% | 27.0% | GO | GO |
+| 16 | 55371 | 45888 | 3253767 | 204.62 | 190.06 | 241.75 | 74.57 | 132121 | 116.6 | 770.93 | 64.2% | 51.4% | GO | GO |
+| 64 | 215979 | 179232 | 13007436 | 728.92 | 814.50 | 962.65 | 315.85 | 185393 | 370.2 | 2257.42 | 188.1% | 150.5% | NO-GO | NO-GO |
+
+### After Milestone 1 Optimizations (load average `13.60, 10.39, 9.64`)
+
+| tx_count | constraints | wit_vars | payload_bytes | zoda_encode_ms | prove_ms_p50 | prove_ms_p95 | verify_ms | proof_bytes | peak_rss_mb | est_total_ms | % of 1200ms | % of 1500ms | verdict@1200 | verdict@1500 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|:---:|
+| 1 | 5181 | 4218 | 203704 | 2.06 | 15.53 | 16.16 | 5.73 | 98823 | 88.2 | 273.94 | 22.8% | 18.3% | GO | GO |
+| 4 | 15219 | 12552 | 812448 | 4.50 | 43.27 | 49.21 | 14.38 | 113162 | 89.3 | 318.09 | 26.5% | 21.2% | GO | GO |
+| 16 | 55371 | 45888 | 3256880 | 24.34 | 144.86 | 155.83 | 49.76 | 132845 | 207.1 | 479.93 | 40.0% | 32.0% | GO | GO |
+| 64 | 215979 | 179232 | 13019915 | 64.29 | 608.31 | 714.62 | 237.26 | 185187 | 733.0 | 1266.16 | 105.5% | 84.4% | NO-GO | NO-GO |
+
+### Delta (`3e187bf1c` → Milestone 1)
+- **`zoda_encode_ms` @ 64 txs (13.0 MiB):** `728.92 ms` → **`64.29 ms`** (**11.3× faster**)
+- **`zoda_encode_ms` @ 16 txs (3.25 MiB):** `204.62 ms` → **`24.34 ms`** (**8.4× faster**)
+- **`prove_ms_p95` @ 64 txs:** `962.65 ms` → **`714.62 ms`** (**−25.8%**)
+- **`verify_ms` @ 64 txs:** `315.85 ms` → **`237.26 ms`** (**−24.9%**)
+- **`est_total_ms` @ 64 txs:** `2257.42 ms` → **`1266.16 ms`** (**−991 ms**, **84.4%** of `1500 ms` — **141 ms** above the 75% Go threshold of `1125 ms`)
+- **Trade-off note:** Peak RSS increased (`370 MiB` → `733 MiB` at `n=64`) due to `shape_digest` pre-allocation and parallel `A/B/C` working sets; still modest for validator nodes.
+
 ## Go / No-Go Recommendation for Issue #52
 
 - **Async post-finality proving (Issue #51 design): GO for all `tx_count <= 64`.** `AsyncBlockProver` uses a non-blocking 1-slot coalescing worker outside consensus and `app.commit()`, so even `n=64` (~662 ms prove, ~249 ms verify, 368 MiB RSS) has zero impact on finality latency.

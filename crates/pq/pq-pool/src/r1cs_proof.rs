@@ -456,16 +456,43 @@ fn init_transcript(
 fn matrix_weights(cs: &Cs, r: &[F]) -> ([Vec<F>; 3], [F; BLIND_ROWS]) {
     let eqr = eq_table(r);
     let n = cs.num_vars();
-    let mut w = [vec![F::zero(); n], vec![F::zero(); n], vec![F::zero(); n]];
-    for (x, k) in cs.constraints.iter().enumerate() {
-        for (m, lc) in [&k.a, &k.b, &k.c].into_iter().enumerate() {
+    let one = F::one();
+    let constraints = &cs.constraints;
+    let accum_matrix = |m: usize, dst: &mut [F]| {
+        for (x, k) in constraints.iter().enumerate() {
+            let ex = eqr[x];
+            if ex == F::zero() {
+                continue;
+            }
+            let lc = match m {
+                0 => &k.a,
+                1 => &k.b,
+                _ => &k.c,
+            };
             for &(v, c) in &lc.0 {
-                w[m][v.0] = w[m][v.0].add(&eqr[x].mul(&c));
+                let term = if c == one { ex } else { ex.mul(&c) };
+                dst[v.0] = dst[v.0].add(&term);
             }
         }
+    };
+    let mut w0 = vec![F::zero(); n];
+    let mut w1 = vec![F::zero(); n];
+    let mut w2 = vec![F::zero(); n];
+    if constraints.len() >= 8192 {
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| accum_matrix(1, &mut w1));
+            let h2 = s.spawn(|| accum_matrix(2, &mut w2));
+            accum_matrix(0, &mut w0);
+            let _ = h1.join();
+            let _ = h2.join();
+        });
+    } else {
+        accum_matrix(0, &mut w0);
+        accum_matrix(1, &mut w1);
+        accum_matrix(2, &mut w2);
     }
     let m0 = cs.constraints.len();
-    (w, [eqr[m0], eqr[m0 + 1], eqr[m0 + 2]])
+    ([w0, w1, w2], [eqr[m0], eqr[m0 + 1], eqr[m0 + 2]])
 }
 
 /// Push the 4 limb weights `(layout.private_index(base + j), weight · β_j)` for one GF(2^128) slot.
@@ -511,15 +538,15 @@ fn linear_claims(
     let mut z_pub = vec![F::one()];
     z_pub.extend_from_slice(&cs.public);
 
-    let mut claims = Vec::with_capacity(5);
-    for m_idx in 0..3 {
+    let build_matrix_claim = |m_idx: usize| -> LinearClaim<F> {
         let public_part =
             (0..first_wit).fold(F::zero(), |acc, y| acc.add(&w[m_idx][y].mul(&z_pub[y])));
-        let mut weights = Vec::new();
+        let mut weights = Vec::with_capacity(cs.n_wit.saturating_mul(4).saturating_add(16));
         for y in first_wit..cs.num_vars() {
-            if w[m_idx][y] != F::zero() {
+            let wy = w[m_idx][y];
+            if wy != F::zero() {
                 let k = y - first_wit;
-                push_elem_weights(&mut weights, layout, wit_limb_base + 4 * k, w[m_idx][y], &b);
+                push_elem_weights(&mut weights, layout, wit_limb_base + 4 * k, wy, &b);
             }
         }
         // Virtual blinding rows:
@@ -540,10 +567,26 @@ fn linear_claims(
             }
             _ => unreachable!(),
         }
-        claims.push(LinearClaim {
+        LinearClaim {
             weights,
             value: claimed[m_idx].add(&public_part),
+        }
+    };
+    let mut claims = Vec::with_capacity(5);
+    if cs.n_wit >= 8192 {
+        let (c0, c1, c2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| build_matrix_claim(1));
+            let h2 = s.spawn(|| build_matrix_claim(2));
+            let c0 = build_matrix_claim(0);
+            (c0, h1.join().expect("claim 1 thread"), h2.join().expect("claim 2 thread"))
         });
+        claims.push(c0);
+        claims.push(c1);
+        claims.push(c2);
+    } else {
+        for m_idx in 0..3 {
+            claims.push(build_matrix_claim(m_idx));
+        }
     }
 
     // Claim 3: R(r) = Σ_{l=0}^{m-1} suffix_l · (c_{l,0} + c_{l,2}·(r_l + r_l²) + c_{l,3}·(r_l + r_l³))
@@ -786,17 +829,41 @@ pub(crate) fn prove_split_grinded_with_rate(
     zeroize_slice(&mut limbs, T::zero());
 
     // Row values (Az)_x, (Bz)_x, (Cz)_x plus the 3 virtual blinding rows at M, M+1, M+2.
+    let one = F::one();
     let ev = |lc: &crate::r1cs::Lc| {
-        lc.0.iter()
-            .fold(F::zero(), |acc, (v, c)| acc.add(&c.mul(&z[v.0])))
+        lc.0.iter().fold(F::zero(), |acc, &(v, c)| {
+            let term = if c == one { z[v.0] } else { c.mul(&z[v.0]) };
+            acc.add(&term)
+        })
     };
     let mut ta = vec![F::zero(); rows];
     let mut tb = vec![F::zero(); rows];
     let mut tc = vec![F::zero(); rows];
-    for (x, k) in cs.constraints.iter().enumerate() {
-        ta[x] = ev(&k.a);
-        tb[x] = ev(&k.b);
-        tc[x] = ev(&k.c);
+    if cs.constraints.len() >= 8192 {
+        let constraints = &cs.constraints;
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                for (x, k) in constraints.iter().enumerate() {
+                    tb[x] = ev(&k.b);
+                }
+            });
+            let h2 = s.spawn(|| {
+                for (x, k) in constraints.iter().enumerate() {
+                    tc[x] = ev(&k.c);
+                }
+            });
+            for (x, k) in constraints.iter().enumerate() {
+                ta[x] = ev(&k.a);
+            }
+            let _ = h1.join();
+            let _ = h2.join();
+        });
+    } else {
+        for (x, k) in cs.constraints.iter().enumerate() {
+            ta[x] = ev(&k.a);
+            tb[x] = ev(&k.b);
+            tc[x] = ev(&k.c);
+        }
     }
     let m0 = cs.constraints.len();
     ta[m0] = b_a;

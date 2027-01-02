@@ -181,7 +181,12 @@ impl Cs {
 
     /// Check every constraint against `z` (prover mode). Returns the first failing index.
     pub fn first_unsatisfied(&self, z: &[F]) -> Option<usize> {
-        let ev = |lc: &Lc| lc.0.iter().fold(F::zero(), |acc, (v, c)| acc.add(&c.mul(&z[v.0])));
+        let ev = |lc: &Lc| {
+            lc.0.iter().fold(F::zero(), |acc, &(v, c)| {
+                let term = if c == F::one() { z[v.0] } else { c.mul(&z[v.0]) };
+                acc.add(&term)
+            })
+        };
         self.constraints.iter().position(|k| ev(&k.a).mul(&ev(&k.b)) != ev(&k.c))
     }
 
@@ -195,7 +200,13 @@ impl Cs {
     /// Structural fingerprint (independent of witness values), used to check that prover and
     /// verifier synthesize the identical system.
     pub fn shape_digest(&self) -> [u8; 32] {
-        let mut h: Vec<u8> = Vec::new();
+        let total_terms: usize = self
+            .constraints
+            .iter()
+            .map(|k| k.a.0.len() + k.b.0.len() + k.c.0.len())
+            .sum();
+        let cap = 16 + self.constraints.len() * 24 + total_terms * 24;
+        let mut h: Vec<u8> = Vec::with_capacity(cap);
         h.extend_from_slice(&(self.n_pub as u64).to_le_bytes());
         h.extend_from_slice(&(self.n_wit as u64).to_le_bytes());
         for k in &self.constraints {

@@ -306,7 +306,8 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
         .unwrap_or(4)
         .clamp(1, 32);
 
-    // Parity shards (k..n): bounded thread pool chunked across work items.
+    // Parity shards (k..n): tile across `(parity_row, col_chunk)` so all cores contribute
+    // even when `n_parity < max_workers`.
     let n_parity = cfg.n - cfg.k;
     if n_parity > 0 {
         let weights: Vec<Vec<BinaryElem32>> = (cfg.k..cfg.n)
@@ -314,24 +315,27 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
             .collect();
         let mut parity_shards: Vec<Vec<u32>> = vec![vec![0u32; shard_words]; n_parity];
         if shard_words >= 4096 && max_workers > 1 {
-            let chunk_size = n_parity.div_ceil(max_workers);
+            let chunks_per_row = max_workers.div_ceil(n_parity).max(1);
+            let col_chunk = shard_words.div_ceil(chunks_per_row).max(4096);
             let data_ref = &data_rows;
             let weights_ref = &weights;
+            let k = cfg.k;
             std::thread::scope(|s| {
-                for (g_idx, out_group) in parity_shards.chunks_mut(chunk_size).enumerate() {
-                    let base = g_idx * chunk_size;
-                    s.spawn(move || {
-                        for (local_i, out) in out_group.iter_mut().enumerate() {
-                            let w = &weights_ref[base + local_i];
-                            for (col, dst) in out.iter_mut().enumerate() {
+                for (p_idx, row_out) in parity_shards.iter_mut().enumerate() {
+                    let w = &weights_ref[p_idx];
+                    for (c_idx, out_slice) in row_out.chunks_mut(col_chunk).enumerate() {
+                        let col_base = c_idx * col_chunk;
+                        s.spawn(move || {
+                            for (local_col, dst) in out_slice.iter_mut().enumerate() {
+                                let col = col_base + local_col;
                                 let mut acc = BinaryElem32::zero();
-                                for j in 0..cfg.k {
+                                for j in 0..k {
                                     acc = acc.add(&w[j].mul(&data_ref[j][col]));
                                 }
                                 *dst = acc.poly().value();
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             });
         } else {
@@ -377,21 +381,65 @@ pub fn encode_block_da(payload: &[u8], cfg: ZodaConfig) -> Result<ZodaEncodedBlo
 
     // Derive 4 independent Fiat-Shamir random linear combinations and evaluate their
     // degree-(k-1) RS check polynomials at the systematic domain 0..k.
-    let mut check_polys: Vec<Vec<u32>> = Vec::with_capacity(ZODA_CHECK_POLY_COUNT);
-    for m in 0..ZODA_CHECK_POLY_COUNT {
-        let mut q_sys = vec![BinaryElem32::zero(); cfg.k];
-        let mut blk = [0u32; 16];
-        for col in 0..shard_words {
-            if col & 15 == 0 {
-                blk = da_check_challenge_block(&meta_root, m, (col / 16) as u64);
+    let check_polys: Vec<Vec<u32>> = if shard_words >= 4096 && max_workers > 1 {
+        let chunks_per_poly = max_workers.div_ceil(ZODA_CHECK_POLY_COUNT).max(1);
+        let raw_chunk = shard_words.div_ceil(chunks_per_poly).max(4096);
+        let col_chunk = raw_chunk.div_ceil(16) * 16;
+        let num_chunks = shard_words.div_ceil(col_chunk);
+        let mut partials = vec![vec![BinaryElem32::zero(); cfg.k]; ZODA_CHECK_POLY_COUNT * num_chunks];
+        let data_ref = &data_rows;
+        let k = cfg.k;
+        let meta_ref = &meta_root;
+        std::thread::scope(|s| {
+            for (task_idx, partial_out) in partials.iter_mut().enumerate() {
+                let m = task_idx / num_chunks;
+                let c_idx = task_idx % num_chunks;
+                let col_start = c_idx * col_chunk;
+                let col_end = (col_start + col_chunk).min(shard_words);
+                s.spawn(move || {
+                    let mut blk = [0u32; 16];
+                    for col in col_start..col_end {
+                        if col & 15 == 0 {
+                            blk = da_check_challenge_block(meta_ref, m, (col / 16) as u64);
+                        }
+                        let alpha = BinaryElem32::from(blk[col & 15]);
+                        for j in 0..k {
+                            partial_out[j] = partial_out[j].add(&alpha.mul(&data_ref[j][col]));
+                        }
+                    }
+                });
             }
-            let alpha = BinaryElem32::from(blk[col & 15]);
-            for j in 0..cfg.k {
-                q_sys[j] = q_sys[j].add(&alpha.mul(&data_rows[j][col]));
+        });
+        let mut out = Vec::with_capacity(ZODA_CHECK_POLY_COUNT);
+        for m in 0..ZODA_CHECK_POLY_COUNT {
+            let mut q_sys = vec![BinaryElem32::zero(); cfg.k];
+            for c_idx in 0..num_chunks {
+                let partial = &partials[m * num_chunks + c_idx];
+                for j in 0..cfg.k {
+                    q_sys[j] = q_sys[j].add(&partial[j]);
+                }
             }
+            out.push(q_sys.into_iter().map(|e| e.poly().value()).collect());
         }
-        check_polys.push(q_sys.into_iter().map(|e| e.poly().value()).collect());
-    }
+        out
+    } else {
+        let mut out: Vec<Vec<u32>> = Vec::with_capacity(ZODA_CHECK_POLY_COUNT);
+        for m in 0..ZODA_CHECK_POLY_COUNT {
+            let mut q_sys = vec![BinaryElem32::zero(); cfg.k];
+            let mut blk = [0u32; 16];
+            for col in 0..shard_words {
+                if col & 15 == 0 {
+                    blk = da_check_challenge_block(&meta_root, m, (col / 16) as u64);
+                }
+                let alpha = BinaryElem32::from(blk[col & 15]);
+                for j in 0..cfg.k {
+                    q_sys[j] = q_sys[j].add(&alpha.mul(&data_rows[j][col]));
+                }
+            }
+            out.push(q_sys.into_iter().map(|e| e.poly().value()).collect());
+        }
+        out
+    };
     let zoda_root = zoda_da_root(&meta_root, &check_polys);
 
     let shards = raw_shards
@@ -474,18 +522,63 @@ pub fn verify_shard(zoda_root: &Hash32, shard: &ZodaShard) -> bool {
     if zoda_da_root(&meta_root, &shard.check_polys) != *zoda_root {
         return false;
     }
-    for m in 0..ZODA_CHECK_POLY_COUNT {
-        let mut lhs = BinaryElem32::zero();
-        let mut blk = [0u32; 16];
-        for (col, &w) in shard.words.iter().enumerate() {
-            if col & 15 == 0 {
-                blk = da_check_challenge_block(&meta_root, m, (col / 16) as u64);
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 32);
+    if shard.words.len() >= 4096 && max_workers > 1 {
+        let chunks_per_poly = max_workers.div_ceil(ZODA_CHECK_POLY_COUNT).max(1);
+        let raw_chunk = shard.words.len().div_ceil(chunks_per_poly).max(4096);
+        let col_chunk = raw_chunk.div_ceil(16) * 16;
+        let num_chunks = shard.words.len().div_ceil(col_chunk);
+        let mut partials = vec![BinaryElem32::zero(); ZODA_CHECK_POLY_COUNT * num_chunks];
+        let words_ref = &shard.words;
+        let meta_ref = &meta_root;
+        std::thread::scope(|s| {
+            for (task_idx, partial_out) in partials.iter_mut().enumerate() {
+                let m = task_idx / num_chunks;
+                let c_idx = task_idx % num_chunks;
+                let col_start = c_idx * col_chunk;
+                let col_end = (col_start + col_chunk).min(words_ref.len());
+                s.spawn(move || {
+                    let mut lhs = BinaryElem32::zero();
+                    let mut blk = [0u32; 16];
+                    for col in col_start..col_end {
+                        if col & 15 == 0 {
+                            blk = da_check_challenge_block(meta_ref, m, (col / 16) as u64);
+                        }
+                        lhs = lhs.add(
+                            &BinaryElem32::from(blk[col & 15]).mul(&BinaryElem32::from(words_ref[col])),
+                        );
+                    }
+                    *partial_out = lhs;
+                });
             }
-            lhs = lhs.add(&BinaryElem32::from(blk[col & 15]).mul(&BinaryElem32::from(w)));
+        });
+        for m in 0..ZODA_CHECK_POLY_COUNT {
+            let mut lhs = BinaryElem32::zero();
+            for c_idx in 0..num_chunks {
+                lhs = lhs.add(&partials[m * num_chunks + c_idx]);
+            }
+            let rhs = eval_sys_poly_at(&shard.check_polys[m], shard.index);
+            if lhs != rhs {
+                return false;
+            }
         }
-        let rhs = eval_sys_poly_at(&shard.check_polys[m], shard.index);
-        if lhs != rhs {
-            return false;
+    } else {
+        for m in 0..ZODA_CHECK_POLY_COUNT {
+            let mut lhs = BinaryElem32::zero();
+            let mut blk = [0u32; 16];
+            for (col, &w) in shard.words.iter().enumerate() {
+                if col & 15 == 0 {
+                    blk = da_check_challenge_block(&meta_root, m, (col / 16) as u64);
+                }
+                lhs = lhs.add(&BinaryElem32::from(blk[col & 15]).mul(&BinaryElem32::from(w)));
+            }
+            let rhs = eval_sys_poly_at(&shard.check_polys[m], shard.index);
+            if lhs != rhs {
+                return false;
+            }
         }
     }
     true
@@ -1238,6 +1331,94 @@ mod vss_tests {
             enc.shards[6].clone(),
         ];
         let recovered = reconstruct_and_verify_for_config(&enc.zoda_root, &mixed, cfg7).unwrap();
+        assert_eq!(recovered, payload);
+    }
+
+    #[test]
+    fn test_parallel_encode_and_verify_bit_identical_to_scalar() {
+        let cfg = ZodaConfig::validators_7();
+        let payload_len = 600_000usize;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i.wrapping_mul(131).wrapping_add(i >> 7)) & 0xff) as u8)
+            .collect();
+
+        let enc = encode_block_da(&payload, cfg).expect("parallel encode_block_da");
+
+        // Exact scalar reference computation.
+        let total_words = payload_len.div_ceil(4).max(cfg.k);
+        let shard_words = total_words.div_ceil(cfg.k);
+        assert!(shard_words >= 4096, "test must cross parallel threshold");
+
+        let mut data_rows = vec![vec![BinaryElem32::zero(); shard_words]; cfg.k];
+        for w_idx in 0..total_words {
+            let off = w_idx * 4;
+            let mut b = [0u8; 4];
+            for j in 0..4 {
+                if off + j < payload_len {
+                    b[j] = payload[off + j];
+                }
+            }
+            data_rows[w_idx / shard_words][w_idx % shard_words] =
+                BinaryElem32::from(u32::from_le_bytes(b));
+        }
+
+        let sys_points: Vec<BinaryElem32> = (0..cfg.k).map(eval_point).collect();
+        let mut ref_shards: Vec<Vec<u32>> = data_rows
+            .iter()
+            .map(|row| row.iter().map(|e| e.poly().value()).collect())
+            .collect();
+        for i in cfg.k..cfg.n {
+            let w = lagrange_weights(&sys_points, eval_point(i));
+            let mut out = vec![0u32; shard_words];
+            for (col, dst) in out.iter_mut().enumerate() {
+                let mut acc = BinaryElem32::zero();
+                for j in 0..cfg.k {
+                    acc = acc.add(&w[j].mul(&data_rows[j][col]));
+                }
+                *dst = acc.poly().value();
+            }
+            ref_shards.push(out);
+        }
+
+        let ref_leaves: Vec<Hash32> = ref_shards
+            .iter()
+            .enumerate()
+            .map(|(i, words)| shard_leaf_hash(i, payload_len, cfg.k, cfg.n, words))
+            .collect();
+        let (ref_merkle_root, _) = build_shard_merkle(&ref_leaves);
+        let ref_meta_root = zoda_meta_root(cfg.k, cfg.n, payload_len, &ref_merkle_root);
+        let mut ref_check_polys = Vec::with_capacity(ZODA_CHECK_POLY_COUNT);
+        for m in 0..ZODA_CHECK_POLY_COUNT {
+            let mut q_sys = vec![BinaryElem32::zero(); cfg.k];
+            let mut blk = [0u32; 16];
+            for col in 0..shard_words {
+                if col & 15 == 0 {
+                    blk = da_check_challenge_block(&ref_meta_root, m, (col / 16) as u64);
+                }
+                let alpha = BinaryElem32::from(blk[col & 15]);
+                for j in 0..cfg.k {
+                    q_sys[j] = q_sys[j].add(&alpha.mul(&data_rows[j][col]));
+                }
+            }
+            ref_check_polys.push(q_sys.into_iter().map(|e| e.poly().value()).collect());
+        }
+        let ref_zoda_root = zoda_da_root(&ref_meta_root, &ref_check_polys);
+
+        assert_eq!(enc.zoda_root, ref_zoda_root);
+        assert_eq!(enc.legacy_v1_root, ref_merkle_root);
+        assert_eq!(enc.shards.len(), cfg.n);
+        for (i, shard) in enc.shards.iter().enumerate() {
+            assert_eq!(shard.words, ref_shards[i], "shard {i} words mismatch");
+            assert_eq!(shard.merkle_root, ref_merkle_root);
+            assert_eq!(shard.check_polys, ref_check_polys);
+            assert!(
+                verify_shard_for_config(&enc.zoda_root, shard, cfg),
+                "shard {i} failed verify_shard_for_config"
+            );
+        }
+        let recovered =
+            reconstruct_and_verify_for_config(&enc.zoda_root, &enc.shards[cfg.k - 1..cfg.n - 1], cfg)
+                .expect("reconstruct from parity+sys subset");
         assert_eq!(recovered, payload);
     }
 }
