@@ -5,7 +5,7 @@
 
 use ligerito_wots::bonsai::BonsaiKeyPair;
 use penumbra_consensus_simplex::{
-    run_simplex_block_round, tx_list_root, BlockProofEnvelope as HostBlockProofEnvelope,
+    run_simplex_block_round_for_chain, tx_list_root, BlockProofEnvelope as HostBlockProofEnvelope,
     BlockProofKind as HostBlockProofKind, BlockProofStatement as HostBlockProofStatement,
     ConsensusApp, QmdbStore, SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity,
     ZodaConfig, BLOCK_PROOF_STATEMENT_DOMAIN as HOST_BLOCK_PROOF_STATEMENT_DOMAIN,
@@ -196,10 +196,12 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
     let pkt_val = b"42161:ETH:5000000000000000:0x000000000000000000000000000000000000beef".to_vec();
     let tx_blob = postcard::to_allocvec(&(pkt_key.clone(), pkt_val.clone())).expect("encode tx");
 
-    let (cert, _da) = run_simplex_block_round(
+    let chain_id_hash = bridge_blake3_hash(b"penumbra2-chain-id-v1", b"penumbra-interop-test");
+    let (cert, _da) = run_simplex_block_round_for_chain(
         &mut app,
         &mut nodes,
         &identities,
+        &chain_id_hash,
         1,
         5,
         [0u8; 32],
@@ -228,7 +230,8 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
         notarizations: vec![nots[0].clone(), nots[1].clone()],
         finalizations: vec![fins[0].clone(), fins[1].clone()],
     };
-    let root = verify_simplex_finality(&proof_ok, &validators).expect("valid 70/100 finality");
+    let root = verify_simplex_finality(&proof_ok, &validators, &chain_id_hash)
+        .expect("valid 70/100 finality");
     assert_eq!(root, cert.header.app_state_root);
 
     // Duplicate validator stuffing (40 + 40) MUST fail.
@@ -238,7 +241,7 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
         finalizations: vec![fins[0].clone(), fins[1].clone()],
     };
     assert_eq!(
-        verify_simplex_finality(&dup, &validators),
+        verify_simplex_finality(&dup, &validators, &chain_id_hash),
         Err(VerifyError::DuplicateSigner)
     );
 
@@ -249,7 +252,7 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
         finalizations: vec![fins[0].clone(), fins[1].clone()],
     };
     assert_eq!(
-        verify_simplex_finality(&under, &validators),
+        verify_simplex_finality(&under, &validators, &chain_id_hash),
         Err(VerifyError::InsufficientQuorum)
     );
 
@@ -262,7 +265,7 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
         finalizations: fins.clone(),
     };
     assert_eq!(
-        verify_simplex_finality(&tampered_root, &validators),
+        verify_simplex_finality(&tampered_root, &validators, &chain_id_hash),
         Err(VerifyError::InvalidNotarizeSignature)
     );
 
@@ -275,7 +278,7 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
         finalizations: vec![(0, bad_fin), fins[1].clone()],
     };
     assert_eq!(
-        verify_simplex_finality(&tampered_fin, &validators),
+        verify_simplex_finality(&tampered_fin, &validators, &chain_id_hash),
         Err(VerifyError::InvalidFinalizeSignature)
     );
 
@@ -288,7 +291,7 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
         finalizations: fins,
     };
     assert_eq!(
-        verify_simplex_finality(&oob, &validators),
+        verify_simplex_finality(&oob, &validators, &chain_id_hash),
         Err(VerifyError::ViewOutOfEpoch)
     );
 
@@ -304,18 +307,24 @@ fn simplex_finality_and_end_to_end_bridge_packet_interop() {
     };
     let packet_bytes = postcard::to_allocvec(&packet).expect("encode packet");
     let (verified_hdr, verified_k, verified_v) =
-        verify_bridge_packet_bytes(&packet_bytes, &validators).expect("e2e bridge packet");
+        verify_bridge_packet_bytes(&packet_bytes, &validators, &chain_id_hash)
+            .expect("e2e bridge packet");
     assert_eq!(verified_hdr.app_state_root, cert.header.app_state_root);
     assert_eq!(verified_k, pkt_key);
     assert_eq!(verified_v, pkt_val);
 
     // verify_bridge_packet_with_qmdb_root accepts matching root and rejects mismatched root.
-    verify_bridge_packet_with_qmdb_root(&packet, &validators, &cert.header.app_state_root)
-        .expect("matching expected_qmdb_root must verify");
+    verify_bridge_packet_with_qmdb_root(
+        &packet,
+        &validators,
+        &cert.header.app_state_root,
+        &chain_id_hash,
+    )
+    .expect("matching expected_qmdb_root must verify");
     let mut wrong_root = cert.header.app_state_root;
     wrong_root[0] ^= 0x55;
     assert_eq!(
-        verify_bridge_packet_with_qmdb_root(&packet, &validators, &wrong_root),
+        verify_bridge_packet_with_qmdb_root(&packet, &validators, &wrong_root, &chain_id_hash),
         Err(VerifyError::RootMismatch)
     );
 

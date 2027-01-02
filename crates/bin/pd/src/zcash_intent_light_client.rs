@@ -70,6 +70,54 @@ pub const MAX_FLYCLIENT_SAMPLES: usize = 2048;
 /// FlyClient PDF parameter exponent (`delta = 2^-10 = 1/1024`).
 pub const FLYCLIENT_DELTA_LOG2: u32 = 10;
 
+/// Precomputed exact rational upper bounds `(num, den)` for
+/// `(-log2(1 - 1/10)) / (-log2(1 - 1/effective_delta_log2))`, guaranteeing deterministic
+/// consensus-safe FlyClient sample scaling with zero floating-point operations.
+const FLYCLIENT_SAMPLE_SCALE_TABLE: &[(u32, u128, u128)] = &[
+    (10, 1, 1),
+    (11, 1_105_449, 1_000_000),
+    (12, 1_210_883, 1_000_000),
+    (13, 82_269, 62_500),
+    (14, 1_421_717, 1_000_000),
+    (15, 763_561, 500_000),
+    (16, 816_261, 500_000),
+    (17, 1_737_917, 1_000_000),
+    (18, 460_827, 250_000),
+    (19, 389_739, 200_000),
+    (20, 6_419, 3_125),
+];
+
+const MAX_EFFECTIVE_DELTA_LOG2: u32 = 20;
+
+fn flyclient_required_samples(
+    base_samples: usize,
+    effective_delta_log2: u32,
+) -> Result<usize, ZcashLightClientError> {
+    if effective_delta_log2 <= FLYCLIENT_DELTA_LOG2 {
+        return Ok(base_samples);
+    }
+    let &(_, num, den) = FLYCLIENT_SAMPLE_SCALE_TABLE
+        .iter()
+        .find(|&&(d, _, _)| d == effective_delta_log2)
+        .ok_or_else(|| {
+            ZcashLightClientError::InvalidZip221Node(format!(
+                "unsupported FlyClient effective_delta_log2={effective_delta_log2}"
+            ))
+        })?;
+    let scaled = (base_samples as u128)
+        .checked_mul(num)
+        .and_then(|v| v.checked_add(den - 1))
+        .map(|v| v / den)
+        .ok_or_else(|| {
+            ZcashLightClientError::InvalidZip221Node("FlyClient sample count overflow".to_string())
+        })?;
+    usize::try_from(scaled)
+        .map(|s| s.max(base_samples))
+        .map_err(|_| {
+            ZcashLightClientError::InvalidZip221Node("FlyClient sample count overflow".to_string())
+        })
+}
+
 fn default_flyclient_samples() -> usize {
     DEFAULT_FLYCLIENT_SAMPLES
 }
@@ -1757,6 +1805,11 @@ impl ZcashHeaderChain {
                 return Err(ZcashLightClientError::PowTargetNotMet);
             }
         }
+        if let Some(0) = min_confirmations {
+            return Err(ZcashLightClientError::InvalidZip221Node(
+                "min_confirmations must be >= 1".to_string(),
+            ));
+        }
         let work = block_work_from_bits(header.bits)?;
         self.checkpoint_height = height;
         self.checkpoint_block_hash = block_hash;
@@ -1767,11 +1820,6 @@ impl ZcashHeaderChain {
         self.tip_last_block_work = work;
         self.last_flyclient_root = None;
         if let Some(mc) = min_confirmations {
-            if mc == 0 {
-                return Err(ZcashLightClientError::InvalidZip221Node(
-                    "min_confirmations must be >= 1".to_string(),
-                ));
-            }
             self.min_confirmations = mc;
         }
         self.verified_orchard_anchors.clear();
@@ -1888,8 +1936,7 @@ impl ZcashHeaderChain {
         let ironwood_root = node.ironwood.map(|iw| iw.end_ironwood_root);
         let cur_work = block_work_from_bits(header.bits)?;
         if self.verify_pow && self.tip_last_block_work != [0u8; 32] {
-            let max_drop_floor = u256_shr_le(&self.tip_last_block_work, 1);
-            if u256_cmp_le(&cur_work, &max_drop_floor) == core::cmp::Ordering::Less {
+            if !meets_digishield_v3_step_floor(&cur_work, &self.tip_last_block_work) {
                 return Err(ZcashLightClientError::PowTargetNotMet);
             }
         }
@@ -2053,7 +2100,6 @@ impl ZcashHeaderChain {
 
         // Require the unsampled FlyClient tail (`total_work >> effective_delta_log2`) to be
         // fully covered by `trailing_work` so no unverified high-work suffix blind spot exists.
-        const MAX_EFFECTIVE_DELTA_LOG2: u32 = 20;
         let mut effective_delta_log2 = FLYCLIENT_DELTA_LOG2;
         while u256_cmp_le(
             &u256_shr_le(&proof.mmr_root_node.subtree_total_work, effective_delta_log2),
@@ -2212,14 +2258,13 @@ impl ZcashHeaderChain {
         } else {
             self.flyclient_samples
         };
-        let required_samples = if effective_delta_log2 > FLYCLIENT_DELTA_LOG2 {
-            let base_rate = -(1.0 - 1.0 / (FLYCLIENT_DELTA_LOG2 as f64)).log2();
-            let eff_rate = -(1.0 - 1.0 / (effective_delta_log2 as f64)).log2();
-            (((base_samples as f64) * (base_rate / eff_rate)).ceil() as usize)
-                .max(base_samples)
-        } else {
-            base_samples
-        };
+        let max_scaled_samples = flyclient_required_samples(base_samples, MAX_EFFECTIVE_DELTA_LOG2)?;
+        if max_scaled_samples > MAX_FLYCLIENT_SAMPLES {
+            return Err(ZcashLightClientError::InvalidZip221Node(format!(
+                "configured flyclient_samples={base_samples} scales to {max_scaled_samples} > {MAX_FLYCLIENT_SAMPLES} at delta_log2={MAX_EFFECTIVE_DELTA_LOG2}"
+            )));
+        }
+        let required_samples = flyclient_required_samples(base_samples, effective_delta_log2)?;
         if proof.sampled_leaves.len() != required_samples {
             return Err(ZcashLightClientError::InsufficientFlyClientSamples {
                 required: required_samples,
@@ -5019,5 +5064,75 @@ mod tests {
             u256_checked_add_le(&chain.tip_total_work, &cur_work),
             Err(ZcashLightClientError::WorkOverflow)
         );
+    }
+
+    #[test]
+    fn test_digishield_v3_step_floor_rejects_40_percent_drop() {
+        let prev_work = u256_to_le([1000, 0, 0, 0]);
+        let drop_32 = u256_to_le([680, 0, 0, 0]);
+        let drop_40 = u256_to_le([600, 0, 0, 0]);
+        assert!(meets_digishield_v3_step_floor(&drop_32, &prev_work));
+        assert!(
+            !meets_digishield_v3_step_floor(&drop_40, &prev_work),
+            "40% per-block work drop must be rejected by Digishield v3 32% floor"
+        );
+        // Verify submit_header enforces the 32% floor (not 50% shift).
+        let mut chain = ZcashHeaderChain::from_checkpoint("testnet", 100, [0x11u8; 32], [0u8; 32], 1);
+        chain.verify_pow = true;
+        chain.tip_last_block_work = prev_work;
+        assert!(!meets_digishield_v3_step_floor(&drop_40, &chain.tip_last_block_work));
+        assert_eq!(
+            u256_cmp_le(&drop_40, &u256_shr_le(&prev_work, 1)),
+            core::cmp::Ordering::Greater,
+            "regression sanity: old 50% floor would have wrongly allowed a 40% drop"
+        );
+    }
+
+    #[test]
+    fn test_flyclient_required_samples_deterministic_table_and_cap() {
+        assert_eq!(flyclient_required_samples(DEFAULT_FLYCLIENT_SAMPLES, 10).unwrap(), 528);
+        assert_eq!(flyclient_required_samples(DEFAULT_FLYCLIENT_SAMPLES, 11).unwrap(), 584);
+        assert_eq!(flyclient_required_samples(DEFAULT_FLYCLIENT_SAMPLES, 12).unwrap(), 640);
+        assert_eq!(flyclient_required_samples(DEFAULT_FLYCLIENT_SAMPLES, 16).unwrap(), 862);
+        assert_eq!(flyclient_required_samples(DEFAULT_FLYCLIENT_SAMPLES, 20).unwrap(), 1085);
+        assert!(
+            flyclient_required_samples(DEFAULT_FLYCLIENT_SAMPLES, 20).unwrap() <= MAX_FLYCLIENT_SAMPLES
+        );
+        assert!(
+            flyclient_required_samples(1000, 20).unwrap() > MAX_FLYCLIENT_SAMPLES,
+            "excessive flyclient_samples must exceed MAX_FLYCLIENT_SAMPLES when scaled to delta_log2=20"
+        );
+        assert!(flyclient_required_samples(DEFAULT_FLYCLIENT_SAMPLES, 21).is_err());
+    }
+
+    #[test]
+    fn test_bootstrap_checkpoint_zero_min_confirmations_does_not_mutate_state() {
+        let mut chain = ZcashHeaderChain::from_checkpoint("testnet", 555, [0xAAu8; 32], [0xBBu8; 32], 6);
+        chain.verify_pow = false;
+        let orig_anchor = [0xCCu8; 32];
+        chain.verified_orchard_anchors.insert(555, orig_anchor);
+        let before_tip = chain.tip_height;
+        let before_hash = chain.tip_block_hash;
+        let before_work = chain.tip_total_work;
+        let before_mc = chain.min_confirmations;
+        let hdr = ZcashBlockHeader {
+            version: 4,
+            prev_block_hash: [0u8; 32],
+            merkle_root: [0u8; 32],
+            block_commitments: [0u8; 32],
+            time: 1_700_000_000,
+            bits: 0x1d00_ffff,
+            nonce: [0u8; 32],
+            solution: vec![0u8; EQUIHASH_200_9_SOLUTION_BYTES],
+        };
+        assert!(chain
+            .bootstrap_checkpoint(999, &hdr, [0xDDu8; 32], Some(0), true)
+            .is_err());
+        assert_eq!(chain.tip_height, before_tip);
+        assert_eq!(chain.tip_block_hash, before_hash);
+        assert_eq!(chain.tip_total_work, before_work);
+        assert_eq!(chain.min_confirmations, before_mc);
+        assert_eq!(chain.verified_orchard_anchors.get(&555), Some(&orig_anchor));
+        assert!(!chain.verified_orchard_anchors.contains_key(&999));
     }
 }

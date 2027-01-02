@@ -686,6 +686,28 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
     let srv_pks = peer_bonsai_pks.clone();
     let srv_chain_id = cfg.chain_id_hash;
     let handshake_sem = Arc::new(tokio::sync::Semaphore::new(MAX_P2P_CONCURRENT_HANDSHAKES));
+    let validator_handshake_sem = Arc::new(tokio::sync::Semaphore::new(n.max(4)));
+    let known_validator_ips: Arc<std::collections::HashSet<std::net::IpAddr>> = Arc::new(
+        cfg.peers
+            .iter()
+            .map(|a| a.ip())
+            .filter(|ip| !ip.is_loopback())
+            .collect(),
+    );
+    let multi_loopback_cluster = cfg.peers.iter().filter(|a| a.ip().is_loopback()).count() > 1;
+    let loopback_exempt: Vec<std::net::IpAddr> = if multi_loopback_cluster {
+        cfg.peers
+            .iter()
+            .map(|a| a.ip())
+            .filter(|ip| ip.is_loopback())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ip_handshake_limiter = Arc::new(crate::pq_transport::PerIpHandshakeLimiter::new(
+        crate::pq_transport::MAX_CONCURRENT_HANDSHAKES_PER_IP,
+        loopback_exempt,
+    ));
     let peer_conn_counts: Arc<std::sync::Mutex<Vec<usize>>> =
         Arc::new(std::sync::Mutex::new(vec![0usize; n]));
     let peer_limiters: Arc<Vec<std::sync::Mutex<PeerRateLimiter>>> = Arc::new(
@@ -701,9 +723,22 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _remote)) => {
-                    let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
-                        continue;
+                Ok((stream, remote)) => {
+                    let remote_ip = remote.ip();
+                    let is_known_validator = known_validator_ips.contains(&remote_ip);
+                    let (permit, _ip_guard) = if is_known_validator {
+                        let Ok(p) = validator_handshake_sem.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        (p, None)
+                    } else {
+                        let Some(ig) = ip_handshake_limiter.try_acquire(remote_ip) else {
+                            continue;
+                        };
+                        let Ok(p) = handshake_sem.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        (p, Some(ig))
                     };
                     let tx = net_tx.clone();
                     let kp = srv_kp.clone();
@@ -722,6 +757,7 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                             ),
                         )
                         .await;
+                        drop(_ip_guard);
                         drop(permit);
                         if let Ok(Ok(mut sess)) = sess_res {
                             let peer_idx = sess.peer_index;
@@ -759,35 +795,39 @@ pub async fn spawn_p2p_simplex_node(cfg: P2pNodeConfig) -> Result<P2pConsensusHa
                                 counts: conn_counts.clone(),
                                 peer_idx,
                             };
-                            let mut consecutive_rl = 0u32;
-                            while let Ok(buf) = sess.reader.recv_frame(MAX_P2P_FRAME_BYTES).await {
-                                let allowed = limiters[peer_idx]
-                                    .lock()
-                                    .map(|mut l| l.allow(buf.len()))
-                                    .unwrap_or(false);
-                                if !allowed {
-                                    consecutive_rl = consecutive_rl.saturating_add(1);
-                                    tracing::warn!(
-                                        validator = srv_index,
-                                        peer = peer_idx,
-                                        consecutive_rl,
-                                        "rate-limited P2P peer stream prior to decode"
-                                    );
-                                    if consecutive_rl >= MAX_P2P_CONSECUTIVE_RATE_VIOLATIONS {
-                                        tracing::warn!(
-                                            validator = srv_index,
-                                            peer = peer_idx,
-                                            "disconnecting P2P peer after repeated rate-limit violations"
-                                        );
-                                        break;
+                            loop {
+                                match sess
+                                    .reader
+                                    .recv_frame_rate_limited(
+                                        MAX_P2P_FRAME_BYTES,
+                                        &limiters[peer_idx],
+                                        MAX_P2P_CONSECUTIVE_RATE_VIOLATIONS,
+                                    )
+                                    .await
+                                {
+                                    Ok(buf) => {
+                                        if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
+                                            if tx
+                                                .try_send(ActorCmd::Net {
+                                                    from: peer_idx,
+                                                    msg,
+                                                })
+                                                .is_err()
+                                                && tx.is_closed()
+                                            {
+                                                break;
+                                            }
+                                        }
                                     }
-                                    continue;
-                                }
-                                consecutive_rl = 0;
-                                if let Ok(msg) = postcard::from_bytes::<P2pMessage>(&buf) {
-                                    if tx.try_send(ActorCmd::Net { from: peer_idx, msg }).is_err()
-                                        && tx.is_closed()
-                                    {
+                                    Err(err) => {
+                                        if err.starts_with("rate-limited") {
+                                            tracing::warn!(
+                                                validator = srv_index,
+                                                peer = peer_idx,
+                                                error = %err,
+                                                "disconnecting P2P peer on pre-alloc rate-limit violation"
+                                            );
+                                        }
                                         break;
                                     }
                                 }

@@ -47,6 +47,12 @@ contract PenumbraWrappedUM {
     mapping(address => mapping(address => uint256)) public allowance;
     mapping(uint64 => bool) public executedMints;
 
+    /// Bounded ring window of committed historical Penumbra QMDB roots for out-of-order settlement.
+    uint64 public constant MAX_ROOT_HISTORY = 256;
+    mapping(uint256 => uint64) public rootHistoryHeight;
+    mapping(uint256 => bytes32) public rootHistoryValue;
+    mapping(bytes32 => uint256) public committedRootMaxHeight;
+
     event Transfer(address indexed from, address indexed to, uint256 value);
     event Approval(address indexed owner, address indexed spender, uint256 value);
     event GuardianProposed(address indexed currentGuardian, address indexed proposedGuardian);
@@ -180,21 +186,40 @@ contract PenumbraWrappedUM {
     // --- Outbound Bridge (Penumbra UM -> wUM) ---
 
     /**
-     * @notice Commit a strictly monotonic Penumbra QMDB root before minting packets anchored to it.
+     * @notice Commit a Penumbra QMDB root into the bounded historical ring window while advancing
+     *         `latestPenumbraHeight` / `latestQmdbRoot` strictly monotonically. Out-of-order heights
+     *         within the last `MAX_ROOT_HISTORY` blocks are recorded idempotently without reverting
+     *         `StaleHeight()`, while conflicting roots at the same height revert `RootMismatch()`.
      */
     function updateQmdbRoot(uint64 penumbraHeight, bytes32 qmdbRoot) external onlyMinter whenNotPaused {
         if (qmdbRoot == bytes32(0)) revert ZeroRoot();
-        if (penumbraHeight < latestPenumbraHeight || (penumbraHeight == latestPenumbraHeight && qmdbRoot != latestQmdbRoot)) {
+        if (latestPenumbraHeight >= MAX_ROOT_HISTORY && penumbraHeight <= latestPenumbraHeight - MAX_ROOT_HISTORY) {
             revert StaleHeight();
         }
-        latestPenumbraHeight = penumbraHeight;
-        latestQmdbRoot = qmdbRoot;
+        uint256 slot = uint256(penumbraHeight) % MAX_ROOT_HISTORY;
+        bytes32 existing = rootHistoryValue[slot];
+        uint64 existingHeight = rootHistoryHeight[slot];
+        if (existing != bytes32(0) && existingHeight == penumbraHeight) {
+            if (existing != qmdbRoot) revert RootMismatch();
+            return;
+        }
+        rootHistoryHeight[slot] = penumbraHeight;
+        rootHistoryValue[slot] = qmdbRoot;
+        uint256 hPlus1 = uint256(penumbraHeight) + 1;
+        if (hPlus1 > committedRootMaxHeight[qmdbRoot]) {
+            committedRootMaxHeight[qmdbRoot] = hPlus1;
+        }
+        if (penumbraHeight > latestPenumbraHeight || latestQmdbRoot == bytes32(0)) {
+            latestPenumbraHeight = penumbraHeight;
+            latestQmdbRoot = qmdbRoot;
+        }
         emit QmdbRootUpdated(penumbraHeight, qmdbRoot);
     }
 
     /**
      * @notice Mint canonical `wUM` (6 decimals) for a verified Penumbra outbound packet anchored to
-     *         the previously committed `latestQmdbRoot`, subject to the rolling-window rate cap.
+     *         `latestQmdbRoot` or a committed historical root within `MAX_ROOT_HISTORY`, subject to
+     *         the rolling-window rate cap.
      */
     function mintFromPenumbra(
         uint64 sequence,
@@ -206,7 +231,18 @@ contract PenumbraWrappedUM {
         if (recipient == address(0)) revert ZeroAddress();
         if (amount == 0) revert ZeroAmount();
         if (qmdbRoot == bytes32(0)) revert ZeroRoot();
-        if (qmdbRoot != latestQmdbRoot) revert RootMismatch();
+        if (qmdbRoot != latestQmdbRoot) {
+            uint256 maxHPlus1 = committedRootMaxHeight[qmdbRoot];
+            if (maxHPlus1 == 0) revert RootMismatch();
+            uint64 maxH = uint64(maxHPlus1 - 1);
+            if (latestPenumbraHeight >= MAX_ROOT_HISTORY && maxH <= latestPenumbraHeight - MAX_ROOT_HISTORY) {
+                revert StaleHeight();
+            }
+            uint256 slot = uint256(maxH) % MAX_ROOT_HISTORY;
+            if (rootHistoryHeight[slot] != maxH || rootHistoryValue[slot] != qmdbRoot) {
+                revert RootMismatch();
+            }
+        }
 
         // Linear token-bucket refill (eliminates 2x tumbling-window boundary burst!).
         uint256 nowTs = block.timestamp;

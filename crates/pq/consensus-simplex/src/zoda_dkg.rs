@@ -453,6 +453,12 @@ pub struct DkgShard {
     pub merkle_proof: Vec<(Hash32, bool)>,
 }
 
+impl Drop for DkgShard {
+    fn drop(&mut self) {
+        zeroize_gr64(&mut self.secret_evals);
+    }
+}
+
 /// Complete dealer output: public commitment + `n` per-validator shards.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DkgDeal {
@@ -472,6 +478,14 @@ pub struct CommitteeKeyShares {
     pub shares: BTreeMap<usize, Vec<Gr64>>,
 }
 
+impl Drop for CommitteeKeyShares {
+    fn drop(&mut self) {
+        for share in self.shares.values_mut() {
+            zeroize_gr64(share);
+        }
+    }
+}
+
 /// Hard-bounded deserialization for `DkgDeal` (zero panics on malformed/oversized input).
 pub fn decode_dkg_deal(bytes: &[u8]) -> Result<DkgDeal, DkgError> {
     if bytes.len() > MAX_DKG_DEAL_BYTES {
@@ -480,8 +494,11 @@ pub fn decode_dkg_deal(bytes: &[u8]) -> Result<DkgDeal, DkgError> {
             max: MAX_DKG_DEAL_BYTES,
         });
     }
-    let deal: DkgDeal =
-        postcard::from_bytes(bytes).map_err(|e| DkgError::DecodeError(e.to_string()))?;
+    let (deal, trailing): (DkgDeal, &[u8]) =
+        postcard::take_from_bytes(bytes).map_err(|e| DkgError::DecodeError(e.to_string()))?;
+    if !trailing.is_empty() {
+        return Err(DkgError::DecodeError("trailing bytes after DkgDeal".into()));
+    }
     deal.commitment.config.validate()?;
     if deal.commitment.check_polys.len() != CHECK_POLY_COUNT
         || deal
@@ -506,8 +523,11 @@ pub fn decode_dkg_shard(bytes: &[u8]) -> Result<DkgShard, DkgError> {
             max: MAX_DKG_SHARD_BYTES,
         });
     }
-    let shard: DkgShard =
-        postcard::from_bytes(bytes).map_err(|e| DkgError::DecodeError(e.to_string()))?;
+    let (shard, trailing): (DkgShard, &[u8]) =
+        postcard::take_from_bytes(bytes).map_err(|e| DkgError::DecodeError(e.to_string()))?;
+    if !trailing.is_empty() {
+        return Err(DkgError::DecodeError("trailing bytes after DkgShard".into()));
+    }
     if shard.share_index == 0 || shard.share_index > MAX_DKG_COMMITTEE {
         return Err(DkgError::InvalidPointIndex {
             index: shard.share_index,
@@ -1402,6 +1422,14 @@ mod tests {
         let s_decoded = decode_dkg_shard(&s_bytes).unwrap();
         assert!(verify_dkg_shard(&deal.commitment, &s_decoded));
 
+        // Trailing bytes rejected on both DkgDeal and DkgShard.
+        let mut deal_trailing = bytes.clone();
+        deal_trailing.push(0x00);
+        assert!(matches!(decode_dkg_deal(&deal_trailing), Err(DkgError::DecodeError(_))));
+        let mut shard_trailing = s_bytes.clone();
+        shard_trailing.push(0x00);
+        assert!(matches!(decode_dkg_shard(&shard_trailing), Err(DkgError::DecodeError(_))));
+
         // Committee size above MAX_DKG_COMMITTEE rejected cleanly.
         let bad_cfg = DkgConfig {
             epoch: 0,
@@ -1578,5 +1606,29 @@ mod tests {
             apply_zero_offset_refresh(&comm, &[nonzero, corrupted], 1),
             Err(DkgError::EmptyCommittee)
         );
+    }
+
+    #[test]
+    fn drop_zeroizes_dkg_shard_and_committee_shares() {
+        let cfg = DkgConfig {
+            epoch: 1,
+            k: 2,
+            n: 3,
+            secret_dim: 2,
+        };
+        let deal = deal_secret_with_seed(1, &[0xDEAD_BEEF, 0xCAFE_BABE], cfg, [0x77; 32]).unwrap();
+        let mut shard = deal.shards[0].clone();
+        assert!(shard.secret_evals.iter().any(|e| *e != Gr64::ZERO));
+        zeroize_gr64(&mut shard.secret_evals);
+        assert!(shard.secret_evals.iter().all(|e| *e == Gr64::ZERO));
+        drop(shard);
+
+        let comm = aggregate_committee(&[deal], cfg).unwrap();
+        let mut shares_copy = comm.shares.clone();
+        for share in shares_copy.values_mut() {
+            zeroize_gr64(share);
+            assert!(share.iter().all(|e| *e == Gr64::ZERO));
+        }
+        drop(comm);
     }
 }

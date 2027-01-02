@@ -43,8 +43,9 @@ structure PolkadotClientModel where
   frozen : Bool
 
 /-- Concrete GRANDPA light client state mirroring `crates/pq/consensus-simplex/src/polkadot_light_client.rs`
-    (no `frozen` field; enforces non-empty positive-weight authority sets, strict block advancement,
-    and monotonic relayer budget epochs). -/
+    (no `frozen` field; enforces non-empty positive-weight authority sets, strict block advancement
+    when `isBootstrap = false`, delayed `pendingEffective := some eff` authority changes, and
+    monotonic relayer budget epochs). -/
 structure GrandpaState where
   setId : Nat
   totalWeight : Nat
@@ -57,27 +58,61 @@ structure GrandpaState where
 def GrandpaInv (s : GrandpaState) : Prop :=
   s.authCount > 0 ∧ s.totalWeight > 0
 
-inductive GrandpaStep : GrandpaState → GrandpaState → Prop where
+inductive GrandpaStep : Bool → GrandpaState → GrandpaState → Prop where
+  | bootstrap (s : GrandpaState) (relayBlock nextAuthCount nextTotalWeight : Nat)
+      (hcnt : nextAuthCount > 0)
+      (hwt : nextTotalWeight > 0) :
+      GrandpaStep true s { s with
+        authCount := nextAuthCount
+        totalWeight := nextTotalWeight
+        finalizedRelayBlock := relayBlock }
   | advance (s : GrandpaState) (relayBlock : Nat)
       (hadv : relayBlock > s.finalizedRelayBlock) :
-      GrandpaStep s { s with finalizedRelayBlock := relayBlock }
+      GrandpaStep false s { s with finalizedRelayBlock := relayBlock }
+  | scheduleDelayed (s : GrandpaState) (relayBlock delay : Nat)
+      (hadv : relayBlock > s.finalizedRelayBlock)
+      (hnone : s.pendingEffective = none)
+      (hposDelay : delay > 0) :
+      GrandpaStep false s { s with
+        pendingEffective := some (relayBlock + delay)
+        finalizedRelayBlock := relayBlock }
+  | activatePending (s : GrandpaState) (relayBlock eff nextAuthCount nextTotalWeight : Nat)
+      (hadv : relayBlock > s.finalizedRelayBlock)
+      (hpending : s.pendingEffective = some eff)
+      (heff : relayBlock ≥ eff)
+      (hcnt : nextAuthCount > 0)
+      (hwt : nextTotalWeight > 0) :
+      GrandpaStep false s { s with
+        setId := s.setId + 1
+        authCount := nextAuthCount
+        totalWeight := nextTotalWeight
+        pendingEffective := none
+        finalizedRelayBlock := relayBlock }
   | scheduleAndRotate (s : GrandpaState) (relayBlock nextAuthCount nextTotalWeight : Nat)
       (hadv : relayBlock > s.finalizedRelayBlock)
       (hcnt : nextAuthCount > 0)
       (hwt : nextTotalWeight > 0) :
-      GrandpaStep s { s with
+      GrandpaStep false s { s with
         setId := s.setId + 1
         authCount := nextAuthCount
         totalWeight := nextTotalWeight
         pendingEffective := none
         finalizedRelayBlock := relayBlock }
 
-theorem grandpa_step_preserves_inv {s s' : GrandpaState}
-    (hinv : GrandpaInv s) (hstep : GrandpaStep s s') :
-    GrandpaInv s' ∧ s'.finalizedRelayBlock > s.finalizedRelayBlock := by
+theorem grandpa_step_preserves_inv {isBootstrap : Bool} {s s' : GrandpaState}
+    (hinv : GrandpaInv s) (hstep : GrandpaStep isBootstrap s s') :
+    GrandpaInv s' ∧ (isBootstrap = false → s'.finalizedRelayBlock > s.finalizedRelayBlock) := by
   cases hstep with
-  | advance relayBlock hadv => exact ⟨hinv, hadv⟩
-  | scheduleAndRotate relayBlock _ _ hadv hcnt hwt => exact ⟨⟨hcnt, hwt⟩, hadv⟩
+  | bootstrap s _ _ _ hcnt hwt =>
+    exact ⟨⟨hcnt, hwt⟩, fun h => Bool.noConfusion h⟩
+  | advance s _ hadv =>
+    exact ⟨hinv, fun _ => hadv⟩
+  | scheduleDelayed s _ _ hadv _ _ =>
+    exact ⟨hinv, fun _ => hadv⟩
+  | activatePending s _ _ _ _ hadv _ _ hcnt hwt =>
+    exact ⟨⟨hcnt, hwt⟩, fun _ => hadv⟩
+  | scheduleAndRotate s _ _ _ hadv hcnt hwt =>
+    exact ⟨⟨hcnt, hwt⟩, fun _ => hadv⟩
 
 /-- Budget epoch transition matching `maybe_pay_header_bounty`/`maybe_pay_packet_bounty`:
     stale epochs (`epoch < s.budgetEpoch`) return `0` without resetting `epochSpent`. -/

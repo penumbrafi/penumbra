@@ -307,6 +307,7 @@ fn parse_validators_json(validators_json: &str) -> Result<ValidatorSet, CometBft
 }
 
 impl CometBftLightClientStore {
+    #[cfg(test)]
     pub fn load_or_default(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()

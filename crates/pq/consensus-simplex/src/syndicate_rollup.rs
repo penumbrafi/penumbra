@@ -1736,6 +1736,7 @@ impl SyndicateRollupStore {
         Ok(store)
     }
 
+    #[cfg(test)]
     pub fn load_or_init(path: &Path) -> Self {
         match Self::load_strict(path) {
             Ok(s) => s,

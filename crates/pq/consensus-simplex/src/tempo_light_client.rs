@@ -481,6 +481,7 @@ impl TempoLightClientStore {
         }
     }
 
+    #[cfg(test)]
     pub fn load_or_init_moderato(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default_moderato();

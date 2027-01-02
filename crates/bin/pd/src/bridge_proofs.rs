@@ -13,13 +13,13 @@ use std::collections::BTreeSet;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use penumbra_consensus_simplex::{
-    QmdbInclusionProof as HostQmdbProof, SimplexValidatorNode,
+    epoch_seed_for_chain, QmdbInclusionProof as HostQmdbProof, SimplexValidatorNode,
 };
 use penumbra_pq_bridge_verifier::{
     verify_bridge_packet_bytes, BridgePacketProof, QmdbInclusionProof as BridgeQmdbProof,
     SimplexFinalityProof, SimplexHeader, ValidatorEntry,
 };
-use penumbra_pq_pool::blake3_hash;
+use penumbra_pq_pool::Hash32;
 
 use crate::pq::ValidatorPublicEntry;
 use crate::simplex_join::ArchivedBlockDto;
@@ -65,20 +65,19 @@ pub fn convert_qmdb_proof(p: &HostQmdbProof) -> BridgeQmdbProof {
     }
 }
 
-/// Deterministically compute the rotated devnet validator set for `next_epoch_idx`, matching
-/// `simplex_node.rs`'s 512-view `penumbra2-simplex-epoch-seed` rotation.
+/// Deterministically compute the rotated devnet validator set for `next_epoch_idx`, bound to
+/// `chain_id_hash` via `epoch_seed_for_chain`.
 pub fn next_devnet_epoch_validators(
     next_epoch_idx: u64,
     n_validators: usize,
     next_base_view: u64,
     upper_depth: u8,
+    chain_id_hash: &Hash32,
 ) -> Vec<ValidatorEntry> {
     let mut out = Vec::with_capacity(n_validators);
     for i in 0..n_validators {
-        let seed = blake3_hash(
-            b"penumbra2-simplex-epoch-seed",
-            format!("{i}:{next_epoch_idx}").as_bytes(),
-        );
+        let base_seed = [0x10u8.wrapping_add(i as u8); 32];
+        let seed = epoch_seed_for_chain(&base_seed, next_epoch_idx, chain_id_hash);
         let node = SimplexValidatorNode::new(i, seed, next_base_view, upper_depth as usize);
         let id = node.public_identity();
         out.push(ValidatorEntry {
@@ -100,6 +99,7 @@ pub fn build_and_verify_bridge_packet_proof(
     key: Vec<u8>,
     value: Vec<u8>,
     validators: &[ValidatorEntry],
+    chain_id_hash: &[u8; 32],
 ) -> Result<(Vec<u8>, [u8; 32])> {
     let total_power: u128 = validators.iter().map(|v| v.voting_power as u128).sum();
     if total_power == 0 {
@@ -172,7 +172,7 @@ pub fn build_and_verify_bridge_packet_proof(
     let bytes = postcard::to_allocvec(&packet).map_err(|e| anyhow!("encode BridgePacketProof: {e:?}"))?;
 
     // Fail-closed self-verification using the exact no_std verifier running on PolkaVM & Stylus.
-    if let Err(e) = verify_bridge_packet_bytes(&bytes, validators) {
+    if let Err(e) = verify_bridge_packet_bytes(&bytes, validators, chain_id_hash) {
         bail!("BridgePacketProof self-verification failed: {e}");
     }
     Ok((bytes, blk.header.app_state_root))
@@ -185,6 +185,7 @@ mod tests {
 
     use penumbra_consensus_simplex::{QmdbStore, SimplexBlockHeader};
     use penumbra_pq_bridge_contract::{call_settle_packet_bytes, BridgeVaultState};
+    use penumbra_pq_pool::blake3_hash;
 
     #[test]
     fn bridge_packet_proof_settles_in_no_std_contract() {
@@ -220,12 +221,13 @@ mod tests {
             da_payload_bytes: 0,
             tx_count: 0,
         };
+        let chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", b"penumbra-test-chain");
         let b64 = base64::engine::general_purpose::STANDARD;
         let mut notarizations = Vec::new();
         let mut finalizations = Vec::new();
         let mut pub_entries = Vec::new();
         for (i, n) in nodes.iter_mut().enumerate() {
-            let d = header.digest();
+            let d = header.digest_for_chain(&chain_id_hash);
             let nv = n.sign_notarize_digest(header.view, &d);
             let (fv, _) = n.sign_finalize_digest(header.view, &d);
             notarizations.push((i, b64.encode(nv.to_bytes())));
@@ -246,20 +248,28 @@ mod tests {
         };
 
         let validators = validator_entries_from_public(&pub_entries).expect("entries");
-        let (proof_bytes, app_root) =
-            build_and_verify_bridge_packet_proof(&dto, &host_proof, pkt_key, pkt_val, &validators)
-                .expect("build and self-verify");
+        let (proof_bytes, app_root) = build_and_verify_bridge_packet_proof(
+            &dto,
+            &host_proof,
+            pkt_key,
+            pkt_val,
+            &validators,
+            &chain_id_hash,
+        )
+        .expect("build and self-verify");
         assert_eq!(app_root, qmdb_root);
 
         let decoded: BridgePacketProof =
             postcard::from_bytes(&proof_bytes).expect("decode BridgePacketProof");
         assert_eq!(decoded.finality.notarizations.len(), 5);
         assert_eq!(decoded.finality.finalizations.len(), 5);
-        verify_bridge_packet_bytes(&proof_bytes, &validators).expect("verify minimal quorum");
+        verify_bridge_packet_bytes(&proof_bytes, &validators, &chain_id_hash)
+            .expect("verify minimal quorum");
 
         // End-to-end verification in the exact #![no_std] contract running on PolkaVM & Stylus!
         let state = BridgeVaultState {
             chain_id: 420_420_417,
+            chain_id_hash,
             epoch: 0,
             validators,
             processed_packets: BTreeSet::new(),

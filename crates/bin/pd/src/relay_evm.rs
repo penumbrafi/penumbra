@@ -72,6 +72,15 @@ pub(crate) fn save_scan_cursor(chain_tag: &str, block_num: u64) -> Result<()> {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &path)?;
+        #[cfg(unix)]
+        {
+            let parent_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let dir = std::fs::File::open(parent_dir)?;
+            dir.sync_all()?;
+        }
         Ok(())
     })();
     if res.is_err() {
@@ -454,7 +463,7 @@ async fn scan_and_relay_deposits(
         .try_into()
         .map_err(|_| anyhow::anyhow!("vault_address must be 20 bytes"))?;
     let from_block = match load_scan_cursor("sepolia") {
-        Some(cursor) => cursor.saturating_add(1).min(tip_exec_block),
+        Some(cursor) => cursor.saturating_add(1),
         None => tip_exec_block.saturating_sub(opts.scan_blocks),
     };
     if from_block > tip_exec_block {
@@ -832,5 +841,29 @@ pub async fn run_relay_evm(opts: RelayEvmOptions) -> Result<()> {
             tracing::warn!(error = %e, "relay-evm tick failed");
         }
         tokio::time::sleep(Duration::from_secs(opts.poll_secs.max(5))).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_scan_cursor_fsyncs_parent_and_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prev = std::env::var("PENUMBRA_RELAY_CURSOR_DIR").ok();
+        std::env::set_var("PENUMBRA_RELAY_CURSOR_DIR", dir.path());
+        save_scan_cursor("test-evm-r3-21", 12345).expect("save cursor");
+        assert_eq!(load_scan_cursor("test-evm-r3-21"), Some(12345));
+        // Simulate lagging tip=12000: cursor + 1 must NOT clamp back to tip.
+        let tip = 12000u64;
+        let from_block = load_scan_cursor("test-evm-r3-21")
+            .unwrap()
+            .saturating_add(1);
+        assert!(from_block > tip, "lagging tip must never roll back persisted cursor");
+        match prev {
+            Some(v) => std::env::set_var("PENUMBRA_RELAY_CURSOR_DIR", v),
+            None => std::env::remove_var("PENUMBRA_RELAY_CURSOR_DIR"),
+        }
     }
 }

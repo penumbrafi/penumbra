@@ -157,13 +157,84 @@ pub fn evm_address_from_signing_key(sk: &SigningKey) -> [u8; 20] {
 }
 
 fn load_signing_key(path: &Path) -> Result<SigningKey> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read minter key file {}", path.display()))?;
-    let bytes = hex_to_bytes(raw.trim()).context("decode minter key hex")?;
-    let arr: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow!("minter key must be 32 bytes hex"))?;
-    SigningKey::from_bytes((&arr).into()).map_err(|e| anyhow!("invalid secp256k1 key: {e}"))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("stat minter key file {}", path.display()))?;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            bail!(
+                "refusing to load minter key file {} with insecure permissions {:04o}; require 0600 (mode & 0o077 == 0)",
+                path.display(),
+                mode & 0o777
+            );
+        }
+    }
+    let raw = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path)
+            .with_context(|| format!("read minter key file {}", path.display()))?,
+    );
+    let bytes = zeroize::Zeroizing::new(hex_to_bytes(raw.trim()).context("decode minter key hex")?);
+    if bytes.len() != 32 {
+        bail!("minter key must be 32 bytes hex");
+    }
+    let mut arr = zeroize::Zeroizing::new([0u8; 32]);
+    arr.copy_from_slice(&bytes);
+    SigningKey::from_bytes((&*arr).into()).map_err(|e| anyhow!("invalid secp256k1 key: {e}"))
+}
+
+fn load_inflight_journal(path: &Path) -> Result<std::collections::BTreeSet<u64>> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .with_context(|| format!("parse inflight journal {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(std::collections::BTreeSet::new()),
+        Err(e) => Err(e).with_context(|| format!("read inflight journal {}", path.display())),
+    }
+}
+
+fn save_inflight_journal(path: &Path, inflight: &std::collections::BTreeSet<u64>) -> Result<()> {
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent_dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent_dir)
+            .with_context(|| format!("create inflight journal dir {}", parent_dir.display()))?;
+    }
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("inflight");
+    let tmp = path.with_file_name(format!("{fname}.tmp.{}.{}", std::process::id(), seq));
+    let data = serde_json::to_vec(inflight).context("serialize inflight journal")?;
+    let res = (|| -> Result<()> {
+        let mut opts_f = std::fs::OpenOptions::new();
+        opts_f.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts_f.mode(0o600);
+        }
+        let mut f = opts_f.open(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            let dir = std::fs::File::open(parent_dir)?;
+            dir.sync_all()?;
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("persist inflight journal {}", path.display()))
 }
 
 fn encode_u256_be_u128(val: u128) -> [u8; 32] {
@@ -378,7 +449,7 @@ async fn wait_for_receipt(
     bail!("timed out waiting for receipt of {tx_hash_hex}")
 }
 
-async fn send_contract_tx(
+async fn prepare_contract_tx(
     client: &reqwest::Client,
     sk: &SigningKey,
     minter_addr_hex: &str,
@@ -387,7 +458,7 @@ async fn send_contract_tx(
     to_addr: &[u8; 20],
     to_hex: &str,
     data: &[u8],
-) -> Result<String> {
+) -> Result<(String, String)> {
     let nonce_val = fetch_json_rpc(
         client,
         rpc_url,
@@ -442,16 +513,50 @@ async fn send_contract_tx(
         0,
         data,
     )?;
-    let raw_hex = format!("0x{}", hex::encode(&raw));
-    let local_hash_hex = format!("0x{}", hex::encode(tx_hash));
+    Ok((
+        format!("0x{}", hex::encode(&raw)),
+        format!("0x{}", hex::encode(tx_hash)),
+    ))
+}
+
+async fn broadcast_and_wait_tx(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    raw_hex: &str,
+    local_hash_hex: &str,
+) -> Result<String> {
     let send_res =
         fetch_json_rpc(client, rpc_url, "eth_sendRawTransaction", json!([raw_hex])).await?;
     let returned_hash = send_res
         .as_str()
         .map(ToOwned::to_owned)
-        .unwrap_or(local_hash_hex);
+        .unwrap_or_else(|| local_hash_hex.to_string());
     wait_for_receipt(client, rpc_url, &returned_hash).await?;
     Ok(returned_hash)
+}
+
+async fn send_contract_tx(
+    client: &reqwest::Client,
+    sk: &SigningKey,
+    minter_addr_hex: &str,
+    rpc_url: &str,
+    chain_id: u64,
+    to_addr: &[u8; 20],
+    to_hex: &str,
+    data: &[u8],
+) -> Result<String> {
+    let (raw_hex, local_hash_hex) = prepare_contract_tx(
+        client,
+        sk,
+        minter_addr_hex,
+        rpc_url,
+        chain_id,
+        to_addr,
+        to_hex,
+        data,
+    )
+    .await?;
+    broadcast_and_wait_tx(client, rpc_url, &raw_hex, &local_hash_hex).await
 }
 
 fn verify_withdrawal_mmr_locally(w: &EvmWithdrawalItem) -> Result<([u8; 32], [u8; 20])> {
@@ -666,9 +771,23 @@ pub async fn relay_wum_once(
                     postcard::from_bytes(&raw).map_err(|e| {
                         anyhow!("decode PENUMBRA_PASEO_VALIDATORS_FILE {vfile}: {e:?}")
                     })?;
+                let penumbra_chain_id = std::env::var("PENUMBRA_CHAIN_ID")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "PENUMBRA_CHAIN_ID must be set for Paseo PolkaVM relay (fail-closed; required for chain-bound header digest)"
+                        )
+                    })?;
+                let penumbra_chain_id_hash = penumbra_pq_bridge_verifier::blake3_hash(
+                    b"penumbra2-chain-id-v1",
+                    penumbra_chain_id.as_bytes(),
+                );
                 penumbra_pq_bridge_verifier::verify_bridge_packet_bytes(
                     &packet_proof_bytes,
                     &pinned_vals,
+                    &penumbra_chain_id_hash,
                 )
                 .map_err(|e| {
                     anyhow!(
@@ -818,10 +937,7 @@ pub async fn relay_wum_once(
         }
 
         let inflight_path = crate::relay_evm::scan_cursor_path(&format!("wum-inflight-{}", w.chain_id));
-        let mut inflight: std::collections::BTreeSet<u64> = match std::fs::read_to_string(&inflight_path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => std::collections::BTreeSet::new(),
-        };
+        let mut inflight = load_inflight_journal(&inflight_path)?;
         if inflight.contains(&w.sequence) {
             tracing::info!(
                 seq = w.sequence,
@@ -830,31 +946,12 @@ pub async fn relay_wum_once(
             );
             continue;
         }
-        inflight.insert(w.sequence);
-        if let Some(parent) = inflight_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        {
-            use std::io::Write as _;
-            let tmp = inflight_path.with_extension("json.tmp");
-            let data = serde_json::to_vec(&inflight)?;
-            let mut opts_f = std::fs::OpenOptions::new();
-            opts_f.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                opts_f.mode(0o600);
-            }
-            let mut f = opts_f.open(&tmp)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, &inflight_path)?;
-        }
 
         let mint_calldata =
             encode_mint_from_penumbra_call(w.sequence, &recip_bytes, w.amount_micro, &qmdb_root);
-        let mint_tx = send_contract_tx(
+        // Complete all pre-broadcast RPC checks (eth_getTransactionCount, eth_chainId,
+        // eth_gasPrice, eth_estimateGas) and signing BEFORE recording inflight journal state.
+        let (raw_hex, local_hash_hex) = prepare_contract_tx(
             client,
             sk,
             minter_addr_hex,
@@ -865,7 +962,14 @@ pub async fn relay_wum_once(
             &mint_calldata,
         )
         .await
-        .with_context(|| format!("mintFromPenumbra seq={} on chain {}", w.sequence, w.chain_id))?;
+        .with_context(|| format!("prepare mintFromPenumbra seq={} on chain {}", w.sequence, w.chain_id))?;
+
+        inflight.insert(w.sequence);
+        save_inflight_journal(&inflight_path, &inflight)?;
+
+        let mint_tx = broadcast_and_wait_tx(client, rpc_url, &raw_hex, &local_hash_hex)
+            .await
+            .with_context(|| format!("mintFromPenumbra seq={} on chain {}", w.sequence, w.chain_id))?;
         tracing::info!(
             seq = w.sequence,
             chain_id = w.chain_id,
@@ -1004,5 +1108,48 @@ mod tests {
         assert_eq!(settle[0], 0x03);
         assert_eq!(&settle[1..21], &wum);
         assert_eq!(&settle[21..24], &proof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_signing_key_rejects_insecure_permissions_and_accepts_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("minter.key");
+        std::fs::write(&key_path, "11".repeat(32)).expect("write key");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        let err = load_signing_key(&key_path).expect_err("0644 key must be rejected");
+        assert!(err.to_string().contains("insecure permissions"), "unexpected err: {err}");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).expect("chmod 0640");
+        assert!(load_signing_key(&key_path).is_err(), "0640 key must be rejected");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert!(load_signing_key(&key_path).is_ok(), "0600 key must succeed");
+    }
+
+    #[test]
+    fn inflight_journal_fails_closed_on_corrupt_and_roundtrips_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wum-inflight-1.json");
+        assert!(load_inflight_journal(&path).expect("missing returns empty").is_empty());
+
+        std::fs::write(&path, b"{not-valid-json").expect("write corrupt");
+        assert!(
+            load_inflight_journal(&path).is_err(),
+            "corrupt inflight journal must fail closed"
+        );
+
+        let mut set = std::collections::BTreeSet::new();
+        set.insert(7);
+        set.insert(42);
+        save_inflight_journal(&path, &set).expect("save inflight journal");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "inflight journal must be written with 0600 mode");
+        }
+        assert_eq!(load_inflight_journal(&path).expect("reload"), set);
+        // Directory entry must be a directory error (non-NotFound), not silently empty.
+        assert!(load_inflight_journal(dir.path()).is_err());
     }
 }

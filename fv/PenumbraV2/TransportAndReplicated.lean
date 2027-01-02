@@ -190,4 +190,20 @@ theorem replicated_epoch_announce_bounded_window
   simp only [acceptEpochAnnounce, Bool.and_eq_true, decide_eq_true_eq] at h
   exact ⟨h.1.1.1, h.1.1.2, h.1.2, h.2⟩
 
+/-- HWM pruning commit-after-fsync model matching `replicated.rs::persist_hwm_fsync`:
+    prune a cloned candidate before `write_atomic_fsync`, and commit `prunedBelowView`
+    in memory ONLY after durable fsync returns `ok`. -/
+def commitPruneAfterFsync (prunedBelowView cutoff : Nat) (fsyncOk : Bool) : Nat :=
+  if fsyncOk then max prunedBelowView cutoff else prunedBelowView
+
+/-- 11. Failed HWM fsync leaves `prunedBelowView` completely unmutated; successful fsync
+        advances it monotonically to `max prunedBelowView cutoff`. -/
+theorem replicated_hwm_prune_only_after_fsync (floor cutoff : Nat) :
+    commitPruneAfterFsync floor cutoff false = floor ∧
+    commitPruneAfterFsync floor cutoff true = max floor cutoff ∧
+    floor ≤ commitPruneAfterFsync floor cutoff true := by
+  refine ⟨rfl, rfl, ?_⟩
+  simp [commitPruneAfterFsync]
+  omega
+
 end PenumbraV2.TransportAndReplicated

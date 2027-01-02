@@ -1075,6 +1075,12 @@ async fn handle_signer_partial_sign(
     if !check_bearer_auth(&headers, &st.auth_token) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    if st.backend != CustodyBackend::ZcashPqBonsai {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "/partial-sign is only enabled for zcash-pq-bonsai backend".to_string(),
+        ));
+    }
     if req.withdrawal_id.trim().is_empty()
         || req.withdrawal_id != req.withdrawal_id.trim()
         || req.withdrawal_id.contains('\0')
@@ -1202,6 +1208,12 @@ async fn handle_signer_frost_round1(
     if !check_bearer_auth(&headers, &st.auth_token) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
     }
+    if st.backend != CustodyBackend::OrchardFrost {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "FROST endpoints are only enabled for orchard-frost backend".to_string(),
+        ));
+    }
     if st.pallas_share.is_none() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1232,8 +1244,10 @@ async fn handle_signer_frost_round1(
     );
     let digest_hex = hex::encode(w_digest);
 
-    // Anti-equivocation check before generating a nonce commitment: reject ANY duplicate
-    // withdrawal_id (already signed or equivocating) with 409 Conflict.
+    // Hold `signed_withdrawals` lock then `frost_nonces` lock together during Round 1
+    // check-and-insert so Round 1 cannot race with Round 2 ledger insertion.
+    let share_index = (st.signer_index + 1) as u32;
+    let (r1_secret, commitment) = frost_pallas_round1_commit(share_index);
     {
         let guard = st
             .signed_withdrawals
@@ -1245,11 +1259,6 @@ async fn handle_signer_frost_round1(
                 "withdrawal_id already signed or equivocation rejected".to_string(),
             ));
         }
-    }
-
-    let share_index = (st.signer_index + 1) as u32;
-    let (r1_secret, commitment) = frost_pallas_round1_commit(share_index);
-    {
         let mut nonces = st
             .frost_nonces
             .lock()
@@ -1299,6 +1308,12 @@ async fn handle_signer_frost_round2(
 ) -> std::result::Result<Json<FrostRound2Resp>, (StatusCode, String)> {
     if !check_bearer_auth(&headers, &st.auth_token) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+    }
+    if st.backend != CustodyBackend::OrchardFrost {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "FROST endpoints are only enabled for orchard-frost backend".to_string(),
+        ));
     }
     let Some(ref pallas_share) = st.pallas_share else {
         return Err((
@@ -2678,34 +2693,35 @@ pub fn build_coordinator_router_with_manifest(
         .with_state(st))
 }
 
-/// Run the stateless, keyless threshold custody coordinator (`pd custody-coordinator`).
-pub async fn run_custody_coordinator(
-    bind: SocketAddr,
-    signer_urls: Vec<String>,
+fn resolve_coordinator_config(
+    manifest: Option<&CustodyOperatorManifest>,
+    signer_urls: &[String],
     threshold: Option<usize>,
-    backend_str: String,
-    network: String,
+    backend_str: &str,
+    network: &str,
     custody_epoch: u64,
-    manifest_path: Option<PathBuf>,
-) -> Result<()> {
-    let manifest = if let Some(ref path) = manifest_path {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("read custody manifest {}", path.display()))?;
-        let parsed: CustodyOperatorManifest = serde_json::from_str(&raw)
-            .with_context(|| format!("parse custody manifest {}", path.display()))?;
-        Some(parsed)
-    } else {
-        None
-    };
-
-    let (eff_threshold, eff_count, eff_epoch, eff_backend, eff_network) = match &manifest {
-        Some(m) => (
-            m.threshold,
-            m.operators.len(),
-            m.custody_epoch,
-            m.backend.clone(),
-            m.network.clone(),
-        ),
+) -> Result<(usize, usize, u64, String, String, CustodyBackend)> {
+    let (eff_threshold, eff_count, eff_epoch, eff_backend, eff_network) = match manifest {
+        Some(m) => {
+            ensure!(
+                signer_urls.is_empty(),
+                "CLI --signers must not be provided when --manifest is supplied"
+            );
+            if let Some(t) = threshold {
+                ensure!(
+                    t == m.threshold,
+                    "CLI --threshold {t} does not match manifest threshold {}",
+                    m.threshold
+                );
+            }
+            (
+                m.threshold,
+                m.operators.len(),
+                m.custody_epoch,
+                m.backend.clone(),
+                m.network.clone(),
+            )
+        }
         None => {
             let t = threshold.ok_or_else(|| {
                 anyhow!("--threshold is required when --manifest is not provided")
@@ -2714,12 +2730,12 @@ pub async fn run_custody_coordinator(
                 !signer_urls.is_empty(),
                 "--signers is required when --manifest is not provided"
             );
-            (t, signer_urls.len(), custody_epoch, backend_str.clone(), network.clone())
+            (t, signer_urls.len(), custody_epoch, backend_str.to_string(), network.to_string())
         }
     };
 
-    let backend = CustodyBackend::parse_str(&backend_str)?;
-    if let Some(ref m) = manifest {
+    let backend = CustodyBackend::parse_str(backend_str)?;
+    if let Some(m) = manifest {
         let m_backend = CustodyBackend::parse_str(&m.backend)?;
         ensure!(
             backend == m_backend,
@@ -2740,6 +2756,38 @@ pub async fn run_custody_coordinator(
             m.custody_epoch
         );
     }
+    Ok((eff_threshold, eff_count, eff_epoch, eff_backend, eff_network, backend))
+}
+
+/// Run the stateless, keyless threshold custody coordinator (`pd custody-coordinator`).
+pub async fn run_custody_coordinator(
+    bind: SocketAddr,
+    signer_urls: Vec<String>,
+    threshold: Option<usize>,
+    backend_str: String,
+    network: String,
+    custody_epoch: u64,
+    manifest_path: Option<PathBuf>,
+) -> Result<()> {
+    let manifest = if let Some(ref path) = manifest_path {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("read custody manifest {}", path.display()))?;
+        let parsed: CustodyOperatorManifest = serde_json::from_str(&raw)
+            .with_context(|| format!("parse custody manifest {}", path.display()))?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let (eff_threshold, eff_count, eff_epoch, eff_backend, eff_network, backend) =
+        resolve_coordinator_config(
+            manifest.as_ref(),
+            &signer_urls,
+            threshold,
+            &backend_str,
+            &network,
+            custody_epoch,
+        )?;
     let auth_token = std::env::var("PENUMBRA_CUSTODY_RPC_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -3132,8 +3180,8 @@ mod tests {
         });
 
         // 4. Restore honest signer 66 -> verify P4-R2-08 fail-closed coordinator routing (no silent
-        //    OrchardFrost -> /partial-sign fallback), and verify 67/100 direct /partial-sign quorum,
-        //    ledger persistence, idempotent retry, and HTTP 409 equivocation rejection.
+        //    OrchardFrost -> /partial-sign fallback) and P4-R3-12 (OrchardFrost signers reject
+        //    /partial-sign with HTTP 400).
         let wd_req = SignWithdrawalReq {
             withdrawal_id: "wd-67-100".to_string(),
             sighash_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
@@ -3154,6 +3202,44 @@ mod tests {
             "OrchardFrost coordinator must fail closed rather than falling back to /partial-sign"
         );
 
+        let orchard_partial_reject = client
+            .post(format!("http://{}/partial-sign", signer_addrs[0]))
+            .bearer_auth("custody-100-token")
+            .json(&wd_req)
+            .send()
+            .await
+            .expect("orchard partial-sign reject");
+        assert_eq!(
+            orchard_partial_reject.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "OrchardFrost signer must reject /partial-sign with HTTP 400"
+        );
+
+        // Spin up dedicated ZcashPqBonsai signer to verify direct /partial-sign ledger persistence,
+        // idempotent retry, and HTTP 409 equivocation rejection.
+        let zpq_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind zpq signer");
+        let zpq_addr = zpq_listener.local_addr().expect("zpq addr");
+        let zpq_router = build_signer_router_with_epoch_and_ledger(
+            0,
+            signer_seeds[0],
+            CustodyBackend::ZcashPqBonsai,
+            "testnet".to_string(),
+            token.clone(),
+            epoch,
+            Some(ledger0_path.clone()),
+        )
+        .expect("zpq router");
+        let (zpq_tx, zpq_rx) = tokio::sync::oneshot::channel::<()>();
+        let zpq_task = tokio::spawn(async move {
+            let _ = axum::serve(zpq_listener, zpq_router)
+                .with_graceful_shutdown(async move {
+                    let _ = zpq_rx.await;
+                })
+                .await;
+        });
+
         let expected_wd_digest = withdrawal_digest(
             epoch,
             &wd_req.withdrawal_id,
@@ -3162,28 +3248,26 @@ mod tests {
             wd_req.amount,
             &wd_req.destination_hash,
         );
-        for i in 0..67usize {
-            let p: SignerPartialSigResp = client
-                .post(format!("http://{}/partial-sign", signer_addrs[i]))
-                .bearer_auth("custody-100-token")
-                .json(&wd_req)
-                .send()
-                .await
-                .expect("partial-sign")
-                .json()
-                .await
-                .expect("partial-sign json");
-            assert!(verify_bonsai_hex(
-                &p.bonsai_pk_hex,
-                &expected_wd_digest,
-                &p.bonsai_sig_hex
-            ));
-        }
-        assert!(ledger0_path.exists(), "signer 0 ledger must be persisted");
+        let p: SignerPartialSigResp = client
+            .post(format!("http://{zpq_addr}/partial-sign"))
+            .bearer_auth("custody-100-token")
+            .json(&wd_req)
+            .send()
+            .await
+            .expect("partial-sign")
+            .json()
+            .await
+            .expect("partial-sign json");
+        assert!(verify_bonsai_hex(
+            &p.bonsai_pk_hex,
+            &expected_wd_digest,
+            &p.bonsai_sig_hex
+        ));
+        assert!(ledger0_path.exists(), "zpq signer 0 ledger must be persisted");
 
         // Idempotent retry with identical payload MUST succeed.
         let retry_p: SignerPartialSigResp = client
-            .post(format!("http://{}/partial-sign", signer_addrs[0]))
+            .post(format!("http://{zpq_addr}/partial-sign"))
             .bearer_auth("custody-100-token")
             .json(&wd_req)
             .send()
@@ -3194,12 +3278,12 @@ mod tests {
             .expect("wd retry json");
         assert_eq!(retry_p.digest_hex, hex::encode(expected_wd_digest));
 
-        // Mutated payload reusing "wd-67-100" MUST be rejected with HTTP 409 by signers
+        // Mutated payload reusing "wd-67-100" MUST be rejected with HTTP 409 by signer
         // and fail closed with HTTP 503 at coordinator!
         let mut equiv_req = wd_req.clone();
         equiv_req.amount = 999_999;
         let signer0_equiv = client
-            .post(format!("http://{}/partial-sign", signer_addrs[0]))
+            .post(format!("http://{zpq_addr}/partial-sign"))
             .bearer_auth("custody-100-token")
             .json(&equiv_req)
             .send()
@@ -3215,6 +3299,9 @@ mod tests {
             .await
             .expect("coord equiv");
         assert_eq!(coord_equiv.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        let _ = zpq_tx.send(());
+        let _ = zpq_task.await;
 
         let _ = honest_tx.send(());
         let _ = honest_task.await;
@@ -3939,5 +4026,91 @@ mod tests {
             .expect("r1b");
         assert_eq!(r1b.status(), reqwest::StatusCode::CONFLICT);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_p4_r3_12_backend_endpoint_isolation() {
+        let client = reqwest::Client::new();
+        let req = SignWithdrawalReq {
+            withdrawal_id: "wd-backend-iso".to_string(),
+            sighash_hex: "AB".repeat(32),
+            asset: "TAZ".to_string(),
+            amount: 500,
+            destination_hash: "dest".to_string(),
+        };
+        // ZcashPqBonsai rejects /frost/round1 and /frost/round2 with 400.
+        let zpq_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zpq_addr = zpq_listener.local_addr().unwrap();
+        let zpq_router = build_signer_router_with_committee(
+            0, [0x71u8; 32], None, None, None, None,
+            CustodyBackend::ZcashPqBonsai, "testnet".to_string(), Some("tok".to_string()), 1, None,
+        ).unwrap();
+        let zpq_task = tokio::spawn(async move { let _ = axum::serve(zpq_listener, zpq_router).await; });
+        let r1 = client.post(format!("http://{zpq_addr}/frost/round1")).bearer_auth("tok").json(&req).send().await.unwrap();
+        assert_eq!(r1.status(), reqwest::StatusCode::BAD_REQUEST);
+        let r2_body = serde_json::json!({ "withdrawal": req, "commitments": [] });
+        let r2 = client.post(format!("http://{zpq_addr}/frost/round2")).bearer_auth("tok").json(&r2_body).send().await.unwrap();
+        assert_eq!(r2.status(), reqwest::StatusCode::BAD_REQUEST);
+        zpq_task.abort();
+
+        // OrchardFrost rejects /partial-sign with 400.
+        let frost_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let frost_addr = frost_listener.local_addr().unwrap();
+        let frost_router = build_signer_router_with_committee(
+            0, [0x72u8; 32], None, None, None, None,
+            CustodyBackend::OrchardFrost, "testnet".to_string(), Some("tok".to_string()), 1, None,
+        ).unwrap();
+        let frost_task = tokio::spawn(async move { let _ = axum::serve(frost_listener, frost_router).await; });
+        let ps = client.post(format!("http://{frost_addr}/partial-sign")).bearer_auth("tok").json(&req).send().await.unwrap();
+        assert_eq!(ps.status(), reqwest::StatusCode::BAD_REQUEST);
+        frost_task.abort();
+    }
+
+    #[test]
+    fn test_p4_r3_20_manifest_rejects_conflicting_threshold_and_signers() {
+        let m = CustodyOperatorManifest {
+            custody_epoch: 3,
+            backend: CustodyBackend::OrchardFrost.as_str().to_string(),
+            network: "testnet".to_string(),
+            threshold: 2,
+            operators: vec![],
+            orchard_ufvk: None,
+            orchard_ak_hex: None,
+            weighted_threshold_bps: None,
+            zcash_pq_script_commitment_hex: None,
+            zcash_pq_address: None,
+        };
+        assert!(resolve_coordinator_config(
+            Some(&m),
+            &["http://127.0.0.1:9999".to_string()],
+            None,
+            "orchard-frost",
+            "testnet",
+            3,
+        ).is_err());
+        assert!(resolve_coordinator_config(
+            Some(&m),
+            &[],
+            Some(5),
+            "orchard-frost",
+            "testnet",
+            3,
+        ).is_err());
+        assert!(resolve_coordinator_config(
+            Some(&m),
+            &[],
+            Some(2),
+            "orchard-frost",
+            "testnet",
+            3,
+        ).is_ok());
+        assert!(resolve_coordinator_config(
+            Some(&m),
+            &[],
+            None,
+            "orchard-frost",
+            "testnet",
+            3,
+        ).is_ok());
     }
 }

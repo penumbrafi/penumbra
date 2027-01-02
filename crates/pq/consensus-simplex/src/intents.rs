@@ -198,6 +198,7 @@ pub fn compute_dex_intent_id(
 }
 
 impl DexIntentStore {
+    #[cfg(test)]
     pub fn load_or_init(path: &Path) -> Self {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();

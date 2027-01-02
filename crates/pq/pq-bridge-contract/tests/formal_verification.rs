@@ -9,9 +9,11 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use penumbra_consensus_simplex::{
-    run_simplex_block_round, ConsensusApp, QmdbStore, SimplexValidatorNode, ValidatorIdentity,
-    ZodaConfig,
+    run_simplex_block_round_for_chain, ConsensusApp, QmdbStore, SimplexValidatorNode,
+    ValidatorIdentity, ZodaConfig,
 };
+
+const TEST_CHAIN_ID_HASH: [u8; 32] = [0x33u8; 32];
 use penumbra_pq_bridge_contract::{
     epoch_validator_set_key, parse_packet_key, rotate_from_finalized_header,
     settle_from_finalized_header, verify_and_accumulate_chunk, BridgeVaultState, ContractError,
@@ -99,10 +101,11 @@ fn fv_exhaustive_16_subset_quorum_weighted_and_equal() {
         let key = b"ibcv2/packets/420420417/1".to_vec();
         let val = b"420420417:UM:100:0x1111111111111111111111111111111111111111".to_vec();
         let tx = postcard::to_allocvec(&(key.clone(), val.clone())).unwrap();
-        let (cert, _) = run_simplex_block_round(
+        let (cert, _) = run_simplex_block_round_for_chain(
             &mut app,
             &mut nodes,
             &ids,
+            &TEST_CHAIN_ID_HASH,
             1,
             0,
             [0u8; 32],
@@ -159,7 +162,7 @@ fn fv_exhaustive_16_subset_quorum_weighted_and_equal() {
                 finalizations: fins.clone(),
             };
             assert_eq!(
-                verify_simplex_finality(&proof, &entries).is_ok(),
+                verify_simplex_finality(&proof, &entries, &TEST_CHAIN_ID_HASH).is_ok(),
                 want_ok,
                 "weights={weights:?} mask={mask:#b} power={power}/{total} quorum={quorum}"
             );
@@ -170,7 +173,9 @@ fn fv_exhaustive_16_subset_quorum_weighted_and_equal() {
                 notarizations: nots,
                 finalizations: fins,
             };
-            let acc = verify_and_accumulate_chunk(None, &chunk, 0, &entries).unwrap();
+            let acc =
+                verify_and_accumulate_chunk(None, &chunk, 0, &entries, &TEST_CHAIN_ID_HASH)
+                    .unwrap();
             assert_eq!(acc.finalized, want_ok);
             assert_eq!(acc.not_power, power);
             assert_eq!(acc.fin_power, power);
@@ -203,10 +208,11 @@ fn fv_bug3_epoch_bound_pending_acc_and_canonical_keys() {
     let rot_key = epoch_validator_set_key(1);
     let rot_val = postcard::to_allocvec(&entries1).unwrap();
 
-    let (cert, _) = run_simplex_block_round(
+    let (cert, _) = run_simplex_block_round_for_chain(
         &mut app,
         &mut nodes0,
         &ids0,
+        &TEST_CHAIN_ID_HASH,
         1,
         0,
         [0u8; 32],
@@ -257,19 +263,28 @@ fn fv_bug3_epoch_bound_pending_acc_and_canonical_keys() {
         finalizations: fins,
     };
 
-    let acc0_partial = verify_and_accumulate_chunk(None, &chunk_a, 0, &entries0).unwrap();
+    let acc0_partial =
+        verify_and_accumulate_chunk(None, &chunk_a, 0, &entries0, &TEST_CHAIN_ID_HASH).unwrap();
     assert_eq!(acc0_partial.epoch, 0);
     // Cross-epoch chunk mixing MUST fail with ContractError::InvalidEpoch!
     assert_eq!(
-        verify_and_accumulate_chunk(Some(acc0_partial), &chunk_full, 1, &entries1),
+        verify_and_accumulate_chunk(
+            Some(acc0_partial),
+            &chunk_full,
+            1,
+            &entries1,
+            &TEST_CHAIN_ID_HASH,
+        ),
         Err(ContractError::InvalidEpoch)
     );
 
-    let acc0_final = verify_and_accumulate_chunk(None, &chunk_full, 0, &entries0).unwrap();
+    let acc0_final =
+        verify_and_accumulate_chunk(None, &chunk_full, 0, &entries0, &TEST_CHAIN_ID_HASH).unwrap();
     assert!(acc0_final.finalized);
 
     let mut state = BridgeVaultState {
         chain_id: 420_420_417,
+        chain_id_hash: TEST_CHAIN_ID_HASH,
         epoch: 0,
         validators: entries0,
         processed_packets: BTreeSet::new(),
@@ -442,6 +457,7 @@ fn fv_exhaustive_bfs_bridge_vault_epoch_and_replay_safety() {
             };
             let mut vs = BridgeVaultState {
                 chain_id: 420_420_417,
+                chain_id_hash: TEST_CHAIN_ID_HASH,
                 epoch: st.epoch as u64,
                 validators: vec![],
                 processed_packets: BTreeSet::new(),

@@ -47,7 +47,90 @@ const CLIENT_FINISH_LEN: usize = 4 + ML_KEM_768_CT_LEN + X25519_PK_LEN;
 const AUTH_SERVER_HELLO_LEN: usize = 4 + ML_KEM_768_EK_LEN + X25519_PK_LEN;
 const AUTH_CLIENT_FINISH_HDR_LEN: usize = 4 + ML_KEM_768_CT_LEN + X25519_PK_LEN;
 const PQ_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tighter read timeout for the unauthenticated `ClientFinish` message before heavy
+/// ML-KEM decapsulation or Bonsai/ML-DSA signing.
+const PQ_PRE_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const PQ_FRAME_PAD_BUCKET: usize = 256;
+/// Default maximum concurrent pre-auth handshakes allowed from a single source IP.
+pub const MAX_CONCURRENT_HANDSHAKES_PER_IP: usize = 4;
+
+/// Per-source-IP concurrent pre-auth handshake cap with optional bypass set for known
+/// validator IPs (prevents one source IP from exhausting the global handshake semaphore).
+pub struct PerIpHandshakeLimiter {
+    counts: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+    max_per_ip: usize,
+    exempt_ips: std::collections::HashSet<std::net::IpAddr>,
+}
+
+impl PerIpHandshakeLimiter {
+    pub fn new(
+        max_per_ip: usize,
+        exempt_ips: impl IntoIterator<Item = std::net::IpAddr>,
+    ) -> Self {
+        Self {
+            counts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_per_ip,
+            exempt_ips: exempt_ips.into_iter().collect(),
+        }
+    }
+
+    pub fn try_acquire(
+        self: &std::sync::Arc<Self>,
+        ip: std::net::IpAddr,
+    ) -> Option<PerIpHandshakeGuard> {
+        if self.exempt_ips.contains(&ip) {
+            return Some(PerIpHandshakeGuard {
+                limiter: self.clone(),
+                ip,
+                tracked: false,
+            });
+        }
+        let mut counts = self.counts.lock().ok()?;
+        let entry = counts.entry(ip).or_insert(0);
+        if *entry >= self.max_per_ip {
+            return None;
+        }
+        *entry += 1;
+        Some(PerIpHandshakeGuard {
+            limiter: self.clone(),
+            ip,
+            tracked: true,
+        })
+    }
+
+    #[cfg(test)]
+    fn active_count(&self, ip: std::net::IpAddr) -> usize {
+        self.counts
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&ip).copied())
+            .unwrap_or(0)
+    }
+}
+
+/// RAII permit guard releasing a per-IP pre-auth handshake slot on drop.
+pub struct PerIpHandshakeGuard {
+    limiter: std::sync::Arc<PerIpHandshakeLimiter>,
+    ip: std::net::IpAddr,
+    tracked: bool,
+}
+
+impl Drop for PerIpHandshakeGuard {
+    fn drop(&mut self) {
+        if !self.tracked {
+            return;
+        }
+        if let Ok(mut counts) = self.limiter.counts.lock() {
+            if let Some(cnt) = counts.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    counts.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 fn derive_session_keys(
@@ -57,7 +140,7 @@ fn derive_session_keys(
     server_x25519: &[u8],
     client_ct: &[u8],
     client_x25519: &[u8],
-) -> (Hash32, Hash32, Hash32) {
+) -> (Hash32, Zeroizing<Hash32>, Zeroizing<Hash32>) {
     let mut t_in = Vec::with_capacity(
         server_ek.len() + server_x25519.len() + client_ct.len() + client_x25519.len(),
     );
@@ -74,7 +157,7 @@ fn derive_session_keys(
 
     let key_c2s = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-c2s-v1", &ikm));
     let key_s2c = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-s2c-v1", &ikm));
-    (transcript, *key_c2s, *key_s2c)
+    (transcript, key_c2s, key_s2c)
 }
 
 fn seq_nonce(seq: u64) -> [u8; 12] {
@@ -137,7 +220,7 @@ pub async fn send_pq_encrypted_frame(stream: &mut TcpStream, plaintext: &[u8]) -
     );
 
     // 3. Encrypt payload with ChaCha20-Poly1305 (AAD = handshake transcript)
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_c2s));
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key_c2s));
     let nonce_bytes = seq_nonce(0);
     let ciphertext = cipher
         .encrypt(
@@ -258,7 +341,7 @@ pub async fn accept_pq_encrypted_frame(
         .await
         .map_err(|e| format!("read PQ ciphertext: {e}"))?;
 
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key_c2s));
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&*key_c2s));
     let nonce_bytes = seq_nonce(0);
     cipher
         .decrypt(
@@ -351,7 +434,7 @@ fn derive_auth_session_keys(
     server_x25519: &[u8],
     client_ct: &[u8],
     client_x25519: &[u8],
-) -> (Hash32, Hash32, Hash32) {
+) -> (Hash32, Zeroizing<Hash32>, Zeroizing<Hash32>) {
     let mut t_in = Vec::with_capacity(
         8 + 32 + 8
             + 2 * BONSAI_PK_BYTES
@@ -380,7 +463,7 @@ fn derive_auth_session_keys(
 
     let key_c2s = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v3-c2s", &ikm));
     let key_s2c = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v3-s2c", &ikm));
-    (transcript, *key_c2s, *key_s2c)
+    (transcript, key_c2s, key_s2c)
 }
 
 /// Write half of a persistent Bonsai-authenticated PQ stream.
@@ -400,7 +483,7 @@ impl PqAuthWriter {
         }
         let raw_len = 4 + plaintext.len();
         let padded_len = raw_len.div_ceil(PQ_FRAME_PAD_BUCKET) * PQ_FRAME_PAD_BUCKET;
-        let mut padded = vec![0u8; padded_len];
+        let mut padded = Zeroizing::new(vec![0u8; padded_len]);
         padded[..4].copy_from_slice(&(plaintext.len() as u32).to_le_bytes());
         padded[4..4 + plaintext.len()].copy_from_slice(plaintext);
 
@@ -415,7 +498,7 @@ impl PqAuthWriter {
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
-                    msg: &padded,
+                    msg: padded.as_slice(),
                     aad: &self.transcript,
                 },
             )
@@ -450,6 +533,32 @@ pub struct PqAuthReader {
 
 impl PqAuthReader {
     pub async fn recv_frame(&mut self, max_frame_bytes: usize) -> Result<Vec<u8>, String> {
+        self.recv_frame_inner(max_frame_bytes, None).await
+    }
+
+    /// Receive a frame while enforcing the per-peer rate limiter immediately after reading the
+    /// 4-byte length prefix and BEFORE allocating the ciphertext buffer or decrypting payload.
+    ///
+    /// Returns `Err` on rate-limit rejection so the caller closes the stream without desyncing
+    /// the AEAD sequence counter or allocating oversized buffers.
+    pub async fn recv_frame_rate_limited(
+        &mut self,
+        max_frame_bytes: usize,
+        rate_limiter: &std::sync::Mutex<PeerRateLimiter>,
+        max_consecutive_violations: u32,
+    ) -> Result<Vec<u8>, String> {
+        self.recv_frame_inner(
+            max_frame_bytes,
+            Some((rate_limiter, max_consecutive_violations)),
+        )
+        .await
+    }
+
+    async fn recv_frame_inner(
+        &mut self,
+        max_frame_bytes: usize,
+        limiter_opt: Option<(&std::sync::Mutex<PeerRateLimiter>, u32)>,
+    ) -> Result<Vec<u8>, String> {
         let mut len_buf = [0u8; 4];
         self.reader
             .read_exact(&mut len_buf)
@@ -459,6 +568,24 @@ impl PqAuthReader {
         let max_ct = max_frame_bytes.saturating_add(4 + PQ_FRAME_PAD_BUCKET + 16);
         if ct_len < 16 || ct_len > max_ct {
             return Err(format!("invalid PQ stream frame length: {ct_len}"));
+        }
+        if let Some((limiter, max_violations)) = limiter_opt {
+            let (allowed, disconnect, violations) = limiter
+                .lock()
+                .map(|mut l| {
+                    let ok = l.allow(ct_len);
+                    (
+                        ok,
+                        !ok && l.should_disconnect(max_violations),
+                        l.consecutive_violations(),
+                    )
+                })
+                .unwrap_or((false, true, max_violations));
+            if !allowed {
+                return Err(format!(
+                    "rate-limited PQ4 frame before alloc: ct_len={ct_len}, violations={violations}, disconnect={disconnect}"
+                ));
+            }
         }
         let mut ct_buf = vec![0u8; ct_len];
         self.reader
@@ -471,16 +598,17 @@ impl PqAuthReader {
             .checked_add(1)
             .ok_or_else(|| "PQ stream rx nonce exhausted".to_string())?;
         let nonce_bytes = seq_nonce(seq);
-        let mut padded = self
-            .cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: ct_buf.as_slice(),
-                    aad: &self.transcript,
-                },
-            )
-            .map_err(|_| "PQ stream AEAD authentication failed".to_string())?;
+        let padded = Zeroizing::new(
+            self.cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: ct_buf.as_slice(),
+                        aad: &self.transcript,
+                    },
+                )
+                .map_err(|_| "PQ stream AEAD authentication failed".to_string())?,
+        );
         self.seq = next_seq;
         if padded.len() < 4 || padded.len() % PQ_FRAME_PAD_BUCKET != 0 {
             return Err("invalid PQ4 padded frame size".to_string());
@@ -498,9 +626,7 @@ impl PqAuthReader {
         if padded[4 + orig_len..].iter().any(|&b| b != 0) {
             return Err("non-zero padding bytes in PQ4 frame".to_string());
         }
-        padded.drain(0..4);
-        padded.truncate(orig_len);
-        Ok(padded)
+        Ok(padded[4..4 + orig_len].to_vec())
     }
 }
 
@@ -704,8 +830,8 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ4 ClientAuth: {e}"))?;
 
-            let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_s2c));
-            let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_c2s));
+            let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&*key_s2c));
+            let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&*key_c2s));
 
             let (r_half, w_half) = stream.into_split();
             Ok(Self {
@@ -782,11 +908,12 @@ impl PqAuthSession {
                 .await
                 .map_err(|e| format!("flush PQ4 ServerHello: {e}"))?;
 
-            // 2. Read ClientFinish header (`PQ4C || client_ct || client_x25519`)
+            // 2. Read ClientFinish header (`PQ4C || client_ct || client_x25519`) with tight
+            //    pre-auth timeout before decapsulation or Bonsai signing.
             let mut hdr = vec![0u8; AUTH_CLIENT_FINISH_HDR_LEN];
-            stream
-                .read_exact(&mut hdr)
+            tokio::time::timeout(PQ_PRE_AUTH_READ_TIMEOUT, stream.read_exact(&mut hdr))
                 .await
+                .map_err(|_| "PQ4 ClientFinish read timed out".to_string())?
                 .map_err(|e| format!("read PQ4 ClientFinish: {e}"))?;
             if hdr[..4] != MAGIC_AUTH_CLIENT_FINISH {
                 return Err("invalid PQ4 ClientFinish magic".to_string());
@@ -915,8 +1042,8 @@ impl PqAuthSession {
                     "PQ4 client {client_index} failed 160-bit Bonsai identity verification"
                 ));
             }
-            let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_c2s));
-            let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&key_s2c));
+            let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&*key_c2s));
+            let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&*key_s2c));
 
             let (r_half, w_half) = stream.into_split();
             Ok(Self {
@@ -1013,7 +1140,7 @@ fn derive_pq5_session_keys(
     server_x25519: &[u8],
     client_ct: &[u8],
     client_x25519: &[u8],
-) -> (Hash32, Hash32, Hash32) {
+) -> (Hash32, Zeroizing<Hash32>, Zeroizing<Hash32>) {
     let mut t_in = Vec::with_capacity(
         8 + 32 + 8
             + 2 * ML_DSA_65_PK_BYTES
@@ -1042,7 +1169,7 @@ fn derive_pq5_session_keys(
 
     let key_c2s = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v5-c2s", &ikm));
     let key_s2c = Zeroizing::new(blake3_hash(b"penumbra2-pq-p2p-v5-s2c", &ikm));
-    (transcript, *key_c2s, *key_s2c)
+    (transcript, key_c2s, key_s2c)
 }
 
 impl PqAuthSession {
@@ -1258,14 +1385,14 @@ impl PqAuthSession {
                     peer_index: server_index,
                     writer: w_half,
                     transcript,
-                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_c2s)),
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&*key_c2s)),
                     seq: 1,
                 },
                 reader: PqAuthReader {
                     peer_index: server_index,
                     reader: r_half,
                     transcript,
-                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_s2c)),
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&*key_s2c)),
                     seq: 1,
                 },
             })
@@ -1325,9 +1452,9 @@ impl PqAuthSession {
                 .map_err(|e| format!("flush PQ5 ServerHello: {e}"))?;
 
             let mut hdr = vec![0u8; AUTH_CLIENT_FINISH_HDR_LEN];
-            stream
-                .read_exact(&mut hdr)
+            tokio::time::timeout(PQ_PRE_AUTH_READ_TIMEOUT, stream.read_exact(&mut hdr))
                 .await
+                .map_err(|_| "PQ5 ClientFinish read timed out".to_string())?
                 .map_err(|e| format!("read PQ5 ClientFinish: {e}"))?;
             if hdr[..4] != MAGIC_PQ5_CLIENT_FINISH {
                 return Err("invalid PQ5 ClientFinish magic".to_string());
@@ -1478,14 +1605,14 @@ impl PqAuthSession {
                     peer_index: client_index,
                     writer: w_half,
                     transcript,
-                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_s2c)),
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&*key_s2c)),
                     seq: 1,
                 },
                 reader: PqAuthReader {
                     peer_index: client_index,
                     reader: r_half,
                     transcript,
-                    cipher: ChaCha20Poly1305::new(Key::from_slice(&key_c2s)),
+                    cipher: ChaCha20Poly1305::new(Key::from_slice(&*key_c2s)),
                     seq: 1,
                 },
             })
@@ -1496,12 +1623,16 @@ impl PqAuthSession {
 }
 
 /// Simple per-peer 1-second window frame & byte rate limiter (DoS guard on persistent streams).
+///
+/// Tracks a decaying `consecutive_violations` counter internally so alternating
+/// `7 bad + 1 good` bursts cannot evade disconnect indefinitely.
 pub struct PeerRateLimiter {
     window_start: Instant,
     frames: u32,
     bytes: usize,
     max_frames_per_sec: u32,
     max_bytes_per_sec: usize,
+    consecutive_violations: u32,
 }
 
 impl PeerRateLimiter {
@@ -1512,7 +1643,16 @@ impl PeerRateLimiter {
             bytes: 0,
             max_frames_per_sec,
             max_bytes_per_sec,
+            consecutive_violations: 0,
         }
+    }
+
+    pub fn consecutive_violations(&self) -> u32 {
+        self.consecutive_violations
+    }
+
+    pub fn should_disconnect(&self, max_violations: u32) -> bool {
+        self.consecutive_violations >= max_violations
     }
 
     pub fn allow(&mut self, frame_bytes: usize) -> bool {
@@ -1524,10 +1664,13 @@ impl PeerRateLimiter {
         if self.frames >= self.max_frames_per_sec
             || self.bytes.saturating_add(frame_bytes) > self.max_bytes_per_sec
         {
+            self.consecutive_violations = self.consecutive_violations.saturating_add(1);
             return false;
         }
         self.frames += 1;
         self.bytes = self.bytes.saturating_add(frame_bytes);
+        // Gradual decay instead of reset-to-zero so `7 bad + 1 good` cannot evade disconnect.
+        self.consecutive_violations = self.consecutive_violations.saturating_sub(1);
         true
     }
 }
@@ -1924,5 +2067,164 @@ mod tests {
         assert_ne!(k_s2c.as_slice(), k_c2s.as_slice());
         assert_ne!(k_s2c.as_slice(), &aad);
         assert_ne!(k_c2s.as_slice(), &aad);
+    }
+
+    #[test]
+    fn test_per_ip_handshake_limiter_isolates_saturating_ip() {
+        let ip_a: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+        let ip_b: std::net::IpAddr = "198.51.100.20".parse().unwrap();
+        let ip_val: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        let limiter = std::sync::Arc::new(PerIpHandshakeLimiter::new(
+            MAX_CONCURRENT_HANDSHAKES_PER_IP,
+            [ip_val],
+        ));
+
+        let mut guards_a = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HANDSHAKES_PER_IP {
+            guards_a.push(limiter.try_acquire(ip_a).expect("ip_a within cap"));
+        }
+        assert!(
+            limiter.try_acquire(ip_a).is_none(),
+            "ip_a exceeding per-IP cap MUST be rejected"
+        );
+
+        // ip_b is completely unaffected by ip_a saturation.
+        let mut guards_b = Vec::new();
+        for _ in 0..MAX_CONCURRENT_HANDSHAKES_PER_IP {
+            guards_b.push(limiter.try_acquire(ip_b).expect("ip_b unaffected by ip_a"));
+        }
+        assert!(limiter.try_acquire(ip_b).is_none());
+
+        // Exempt validator IP bypasses per-IP cap.
+        let mut guards_v = Vec::new();
+        for _ in 0..(MAX_CONCURRENT_HANDSHAKES_PER_IP + 2) {
+            guards_v.push(limiter.try_acquire(ip_val).expect("exempt validator IP"));
+        }
+
+        // Dropping one permit for ip_a immediately frees a slot and dropping all clears map entry.
+        guards_a.pop();
+        assert!(limiter.try_acquire(ip_a).is_some());
+        drop(guards_a);
+        assert_eq!(limiter.active_count(ip_a), 0);
+        drop(guards_b);
+        assert_eq!(limiter.active_count(ip_b), 0);
+        drop(guards_v);
+    }
+
+    #[tokio::test]
+    async fn test_pre_auth_client_finish_timeout_is_tight() {
+        let kp0 = BonsaiKeyPair::from_seed(&[0x91u8; 32]);
+        let kp1 = BonsaiKeyPair::from_seed(&[0x92u8; 32]);
+        let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+        let chain_id = [0xA9u8; 32];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let start = Instant::now();
+        let srv_task = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.expect("accept");
+            PqAuthSession::accept_server(s, 0, &kp0, &pks, &chain_id).await
+        });
+
+        // Connect and stall without sending ClientFinish.
+        let mut c = TcpStream::connect(addr).await.expect("connect");
+        let mut hello = vec![0u8; AUTH_SERVER_HELLO_LEN];
+        c.read_exact(&mut hello).await.expect("read server hello");
+        let res = srv_task.await.expect("join");
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "stalling pre-auth client must time out");
+        assert!(
+            res.err().unwrap_or_default().contains("timed out"),
+            "expected timeout error"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "pre-auth ClientFinish timeout must be ~2s, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_rate_limiter_decays_consecutive_violations() {
+        // Max 1 frame/sec so immediate subsequent frames fail.
+        let mut rl = PeerRateLimiter::new(1, 1024);
+        assert!(rl.allow(100));
+        assert_eq!(rl.consecutive_violations(), 0);
+
+        // 7 bad frames -> violations = 7 (just below disconnect threshold 8).
+        for i in 1..=7 {
+            assert!(!rl.allow(100));
+            assert_eq!(rl.consecutive_violations(), i);
+            assert!(!rl.should_disconnect(8));
+        }
+
+        // Wait for next 1-second window so 1 good frame passes; violations MUST only decay by 1.
+        std::thread::sleep(Duration::from_millis(1050));
+        assert!(rl.allow(100));
+        assert_eq!(
+            rl.consecutive_violations(),
+            6,
+            "1 good frame must NOT reset consecutive_violations to 0"
+        );
+
+        // 2 more bad frames reach 8 -> disconnect triggered!
+        assert!(!rl.allow(100));
+        assert_eq!(rl.consecutive_violations(), 7);
+        assert!(!rl.should_disconnect(8));
+        assert!(!rl.allow(100));
+        assert_eq!(rl.consecutive_violations(), 8);
+        assert!(rl.should_disconnect(8));
+    }
+
+    #[tokio::test]
+    async fn test_recv_frame_rate_limited_rejects_before_alloc() {
+        let kp0 = BonsaiKeyPair::from_seed(&[0xA1u8; 32]);
+        let kp1 = BonsaiKeyPair::from_seed(&[0xA2u8; 32]);
+        let pks = vec![kp0.pk.to_bytes(), kp1.pk.to_bytes()];
+        let chain_id = [0xAAu8; 32];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv_kp = kp0.clone();
+        let srv_pks = pks.clone();
+        let srv_task = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.expect("accept");
+            let mut sess = PqAuthSession::accept_server(s, 0, &srv_kp, &srv_pks, &chain_id)
+                .await
+                .expect("accept");
+            let limiter = std::sync::Mutex::new(PeerRateLimiter::new(10, 1024));
+            let res = sess
+                .reader
+                .recv_frame_rate_limited(32 * 1024 * 1024, &limiter, 8)
+                .await;
+            let violations = limiter.lock().unwrap().consecutive_violations();
+            (res, violations)
+        });
+
+        let c_stream = TcpStream::connect(addr).await.expect("connect");
+        let mut c_sess = PqAuthSession::connect_client(c_stream, 1, 0, &kp1, &pks, &chain_id)
+            .await
+            .expect("connect");
+        // Send ONLY a 4-byte length prefix claiming a 16 MiB frame (zero body bytes sent!).
+        // If recv_frame_rate_limited waited to allocate/read the body, it would hang or fail
+        // with EOF instead of returning a pre-alloc rate-limit error immediately.
+        let claimed_len: u32 = 16 * 1024 * 1024;
+        c_sess
+            .writer
+            .writer
+            .write_all(&claimed_len.to_le_bytes())
+            .await
+            .expect("write length prefix");
+        c_sess.writer.writer.flush().await.expect("flush");
+
+        let (res, violations) = tokio::time::timeout(Duration::from_secs(2), srv_task)
+            .await
+            .expect("pre-alloc rate limit must return immediately without reading body")
+            .expect("join");
+        let err = res.expect_err("oversized rate-limited frame MUST be rejected");
+        assert!(
+            err.contains("rate-limited PQ4 frame before alloc"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(violations, 1);
     }
 }

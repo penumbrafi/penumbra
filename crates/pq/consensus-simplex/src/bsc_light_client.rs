@@ -749,6 +749,7 @@ impl BscLightClientStore {
         }
     }
 
+    #[cfg(test)]
     pub fn load_or_init(path: &Path, mainnet_mode: bool) -> Self {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::new(mainnet_mode);

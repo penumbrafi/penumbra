@@ -40,13 +40,76 @@ use penumbra_pq_pool::{blake3_hash, Hash32};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::custody::{CustodyError, StakeWeightedAllocation};
+use crate::zoda::{
+    encode_vss, verify_vss_shard, ZodaConfig, ZodaVssCommitment, ZodaVssShard, ZODA_VSS_CHECKS,
+};
 
 type PallasS = <PallasP as CurvePoint>::Scalar;
 
 /// Number of 32-bit `GF(2^32)` words in a 32-byte quantum recovery preimage `sk`.
 const SK_WORDS: usize = 8;
+
+#[inline(never)]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, uniquely borrowed mutable reference to a `u8`.
+        unsafe {
+            std::ptr::write_volatile(b, 0u8);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline(never)]
+fn zeroize_gf32_elems(elems: &mut [BinaryElem32]) {
+    for w in elems.iter_mut() {
+        // SAFETY: `BinaryElem32` is `Copy`/POD; volatile write prevents dead-store elimination.
+        unsafe {
+            std::ptr::write_volatile(w, BinaryElem32::zero());
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Verifiable `ZodaVssCommitment`-bound dealer contribution for `GF(2^32)` epoch resharing.
+#[derive(Clone, Debug)]
+pub struct Gf32ReshareDeal {
+    pub dealer_index: u32,
+    pub commitment: ZodaVssCommitment,
+    pub shards: Vec<ZodaVssShard>,
+}
+
+/// Verify that a dealer's resharing deal satisfies the exact `(expected_t, expected_n)` degree
+/// bound (`degree <= expected_t - 1`), 32-byte secret size, and every receiver shard passes
+/// `verify_vss_shard` against `deal.commitment`.
+pub fn verify_reshare_deal(deal: &Gf32ReshareDeal, expected_t: u32, expected_n: u32) -> bool {
+    let t = expected_t as usize;
+    let n = expected_n as usize;
+    if t == 0 || t > n || deal.commitment.k != t || deal.commitment.n != n {
+        return false;
+    }
+    if deal.commitment.secret_len != 32 || deal.commitment.check_polys.len() != ZODA_VSS_CHECKS {
+        return false;
+    }
+    if deal.commitment.check_polys.iter().any(|p| p.len() != t) {
+        return false;
+    }
+    if deal.shards.len() != n {
+        return false;
+    }
+    for (j, shard) in deal.shards.iter().enumerate() {
+        if shard.index != j || shard.secret_words.len() != SK_WORDS {
+            return false;
+        }
+        if !verify_vss_shard(&deal.commitment, shard) {
+            return false;
+        }
+    }
+    true
+}
 
 // ============================================================================
 // 1. Stake-Weighted GF(2^32) Shamir Secret Sharing + Dealerless Epoch Reshare
@@ -128,9 +191,12 @@ fn hash_gf32_share(epoch: u64, holder_index: u32, words: &[BinaryElem32; SK_WORD
     let mut buf = [0u8; 44];
     buf[..8].copy_from_slice(&epoch.to_le_bytes());
     buf[8..12].copy_from_slice(&holder_index.to_le_bytes());
-    let sk_bytes = gf32_words_to_sk(words);
+    let mut sk_bytes = gf32_words_to_sk(words);
     buf[12..44].copy_from_slice(&sk_bytes);
-    blake3_hash(b"penumbra2-qr-gf32-share-v1", &buf)
+    let digest = blake3_hash(b"penumbra2-qr-gf32-share-v1", &buf);
+    zeroize_bytes(&mut sk_bytes);
+    zeroize_bytes(&mut buf);
+    digest
 }
 
 /// Stake-weighted `GF(2^32)` Shamir secret-sharing vault holding the 32-byte PQ recovery preimage `sk`.
@@ -165,14 +231,8 @@ impl std::fmt::Debug for Gf32ShamirVault {
 impl Drop for Gf32ShamirVault {
     fn drop(&mut self) {
         for words in self.shares.values_mut() {
-            for w in words.iter_mut() {
-                // SAFETY: BinaryElem32 is Copy/POD; volatile write prevents dead-store elimination.
-                unsafe {
-                    std::ptr::write_volatile(w, BinaryElem32::zero());
-                }
-            }
+            zeroize_gf32_elems(words);
         }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -191,7 +251,7 @@ impl Gf32ShamirVault {
                 "invalid GF(2^32) threshold {t}/{n}"
             )));
         }
-        let secret_words = sk_to_gf32_words(sk);
+        let mut secret_words = sk_to_gf32_words(sk);
         let mut rng = OsRng;
 
         // Build 8 random degree-(t - 1) polynomials with constant terms = sk[0..8]
@@ -204,6 +264,7 @@ impl Gf32ShamirVault {
             }
             polys.push(poly);
         }
+        zeroize_gf32_elems(&mut secret_words);
 
         let mut shares = BTreeMap::new();
         let mut share_digests = BTreeMap::new();
@@ -216,6 +277,9 @@ impl Gf32ShamirVault {
             let d = hash_gf32_share(epoch, j, &words);
             shares.insert(j, words);
             share_digests.insert(j, d);
+        }
+        for poly in &mut polys {
+            zeroize_gf32_elems(poly);
         }
 
         Ok(Self {
@@ -230,7 +294,8 @@ impl Gf32ShamirVault {
 
     /// Dealerless stake-weighted epoch reshare over `GF(2^32)`:
     /// Any `>= threshold` coalition of current-epoch shares deals fresh degree-`(new_t - 1)`
-    /// polynomials over `GF(2^32)` to `1..=new_n` WITHOUT ever reconstructing `sk`!
+    /// `ZodaVssCommitment`-bound polynomials over `GF(2^32)` to `1..=new_n` WITHOUT ever
+    /// reconstructing `sk`, verifying every receiver sub-share against its dealer's commitment.
     pub fn reshare_dealerless(
         &self,
         new_epoch: u64,
@@ -287,29 +352,105 @@ impl Gf32ShamirVault {
                 "corrupted GF(2^32) dealer shares rejected: complaints={bad_dealers:?}"
             )));
         }
-        let mut rng = OsRng;
 
-        // Each dealer i deals 8 degree-(new_t - 1) polynomials with constant term λ_i(0) * share_i[w]
+        // Each dealer i produces a ZodaVssCommitment-bound degree-(new_t - 1) deal for
+        // constant term λ_i(0) * share_i[w] over GF(2^32), evaluated at x = 1..=new_n.
+        let vss_cfg = ZodaConfig {
+            k: new_t as usize,
+            n: new_n as usize,
+        };
+        vss_cfg
+            .validate()
+            .map_err(|e| CustodyError::InvalidAllocation(format!("invalid ZODA-VSS config: {e}")))?;
+
+        let mut deals = Vec::with_capacity(active.len());
+        for (&dealer_idx, &lam) in active.iter().zip(lambdas.iter()) {
+            let dealer_words = &self.shares[&dealer_idx];
+            let mut scaled_words = [BinaryElem32::zero(); SK_WORDS];
+            for w in 0..SK_WORDS {
+                scaled_words[w] = lam.mul(&dealer_words[w]);
+            }
+            let dealer_secret = Zeroizing::new(gf32_words_to_sk(&scaled_words));
+            zeroize_gf32_elems(&mut scaled_words);
+            let deal = encode_vss(&*dealer_secret, vss_cfg).map_err(|e| {
+                CustodyError::QuantumRecoveryFailed(format!(
+                    "ZODA-VSS reshare deal failed for dealer {dealer_idx}: {e}"
+                ))
+            })?;
+            deals.push(Gf32ReshareDeal {
+                dealer_index: dealer_idx,
+                commitment: deal.commitment,
+                shards: deal.shards,
+            });
+        }
+
+        self.aggregate_verified_reshare_deals(new_epoch, new_allocation, active, &deals)
+    }
+
+    /// Verify every dealer's `ZodaVssCommitment`-bound resharing deal (degree bound `k == new_t`,
+    /// shard Merkle proof, and 4 Fiat-Shamir RS consistency checks) and aggregate receiver
+    /// sub-shares without reconstructing `sk`.
+    pub fn aggregate_verified_reshare_deals(
+        &self,
+        new_epoch: u64,
+        new_allocation: &StakeWeightedAllocation,
+        active_dealers: &[u32],
+        deals: &[Gf32ReshareDeal],
+    ) -> Result<Self, CustodyError> {
+        let new_t = new_allocation.threshold;
+        let new_n = new_allocation.total_shares;
+        if new_epoch <= self.epoch {
+            return Err(CustodyError::InvalidAllocation(
+                "reshare epoch must strictly advance".into(),
+            ));
+        }
+        if new_t == 0 || new_t > new_n {
+            return Err(CustodyError::InvalidAllocation(format!(
+                "invalid GF(2^32) reshare threshold {new_t}/{new_n}"
+            )));
+        }
+        let mut expected_dealers = BTreeSet::new();
+        for &d in active_dealers {
+            expected_dealers.insert(d);
+        }
+        if expected_dealers.len() < self.threshold as usize {
+            return Err(CustodyError::InsufficientSigners {
+                needed: self.threshold as usize,
+                got: expected_dealers.len(),
+            });
+        }
+
+        let mut seen_dealers = BTreeSet::new();
+        let mut complaints = Vec::new();
+        for deal in deals {
+            if !expected_dealers.contains(&deal.dealer_index)
+                || !seen_dealers.insert(deal.dealer_index)
+                || !verify_reshare_deal(deal, new_t, new_n)
+            {
+                complaints.push(deal.dealer_index);
+            }
+        }
+        for &d in &expected_dealers {
+            if !seen_dealers.contains(&d) {
+                complaints.push(d);
+            }
+        }
+        if !complaints.is_empty() {
+            return Err(CustodyError::QuantumRecoveryFailed(format!(
+                "GF(2^32) reshare ZODA-VSS verification failed: complaints={complaints:?}"
+            )));
+        }
+
         let mut new_shares: BTreeMap<u32, [BinaryElem32; SK_WORDS]> = (1..=new_n)
             .map(|j| (j, [BinaryElem32::zero(); SK_WORDS]))
             .collect();
 
-        for (&dealer_idx, &lam) in active.iter().zip(lambdas.iter()) {
-            let dealer_words = &self.shares[&dealer_idx];
-            let mut dealer_polys: Vec<Vec<BinaryElem32>> = Vec::with_capacity(SK_WORDS);
-            for &dw in dealer_words {
-                let mut poly = Vec::with_capacity(new_t as usize);
-                poly.push(lam.mul(&dw));
-                for _ in 1..new_t {
-                    poly.push(BinaryElem32::from(rng.next_u32()));
-                }
-                dealer_polys.push(poly);
-            }
+        for deal in deals {
             for j in 1..=new_n {
-                let x = gf32_point(j);
+                let shard = &deal.shards[(j - 1) as usize];
                 if let Some(acc) = new_shares.get_mut(&j) {
-                    for (w, poly) in dealer_polys.iter().enumerate() {
-                        acc[w] = acc[w].add(&gf32_eval_poly(poly, x));
+                    for w in 0..SK_WORDS {
+                        acc[w] = acc[w].add(&BinaryElem32::from(shard.secret_words[w]));
                     }
                 }
             }
@@ -331,7 +472,10 @@ impl Gf32ShamirVault {
     }
 
     /// Reconstruct the 32-byte PQ recovery preimage `sk` from `>= threshold` distinct verified shares.
-    pub fn reconstruct_from_shares(&self, share_indices: &[u32]) -> Result<[u8; 32], CustodyError> {
+    pub fn reconstruct_from_shares(
+        &self,
+        share_indices: &[u32],
+    ) -> Result<Zeroizing<[u8; 32]>, CustodyError> {
         let mut unique_set = BTreeSet::new();
         for &idx in share_indices {
             if !self.shares.contains_key(&idx) {
@@ -355,6 +499,7 @@ impl Gf32ShamirVault {
         for (&idx, &lam) in active.iter().zip(lambdas.iter()) {
             let words = &self.shares[&idx];
             if hash_gf32_share(self.epoch, idx, words) != self.share_digests[&idx] {
+                zeroize_gf32_elems(&mut recovered);
                 return Err(CustodyError::QuantumRecoveryFailed(format!(
                     "tampered GF(2^32) recovery share {idx}"
                 )));
@@ -364,7 +509,8 @@ impl Gf32ShamirVault {
             }
         }
 
-        let sk = gf32_words_to_sk(&recovered);
+        let sk = Zeroizing::new(gf32_words_to_sk(&recovered));
+        zeroize_gf32_elems(&mut recovered);
         if hash_sk_commitment(&sk) != self.sk_commitment {
             return Err(CustodyError::QuantumRecoveryFailed(
                 "reconstructed preimage does not match sk_commitment".into(),
@@ -694,10 +840,72 @@ mod tests {
         let alloc_next = mk_alloc(2, 4);
         let next = vault.reshare_dealerless(6, &alloc_next, &[1, 3]).expect("reshare");
         assert_eq!(next.epoch, 6);
-        assert_eq!(next.reconstruct_from_shares(&[2, 4]).expect("reconstruct"), sk);
+        assert_eq!(*next.reconstruct_from_shares(&[2, 4]).expect("reconstruct"), sk);
         // BIP-341 TapLeaf MUST be consensus-unspendable OP_FALSE OP_RETURN (never OP_NOP1/OP_SUCCESS)!
         let leaf = Bip341PqTapLeaf::new(&[0x11; 32], &[0x22; 32]);
         assert_eq!(&leaf.script_bytes[..3], &[0x00, 0x6a, 0x20]);
         assert!(leaf.verify_leaf_hash());
+    }
+
+    #[test]
+    fn p4_r3_03_reshare_rejects_corrupted_and_high_degree_dealer_polynomials() {
+        let mk_alloc = |threshold: u32, total_shares: u32| StakeWeightedAllocation {
+            total_shares,
+            threshold,
+            validator_stakes: BTreeMap::new(),
+            validator_shares: BTreeMap::new(),
+            share_owner: BTreeMap::new(),
+        };
+        let alloc = mk_alloc(2, 3);
+        let alloc_next = mk_alloc(2, 4);
+        let sk = [0xA5u8; 32];
+        let vault = Gf32ShamirVault::split_secret(1, &sk, &alloc).expect("split");
+
+        // Build valid ZODA-VSS deals for dealers 1 and 2 matching new_t = 2, new_n = 4.
+        let cfg = ZodaConfig { k: 2, n: 4 };
+        let d1 = encode_vss(&[0x11u8; 32], cfg).expect("d1");
+        let d2 = encode_vss(&[0x22u8; 32], cfg).expect("d2");
+        let deals_ok = vec![
+            Gf32ReshareDeal {
+                dealer_index: 1,
+                commitment: d1.commitment.clone(),
+                shards: d1.shards.clone(),
+            },
+            Gf32ReshareDeal {
+                dealer_index: 2,
+                commitment: d2.commitment.clone(),
+                shards: d2.shards.clone(),
+            },
+        ];
+        assert!(vault
+            .aggregate_verified_reshare_deals(2, &alloc_next, &[1, 2], &deals_ok)
+            .is_ok());
+
+        // 1. Corrupted dealer sub-share MUST be rejected and recorded in complaints.
+        let mut deals_bad_shard = deals_ok.clone();
+        deals_bad_shard[1].shards[0].secret_words[0] ^= 1;
+        let err = vault
+            .aggregate_verified_reshare_deals(2, &alloc_next, &[1, 2], &deals_bad_shard)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("complaints=[2]"),
+            "unexpected error: {err}"
+        );
+
+        // 2. High-degree dealer polynomial (k = new_t + 1 = 3 instead of 2) MUST be rejected.
+        let hi_deal = encode_vss(&[0x22u8; 32], ZodaConfig { k: 3, n: 4 }).expect("hi");
+        let mut deals_hi_deg = deals_ok;
+        deals_hi_deg[1] = Gf32ReshareDeal {
+            dealer_index: 2,
+            commitment: hi_deal.commitment,
+            shards: hi_deal.shards,
+        };
+        let err = vault
+            .aggregate_verified_reshare_deals(2, &alloc_next, &[1, 2], &deals_hi_deg)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("complaints=[2]"),
+            "unexpected error: {err}"
+        );
     }
 }

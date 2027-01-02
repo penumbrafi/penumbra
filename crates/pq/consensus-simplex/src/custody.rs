@@ -444,7 +444,8 @@ impl ZcashFrostCommittee {
         if num_dealers == 0 {
             return Err(CustodyError::InvalidAllocation("no active validators".into()));
         }
-        let (sk, _, _, _) = sample_distributed_orchard_sk(num_dealers);
+        let (sk, mut ask, _, _) = sample_distributed_orchard_sk(num_dealers);
+        CurveScalar::zeroize(&mut ask);
         Self::from_orchard_sk(epoch, allocation, *sk)
     }
 

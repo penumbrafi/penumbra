@@ -4,9 +4,12 @@
 use std::collections::BTreeSet;
 
 use penumbra_consensus_simplex::{
-    run_simplex_block_round, ConsensusApp, QmdbStore, SimplexValidatorNode, ValidatorIdentity,
-    ZodaConfig,
+    run_simplex_block_round_for_chain, ConsensusApp, QmdbStore, SimplexValidatorNode,
+    ValidatorIdentity, ZodaConfig,
 };
+
+const TEST_CHAIN_ID_HASH: [u8; 32] = [0x11u8; 32];
+const OTHER_CHAIN_ID_HASH: [u8; 32] = [0x22u8; 32];
 use penumbra_pq_bridge_contract::{
     call_rotate_epoch_bytes, call_settle_packet_bytes, epoch_validator_set_key, parse_epoch_key,
     rotate_from_finalized_header, settle_from_finalized_header, verify_and_accumulate_chunk,
@@ -47,10 +50,11 @@ fn build_packet_bytes(
     val: &[u8],
 ) -> Vec<u8> {
     let tx_blob = postcard::to_allocvec(&(key.to_vec(), val.to_vec())).expect("enc tx");
-    let (cert, _) = run_simplex_block_round(
+    let (cert, _) = run_simplex_block_round_for_chain(
         app,
         nodes,
         identities,
+        &TEST_CHAIN_ID_HASH,
         height,
         view,
         [0u8; 32],
@@ -144,6 +148,7 @@ fn vault_settle_replay_chain_mismatch_pause_and_chained_pq_epoch_rotation() {
 
     let state = BridgeVaultState {
         chain_id: 42161, // Arbitrum One
+        chain_id_hash: TEST_CHAIN_ID_HASH,
         epoch: 1,
         validators: entries1,
         processed_packets: BTreeSet::new(),
@@ -205,6 +210,25 @@ fn vault_settle_replay_chain_mismatch_pause_and_chained_pq_epoch_rotation() {
     assert_eq!(
         call_settle_packet_bytes(&state_after_1, &pkt_wrong_chain),
         Err(ContractError::ChainIdMismatch)
+    );
+
+    // 3b. Cross-chain replay with mismatched chain_id_hash MUST fail signature verification.
+    let other_chain_state = BridgeVaultState {
+        chain_id: 42161,
+        chain_id_hash: OTHER_CHAIN_ID_HASH,
+        epoch: 1,
+        validators: postcard::from_bytes::<BridgeVaultState>(&state_bytes)
+            .expect("dec")
+            .validators,
+        processed_packets: BTreeSet::new(),
+        paused: false,
+    };
+    let other_chain_bytes = postcard::to_allocvec(&other_chain_state).expect("enc");
+    assert_eq!(
+        call_settle_packet_bytes(&other_chain_bytes, &pkt_ok),
+        Err(ContractError::Verifier(
+            penumbra_pq_bridge_verifier::VerifyError::InvalidNotarizeSignature
+        ))
     );
 
     // 4. Paused vault MUST reject settlement and rotation.
@@ -409,7 +433,7 @@ fn chunked_21_validator_quorum_settle_duplicate_rejection_and_rotation() {
         da_payload_bytes: header.da_payload_bytes,
         tx_count: header.tx_count,
     };
-    let digest = header.digest();
+    let digest = header.digest_for_chain(&TEST_CHAIN_ID_HASH);
     let mut nots = Vec::new();
     let mut fins = Vec::new();
     for (i, node) in nodes1.iter_mut().enumerate() {
@@ -419,6 +443,7 @@ fn chunked_21_validator_quorum_settle_duplicate_rejection_and_rotation() {
 
     let mut state = BridgeVaultState {
         chain_id: 420_420_417,
+        chain_id_hash: TEST_CHAIN_ID_HASH,
         epoch: 0,
         validators: entries1.clone(),
         processed_packets: BTreeSet::new(),
@@ -442,16 +467,44 @@ fn chunked_21_validator_quorum_settle_duplicate_rejection_and_rotation() {
         finalizations: fins[10..15].to_vec(),
     };
 
-    let acc1 = verify_and_accumulate_chunk(None, &c1, state.epoch, &entries1).expect("chunk 1");
+    let acc1 = verify_and_accumulate_chunk(
+        None,
+        &c1,
+        state.epoch,
+        &entries1,
+        &TEST_CHAIN_ID_HASH,
+    )
+    .expect("chunk 1");
     assert!(!acc1.finalized);
     assert_eq!(acc1.not_power, 5);
     assert_eq!(acc1.fin_power, 5);
 
     // Duplicate signer across chunks MUST be rejected.
-    let dup_err = verify_and_accumulate_chunk(Some(acc1.clone()), &c1, state.epoch, &entries1);
+    let dup_err = verify_and_accumulate_chunk(
+        Some(acc1.clone()),
+        &c1,
+        state.epoch,
+        &entries1,
+        &TEST_CHAIN_ID_HASH,
+    );
     assert!(dup_err.is_err());
 
-    let acc2 = verify_and_accumulate_chunk(Some(acc1), &c2, state.epoch, &entries1).expect("chunk 2");
+    // Wrong chain_id_hash MUST be rejected on chunk accumulation.
+    assert_eq!(
+        verify_and_accumulate_chunk(None, &c1, state.epoch, &entries1, &OTHER_CHAIN_ID_HASH),
+        Err(ContractError::Verifier(
+            penumbra_pq_bridge_verifier::VerifyError::InvalidNotarizeSignature
+        ))
+    );
+
+    let acc2 = verify_and_accumulate_chunk(
+        Some(acc1),
+        &c2,
+        state.epoch,
+        &entries1,
+        &TEST_CHAIN_ID_HASH,
+    )
+    .expect("chunk 2");
     assert!(!acc2.finalized);
     assert_eq!(acc2.not_power, 10);
 
@@ -463,7 +516,14 @@ fn chunked_21_validator_quorum_settle_duplicate_rejection_and_rotation() {
     };
     assert!(settle_from_finalized_header(&state, &acc2, &pkt_args).is_err());
 
-    let acc3 = verify_and_accumulate_chunk(Some(acc2), &c3, state.epoch, &entries1).expect("chunk 3");
+    let acc3 = verify_and_accumulate_chunk(
+        Some(acc2),
+        &c3,
+        state.epoch,
+        &entries1,
+        &TEST_CHAIN_ID_HASH,
+    )
+    .expect("chunk 3");
     assert!(acc3.finalized);
     assert_eq!(acc3.not_power, 15);
     assert_eq!(acc3.fin_power, 15);
@@ -564,6 +624,7 @@ fn multichain_isolation_polkadot_base_injective_ethereum_and_multi_hop_epoch_cha
     for &(vault_cid, _, _) in targets {
         let st_bytes = postcard::to_allocvec(&BridgeVaultState {
             chain_id: vault_cid,
+            chain_id_hash: TEST_CHAIN_ID_HASH,
             epoch: 1,
             validators: entries1.clone(),
             processed_packets: BTreeSet::new(),

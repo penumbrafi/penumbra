@@ -1900,8 +1900,12 @@ impl PqShieldedPool {
                 ExternalValueFlow::FrostBridgeMint {
                     chain_tag,
                     source_txid,
+                    amount,
                     ..
                 } => {
+                    if *amount == 0 {
+                        return Err(PqPoolError::ZeroAmountFlow);
+                    }
                     let key = (chain_tag.clone(), *source_txid);
                     if self.frost_received_deposits.contains(&key)
                         || !seen_frost_deposits.insert(key)
@@ -1912,8 +1916,12 @@ impl PqShieldedPool {
                 ExternalValueFlow::IbcV2EvmMint {
                     evm_chain_id,
                     packet_seq,
+                    amount,
                     ..
                 } => {
+                    if *amount == 0 {
+                        return Err(PqPoolError::ZeroAmountFlow);
+                    }
                     // Reserve bit 63 for RelayerReward replay-key domain separation.
                     if (*evm_chain_id & (1u64 << 63)) != 0 {
                         return Err(PqPoolError::ConstraintUnsatisfied(
@@ -3460,6 +3468,76 @@ mod tests {
         restored.ensure_spent_nf_tree_synced();
         assert_eq!(restored.spent_nf_tree.len(), 4);
         assert_eq!(restored.spent_nf_tree.root(), expected_root);
+    }
+
+    #[test]
+    fn pool_rejects_zero_amount_bridge_mints() {
+        let mut pool = PqShieldedPool::new();
+        let asset = crate::keys::asset_id_from_denom("pzec");
+        let policy = TxApplyPolicy::test_fixtures();
+        let anchor = pool.state_tree.root();
+
+        let mk_tx = |flow: ExternalValueFlow| PqTransaction {
+            body: crate::tx::PqTransactionBody {
+                profile: crate::tx::SecurityProfile::Classical100,
+                anchor_root: anchor,
+                epoch: 0,
+                nullifiers: vec![],
+                output_commitments: vec![],
+                swaps: vec![],
+                external_flows: vec![flow],
+                visible_balance: vec![],
+                balance_slots: 0,
+                spend_auth_comms: vec![],
+            },
+            spend_auths: vec![],
+            proof: crate::r1cs_proof::R1csProof {
+                log_size: 16,
+                queries: 121,
+                rounds: vec![],
+                a_r: 0,
+                b_r: 0,
+                c_r: 0,
+                eval_mask: 0,
+                grind_bits: 0,
+                grind_nonces: vec![],
+                log_inv_rate: 3,
+                pcs: vec![],
+            },
+            spend_auth_proof: None,
+        };
+
+        let metrics = TxVerifyMetrics {
+            verify_ms: 0.0,
+            ligerito_ok: true,
+            r1cs_ok: true,
+            wots_ok: true,
+            balance_ok: true,
+        };
+
+        let frost_zero = mk_tx(ExternalValueFlow::FrostBridgeMint {
+            chain_tag: "zcash-orchard".into(),
+            asset_id: asset,
+            amount: 0,
+            source_txid: [0x11; 32],
+        });
+        assert!(matches!(
+            pool.apply_tx_preverified_deferred(&frost_zero, policy, metrics.clone()),
+            Err(PqPoolError::ZeroAmountFlow)
+        ));
+
+        let ibc_zero = mk_tx(ExternalValueFlow::IbcV2EvmMint {
+            evm_chain_id: 1,
+            token_contract: [0u8; 20],
+            asset_id: asset,
+            amount: 0,
+            packet_seq: 1,
+            evm_state_proof_hash: [0x22; 32],
+        });
+        assert!(matches!(
+            pool.apply_tx_preverified_deferred(&ibc_zero, policy, metrics),
+            Err(PqPoolError::ZeroAmountFlow)
+        ));
     }
 }
 

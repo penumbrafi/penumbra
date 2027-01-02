@@ -241,7 +241,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
         let latest_hex = fetch_json_rpc(client, &opts.evm_rpc, "eth_blockNumber", json!([])).await?;
         if let Some(latest) = latest_hex.as_str().and_then(|s| hex_to_u64(s).ok()) {
             let from = match load_scan_cursor("inj") {
-                Some(cursor) => cursor.saturating_add(1).min(latest),
+                Some(cursor) => cursor.saturating_add(1),
                 None => latest.saturating_sub(200),
             };
             if from > latest {
@@ -278,7 +278,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
                     let recipient_sha256: [u8; 32] = data[64..96].try_into().unwrap_or([0; 32]);
                     let nonce = u64::from_be_bytes(data[120..128].try_into().unwrap_or([0; 8]));
                     let slot = deposit_commitment_storage_slot(nonce, VAULT_V2_DEPOSIT_COMMITMENTS_SLOT);
-                    let (proof_h, _, ops) = match fetch_evm_slot_proof(client, &opts.tm_rpc, vault, slot, None).await {
+                    let (proof_h, _, ops) = match fetch_evm_slot_proof(client, &opts.tm_rpc, vault, slot, Some(latest_h.saturating_sub(1))).await {
                         Ok(v) => v,
                         Err(e) => {
                             tracing::warn!(nonce, error = %e, "Injective slot proof fetch failed; skipping log");
@@ -308,7 +308,8 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
                         Ok(nv) => nv.pointer("/result").map(|r| json!({ "validators": validators_json_for_tendermint(r) })),
                         Err(e) => {
                             tracing::warn!(nonce, height = got_n + 1, error = %e, "Injective next_validators fetch failed; skipping update");
-                            None
+                            all_ok = false;
+                            continue;
                         }
                     };
                     match client
@@ -327,6 +328,8 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayInjOptions) -> Resul
                             let us = ur.status();
                             let ut = ur.text().await.unwrap_or_default();
                             tracing::warn!(nonce, height = got_n, %us, resp = %ut, "Injective /bridge/inj/update returned non-2xx");
+                            all_ok = false;
+                            continue;
                         }
                         Err(e) => {
                             tracing::warn!(nonce, height = got_n, error = %e, "Injective /bridge/inj/update failed");

@@ -311,15 +311,34 @@ impl FastBridgeStore {
             ));
         }
         if self.intents.len() >= MAX_FAST_BRIDGE_INTENTS {
-            self.intents.retain(|_, it| {
-                !(it.status == IntentStatus::Open && inp.now_unix >= it.expiry_unix)
+            // Preserve active in-flight intents; only reap expired in-flight entries past grace.
+            const IN_FLIGHT_EXPIRY_GRACE_SECS: u64 = 300;
+            let in_flight = &self.in_flight;
+            let mut reaped_in_flight = Vec::new();
+            self.intents.retain(|k, it| {
+                let is_expired_open =
+                    it.status == IntentStatus::Open && inp.now_unix >= it.expiry_unix;
+                if !is_expired_open {
+                    return true;
+                }
+                if !in_flight.contains(k) {
+                    return false;
+                }
+                if inp.now_unix >= it.expiry_unix.saturating_add(IN_FLIGHT_EXPIRY_GRACE_SECS) {
+                    reaped_in_flight.push(k.clone());
+                    return false;
+                }
+                true
             });
+            for k in reaped_in_flight {
+                self.in_flight.remove(&k);
+            }
             if self.intents.len() >= MAX_FAST_BRIDGE_INTENTS {
                 let oldest_open = self
                     .intents
                     .iter()
                     .filter(|(k, it)| it.status == IntentStatus::Open && !self.in_flight.contains(*k))
-                    .min_by_key(|(_, it)| (it.expiry_unix, it.created_at_unix))
+                    .min_by_key(|(_, it)| it.created_at_unix)
                     .map(|(k, _)| k.clone());
                 if let Some(evict_key) = oldest_open {
                     self.intents.remove(&evict_key);
@@ -936,5 +955,174 @@ mod tests {
             }),
             Err(FastBridgeError::InvalidIntent(_))
         ));
+    }
+
+    #[test]
+    fn fast_bridge_retain_preserves_in_flight_and_evicts_fifo() {
+        let mut s = FastBridgeStore::default();
+        // 1. Insert an expired in-flight intent (within grace) and an expired in-flight past grace.
+        let k_active_flight = intent_key(421614, 1);
+        s.intents.insert(
+            k_active_flight.clone(),
+            FastBridgeIntent {
+                chain_id: 421614,
+                nonce: 1,
+                tx_hash: TX.to_string(),
+                token_hex: "0x0000000000000000000000000000000000000000".to_string(),
+                denom: "ETH".to_string(),
+                gross_amount_micro: 1_000,
+                recipient_pq_addr: RECIP.to_string(),
+                recipient_sha256_hex: hex::encode(sha256_recipient(RECIP)),
+                max_fee_bps: 10,
+                created_at_unix: 100,
+                expiry_unix: 900, // expired at now=1000, within 300s grace
+                status: IntentStatus::Open,
+            },
+        );
+        s.in_flight.insert(k_active_flight.clone());
+
+        let k_stale_flight = intent_key(421614, 2);
+        s.intents.insert(
+            k_stale_flight.clone(),
+            FastBridgeIntent {
+                chain_id: 421614,
+                nonce: 2,
+                tx_hash: TX.to_string(),
+                token_hex: "0x0000000000000000000000000000000000000000".to_string(),
+                denom: "ETH".to_string(),
+                gross_amount_micro: 1_000,
+                recipient_pq_addr: RECIP.to_string(),
+                recipient_sha256_hex: hex::encode(sha256_recipient(RECIP)),
+                max_fee_bps: 10,
+                created_at_unix: 50,
+                expiry_unix: 500, // expired at now=1000, past 300s grace
+                status: IntentStatus::Open,
+            },
+        );
+        s.in_flight.insert(k_stale_flight.clone());
+
+        // Fill table to cap (50_000) with Filled entries so only retain runs.
+        for n in 10u64..50_008 {
+            s.intents.insert(
+                intent_key(421614, n),
+                FastBridgeIntent {
+                    chain_id: 421614,
+                    nonce: n,
+                    tx_hash: TX.to_string(),
+                    token_hex: "0x0000000000000000000000000000000000000000".to_string(),
+                    denom: "ETH".to_string(),
+                    gross_amount_micro: 1_000,
+                    recipient_pq_addr: FILLER.to_string(),
+                    recipient_sha256_hex: hex::encode(sha256_recipient(FILLER)),
+                    max_fee_bps: 10,
+                    created_at_unix: 200,
+                    expiry_unix: 2000,
+                    status: IntentStatus::Filled,
+                },
+            );
+        }
+        assert_eq!(s.intents.len(), 50_000);
+        s.register_intent(RegisterIntentInput {
+            chain_id: 421614,
+            nonce: 90_000,
+            tx_hash: TX.to_string(),
+            token_hex: String::new(),
+            denom: "ETH".to_string(),
+            gross_amount_micro: 1_000,
+            recipient_pq_addr: RECIP.to_string(),
+            max_fee_bps: 10,
+            ttl_secs: Some(600),
+            now_unix: 1000,
+        })
+        .unwrap();
+        assert!(
+            s.intents.contains_key(&k_active_flight) && s.in_flight.contains(&k_active_flight),
+            "in-flight intent within grace MUST NOT be evicted by retain"
+        );
+        assert!(
+            !s.intents.contains_key(&k_stale_flight) && !s.in_flight.contains(&k_stale_flight),
+            "stale in-flight intent past grace MUST be reaped from both maps"
+        );
+
+        // 2. Verify FIFO eviction by created_at_unix (not expiry_unix):
+        //    older long-TTL intent MUST be evicted before newer short-TTL legitimate intent.
+        let mut s2 = FastBridgeStore::default();
+        let k_old_long_ttl = intent_key(421614, 1);
+        s2.intents.insert(
+            k_old_long_ttl.clone(),
+            FastBridgeIntent {
+                chain_id: 421614,
+                nonce: 1,
+                tx_hash: TX.to_string(),
+                token_hex: "0x0000000000000000000000000000000000000000".to_string(),
+                denom: "ETH".to_string(),
+                gross_amount_micro: 1_000,
+                recipient_pq_addr: FILLER.to_string(),
+                recipient_sha256_hex: hex::encode(sha256_recipient(FILLER)),
+                max_fee_bps: 10,
+                created_at_unix: 1000,
+                expiry_unix: 99_999,
+                status: IntentStatus::Open,
+            },
+        );
+        let k_new_short_ttl = intent_key(421614, 2);
+        s2.intents.insert(
+            k_new_short_ttl.clone(),
+            FastBridgeIntent {
+                chain_id: 421614,
+                nonce: 2,
+                tx_hash: TX.to_string(),
+                token_hex: "0x0000000000000000000000000000000000000000".to_string(),
+                denom: "ETH".to_string(),
+                gross_amount_micro: 1_000,
+                recipient_pq_addr: FILLER.to_string(),
+                recipient_sha256_hex: hex::encode(sha256_recipient(FILLER)),
+                max_fee_bps: 10,
+                created_at_unix: 1050,
+                expiry_unix: 1200,
+                status: IntentStatus::Open,
+            },
+        );
+        for n in 10u64..50_008 {
+            s2.intents.insert(
+                intent_key(421614, n),
+                FastBridgeIntent {
+                    chain_id: 421614,
+                    nonce: n,
+                    tx_hash: TX.to_string(),
+                    token_hex: "0x0000000000000000000000000000000000000000".to_string(),
+                    denom: "ETH".to_string(),
+                    gross_amount_micro: 1_000,
+                    recipient_pq_addr: FILLER.to_string(),
+                    recipient_sha256_hex: hex::encode(sha256_recipient(FILLER)),
+                    max_fee_bps: 10,
+                    created_at_unix: 2000,
+                    expiry_unix: 3000,
+                    status: IntentStatus::Filled,
+                },
+            );
+        }
+        assert_eq!(s2.intents.len(), 50_000);
+        s2.register_intent(RegisterIntentInput {
+            chain_id: 421614,
+            nonce: 90_001,
+            tx_hash: TX.to_string(),
+            token_hex: String::new(),
+            denom: "ETH".to_string(),
+            gross_amount_micro: 1_000,
+            recipient_pq_addr: RECIP.to_string(),
+            max_fee_bps: 10,
+            ttl_secs: Some(600),
+            now_unix: 1100,
+        })
+        .unwrap();
+        assert!(
+            !s2.intents.contains_key(&k_old_long_ttl),
+            "oldest created_at_unix intent MUST be evicted first (FIFO)"
+        );
+        assert!(
+            s2.intents.contains_key(&k_new_short_ttl),
+            "newer short-TTL legitimate intent MUST NOT be evicted by long-TTL Sybil"
+        );
     }
 }

@@ -79,6 +79,7 @@ impl std::error::Error for ContractError {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeVaultState {
     pub chain_id: u64,
+    pub chain_id_hash: [u8; 32],
     pub epoch: u64,
     pub validators: Vec<ValidatorEntry>,
     pub processed_packets: BTreeSet<Hash32>,
@@ -207,7 +208,8 @@ impl BridgeVaultState {
         if self.paused {
             return Err(ContractError::Paused);
         }
-        let (header, key, value) = verify_bridge_packet_bytes(payload, &self.validators)?;
+        let (header, key, value) =
+            verify_bridge_packet_bytes(payload, &self.validators, &self.chain_id_hash)?;
         let (chain_id, sequence) = parse_packet_key(&key)?;
         if chain_id != self.chain_id {
             return Err(ContractError::ChainIdMismatch);
@@ -255,8 +257,11 @@ impl BridgeVaultState {
             .epoch
             .checked_add(1)
             .ok_or(ContractError::InvalidEpoch)?;
-        let (_header, key, value) =
-            verify_bridge_packet_against_app_root(packet, &self.validators)?;
+        let (_header, key, value) = verify_bridge_packet_against_app_root(
+            packet,
+            &self.validators,
+            &self.chain_id_hash,
+        )?;
         self.apply_verified_epoch_rotation(&key, &value, expected_epoch)
     }
 
@@ -269,7 +274,8 @@ impl BridgeVaultState {
             .epoch
             .checked_add(1)
             .ok_or(ContractError::InvalidEpoch)?;
-        let (_header, key, value) = verify_bridge_packet_bytes(payload, &self.validators)?;
+        let (_header, key, value) =
+            verify_bridge_packet_bytes(payload, &self.validators, &self.chain_id_hash)?;
         self.apply_verified_epoch_rotation(&key, &value, expected_epoch)
     }
 }
@@ -329,7 +335,8 @@ pub fn verify_packet_stateless_with_root(
     if state.paused {
         return Err(ContractError::Paused);
     }
-    let (header, key, value) = verify_bridge_packet_bytes(payload, &state.validators)?;
+    let (header, key, value) =
+        verify_bridge_packet_bytes(payload, &state.validators, &state.chain_id_hash)?;
     let (chain_id, sequence) = parse_packet_key(&key)?;
     if chain_id != state.chain_id {
         return Err(ContractError::ChainIdMismatch);
@@ -366,12 +373,17 @@ pub fn verify_and_accumulate_chunk(
     chunk: &VoteChunk,
     epoch: u64,
     validators: &[ValidatorEntry],
+    chain_id_hash: &[u8; 32],
 ) -> Result<PendingHeaderAcc, ContractError> {
     if validators.is_empty() {
         return Err(ContractError::Verifier(VerifyError::EmptyValidatorSet));
     }
+    let mut seen_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
     let mut total_power: u128 = 0;
     for v in validators {
+        if !seen_ids.insert(v.validator_id) {
+            return Err(ContractError::Verifier(VerifyError::DuplicateSigner));
+        }
         total_power = total_power
             .checked_add(v.voting_power as u128)
             .ok_or(ContractError::Verifier(VerifyError::InsufficientQuorum))?;
@@ -403,6 +415,9 @@ pub fn verify_and_accumulate_chunk(
     };
 
     let view = state.header.view;
+    if view >= (1u64 << 62) {
+        return Err(ContractError::Verifier(VerifyError::ViewOutOfEpoch));
+    }
     let regs: Vec<EpochRegistration> = validators.iter().map(|v| v.registration()).collect();
 
     if !chunk.notarizations.is_empty() {
@@ -427,7 +442,7 @@ pub fn verify_and_accumulate_chunk(
                 .ok_or(ContractError::Verifier(VerifyError::InvalidVoteBytes))?;
             parsed_not.push((idx, vote));
         }
-        let digest = state.header.digest()?;
+        let digest = state.header.digest_for_chain(chain_id_hash)?;
         let items: Vec<(&EpochRegistration, &NotarizeVote)> = parsed_not
             .iter()
             .map(|(idx, vote)| (&regs[*idx], vote))
@@ -574,6 +589,34 @@ mod tests {
         let bytes = postcard::to_allocvec(&alloc::vec![v, v]).unwrap();
         assert_eq!(
             validate_next_validators(&bytes),
+            Err(ContractError::Verifier(VerifyError::DuplicateSigner))
+        );
+    }
+
+    #[test]
+    fn p4_r3_19_verify_and_accumulate_chunk_rejects_duplicate_validator_id() {
+        let v = ValidatorEntry {
+            validator_id: [0x42u8; 16],
+            base_view: 0,
+            upper_depth: 4,
+            epoch_root: [0x11u8; 16],
+            voting_power: 100,
+        };
+        let chunk = VoteChunk {
+            header: SimplexHeader {
+                height: 1,
+                view: 0,
+                parent_hash: [0u8; 32],
+                app_state_root: [0u8; 32],
+                zoda_root: [0u8; 32],
+                da_payload_bytes: 0,
+                tx_count: 0,
+            },
+            notarizations: alloc::vec![],
+            finalizations: alloc::vec![],
+        };
+        assert_eq!(
+            verify_and_accumulate_chunk(None, &chunk, 0, &[v, v], &[0xAA; 32]),
             Err(ContractError::Verifier(VerifyError::DuplicateSigner))
         );
     }

@@ -43,10 +43,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::accidental_computer::{
-    decide_propose_mode, prove_accidental_computer_with_pq_txs, state_diff_root,
-    verify_accidental_computer_fast_path, verify_state_diff_sidecar, AcPostStateMode,
-    AccidentalComputerEpochConfig, AccidentalComputerProof, AccidentalComputerStatement,
-    ProposeFallbackOutcome, ZodaTranscriptBinding, MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
+    compute_ac_expected_pq_batch, decide_propose_mode, prove_accidental_computer_with_pq_txs,
+    state_diff_root, verify_accidental_computer_fast_path, verify_state_diff_sidecar,
+    AcPostStateMode, AccidentalComputerEpochConfig, AccidentalComputerProof,
+    AccidentalComputerStatement, ProposeFallbackOutcome, ZodaTranscriptBinding,
+    MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
 };
 use crate::block_proof::{tx_list_root, BlockProofKind, BlockProofStatement, PQ_TX_LIST_ROOT_DOMAIN};
 use crate::eddy_reveal::{
@@ -55,7 +56,9 @@ use crate::eddy_reveal::{
 };
 use crate::escrow::ESCROW_VIEW_BIT;
 use crate::p2p::EPOCH_UPPER_DEPTH;
-use crate::pq_transport::{PeerRateLimiter, PqAuthSession};
+use crate::pq_transport::{
+    PeerRateLimiter, PerIpHandshakeLimiter, PqAuthSession, MAX_CONCURRENT_HANDSHAKES_PER_IP,
+};
 use crate::simplex::{SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity};
 use crate::zoda::{
     encode_block_da, reconstruct_and_verify_for_config, verify_shard_for_config, ZodaConfig,
@@ -1347,6 +1350,9 @@ struct PendingCompactAssembly {
     /// Expected `pq_txs_root` from an Accidental Computer statement, enforced on both immediate
     /// cache-hit and deferred compact-assembly paths (`P2-01`).
     expected_pq_txs_root: Option<Hash32>,
+    /// Deferred Accidental Computer proof verified once all `pq_txs` are resolved so
+    /// `pq_txs_root`, `batch_vision_root`, and `total_fees` are bound to real tx bodies.
+    pending_ac_proof: Option<Box<AccidentalComputerProof>>,
     state_diff_bytes: Option<Vec<u8>>,
 }
 
@@ -1535,8 +1541,23 @@ fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("rename {}: {e}", path.display()));
     }
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
+        let dir_path = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        #[cfg(unix)]
+        {
+            let dir = File::open(dir_path)
+                .map_err(|e| format!("open dir {}: {e}", dir_path.display()))?;
+            dir.sync_all()
+                .map_err(|e| format!("sync dir {}: {e}", dir_path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(dir) = File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
         }
     }
     Ok(())
@@ -1572,7 +1593,8 @@ impl PeerOutboxPool {
             let inbound_tx = net_tx.clone();
             let limiters = peer_limiters.clone();
             tokio::spawn(async move {
-                let mut writer: Option<crate::pq_transport::PqAuthWriter> = None;
+                let mut writer: Option<(crate::pq_transport::PqAuthWriter, tokio::task::AbortHandle)> =
+                    None;
                 // Eagerly establish the persistent Bonsai-authenticated PQ3 stream on startup so
                 // view 0 doesn't pay cold handshake latency during the first slot!
                 for pre_attempt in 0..3u32 {
@@ -1596,28 +1618,20 @@ impl PeerOutboxPool {
                             let (w, mut r) = (sess.writer, sess.reader);
                             let r_tx = inbound_tx.clone();
                             let r_limiters = limiters.clone();
-                            tokio::spawn(async move {
-                                let mut consecutive_rl = 0u32;
+                            let reader_handle = tokio::spawn(async move {
                                 loop {
-                                    match r.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
+                                    let Some(limiter) = r_limiters.get(peer_idx) else {
+                                        break;
+                                    };
+                                    match r
+                                        .recv_frame_rate_limited(
+                                            MAX_REPLICATED_FRAME_BYTES,
+                                            limiter,
+                                            MAX_CONSECUTIVE_RATE_VIOLATIONS,
+                                        )
+                                        .await
+                                    {
                                         Ok(buf) => {
-                                            let allowed = r_limiters
-                                                .get(peer_idx)
-                                                .and_then(|m| m.lock().ok())
-                                                .map(|mut l| l.allow(buf.len()))
-                                                .unwrap_or(false);
-                                            if !allowed {
-                                                consecutive_rl = consecutive_rl.saturating_add(1);
-                                                if consecutive_rl >= MAX_CONSECUTIVE_RATE_VIOLATIONS {
-                                                    tracing::warn!(
-                                                        peer = peer_idx,
-                                                        "disconnecting outbound PQ3 reader after repeated rate-limit violations"
-                                                    );
-                                                    break;
-                                                }
-                                                continue;
-                                            }
-                                            consecutive_rl = 0;
                                             if let Ok(msg) =
                                                 postcard::from_bytes::<ReplicatedWireMsg>(&buf)
                                             {
@@ -1627,18 +1641,30 @@ impl PeerOutboxPool {
                                                         msg,
                                                     })
                                                     .is_err()
+                                                    && r_tx.is_closed()
                                                 {
-                                                    if r_tx.is_closed() {
-                                                        break;
-                                                    }
+                                                    break;
                                                 }
                                             }
                                         }
-                                        Err(_) => break,
+                                        Err(err) => {
+                                            if err.starts_with("rate-limited") {
+                                                tracing::warn!(
+                                                    peer = peer_idx,
+                                                    error = %err,
+                                                    "disconnecting outbound PQ3 reader on pre-alloc rate-limit violation"
+                                                );
+                                            }
+                                            break;
+                                        }
                                     }
                                 }
                             });
-                            writer = Some(w);
+                            if let Some((_, old_abort)) =
+                                writer.replace((w, reader_handle.abort_handle()))
+                            {
+                                old_abort.abort();
+                            }
                             break;
                         }
                     }
@@ -1670,33 +1696,20 @@ impl PeerOutboxPool {
                                     let (w, mut r) = (sess.writer, sess.reader);
                                     let r_tx = inbound_tx.clone();
                                     let r_limiters = limiters.clone();
-                                    tokio::spawn(async move {
-                                        let mut consecutive_rl = 0u32;
+                                    let reader_handle = tokio::spawn(async move {
                                         loop {
-                                            match r.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
+                                            let Some(limiter) = r_limiters.get(peer_idx) else {
+                                                break;
+                                            };
+                                            match r
+                                                .recv_frame_rate_limited(
+                                                    MAX_REPLICATED_FRAME_BYTES,
+                                                    limiter,
+                                                    MAX_CONSECUTIVE_RATE_VIOLATIONS,
+                                                )
+                                                .await
+                                            {
                                                 Ok(buf) => {
-                                                    let allowed = r_limiters
-                                                        .get(peer_idx)
-                                                        .and_then(|m| m.lock().ok())
-                                                        .map(|mut l| l.allow(buf.len()))
-                                                        .unwrap_or(false);
-                                                    if !allowed {
-                                                        consecutive_rl = consecutive_rl.saturating_add(1);
-                                                        tracing::warn!(
-                                                            peer = peer_idx,
-                                                            consecutive_rl,
-                                                            "rate-limited incoming PQ3 frame"
-                                                        );
-                                                        if consecutive_rl >= MAX_CONSECUTIVE_RATE_VIOLATIONS {
-                                                            tracing::warn!(
-                                                                peer = peer_idx,
-                                                                "disconnecting outbound PQ3 reader after repeated rate-limit violations"
-                                                            );
-                                                            break;
-                                                        }
-                                                        continue;
-                                                    }
-                                                    consecutive_rl = 0;
                                                     if let Ok(msg) =
                                                         postcard::from_bytes::<ReplicatedWireMsg>(
                                                             &buf,
@@ -1708,22 +1721,34 @@ impl PeerOutboxPool {
                                                                 msg,
                                                             })
                                                             .is_err()
+                                                            && r_tx.is_closed()
                                                         {
-                                                            if r_tx.is_closed() {
-                                                                break;
-                                                            }
+                                                            break;
                                                         }
                                                     }
                                                 }
-                                                Err(_) => break,
+                                                Err(err) => {
+                                                    if err.starts_with("rate-limited") {
+                                                        tracing::warn!(
+                                                            peer = peer_idx,
+                                                            error = %err,
+                                                            "disconnecting outbound PQ3 reader on pre-alloc rate-limit violation"
+                                                        );
+                                                    }
+                                                    break;
+                                                }
                                             }
                                         }
                                     });
-                                    writer = Some(w);
+                                    if let Some((_, old_abort)) =
+                                        writer.replace((w, reader_handle.abort_handle()))
+                                    {
+                                        old_abort.abort();
+                                    }
                                 }
                             }
                         }
-                        if let Some(ref mut w) = writer {
+                        if let Some((ref mut w, _)) = writer {
                             match tokio::time::timeout(
                                 Duration::from_secs(2),
                                 w.send_frame(&payload),
@@ -1735,8 +1760,10 @@ impl PeerOutboxPool {
                                     break;
                                 }
                                 _ => {
-                                    // Drop stale stream and reconnect on next attempt!
-                                    writer = None;
+                                    // Drop stale stream and abort its reader task before reconnecting.
+                                    if let Some((_, old_abort)) = writer.take() {
+                                        old_abort.abort();
+                                    }
                                 }
                             }
                         }
@@ -1745,6 +1772,9 @@ impl PeerOutboxPool {
                     if !sent {
                         tracing::debug!(peer = peer_idx, %addr, "peer unreachable for persistent PQ3 frame");
                     }
+                }
+                if let Some((_, old_abort)) = writer.take() {
+                    old_abort.abort();
                 }
             });
             senders.push(Some(tx));
@@ -2104,6 +2134,28 @@ pub async fn spawn_replicated_simplex_driver(
     let srv_pks = Arc::new(bonsai_pks.clone());
     let srv_chain_id = cfg.chain_id_hash;
     let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let validator_handshake_sem = Arc::new(Semaphore::new(n.max(4)));
+    let known_validator_ips: Arc<HashSet<std::net::IpAddr>> = Arc::new(
+        cfg.peers
+            .iter()
+            .map(|a| a.ip())
+            .filter(|ip| !ip.is_loopback())
+            .collect(),
+    );
+    let multi_loopback_cluster = cfg.peers.iter().filter(|a| a.ip().is_loopback()).count() > 1;
+    let loopback_exempt: Vec<std::net::IpAddr> = if multi_loopback_cluster {
+        cfg.peers
+            .iter()
+            .map(|a| a.ip())
+            .filter(|ip| ip.is_loopback())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ip_handshake_limiter = Arc::new(PerIpHandshakeLimiter::new(
+        MAX_CONCURRENT_HANDSHAKES_PER_IP,
+        loopback_exempt,
+    ));
     let peer_conn_counts: Arc<std::sync::Mutex<Vec<usize>>> =
         Arc::new(std::sync::Mutex::new(vec![0usize; n]));
     let peer_limiters: Arc<Vec<std::sync::Mutex<PeerRateLimiter>>> = Arc::new(
@@ -2125,10 +2177,25 @@ pub async fn spawn_replicated_simplex_driver(
                 }
                 res = listener.accept() => {
                     match res {
-                        Ok((stream, _remote)) => {
-                            let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
-                                tracing::warn!(validator = srv_my_idx, "dropped inbound P2P conn: concurrent handshake cap reached");
-                                continue;
+                        Ok((stream, remote)) => {
+                            let remote_ip = remote.ip();
+                            let is_known_validator = known_validator_ips.contains(&remote_ip);
+                            let (permit, _ip_guard) = if is_known_validator {
+                                let Ok(p) = validator_handshake_sem.clone().try_acquire_owned() else {
+                                    tracing::warn!(validator = srv_my_idx, %remote_ip, "dropped known-validator P2P conn: validator handshake pool full");
+                                    continue;
+                                };
+                                (p, None)
+                            } else {
+                                let Some(ig) = ip_handshake_limiter.try_acquire(remote_ip) else {
+                                    tracing::warn!(validator = srv_my_idx, %remote_ip, "dropped inbound P2P conn: per-IP pre-auth handshake cap reached");
+                                    continue;
+                                };
+                                let Ok(p) = handshake_sem.clone().try_acquire_owned() else {
+                                    tracing::warn!(validator = srv_my_idx, "dropped inbound P2P conn: concurrent handshake cap reached");
+                                    continue;
+                                };
+                                (p, Some(ig))
                             };
                             let tx = net_tx.clone();
                             let kp = srv_kp.clone();
@@ -2148,6 +2215,7 @@ pub async fn spawn_replicated_simplex_driver(
                                 )
                                 .await;
                                 // Release handshake concurrency slot immediately after handshake!
+                                drop(_ip_guard);
                                 drop(permit);
                                 let Ok(Ok(mut sess)) = sess_res else {
                                     return;
@@ -2187,33 +2255,17 @@ pub async fn spawn_replicated_simplex_driver(
                                     counts: conn_counts.clone(),
                                     peer_idx,
                                 };
-                                let mut consecutive_rl = 0u32;
                                 loop {
-                                    match sess.reader.recv_frame(MAX_REPLICATED_FRAME_BYTES).await {
+                                    match sess
+                                        .reader
+                                        .recv_frame_rate_limited(
+                                            MAX_REPLICATED_FRAME_BYTES,
+                                            &limiters[peer_idx],
+                                            MAX_CONSECUTIVE_RATE_VIOLATIONS,
+                                        )
+                                        .await
+                                    {
                                         Ok(buf) => {
-                                            let allowed = limiters[peer_idx]
-                                                .lock()
-                                                .map(|mut l| l.allow(buf.len()))
-                                                .unwrap_or(false);
-                                            if !allowed {
-                                                consecutive_rl = consecutive_rl.saturating_add(1);
-                                                tracing::warn!(
-                                                    validator = srv_my_idx,
-                                                    peer = peer_idx,
-                                                    consecutive_rl,
-                                                    "rate-limited persistent PQ3 peer stream"
-                                                );
-                                                if consecutive_rl >= MAX_CONSECUTIVE_RATE_VIOLATIONS {
-                                                    tracing::warn!(
-                                                        validator = srv_my_idx,
-                                                        peer = peer_idx,
-                                                        "disconnecting inbound PQ3 peer after repeated rate-limit violations"
-                                                    );
-                                                    break;
-                                                }
-                                                continue;
-                                            }
-                                            consecutive_rl = 0;
                                             if let Ok(msg) = postcard::from_bytes::<ReplicatedWireMsg>(&buf) {
                                                 if tx
                                                     .try_send(DriverCmd::Net {
@@ -2221,14 +2273,23 @@ pub async fn spawn_replicated_simplex_driver(
                                                         msg,
                                                     })
                                                     .is_err()
+                                                    && tx.is_closed()
                                                 {
-                                                    if tx.is_closed() {
-                                                        break;
-                                                    }
+                                                    break;
                                                 }
                                             }
                                         }
-                                        Err(_) => break,
+                                        Err(err) => {
+                                            if err.starts_with("rate-limited") {
+                                                tracing::warn!(
+                                                    validator = srv_my_idx,
+                                                    peer = peer_idx,
+                                                    error = %err,
+                                                    "disconnecting inbound PQ3 peer on pre-alloc rate-limit violation"
+                                                );
+                                            }
+                                            break;
+                                        }
                                     }
                                 }
                             });
@@ -2631,6 +2692,9 @@ impl ReplicatedSimplexActor {
                             }
                             let total: u128 = candidate.iter().map(|&p| p as u128).sum();
                             if changed && total > 0 {
+                                let prev_voting_powers = self.voting_powers.clone();
+                                let prev_identities = self.identities.clone();
+                                let prev_hwm_voting_powers = self.hwm.voting_powers.clone();
                                 self.voting_powers = candidate;
                                 for (i, id) in self.identities.iter_mut().enumerate() {
                                     if i < self.voting_powers.len() {
@@ -2638,7 +2702,17 @@ impl ReplicatedSimplexActor {
                                     }
                                 }
                                 self.hwm.voting_powers = self.voting_powers.clone();
-                                let _ = self.persist_hwm_fsync();
+                                if let Err(e) = self.persist_hwm_fsync() {
+                                    self.voting_powers = prev_voting_powers;
+                                    self.identities = prev_identities;
+                                    self.hwm.voting_powers = prev_hwm_voting_powers;
+                                    tracing::error!(
+                                        validator = self.my_index,
+                                        error = %e,
+                                        "failed to persist updated voting powers to HWM; rolled back"
+                                    );
+                                    continue;
+                                }
                                 if let Ok(mut g) = self.shared_voting_powers.write() {
                                     *g = self.voting_powers.clone();
                                 }
@@ -2726,11 +2800,20 @@ impl ReplicatedSimplexActor {
                                     != Some(next_epoch)
                             {
                                 let next_id = next_node.public_identity();
-                                self.record_verified_epoch_announce(payload.clone(), next_id);
+                                if let Err(e) = self
+                                    .record_verified_epoch_announce_persisted(payload.clone(), next_id)
+                                {
+                                    tracing::error!(
+                                        validator = self.my_index,
+                                        next_epoch,
+                                        error = %e,
+                                        "failed to persist local EpochAnnounce to HWM; rolled back"
+                                    );
+                                    continue;
+                                }
                                 self.next_epoch_node = Some((next_epoch, next_node));
                                 self.next_epoch_announce = Some(payload.clone());
                                 self.last_epoch_broadcast_ms = now_unix_ms();
-                                let _ = self.persist_hwm_fsync();
                                 tracing::info!(
                                     validator = self.my_index,
                                     next_epoch,
@@ -2766,14 +2849,17 @@ impl ReplicatedSimplexActor {
             return Ok(());
         };
         // Bound HWM vote maps to last MAX_HWM_RETAINED_VIEWS behind a monotonic pruning floor.
+        // Prune a cloned candidate and commit in-memory pruning ONLY after durable fsync succeeds.
         let cutoff = self.view.saturating_sub(MAX_HWM_RETAINED_VIEWS as u64);
-        self.hwm.prune_below(cutoff);
-        let bytes = postcard::to_allocvec(&self.hwm)
+        let mut candidate = self.hwm.clone();
+        candidate.prune_below(cutoff);
+        let bytes = postcard::to_allocvec(&candidate)
             .map_err(|e| format!("encode HWM: {e:?}"))?;
         if let Err(e) = write_atomic_fsync(path, &bytes) {
             tracing::error!(validator = self.my_index, "CRITICAL: failed to fsync HWM: {e}");
             return Err(e);
         }
+        self.hwm.prune_below(cutoff);
         Ok(())
     }
 
@@ -3175,13 +3261,26 @@ impl ReplicatedSimplexActor {
         }
     }
 
-    fn record_verified_epoch_announce(
+    fn record_verified_epoch_announce_persisted(
         &mut self,
         payload: EpochAnnouncePayload,
         id: ValidatorIdentity,
-    ) {
+    ) -> Result<(), String> {
         let ep = payload.epoch_index;
         let idx = payload.validator_index;
+        let prev_reg = self
+            .epoch_registrations
+            .get(&ep)
+            .and_then(|m| m.get(&idx).cloned());
+        let had_reg_epoch = self.epoch_registrations.contains_key(&ep);
+        let prev_hwm_reg = self
+            .hwm
+            .epoch_registrations
+            .get(&ep)
+            .and_then(|m| m.get(&idx).cloned());
+        let had_hwm_epoch = self.hwm.epoch_registrations.contains_key(&ep);
+        let prev_ann = self.verified_epoch_announces.get(&(ep, idx)).cloned();
+
         self.epoch_registrations
             .entry(ep)
             .or_default()
@@ -3192,9 +3291,56 @@ impl ReplicatedSimplexActor {
             .or_default()
             .insert(idx, SerializableValidatorId::from(&id));
         self.verified_epoch_announces.insert((ep, idx), payload);
+
+        if let Err(e) = self.persist_hwm_fsync() {
+            match prev_reg {
+                Some(old) => {
+                    self.epoch_registrations
+                        .entry(ep)
+                        .or_default()
+                        .insert(idx, old);
+                }
+                None => {
+                    if let Some(m) = self.epoch_registrations.get_mut(&ep) {
+                        m.remove(&idx);
+                        if m.is_empty() && !had_reg_epoch {
+                            self.epoch_registrations.remove(&ep);
+                        }
+                    }
+                }
+            }
+            match prev_hwm_reg {
+                Some(old) => {
+                    self.hwm
+                        .epoch_registrations
+                        .entry(ep)
+                        .or_default()
+                        .insert(idx, old);
+                }
+                None => {
+                    if let Some(m) = self.hwm.epoch_registrations.get_mut(&ep) {
+                        m.remove(&idx);
+                        if m.is_empty() && !had_hwm_epoch {
+                            self.hwm.epoch_registrations.remove(&ep);
+                        }
+                    }
+                }
+            }
+            match prev_ann {
+                Some(old) => {
+                    self.verified_epoch_announces.insert((ep, idx), old);
+                }
+                None => {
+                    self.verified_epoch_announces.remove(&(ep, idx));
+                }
+            }
+            return Err(e);
+        }
+
         if let Ok(mut shared) = self.shared_epoch_announces.write() {
             *shared = self.verified_epoch_announces.values().cloned().collect();
         }
+        Ok(())
     }
 
     fn handle_epoch_announce(&mut self, payload: EpochAnnouncePayload, max_allowed_epoch: u64) {
@@ -3266,8 +3412,17 @@ impl ReplicatedSimplexActor {
             epoch_root = %hex::encode(payload.epoch_root),
             "verified peer Bonsai-signed EpochAnnounce"
         );
-        self.record_verified_epoch_announce(payload, id);
-        let _ = self.persist_hwm_fsync();
+        let ep = payload.epoch_index;
+        let peer = payload.validator_index;
+        if let Err(e) = self.record_verified_epoch_announce_persisted(payload, id) {
+            tracing::error!(
+                validator = self.my_index,
+                peer,
+                epoch = ep,
+                error = %e,
+                "failed to persist peer EpochAnnounce to HWM; rolled back"
+            );
+        }
     }
 
     /// Atomically rotate `self.node` and `self.identities` when `self.view` enters epoch `e + 1`.
@@ -4758,6 +4913,7 @@ impl ReplicatedSimplexActor {
                             pq_txs_root: [0u8; 32],
                             batch_vision_root: [0, 0],
                             total_fees: 0,
+                            post_state_mode: AcPostStateMode::ProvisionalCommitment,
                         };
                         prove_accidental_computer_with_pq_txs(stmt, binding, &pq_txs)
                     });
@@ -5211,6 +5367,7 @@ impl ReplicatedSimplexActor {
                 requested_reconstruct: false,
                 skip_da_reencode: false,
                 expected_pq_txs_root: None,
+                pending_ac_proof: None,
                 state_diff_bytes: None,
             },
         );
@@ -5238,6 +5395,40 @@ impl ReplicatedSimplexActor {
         self.compact_metrics
             .request_proposal_txs_sent
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_resolved_ac_proof(
+        &self,
+        header: &SimplexBlockHeader,
+        slot_time_ms: u64,
+        shard: &ZodaShard,
+        proof: &AccidentalComputerProof,
+        pq_txs: &[Vec<u8>],
+        state_diff_bytes: Option<&[u8]>,
+    ) -> Result<Hash32, String> {
+        let (expected_pq_txs_root, expected_batch_vision_root, expected_total_fees) =
+            compute_ac_expected_pq_batch(&proof.statement, pq_txs)
+                .map_err(|e| format!("compute expected AC PQ batch: {e}"))?;
+        verify_accidental_computer_fast_path(
+            self.chain_id_hash,
+            header,
+            shard,
+            self.zoda_cfg,
+            proof,
+            self.last_app_hash,
+            self.last_header_digest,
+            slot_time_ms,
+            pq_txs.len() as u32,
+            expected_pq_txs_root,
+            expected_batch_vision_root,
+            expected_total_fees,
+            AcPostStateMode::ProvisionalCommitment,
+        )
+        .map_err(|e| format!("fast-path verification failed: {e}"))?;
+        verify_state_diff_sidecar(&proof.statement.state_diff_root, state_diff_bytes)
+            .map_err(|e| format!("state_diff sidecar mismatch: {e}"))?;
+        Ok(expected_pq_txs_root)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5312,26 +5503,15 @@ impl ReplicatedSimplexActor {
         {
             return;
         }
-        if let Err(e) = verify_accidental_computer_fast_path(
-            self.chain_id_hash,
-            &header,
-            &shard,
-            self.zoda_cfg,
-            &proof,
-            self.last_app_hash,
-            self.last_header_digest,
-            slot_time_ms,
-            pq_tx_ids.len() as u32,
-            proof.statement.pq_txs_root,
-            None,
-            None,
-            AcPostStateMode::ProvisionalCommitment,
-        ) {
+        if !verify_shard_for_config(&header.zoda_root, &shard, self.zoda_cfg)
+            || ZodaTranscriptBinding::from_shard(&shard, header.zoda_root)
+                .map(|b| b != proof.zoda_binding)
+                .unwrap_or(true)
+        {
             tracing::warn!(
                 validator = self.my_index,
                 view = header.view,
-                error = %e,
-                "rejecting ProposeAccidentalComputer: fast-path verification failed"
+                "rejecting ProposeAccidentalComputer: shard or ZODA binding mismatch"
             );
             return;
         }
@@ -5347,12 +5527,12 @@ impl ReplicatedSimplexActor {
             );
             return;
         }
-
-        self.ac_metrics
-            .ac_proposals_verified
-            .fetch_add(1, Ordering::Relaxed);
         let header_digest = header.digest_for_chain(&self.chain_id_hash);
-        let expected_pq_txs_root = proof.statement.pq_txs_root;
+        if self.seen_compact_digest_by_view.contains_key(&header.view) {
+            return;
+        }
+        self.seen_compact_digest_by_view
+            .insert(header.view, header_digest);
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
         let v1_tx_id_set: HashSet<Hash32> = v1_tx_ids.iter().copied().collect();
@@ -5389,6 +5569,28 @@ impl ReplicatedSimplexActor {
                 .iter()
                 .filter_map(|id| resolved_pq.get(id).cloned())
                 .collect();
+            let expected_pq_txs_root = match self.verify_resolved_ac_proof(
+                &header,
+                slot_time_ms,
+                &shard,
+                &proof,
+                &pq_txs,
+                state_diff_bytes.as_deref(),
+            ) {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!(
+                        validator = self.my_index,
+                        view = header.view,
+                        error = %e,
+                        "rejecting ProposeAccidentalComputer"
+                    );
+                    return;
+                }
+            };
+            self.ac_metrics
+                .ac_proposals_verified
+                .fetch_add(1, Ordering::Relaxed);
             self.finish_assembled_proposal_with_mode(
                 header,
                 slot_time_ms,
@@ -5408,6 +5610,7 @@ impl ReplicatedSimplexActor {
         let mut shards = BTreeMap::new();
         shards.insert(shard.index, shard.clone());
         let view = header.view;
+        let expected_pq_txs_root = proof.statement.pq_txs_root;
         self.pending_compact.insert(
             view,
             PendingCompactAssembly {
@@ -5426,6 +5629,7 @@ impl ReplicatedSimplexActor {
                 requested_reconstruct: false,
                 skip_da_reencode: false,
                 expected_pq_txs_root: Some(expected_pq_txs_root),
+                pending_ac_proof: Some(proof),
                 state_diff_bytes,
             },
         );
@@ -5588,6 +5792,34 @@ impl ReplicatedSimplexActor {
             .iter()
             .filter_map(|id| assembly.resolved_pq.get(id).cloned())
             .collect();
+        let expected_pq_txs_root = if let Some(ac_proof) = assembly.pending_ac_proof.as_deref() {
+            match self.verify_resolved_ac_proof(
+                &assembly.header,
+                assembly.slot_time_ms,
+                &assembly.my_shard,
+                ac_proof,
+                &ordered_pq,
+                assembly.state_diff_bytes.as_deref(),
+            ) {
+                Ok(root) => {
+                    self.ac_metrics
+                        .ac_proposals_verified
+                        .fetch_add(1, Ordering::Relaxed);
+                    Some(root)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        validator = self.my_index,
+                        view = assembly.header.view,
+                        error = %e,
+                        "rejecting deferred ProposeAccidentalComputer after tx resolution"
+                    );
+                    return;
+                }
+            }
+        } else {
+            assembly.expected_pq_txs_root
+        };
         self.finish_assembled_proposal_with_mode(
             assembly.header,
             assembly.slot_time_ms,
@@ -5596,7 +5828,7 @@ impl ReplicatedSimplexActor {
             assembly.my_shard,
             assembly.skip_da_reencode,
             assembly.state_diff_bytes,
-            assembly.expected_pq_txs_root,
+            expected_pq_txs_root,
         );
     }
 
@@ -5673,6 +5905,27 @@ impl ReplicatedSimplexActor {
             || (rec_v1.len() + rec_pq.len()) as u32 != assembly.header.tx_count
         {
             return;
+        }
+        if let Some(ac_proof) = assembly.pending_ac_proof.as_deref() {
+            if let Err(e) = self.verify_resolved_ac_proof(
+                &assembly.header,
+                rec_slot_time,
+                &assembly.my_shard,
+                ac_proof,
+                &rec_pq,
+                assembly.state_diff_bytes.as_deref(),
+            ) {
+                tracing::warn!(
+                    validator = self.my_index,
+                    view = assembly.header.view,
+                    error = %e,
+                    "rejecting reconstructed ProposeAccidentalComputer"
+                );
+                return;
+            }
+            self.ac_metrics
+                .ac_proposals_verified
+                .fetch_add(1, Ordering::Relaxed);
         }
         self.compact_metrics
             .compact_propose_reconstruct
@@ -8475,6 +8728,7 @@ mod tests {
             pq_txs_root: tx_list_root(PQ_TX_LIST_ROOT_DOMAIN, 2, &pq_txs),
             batch_vision_root: [0, 0],
             total_fees: 0,
+            post_state_mode: AcPostStateMode::ProvisionalCommitment,
         };
         let proof = prove_accidental_computer_with_pq_txs(stmt, binding, &pq_txs).expect("prove AC");
         (
@@ -9773,5 +10027,104 @@ mod tests {
         // ESCROW_VIEW_BIT must be rejected by replicated handle_notarize/finalize/nullify.
         actor.handle_notarize(ESCROW_VIEW_BIT | 0, 0, [0u8; 32], vec![]);
         assert!(actor.notarizes.is_empty());
+    }
+
+    #[test]
+    fn test_persist_hwm_fsync_failure_leaves_pruned_below_view_unmutated() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "penumbra-hwm-prune-fail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let chain_id = blake3_hash(b"hwm-prune-fail", b"v1");
+        let (mut actor, _, _) =
+            mk_ac_test_actor(0, chain_id, AccidentalComputerEpochConfig::default());
+        actor.view = MAX_HWM_RETAINED_VIEWS as u64 + 50;
+        actor.hwm.pruned_below_view = 5;
+        actor.hwm.proposed_views.insert(10, true);
+        // Point hwm_path at a directory so write_atomic_fsync fails deterministically.
+        actor.hwm_path = Some(tmp_dir.clone());
+
+        assert!(actor.persist_hwm_fsync().is_err());
+        assert_eq!(
+            actor.hwm.pruned_below_view, 5,
+            "failed persist_hwm_fsync must NOT advance in-memory pruned_below_view"
+        );
+        assert!(
+            actor.hwm.proposed_views.contains_key(&10),
+            "failed persist_hwm_fsync must NOT drop in-memory vote entries"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ac_dedup_and_mismatched_batch_fields_rejected() {
+        let chain_id = blake3_hash(b"ac-dedup-batch", b"v1");
+        let cfg_active = AccidentalComputerEpochConfig {
+            activation_epoch: Some(0),
+            prove_budget_ms: 800,
+            max_pq_txs: 64,
+        };
+        let (mut actor, _, prev_app_hash) = mk_ac_test_actor(0, chain_id, cfg_active);
+        let (hdr, slot, v1_ids, pq_ids, shard, proof, sd) =
+            mk_ac_proposal_bundle(&actor, b"tx-ac-dedup", 1, 0, chain_id, prev_app_hash);
+
+        // 1. First ProposeAccidentalComputer with missing tx enters pending_compact and sends 1 pull.
+        //    ac_proposals_verified MUST remain 0 until pq_txs are resolved and verified.
+        actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr.clone(),
+            slot,
+            v1_ids.clone(),
+            pq_ids.clone(),
+            shard.clone(),
+            Box::new(proof.clone()),
+            Some(sd.clone()),
+        );
+        assert!(actor.seen_compact_digest_by_view.contains_key(&hdr.view));
+        assert!(actor.pending_compact.contains_key(&hdr.view));
+        assert_eq!(
+            actor.compact_metrics.request_proposal_txs_sent.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            actor.ac_metrics.ac_proposals_verified.load(Ordering::Relaxed),
+            0
+        );
+
+        // 2. Duplicate / conflicting ProposeAccidentalComputer for the same view MUST be ignored.
+        actor.handle_propose_accidental_computer(
+            Some(0),
+            hdr.clone(),
+            slot,
+            v1_ids.clone(),
+            pq_ids.clone(),
+            shard.clone(),
+            Box::new(proof.clone()),
+            Some(sd.clone()),
+        );
+        assert_eq!(
+            actor.compact_metrics.request_proposal_txs_sent.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            actor.ac_metrics.ac_proposals_verified.load(Ordering::Relaxed),
+            0
+        );
+
+        // 3. Tampered batch_vision_root or total_fees MUST fail verify_resolved_ac_proof.
+        let mut bad_bvr_proof = proof.clone();
+        bad_bvr_proof.statement.batch_vision_root[0] ^= 1;
+        assert!(actor
+            .verify_resolved_ac_proof(&hdr, slot, &shard, &bad_bvr_proof, &[], Some(&sd))
+            .is_err());
+        let mut bad_fee_proof = proof;
+        bad_fee_proof.statement.total_fees = bad_fee_proof.statement.total_fees.saturating_add(1);
+        assert!(actor
+            .verify_resolved_ac_proof(&hdr, slot, &shard, &bad_fee_proof, &[], Some(&sd))
+            .is_err());
     }
 }

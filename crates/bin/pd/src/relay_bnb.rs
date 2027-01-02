@@ -250,7 +250,7 @@ async fn scan_and_relay_bsc_deposits(
         .try_into()
         .map_err(|_| anyhow::anyhow!("vault_address must be 20 bytes"))?;
     let from_block = match load_scan_cursor("bsc") {
-        Some(cursor) => cursor.saturating_add(1).min(finalized_block),
+        Some(cursor) => cursor.saturating_add(1),
         None => finalized_block.saturating_sub(opts.scan_blocks),
     };
     if from_block > finalized_block {

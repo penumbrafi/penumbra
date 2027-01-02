@@ -338,6 +338,16 @@ pub struct EddyV2SecretKeyShare {
     pub share_commitment: Hash32,
 }
 
+impl Drop for EddyV2SecretKeyShare {
+    fn drop(&mut self) {
+        for word in self.s_j.iter_mut() {
+            // SAFETY: `word` is a valid, aligned, uniquely borrowed mutable reference to a `u64`.
+            unsafe { core::ptr::write_volatile(word, 0u64) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl EddyV2SecretKeyShare {
     /// Compute the deterministic commitment bound to this validator's share.
     pub fn compute_share_commitment(
@@ -1875,5 +1885,17 @@ mod tests {
             decrypt(&params, &pk, &sum2, 0, &partials, 4).expect("decrypt"),
             80_235
         );
+    }
+
+    #[test]
+    fn test_eddy_v2_secret_key_share_drop_smoke() {
+        let params = EddyV2Params::default();
+        let mut rng = test_rng(0xE2_0007);
+        let (_pk, mut sk_shares) =
+            keygen_simulated_for_tests(&params, 2, 2, 0, &mut rng).expect("keygen");
+        let sk = sk_shares.pop().expect("share");
+        assert_eq!(sk.s_j.len(), params.d);
+        drop(sk);
+        drop(sk_shares);
     }
 }

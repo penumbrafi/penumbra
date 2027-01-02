@@ -145,12 +145,14 @@ pub struct SimplexFinalityProof {
     pub finalizations: Vec<(u32, Vec<u8>)>,
 }
 
-/// Verify a `> 2/3` stake-weighted PQ Simplex finality certificate against `validators`.
+/// Verify a `> 2/3` stake-weighted PQ Simplex finality certificate against `validators`,
+/// binding header signatures to `chain_id_hash` to prevent cross-chain replay.
 ///
 /// Returns the authenticated `header.app_state_root` on success.
 pub fn verify_simplex_finality(
     proof: &SimplexFinalityProof,
     validators: &[ValidatorEntry],
+    chain_id_hash: &[u8; 32],
 ) -> Result<Hash32, VerifyError> {
     if validators.is_empty() {
         return Err(VerifyError::EmptyValidatorSet);
@@ -170,6 +172,9 @@ pub fn verify_simplex_finality(
     }
     let quorum_power: u128 = (total_power * 2) / 3 + 1;
     let view = proof.header.view;
+    if view >= (1u64 << 62) {
+        return Err(VerifyError::ViewOutOfEpoch);
+    }
 
     // 1. Decode, deduplicate, and check >2/3 stake for NotarizeVotes.
     if proof.notarizations.len() > validators.len()
@@ -231,8 +236,8 @@ pub fn verify_simplex_finality(
         return Err(VerifyError::InsufficientQuorum);
     }
 
-    // 3. Batch-verify all NotarizeVotes against the canonical header digest.
-    let digest = proof.header.digest()?;
+    // 3. Batch-verify all NotarizeVotes against the chain-ID-bound header digest.
+    let digest = proof.header.digest_for_chain(chain_id_hash)?;
     let regs: Vec<EpochRegistration> = validators.iter().map(|v| v.registration()).collect();
     let items: Vec<(&EpochRegistration, &NotarizeVote)> = parsed_not
         .iter()
@@ -266,8 +271,9 @@ pub struct BridgePacketProof {
 pub fn verify_bridge_packet_against_app_root(
     packet: &BridgePacketProof,
     validators: &[ValidatorEntry],
+    chain_id_hash: &[u8; 32],
 ) -> Result<(SimplexHeader, Vec<u8>, Vec<u8>), VerifyError> {
-    let app_state_root = verify_simplex_finality(&packet.finality, validators)?;
+    let app_state_root = verify_simplex_finality(&packet.finality, validators, chain_id_hash)?;
     verify_qmdb_inclusion(&app_state_root, &packet.key, &packet.value, &packet.qmdb_proof)?;
     Ok((
         packet.finality.header.clone(),
@@ -283,8 +289,9 @@ pub fn verify_bridge_packet_with_qmdb_root(
     packet: &BridgePacketProof,
     validators: &[ValidatorEntry],
     expected_qmdb_root: &Hash32,
+    chain_id_hash: &[u8; 32],
 ) -> Result<(SimplexHeader, Vec<u8>, Vec<u8>), VerifyError> {
-    let app_state_root = verify_simplex_finality(&packet.finality, validators)?;
+    let app_state_root = verify_simplex_finality(&packet.finality, validators, chain_id_hash)?;
     if app_state_root != *expected_qmdb_root {
         return Err(VerifyError::RootMismatch);
     }
@@ -308,13 +315,14 @@ pub fn verify_bridge_packet_with_qmdb_root(
 pub fn verify_bridge_packet_bytes(
     payload: &[u8],
     validators: &[ValidatorEntry],
+    chain_id_hash: &[u8; 32],
 ) -> Result<(SimplexHeader, Vec<u8>, Vec<u8>), VerifyError> {
     if payload.len() > MAX_BRIDGE_PACKET_PROOF_BYTES {
         return Err(VerifyError::PayloadTooLarge);
     }
     let packet: BridgePacketProof =
         postcard::from_bytes(payload).map_err(|_| VerifyError::CodecError)?;
-    verify_bridge_packet_against_app_root(&packet, validators)
+    verify_bridge_packet_against_app_root(&packet, validators, chain_id_hash)
 }
 
 /// Pinned operator entry for post-quantum Bonsai-160 threshold custody quorum verification.
@@ -398,7 +406,7 @@ mod tests {
             finalizations: vec![],
         };
         assert_eq!(
-            verify_simplex_finality(&proof, &validators),
+            verify_simplex_finality(&proof, &validators, &[0x01; 32]),
             Err(VerifyError::DuplicateSigner)
         );
         let ops = vec![BonsaiOperator {
@@ -434,9 +442,40 @@ mod tests {
             finalizations: vec![],
         };
         assert_eq!(
-            verify_simplex_finality(&proof, &[v, v]),
+            verify_simplex_finality(&proof, &[v, v], &[0x01; 32]),
             Err(VerifyError::DuplicateSigner)
         );
+    }
+
+    #[test]
+    fn verify_simplex_finality_rejects_reserved_escrow_view() {
+        let v = ValidatorEntry {
+            validator_id: [7u8; 16],
+            base_view: 0,
+            upper_depth: 4,
+            epoch_root: [8u8; 16],
+            voting_power: 10,
+        };
+        for bad_view in [1u64 << 62, (1u64 << 62) + 1, u64::MAX] {
+            let proof = SimplexFinalityProof {
+                header: SimplexHeader {
+                    height: 1,
+                    view: bad_view,
+                    parent_hash: [0u8; 32],
+                    app_state_root: [0u8; 32],
+                    zoda_root: [0u8; 32],
+                    da_payload_bytes: 0,
+                    tx_count: 0,
+                },
+                notarizations: vec![],
+                finalizations: vec![],
+            };
+            assert_eq!(
+                verify_simplex_finality(&proof, &[v], &[0x01; 32]),
+                Err(VerifyError::ViewOutOfEpoch),
+                "expected ViewOutOfEpoch for view {bad_view}"
+            );
+        }
     }
 
     #[test]

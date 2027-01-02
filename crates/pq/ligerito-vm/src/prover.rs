@@ -600,7 +600,7 @@ fn pack_witness(
                     limbs.push(T::from(l));
                 }
             }
-            let mask_coeffs: Vec<[F; 3]> = (0..mask_polys)
+            let mut mask_coeffs: Vec<[F; 3]> = (0..mask_polys)
                 .map(|_| [random_f(rng), random_f(rng), random_f(rng)])
                 .collect();
             for c in &mask_coeffs {
@@ -610,9 +610,17 @@ fn pack_witness(
                     }
                 }
             }
-            let poly = ligerito::pack_zk_poly(zk, &[], &limbs, rng)
-                .map_err(|e| VmError::PcsError(format!("pack_zk_poly failed: {e:?}")))?;
+            let poly_res = ligerito::pack_zk_poly(zk, &[], &limbs, rng)
+                .map_err(|e| VmError::PcsError(format!("pack_zk_poly failed: {e:?}")));
             zeroize_slice(&mut limbs, T::zero());
+            let poly = match poly_res {
+                Ok(p) => p,
+                Err(e) => {
+                    zeroize_slice(&mut eval_u, F::zero());
+                    zeroize_slice(&mut mask_coeffs, [F::zero(); 3]);
+                    return Err(e);
+                }
+            };
             Ok((poly, eval_u, blind, mask_coeffs))
         }
     }

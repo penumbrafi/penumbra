@@ -376,7 +376,17 @@ impl PqKemEncryptedMemo {
     /// Decode if and only if `raw` begins with `MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC` (`P2K2`).
     pub fn from_v2_envelope_bytes(raw: &[u8]) -> Option<Result<Self, MemoError>> {
         let rest = raw.strip_prefix(&MLKEM768_DIVERSIFIED_ENVELOPE_MAGIC)?;
-        Some(postcard::from_bytes(rest).map_err(|_| MemoError::CodecError))
+        Some(
+            postcard::take_from_bytes::<Self>(rest)
+                .map_err(|_| MemoError::CodecError)
+                .and_then(|(val, trailing)| {
+                    if !trailing.is_empty() {
+                        Err(MemoError::CodecError)
+                    } else {
+                        Ok(val)
+                    }
+                }),
+        )
     }
 }
 
@@ -410,6 +420,14 @@ mod tests {
         let decoded = PqKemEncryptedMemo::from_v2_envelope_bytes(&wire)
             .expect("magic present")
             .expect("decode v2");
+
+        // Trailing bytes after P2K2 envelope must be rejected.
+        let mut wire_trailing = wire.clone();
+        wire_trailing.push(0x00);
+        assert_eq!(
+            PqKemEncryptedMemo::from_v2_envelope_bytes(&wire_trailing),
+            Some(Err(MemoError::CodecError))
+        );
 
         assert_eq!(
             decoded

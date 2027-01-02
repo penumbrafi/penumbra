@@ -1229,7 +1229,8 @@ fn atomic_write_fsync_mode(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     if !parent_dir.as_os_str().is_empty() {
-        let _ = std::fs::create_dir_all(parent_dir);
+        std::fs::create_dir_all(parent_dir)
+            .map_err(|e| format!("create parent dir {}: {e}", parent_dir.display()))?;
     }
     let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fname = path
@@ -1250,8 +1251,15 @@ fn atomic_write_fsync_mode(
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        if let Ok(dir) = std::fs::File::open(parent_dir) {
-            let _ = dir.sync_all();
+        #[cfg(unix)]
+        {
+            let sync_dir = if parent_dir.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent_dir
+            };
+            let dir = std::fs::File::open(sync_dir)?;
+            dir.sync_all()?;
         }
         Ok(())
     })();
@@ -1289,9 +1297,57 @@ async fn read_bounded_response_bytes(
     Ok(buf)
 }
 
+fn load_compute_market_legacy_file(
+    compute_state_path: &std::path::Path,
+) -> Result<Option<penumbra_pq_pool::ComputeMarket>> {
+    match std::fs::read(compute_state_path) {
+        Ok(bytes) => match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
+            Ok(m) => Ok(Some(m)),
+            // never start an empty market over a file we could not read: credits would lose backing
+            Err(e) => anyhow::bail!("cannot decode {}: {e}", compute_state_path.display()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => anyhow::bail!("cannot read {}: {e}", compute_state_path.display()),
+    }
+}
+
+fn load_pq_pool_legacy_file(pq_state_path: &std::path::Path) -> Result<PqShieldedPool> {
+    match std::fs::read(pq_state_path) {
+        Ok(bytes) => match PqShieldedPool::from_postcard_compat(&bytes) {
+            Some(restored) => {
+                tracing::info!(
+                    path = %pq_state_path.display(),
+                    notes = restored.state_tree.len(),
+                    epoch = restored.nullifiers.current_epoch,
+                    "restored persisted penumbra-2 PqShieldedPool state from legacy disk file"
+                );
+                Ok(restored)
+            }
+            None => anyhow::bail!(
+                "cannot decode {}: corrupt PqShieldedPool postcard",
+                pq_state_path.display()
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PqShieldedPool::new()),
+        Err(e) => anyhow::bail!("cannot read {}: {e}", pq_state_path.display()),
+    }
+}
+
+fn load_encrypted_notes(path: &std::path::Path) -> Result<Vec<PqEncryptedNoteEntry>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s)
+            .with_context(|| format!("cannot decode {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 fn persist_pq_pool_fsync(path: &std::path::Path, bytes: &[u8]) {
     if let Err(e) = atomic_write_fsync(path, bytes) {
-        tracing::warn!(path = %path.display(), error = %e, "failed atomic persistence");
+        fatal_exit(&format!(
+            "fatal: atomic persistence failed for {}: {e}",
+            path.display()
+        ));
     }
 }
 
@@ -3852,9 +3908,22 @@ fn sign_proxy_quorum_monotonic(
     const PROXY_UPPER_DEPTH: usize = 2; // 4 subtrees * 32 views = 128 views per proxy EpochTree
     const PROXY_EPOCH_VIEWS: u64 = 128;
 
-    let view = g.proxy_view | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    assert!(
+        g.proxy_view >= penumbra_consensus_simplex::ESCROW_VIEW_BIT
+            && (g.proxy_view & (1u64 << 63)) == 0,
+        "proxy_view out of reserved escrow domain: {:#x}",
+        g.proxy_view
+    );
+    let view = g.proxy_view;
     let seq = g.proxy_view & !penumbra_consensus_simplex::ESCROW_VIEW_BIT;
-    g.proxy_view = seq.saturating_add(1) | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
+    let next_seq = seq
+        .checked_add(1)
+        .expect("proxy_view sequence overflow");
+    assert!(
+        next_seq < penumbra_consensus_simplex::ESCROW_VIEW_BIT,
+        "proxy_view sequence exhausted escrow domain: {next_seq:#x}"
+    );
+    g.proxy_view = next_seq | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
     let base_view = ((seq / 32) * 32) | penumbra_consensus_simplex::ESCROW_VIEW_BIT;
 
     let mut sigs = Vec::with_capacity(indices.len());
@@ -4506,12 +4575,14 @@ async fn handle_evm_withdrawal_proof(
     );
     let validators = crate::bridge_proofs::validator_entries_from_public(&g.active_validator_entries)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", g.chain_id.as_bytes());
     let (packet_proof_bytes, app_root) = crate::bridge_proofs::build_and_verify_bridge_packet_proof(
         blk,
         &host_proof,
         wd.qmdb_key.as_bytes().to_vec(),
         pkt_payload.into_bytes(),
         &validators,
+        &chain_id_hash,
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({
@@ -6309,12 +6380,16 @@ struct PersistedGovVoteSnapshotsV2 {
     scopes: BTreeMap<u64, PersistedScopeSnapshotV2>,
 }
 
-fn load_gov_vote_snapshots(path: &std::path::Path) -> PersistedGovVoteSnapshotsV2 {
-    let Ok(bytes) = std::fs::read(path) else {
-        return PersistedGovVoteSnapshotsV2::default();
+fn load_gov_vote_snapshots(path: &std::path::Path) -> Result<PersistedGovVoteSnapshotsV2, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedGovVoteSnapshotsV2::default());
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     if let Ok(v2) = postcard::from_bytes::<PersistedGovVoteSnapshotsV2>(&bytes) {
-        return v2;
+        return Ok(v2);
     }
     // Backwards-compatible migration from legacy per-scope duplicated format.
     if let Ok(legacy) = postcard::from_bytes::<BTreeMap<u64, PersistedGovVoteSnapshot>>(&bytes) {
@@ -6334,15 +6409,15 @@ fn load_gov_vote_snapshots(path: &std::path::Path) -> PersistedGovVoteSnapshotsV
                 },
             );
         }
-        return PersistedGovVoteSnapshotsV2 {
+        return Ok(PersistedGovVoteSnapshotsV2 {
             shared_ordered_nfs: shared,
             scopes,
-        };
+        });
     }
-    PersistedGovVoteSnapshotsV2::default()
+    Err(format!("cannot decode {}: invalid governance vote snapshots", path.display()))
 }
 
-fn save_gov_vote_snapshots(g: &PqBridgeState) {
+fn save_gov_vote_snapshots(g: &PqBridgeState) -> Result<(), String> {
     let mut shared_ordered_nfs: Vec<[u8; 32]> = Vec::new();
     let mut scopes: BTreeMap<u64, PersistedScopeSnapshotV2> = BTreeMap::new();
     for (&scope, (leaf_count, edge_hashes)) in &g.pool.gov_registry.snapshot_tree_meta {
@@ -6369,17 +6444,17 @@ fn save_gov_vote_snapshots(g: &PqBridgeState) {
         shared_ordered_nfs,
         scopes,
     };
-    if let Ok(bytes) = postcard::to_allocvec(&payload) {
-        let _ = atomic_write_fsync(&g.gov_vote_snapshots_path, &bytes);
-    }
+    let bytes = postcard::to_allocvec(&payload)
+        .map_err(|e| format!("encode gov vote snapshots: {e}"))?;
+    atomic_write_fsync(&g.gov_vote_snapshots_path, &bytes)
 }
 
 fn rehydrate_and_ensure_gov_vote_snapshots(
     g: &mut PqBridgeState,
     mainnet_mode: bool,
     is_replicated_p2p: bool,
-) {
-    let persisted = load_gov_vote_snapshots(&g.gov_vote_snapshots_path);
+) -> Result<(), String> {
+    let persisted = load_gov_vote_snapshots(&g.gov_vote_snapshots_path)?;
     let mut imt_cache: BTreeMap<usize, penumbra_pq_pool::IndexedNullifierTree> = BTreeMap::new();
     for (scope, snap) in persisted.scopes {
         let expected_nf_root = g
@@ -6422,7 +6497,7 @@ fn rehydrate_and_ensure_gov_vote_snapshots(
     // In replicated P2P or mainnet mode, never mutate consensus-committed `gov_registry`
     // from local disk state during startup — only rehydrate IMT caches matching committed roots.
     if mainnet_mode || is_replicated_p2p {
-        return;
+        return Ok(());
     }
     let mut dirty = false;
 
@@ -6464,8 +6539,9 @@ fn rehydrate_and_ensure_gov_vote_snapshots(
     }
 
     if dirty {
-        save_gov_vote_snapshots(g);
+        save_gov_vote_snapshots(g)?;
     }
+    Ok(())
 }
 
 fn build_gov_payload(g: &PqBridgeState) -> serde_json::Value {
@@ -6643,7 +6719,12 @@ async fn handle_lqt_vote_witness_bucket(
     {
         let start_h = g.height.max(1);
         g.pool.register_lqt_epoch_snapshot(q.epoch, start_h);
-        save_gov_vote_snapshots(&g);
+        if let Err(e) = save_gov_vote_snapshots(&g) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to persist LQT epoch snapshot: {e}"),
+            ));
+        }
     }
     let &(snapshot_anchor, snapshot_nf_root, start_height) = g
         .pool
@@ -6852,7 +6933,12 @@ async fn handle_gov_create_proposal(
         start_height.saturating_add(100_000),
         None,
     );
-    save_gov_vote_snapshots(&g);
+    if let Err(e) = save_gov_vote_snapshots(&g) {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to persist governance vote snapshot: {e}"),
+        ));
+    }
     if let Err(e) = save_gov_proposals(&g.gov_proposals_path, &g.gov_proposals) {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -17043,6 +17129,7 @@ pub async fn run_simplex_node(
         .with_context(|| format!("failed to create {}", rocksdb_dir.display()))?;
 
     let mainnet_mode = is_mainnet_mode(&chain_id, unsafe_devnet);
+    let startup_chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", chain_id.as_bytes());
     reject_mainnet_consensus_env_overrides(mainnet_mode)?;
     let simplex_epoch_state_path = data_dir.join("simplex_epoch_state.json");
     let persisted_simplex_epoch = if p2p_opts.is_none() && observer_opts.is_none() {
@@ -17155,14 +17242,12 @@ pub async fn run_simplex_node(
         let initial_base_view = initial_epoch.saturating_mul(512);
         let seeds: Vec<[u8; 32]> = (0..validators)
             .map(|i| {
-                if initial_epoch == 0 {
-                    [0x10u8 + i as u8; 32]
-                } else {
-                    blake3_hash(
-                        b"penumbra2-simplex-epoch-seed",
-                        format!("{i}:{initial_epoch}").as_bytes(),
-                    )
-                }
+                let base_seed = [0x10u8.wrapping_add(i as u8); 32];
+                penumbra_consensus_simplex::epoch_seed_for_chain(
+                    &base_seed,
+                    initial_epoch,
+                    &startup_chain_id_hash,
+                )
             })
             .collect();
         let nodes: Vec<SimplexValidatorNode> = seeds
@@ -17574,14 +17659,8 @@ pub async fn run_simplex_node(
             Ok(m) => Some(m),
             Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/compute_snapshot: {e}"),
         }
-    } else if let Ok(bytes) = std::fs::read(&compute_state_path) {
-        match postcard::from_bytes::<penumbra_pq_pool::ComputeMarket>(&bytes) {
-            Ok(m) => Some(m),
-            // never start an empty market over a file we could not read: credits would lose backing
-            Err(e) => anyhow::bail!("cannot decode {}: {e}", compute_state_path.display()),
-        }
     } else {
-        None
+        load_compute_market_legacy_file(&compute_state_path)?
     };
     let loaded_da_pins: Option<penumbra_pq_pool::DaPinRegistry> = match jmt_da_pins_bytes {
         Some(bytes) => match postcard::from_bytes::<penumbra_pq_pool::DaPinRegistry>(&bytes) {
@@ -17694,48 +17773,20 @@ pub async fn run_simplex_node(
             restored
         }
     } else {
-        match std::fs::read(&pq_state_path)
-            .ok()
-            .and_then(|bytes| PqShieldedPool::from_postcard_compat(&bytes))
-        {
-            Some(mut restored) => {
-                if let Some(ref m) = loaded_compute {
-                    restored.compute = m.clone();
-                }
-                if let Some(ref pins) = loaded_da_pins {
-                    restored.da_pins = pins.clone();
-                }
-                if let Some(ref reg) = loaded_gov_registry {
-                    restored.gov_registry = reg.clone();
-                }
-                if let Some(ref fm) = loaded_fee_market {
-                    restored.fee_market = fm.clone();
-                }
-                tracing::info!(
-                    path = %pq_state_path.display(),
-                    notes = restored.state_tree.len(),
-                    epoch = restored.nullifiers.current_epoch,
-                    "restored persisted penumbra-2 PqShieldedPool state from legacy disk file"
-                );
-                restored
-            }
-            None => {
-                let mut fresh = PqShieldedPool::new();
-                if let Some(ref m) = loaded_compute {
-                    fresh.compute = m.clone();
-                }
-                if let Some(ref pins) = loaded_da_pins {
-                    fresh.da_pins = pins.clone();
-                }
-                if let Some(ref reg) = loaded_gov_registry {
-                    fresh.gov_registry = reg.clone();
-                }
-                if let Some(ref fm) = loaded_fee_market {
-                    fresh.fee_market = fm.clone();
-                }
-                fresh
-            }
+        let mut restored = load_pq_pool_legacy_file(&pq_state_path)?;
+        if let Some(ref m) = loaded_compute {
+            restored.compute = m.clone();
         }
+        if let Some(ref pins) = loaded_da_pins {
+            restored.da_pins = pins.clone();
+        }
+        if let Some(ref reg) = loaded_gov_registry {
+            restored.gov_registry = reg.clone();
+        }
+        if let Some(ref fm) = loaded_fee_market {
+            restored.fee_market = fm.clone();
+        }
+        restored
     };
     pq_pool.ensure_spent_nf_tree_synced();
     let da_pins_dir = data_dir.join("da_pins");
@@ -18728,10 +18779,8 @@ pub async fn run_simplex_node(
     let rollup_exec_proofs_path = data_dir.join("rollup_exec_proofs.json");
     let rollup_exec_proofs_write_lock = Arc::new(Mutex::new(()));
     let restored_rollup_exec_proofs = load_rollup_exec_proofs(&rollup_exec_proofs_path)?;
-    let restored_encrypted_notes: Vec<PqEncryptedNoteEntry> = std::fs::read_to_string(&encrypted_notes_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let restored_encrypted_notes: Vec<PqEncryptedNoteEntry> =
+        load_encrypted_notes(&encrypted_notes_path)?;
     let init_snap = storage.latest_snapshot();
     let initial_app_version = crate::migrate::simplex_upgrade::read_app_version(&init_snap).await;
     let initial_next_upgrade_height =
@@ -18941,7 +18990,8 @@ pub async fn run_simplex_node(
     }));
 
     if let Ok(mut g) = pq_bridge.lock() {
-        rehydrate_and_ensure_gov_vote_snapshots(&mut g, mainnet_mode, replicated_driver.is_some());
+        rehydrate_and_ensure_gov_vote_snapshots(&mut g, mainnet_mode, replicated_driver.is_some())
+            .map_err(|e| anyhow::anyhow!("failed to rehydrate gov vote snapshots: {e}"))?;
     }
 
     // Load persisted multi-timeframe DEX candle rollup archive and catch up from Cnidarium in background.
@@ -22658,6 +22708,7 @@ pub async fn run_simplex_node(
                             simplex_nodes.len(),
                             view + 1,
                             4,
+                            &driver_chain_id_hash,
                         );
                         postcard::to_allocvec(&next_vals).ok().map(|v| {
                             let k = format!("consensus/epochs/{next_ep}").into_bytes();
@@ -22954,6 +23005,7 @@ pub async fn run_simplex_node(
                         k,
                         v,
                         &pre_vals,
+                        &driver_chain_id_hash,
                     )
                     .ok()
                     .map(|(b, _)| (next_ep, b))
@@ -23106,9 +23158,11 @@ pub async fn run_simplex_node(
                         let epoch_idx = view / 512;
                         let mut bpks = Vec::with_capacity(simplex_nodes.len());
                         for (i, node) in simplex_nodes.iter_mut().enumerate() {
-                            let seed = blake3_hash(
-                                b"penumbra2-simplex-epoch-seed",
-                                format!("{i}:{epoch_idx}").as_bytes(),
+                            let base_seed = [0x10u8.wrapping_add(i as u8); 32];
+                            let seed = penumbra_consensus_simplex::epoch_seed_for_chain(
+                                &base_seed,
+                                epoch_idx,
+                                &driver_chain_id_hash,
                             );
                             bpks.push(validator_bonsai_pk_from_seed(&seed));
                             *node = SimplexValidatorNode::new(i, seed, view, 4);
@@ -23225,6 +23279,7 @@ pub async fn run_simplex_node(
                                     k,
                                     v,
                                     &pre_vals,
+                                    &driver_chain_id_hash,
                                 )
                                 .ok()
                                 .map(|(b, _)| (next_epoch, b))
@@ -24307,12 +24362,21 @@ mod pacer_tests {
         assert_eq!(initial_epoch, 3);
         assert_eq!(initial_base_view, 1536);
 
-        let expected = crate::bridge_proofs::next_devnet_epoch_validators(3, 7, 1536, 4);
+        let test_chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", b"penumbra-2-test");
+        let expected = crate::bridge_proofs::next_devnet_epoch_validators(
+            3,
+            7,
+            1536,
+            4,
+            &test_chain_id_hash,
+        );
         assert_eq!(expected.len(), 7);
         for (i, want) in expected.iter().enumerate() {
-            let seed = blake3_hash(
-                b"penumbra2-simplex-epoch-seed",
-                format!("{i}:{initial_epoch}").as_bytes(),
+            let base_seed = [0x10u8.wrapping_add(i as u8); 32];
+            let seed = penumbra_consensus_simplex::epoch_seed_for_chain(
+                &base_seed,
+                initial_epoch,
+                &test_chain_id_hash,
             );
             let node = SimplexValidatorNode::new(i, seed, initial_base_view, 4);
             let id = node.public_identity();
@@ -24320,6 +24384,16 @@ mod pacer_tests {
             assert_eq!(id.epoch_root, want.epoch_root);
             assert_eq!(id.registration.base_view, want.base_view);
         }
+        // Different chain_id_hash MUST yield different validator epoch roots.
+        let other_chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", b"penumbra-2-other");
+        let other = crate::bridge_proofs::next_devnet_epoch_validators(
+            3,
+            7,
+            1536,
+            4,
+            &other_chain_id_hash,
+        );
+        assert_ne!(expected[0].epoch_root, other[0].epoch_root);
     }
 
     #[test]
@@ -24412,8 +24486,9 @@ mod pacer_tests {
         let mut nots = Vec::new();
         let mut fins = Vec::new();
         let mut pub_entries = Vec::new();
+        let chain_id_hash = blake3_hash(b"penumbra2-chain-id-v1", b"penumbra-test-chain");
         for (i, n) in nodes.iter_mut().enumerate() {
-            let d = header.digest();
+            let d = header.digest_for_chain(&chain_id_hash);
             nots.push((i, b64.encode(n.sign_notarize_digest(header.view, &d).to_bytes())));
             fins.push((i, b64.encode(n.sign_finalize_digest(header.view, &d).0.to_bytes())));
             pub_entries.push(ValidatorPublicEntry::from_identity(&n.public_identity()));
@@ -24437,6 +24512,7 @@ mod pacer_tests {
             pk.as_bytes().to_vec(),
             pv.as_bytes().to_vec(),
             &validators,
+            &chain_id_hash,
         )
         .expect("self-verify consensus packet proof");
         assert_eq!(root_out, *qmdb_root);
@@ -24690,5 +24766,51 @@ mod pacer_tests {
                 None => std::env::remove_var(k),
             }
         }
+    }
+
+    #[test]
+    fn test_p2_r3_04_10_p4_r3_14_fail_closed_persistence_loaders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Missing files return empty/fresh defaults.
+        assert!(load_pq_pool_legacy_file(&dir.path().join("missing.pool")).is_ok());
+        assert!(load_compute_market_legacy_file(&dir.path().join("missing.compute"))
+            .unwrap()
+            .is_none());
+        assert!(load_gov_vote_snapshots(&dir.path().join("missing.gov"))
+            .unwrap()
+            .scopes
+            .is_empty());
+        assert!(load_encrypted_notes(&dir.path().join("missing.notes"))
+            .unwrap()
+            .is_empty());
+
+        // Corrupt files fail closed (never silently fall back to empty/default).
+        let bad_pool = dir.path().join("bad.pool");
+        std::fs::write(&bad_pool, b"corrupt-postcard-bytes").unwrap();
+        assert!(load_pq_pool_legacy_file(&bad_pool).is_err());
+
+        let bad_compute = dir.path().join("bad.compute");
+        std::fs::write(&bad_compute, b"corrupt-compute").unwrap();
+        assert!(load_compute_market_legacy_file(&bad_compute).is_err());
+
+        let bad_gov = dir.path().join("bad.gov");
+        std::fs::write(&bad_gov, b"corrupt-gov").unwrap();
+        assert!(load_gov_vote_snapshots(&bad_gov).is_err());
+
+        let bad_notes = dir.path().join("bad.notes");
+        std::fs::write(&bad_notes, b"{bad-json").unwrap();
+        assert!(load_encrypted_notes(&bad_notes).is_err());
+
+        // Non-NotFound I/O errors (e.g., directory path) fail closed.
+        assert!(load_pq_pool_legacy_file(dir.path()).is_err());
+        assert!(load_compute_market_legacy_file(dir.path()).is_err());
+        assert!(load_gov_vote_snapshots(dir.path()).is_err());
+        assert!(load_encrypted_notes(dir.path()).is_err());
+
+        // Atomic write syncs parent dir and round-trips cleanly.
+        let ok_file = dir.path().join("ok.bin");
+        atomic_write_fsync(&ok_file, b"hello").expect("atomic write");
+        assert_eq!(std::fs::read(&ok_file).unwrap(), b"hello");
     }
 }

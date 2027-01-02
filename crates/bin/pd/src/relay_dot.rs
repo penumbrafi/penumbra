@@ -394,7 +394,7 @@ async fn run_one_pass(client: &reqwest::Client, opts: &RelayDotOptions) -> Resul
         if ah_block > 0 && !ah_hash_hex.is_empty() {
             let topic0 = format!("0x{}", hex::encode(shielded_deposit_v2_topic0()));
             let from = match load_scan_cursor("dot") {
-                Some(cursor) => cursor.saturating_add(1).min(ah_block),
+                Some(cursor) => cursor.saturating_add(1),
                 None => ah_block.saturating_sub(200),
             };
             if from > ah_block {

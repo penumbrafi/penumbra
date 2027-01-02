@@ -992,8 +992,16 @@ pub(crate) fn prove_split_grinded_with_rate(
     }
 
     let cfg = prover_cfg_for_rate(log_size, queries, log_inv_rate);
-    let mut poly = pack_zk_poly_fast(&layout, &[], &limbs, &mut rng)?;
+    let poly_res = pack_zk_poly_fast(&layout, &[], &limbs, &mut rng);
     zeroize_slice(&mut limbs, T::zero());
+    let mut poly = match poly_res {
+        Ok(p) => p,
+        Err(e) => {
+            zeroize_slice(&mut eval_u, F::zero());
+            zeroize_slice(&mut mask_coeffs, [F::zero(); 3]);
+            return Err(e);
+        }
+    };
 
     // Row values (Az)_x, (Bz)_x, (Cz)_x plus the 3 virtual blinding rows at M, M+1, M+2.
     let one = F::one();
@@ -1054,12 +1062,12 @@ pub(crate) fn prove_split_grinded_with_rate(
             (0..m0).position(|x| ta[x].mul(&tb[x]) != tc[x])
         };
         if let Some(i) = bad {
-            for buf in [&mut ta, &mut tb, &mut tc] {
-                for slot in buf.iter_mut() {
-                    *slot = F::zero();
-                }
-                core::hint::black_box(buf);
-            }
+            zeroize_slice(&mut ta, F::zero());
+            zeroize_slice(&mut tb, F::zero());
+            zeroize_slice(&mut tc, F::zero());
+            zeroize_slice(&mut poly, T::zero());
+            zeroize_slice(&mut eval_u, F::zero());
+            zeroize_slice(&mut mask_coeffs, [F::zero(); 3]);
             return Err(R1csError::Unsatisfied(i));
         }
     }
@@ -1309,9 +1317,13 @@ fn verify_with_policy_inner(
     if proof.pcs.len() > max_proof_bytes_for_config::<T, F>(&vcfg) {
         return false;
     }
-    let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else {
+    let Ok((pcs, trailing)) = postcard::take_from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs)
+    else {
         return false;
     };
+    if !trailing.is_empty() {
+        return false;
+    }
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
@@ -1401,9 +1413,13 @@ pub fn verify(cs: &Cs, domain: &[u8], context: &[u8], proof: &R1csProof, min_que
     if log_size != proof.log_size || proof.pcs.len() > max_proof_bytes_for_config::<T, F>(&vcfg) {
         return false;
     }
-    let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else {
+    let Ok((pcs, trailing)) = postcard::take_from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs)
+    else {
         return false;
     };
+    if !trailing.is_empty() {
+        return false;
+    }
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(&vcfg, &layout);
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
@@ -1638,9 +1654,13 @@ pub(crate) fn verify_with_cfg(
     let Ok(layout) = ZkLayout::for_config(vcfg, PUBLIC_ROWS) else {
         return false;
     };
-    let Ok(pcs) = postcard::from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs) else {
+    let Ok((pcs, trailing)) = postcard::take_from_bytes::<FinalizedLigeritoProof<T, F>>(&proof.pcs)
+    else {
         return false;
     };
+    if !trailing.is_empty() {
+        return false;
+    }
     let dc = layout.data_cols();
     let n_groups = eval_mask_groups(vcfg, &layout);
     let finals = [fe(proof.a_r), fe(proof.b_r), fe(proof.c_r)];
@@ -2080,8 +2100,16 @@ mod tests {
         let mut huge = proof.clone();
         huge.grind_nonces = vec![0u64; 65];
         assert!(!verify_with_policy(&vcs, b"test", b"ctx", &huge, AdmissionPolicy::Release100));
-        let mut huge_rounds = proof;
+        let mut huge_rounds = proof.clone();
         huge_rounds.rounds = vec![[0u128; 4]; 65];
         assert!(!verify_with_policy(&vcs, b"test", b"ctx", &huge_rounds, AdmissionPolicy::Release100));
+
+        // Trailing bytes appended to R1csProof::pcs MUST be rejected by all verifier paths.
+        let mut trailing = proof;
+        trailing.pcs.push(0x00);
+        assert!(!verify_with_policy(&vcs, b"test", b"ctx", &trailing, AdmissionPolicy::Release100));
+        assert!(!verify(&vcs, b"test", b"ctx", &trailing, Q));
+        let cfg = prover_cfg_for_rate(trailing.log_size, trailing.queries as usize, trailing.log_inv_rate);
+        assert!(!verify_with_cfg(&vcs, &cfg.verifier_config(), b"test", b"ctx", &trailing));
     }
 }

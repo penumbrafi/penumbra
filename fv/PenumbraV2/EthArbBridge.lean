@@ -33,8 +33,11 @@ structure EthPeriodState where
   nextPeriod : Option Nat
   frozen : Bool
 
-/-- Concrete Beacon Sync state mirroring `crates/pq/consensus-simplex/src/eth_light_client.rs`
-    (no `frozen` field; strictly monotonic slot and monotonic budget epoch). -/
+/-- Concrete Beacon Sync state strictly scoped to `crates/pq/consensus-simplex/src/eth_light_client.rs`
+    (no `frozen` field; strictly monotonic finalized slot and monotonic budget epoch).
+    Note: `l2_light_client.rs`'s `BaseLightClient::record_header` and `ArbLightClient::record_header`
+    intentionally cache verified out-of-order historical L2 headers while only advancing
+    `finalized_block_number` when `hdr.l2_block_number > self.finalized_block_number`. -/
 structure BeaconSyncState where
   finalizedSlot : Nat
   currentPeriod : Nat

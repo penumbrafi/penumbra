@@ -68,11 +68,12 @@ fn require_pinned_wum(wum_callee: &[u8; 20]) {
 }
 
 #[inline]
-fn acc_storage_key(epoch: u64, header_digest: &[u8; 32]) -> [u8; 32] {
-    let mut pre = [0u8; 40];
+fn acc_storage_key(epoch: u64, chain_id_hash: &[u8; 32], header_digest: &[u8; 32]) -> [u8; 32] {
+    let mut pre = [0u8; 72];
     pre[..8].copy_from_slice(&epoch.to_le_bytes());
-    pre[8..40].copy_from_slice(header_digest);
-    blake3_hash(b"penumbra2-pvm-acc-v2", &pre)
+    pre[8..40].copy_from_slice(chain_id_hash);
+    pre[40..72].copy_from_slice(header_digest);
+    blake3_hash(b"penumbra2-pvm-acc-v3", &pre)
 }
 
 fn is_packet_processed(packet_id: &[u8; 32]) -> bool {
@@ -162,8 +163,8 @@ fn store_state_compact(state: &BridgeVaultState) {
     HostFnImpl::set_storage(StorageFlags::empty(), &STATE_KEY, &bytes);
 }
 
-fn load_acc(epoch: u64, header_digest: &[u8; 32]) -> Option<PendingHeaderAcc> {
-    let key = acc_storage_key(epoch, header_digest);
+fn load_acc(epoch: u64, chain_id_hash: &[u8; 32], header_digest: &[u8; 32]) -> Option<PendingHeaderAcc> {
+    let key = acc_storage_key(epoch, chain_id_hash, header_digest);
     let mut backing = vec![0u8; MAX_STATE_BYTES];
     let len = {
         let mut out: &mut [u8] = &mut backing;
@@ -178,8 +179,8 @@ fn load_acc(epoch: u64, header_digest: &[u8; 32]) -> Option<PendingHeaderAcc> {
     postcard::from_bytes(&backing[..len]).ok()
 }
 
-fn store_acc(epoch: u64, header_digest: &[u8; 32], acc: &PendingHeaderAcc) {
-    let key = acc_storage_key(epoch, header_digest);
+fn store_acc(epoch: u64, chain_id_hash: &[u8; 32], header_digest: &[u8; 32], acc: &PendingHeaderAcc) {
+    let key = acc_storage_key(epoch, chain_id_hash, header_digest);
     let Ok(bytes) = postcard::to_allocvec(acc) else {
         revert();
     };
@@ -487,16 +488,20 @@ fn exec_accumulate_chunk(state_bytes: &[u8], body: &[u8]) -> ! {
     let Ok(chunk): Result<VoteChunk, _> = postcard::from_bytes(body) else {
         revert();
     };
-    let Ok(digest) = chunk.header.digest() else {
+    let Ok(digest) = chunk.header.digest_for_chain(&state.chain_id_hash) else {
         revert();
     };
-    let existing = load_acc(state.epoch, &digest);
-    let Ok(updated) =
-        verify_and_accumulate_chunk(existing, &chunk, state.epoch, &state.validators)
-    else {
+    let existing = load_acc(state.epoch, &state.chain_id_hash, &digest);
+    let Ok(updated) = verify_and_accumulate_chunk(
+        existing,
+        &chunk,
+        state.epoch,
+        &state.validators,
+        &state.chain_id_hash,
+    ) else {
         revert();
     };
-    store_acc(state.epoch, &digest, &updated);
+    store_acc(state.epoch, &state.chain_id_hash, &digest, &updated);
     let mut out = [0u8; 17];
     let not_sat = updated.not_power.min(u64::MAX as u128) as u64;
     let fin_sat = updated.fin_power.min(u64::MAX as u128) as u64;
@@ -521,7 +526,7 @@ fn exec_settle_chunked_and_mint_wum(state_bytes: &[u8], body: &[u8]) -> ! {
     let Ok(state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
         revert();
     };
-    let Some(acc) = load_acc(state.epoch, &header_digest) else {
+    let Some(acc) = load_acc(state.epoch, &state.chain_id_hash, &header_digest) else {
         revert();
     };
     let Ok(args): Result<QmdbPacketArgs, _> = postcard::from_bytes(&body[52..]) else {
@@ -546,7 +551,7 @@ fn exec_rotate_chunked(state_bytes: &[u8], body: &[u8]) -> ! {
     let Ok(mut state): Result<BridgeVaultState, _> = postcard::from_bytes(state_bytes) else {
         revert();
     };
-    let Some(acc) = load_acc(state.epoch, &header_digest) else {
+    let Some(acc) = load_acc(state.epoch, &state.chain_id_hash, &header_digest) else {
         revert();
     };
     let Ok(args): Result<QmdbPacketArgs, _> = postcard::from_bytes(&body[32..]) else {

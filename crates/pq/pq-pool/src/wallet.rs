@@ -150,8 +150,8 @@ impl PqWalletFile {
     }
 
     pub fn spend_key(&self) -> Result<PqSpendKey, String> {
-        let bytes = hex_decode_32(&self.seed_hex)?;
-        Ok(PqSpendKey::from_seed(bytes))
+        let bytes = zeroize::Zeroizing::new(hex_decode_32(&self.seed_hex)?);
+        Ok(PqSpendKey::from_seed(*bytes))
     }
 
     pub fn default_address(&self) -> Result<PqAddress, String> {
@@ -268,15 +268,18 @@ impl PqWalletFile {
 }
 
 pub fn hex_decode_32(s: &str) -> Result<[u8; 32], String> {
-    if s.len() != 64 || !s.is_ascii() {
-        return Err(format!("expected 64 ASCII hex chars, got {} bytes", s.len()));
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(format!(
+            "expected 64 lowercase ASCII hex chars, got {} bytes",
+            s.len()
+        ));
     }
-    let mut out = [0u8; 32];
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
     for i in 0..32 {
         out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
             .map_err(|_| format!("invalid hex at byte {i}"))?;
     }
-    Ok(out)
+    Ok(*out)
 }
 
 #[cfg(test)]
@@ -343,5 +346,24 @@ mod tests {
 
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn hex_decode_32_enforces_lowercase_ascii_hex() {
+        let valid = "0123456789abcdef".repeat(4);
+        assert!(hex_decode_32(&valid).is_ok());
+
+        // Uppercase hex must be rejected.
+        let upper = "0123456789ABCDEF".repeat(4);
+        assert!(hex_decode_32(&upper).is_err());
+        let mut mixed = valid.clone();
+        mixed.replace_range(10..11, "A");
+        assert!(hex_decode_32(&mixed).is_err());
+
+        // Non-hex ASCII and wrong lengths must be rejected.
+        assert!(hex_decode_32(&"g".repeat(64)).is_err());
+        assert!(hex_decode_32(&"0".repeat(63)).is_err());
+        assert!(hex_decode_32(&"0".repeat(65)).is_err());
+        assert!(hex_decode_32(&format!("{}a", "€".repeat(21))).is_err());
     }
 }

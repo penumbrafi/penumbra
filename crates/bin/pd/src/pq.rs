@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
 };
 use penumbra_consensus_simplex::{
-    reconstruct_and_verify, run_simplex_block_round, spawn_p2p_simplex_node,
+    reconstruct_and_verify, run_simplex_block_round_for_chain, spawn_p2p_simplex_node,
     validator_bonsai_pk_from_seed, verify_bitcoin_deposit, verify_zcash_deposit, BitcoinChainSpec,
     BitcoinNestedEscrowRoom, BitcoinTaprootCommittee, CustodyChain, CustodyEpochInfo, DisputeClaim,
     DisputeVerdictCert, FrostCustodySignature, P2pConsensusHandle, P2pNodeConfig, PqPoolApp,
@@ -218,6 +218,7 @@ struct DevnetState {
     identities: Vec<ValidatorIdentity>,
     custody_info: CustodyEpochInfo,
     zoda_cfg: ZodaConfig,
+    chain_id_hash: Hash32,
     zcash_frost: ZcashFrostCommittee,
     bitcoin_frost: BitcoinTaprootCommittee,
     height: u64,
@@ -275,6 +276,7 @@ impl DevnetState {
                 k: zoda_k,
                 n: n_validators,
             },
+            chain_id_hash: blake3_hash(b"penumbra2-chain-id-v1", b"penumbra-2-devnet"),
             zcash_frost,
             bitcoin_frost,
             height: 0,
@@ -347,10 +349,11 @@ impl DevnetState {
         let next_h = self.height + 1;
         let next_v = self.view;
         let t0 = Instant::now();
-        match run_simplex_block_round(
+        match run_simplex_block_round_for_chain(
             &mut self.app,
             &mut self.nodes,
             &self.identities,
+            &self.chain_id_hash,
             next_h,
             next_v,
             self.last_header_digest,
@@ -361,7 +364,7 @@ impl DevnetState {
                 let block_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 self.height = next_h;
                 self.view += 1;
-                self.last_header_digest = cert.header.digest();
+                self.last_header_digest = cert.header.digest_for_chain(&self.chain_id_hash);
                 self.last_zoda_root = cert.header.zoda_root;
                 self.last_notarize_bytes = cert.notarize_wire_bytes();
                 self.last_finalize_bytes = cert.finalize_wire_bytes();
