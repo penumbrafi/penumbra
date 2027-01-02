@@ -68,12 +68,7 @@ impl PqWalletFile {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            // O_NOFOLLOW across Linux (0o400000) and BSD/macOS (0x0100).
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            const O_NOFOLLOW: i32 = 0o400000;
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            const O_NOFOLLOW: i32 = 0x0100;
-            opts.custom_flags(O_NOFOLLOW);
+            opts.custom_flags(crate::UNIX_O_NOFOLLOW);
         }
         let mut file = opts.open(path).map_err(|e| format!("open wallet: {e}"))?;
         let meta = file.metadata().map_err(|e| format!("stat wallet: {e}"))?;
@@ -106,11 +101,15 @@ impl PqWalletFile {
         );
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = rand::RngCore::next_u64(&mut rand::rngs::OsRng);
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("wallet.json");
-        let tmp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+        let tmp_path = path.with_file_name(format!(
+            "{file_name}.tmp.{}.{seq}.{nonce:016x}",
+            std::process::id()
+        ));
         let write_res = (|| -> Result<(), String> {
             use std::io::Write as _;
             let mut opts = std::fs::OpenOptions::new();
@@ -118,11 +117,7 @@ impl PqWalletFile {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                const O_NOFOLLOW: i32 = 0o400000;
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                const O_NOFOLLOW: i32 = 0x0100;
-                opts.mode(0o600).custom_flags(O_NOFOLLOW);
+                opts.mode(0o600).custom_flags(crate::UNIX_O_NOFOLLOW);
             }
             let mut f = opts
                 .open(&tmp_path)
@@ -146,6 +141,8 @@ impl PqWalletFile {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!("commit wallet file: {e}"));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::sync_parent_dir(path).map_err(|e| format!("sync wallet dir: {e}"))?;
         Ok(())
     }
 

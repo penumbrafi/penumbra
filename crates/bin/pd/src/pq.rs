@@ -343,7 +343,7 @@ impl DevnetState {
 
     fn submit_tx(&mut self, tx_bytes: Vec<u8>) -> PqSubmitTxResponse {
         let first_output_pos = self.app.pool.state_tree.len();
-        let out_count = postcard::from_bytes::<PqTransaction>(&tx_bytes)
+        let out_count = penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&tx_bytes)
             .map(|t| t.body.output_commitments.len())
             .unwrap_or(0);
         let next_h = self.height + 1;
@@ -796,11 +796,29 @@ impl ValidatorPublicEntry {
 
 /// Load a single validator's 32-byte hex private seed from disk (`chmod 0600` recommended).
 pub fn load_validator_seed_file(path: &std::path::Path, mainnet_mode: bool) -> Result<Hash32> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(penumbra_pq_pool::UNIX_O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("open validator seed file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat validator seed file {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "refusing to load non-regular validator seed file {}",
+            path.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(path)
-            .with_context(|| format!("stat validator seed file {}", path.display()))?;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             if mainnet_mode {
@@ -817,11 +835,14 @@ pub fn load_validator_seed_file(path: &std::path::Path, mainnet_mode: bool) -> R
             );
         }
     }
-    let raw = std::fs::read_to_string(path)
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    file.read_to_string(&mut raw)
         .with_context(|| format!("read validator seed file {}", path.display()))?;
     let trimmed = raw.trim().strip_prefix("0x").unwrap_or(raw.trim());
-    let bytes = hex::decode(trimmed)
-        .with_context(|| format!("decode hex seed in {}", path.display()))?;
+    let bytes = zeroize::Zeroizing::new(
+        hex::decode(trimmed)
+            .with_context(|| format!("decode hex seed in {}", path.display()))?,
+    );
     let seed: Hash32 = bytes
         .as_slice()
         .try_into()

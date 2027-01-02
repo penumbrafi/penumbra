@@ -407,9 +407,8 @@ impl SimplexTendermintBridge {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        #[cfg(unix)]
+        penumbra_pq_pool::sync_parent_dir(path)?;
         Ok(())
     }
 

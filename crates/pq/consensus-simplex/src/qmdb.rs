@@ -825,26 +825,24 @@ impl QmdbStore {
                 return Err(e.into());
             }
         };
-        if let Err(e) = fs::rename(&tmp_path, &self.log_path) {
-            drop(reopened);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
         let dir_path = if self.dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
             self.dir.as_path()
         };
         #[cfg(unix)]
-        {
-            let dir_f = File::open(dir_path)?;
-            dir_f.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            if let Ok(dir_f) = File::open(dir_path) {
-                let _ = dir_f.sync_all();
+        let dir_f = match File::open(dir_path) {
+            Ok(f) => f,
+            Err(e) => {
+                drop(reopened);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
             }
+        };
+        if let Err(e) = fs::rename(&tmp_path, &self.log_path) {
+            drop(reopened);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
         }
         self.log_file = reopened;
         let reclaimed = self.total_log_bytes.saturating_sub(new_bytes);
@@ -853,6 +851,19 @@ impl QmdbStore {
         self.bitmap = new_bitmap;
         self.next_loc = new_loc;
         self.total_log_bytes = new_bytes;
+        #[cfg(unix)]
+        {
+            if let Err(e) = dir_f.sync_all() {
+                self.corrupted = true;
+                return Err(e.into());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(dir_f) = File::open(dir_path) {
+                let _ = dir_f.sync_all();
+            }
+        }
         Ok(reclaimed)
     }
 
@@ -890,18 +901,25 @@ impl QmdbStore {
                 return Err(e.into());
             }
         }
-        if let Err(e) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e.into());
-        }
         let shards_dir_path = if self.shards_dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
             self.shards_dir.as_path()
         };
         #[cfg(unix)]
+        let dir_f = match File::open(shards_dir_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
+        #[cfg(unix)]
         {
-            let dir_f = File::open(shards_dir_path)?;
             dir_f.sync_all()?;
         }
         #[cfg(not(unix))]

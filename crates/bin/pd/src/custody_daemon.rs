@@ -254,35 +254,23 @@ async fn read_bounded_custody_json<T: serde::de::DeserializeOwned>(
 }
 
 fn load_or_create_share_seed(path: &Path) -> Result<[u8; 32]> {
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(path)
-                .with_context(|| format!("stat custody share file {}", path.display()))?
-                .permissions()
-                .mode();
-            if (mode & 0o077) != 0 {
-                return Err(anyhow!(
-                    "custody share file {} has insecure permissions {:04o}; expected 0600",
-                    path.display(),
-                    mode & 0o777
-                ));
-            }
+    match penumbra_pq_pool::read_private_file_string(path) {
+        Ok(raw) => {
+            let bytes = Zeroizing::new(
+                hex::decode(raw.trim())
+                    .with_context(|| format!("decode hex share seed in {}", path.display()))?,
+            );
+            let arr: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow!("custody share seed must be exactly 32 bytes"))?;
+            return Ok(arr);
         }
-        let raw = Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read custody share file {}", path.display()))?,
-        );
-        let bytes = Zeroizing::new(
-            hex::decode(raw.trim())
-                .with_context(|| format!("decode hex share seed in {}", path.display()))?,
-        );
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow!("custody share seed must be exactly 32 bytes"))?;
-        return Ok(arr);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("read custody share file {}", path.display()));
+        }
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -461,23 +449,8 @@ impl Drop for LoadedOperatorSecrets {
 }
 
 fn load_operator_secrets(path: &Path) -> Result<LoadedOperatorSecrets> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::metadata(path)
-            .with_context(|| format!("stat custody share file {}", path.display()))?;
-        let mode = meta.permissions().mode();
-        ensure!(
-            mode & 0o077 == 0,
-            "refusing to load custody share file {} with insecure permissions {:o} (must be 0600)",
-            path.display(),
-            mode & 0o777
-        );
-    }
-    let raw = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("read custody share file {}", path.display()))?,
-    );
+    let raw = penumbra_pq_pool::read_private_file_string(path)
+        .with_context(|| format!("read custody share file {}", path.display()))?;
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
         let bundle: OperatorShareBundle = serde_json::from_str(trimmed)
@@ -549,25 +522,9 @@ pub fn init_orchard_zoda_committee(
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create committee out_dir {}", out_dir.display()))?;
 
-    let mut sk = if let Some(vpath) = existing_vault_path {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let meta = std::fs::metadata(vpath)
-                .with_context(|| format!("stat existing vault {}", vpath.display()))?;
-            let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
-                return Err(anyhow!(
-                    "refusing to read existing vault {} with overly permissive mode {:o}; expected 0600",
-                    vpath.display(),
-                    mode
-                ));
-            }
-        }
-        let raw = Zeroizing::new(
-            std::fs::read_to_string(vpath)
-                .with_context(|| format!("read existing vault {}", vpath.display()))?,
-        );
+    let mut sk = Zeroizing::new(if let Some(vpath) = existing_vault_path {
+        let raw = penumbra_pq_pool::read_private_file_string(vpath)
+            .with_context(|| format!("read existing vault {}", vpath.display()))?;
         let parsed: crate::zcash_scanner::PersistedZcashVault = serde_json::from_str(&raw)
             .with_context(|| format!("parse existing vault {}", vpath.display()))?;
         let sk_hex = parsed
@@ -582,15 +539,15 @@ pub fn init_orchard_zoda_committee(
         arr
     } else {
         crate::zcash_scanner::generate_valid_orchard_sk()
-    };
+    });
 
-    let orchard_sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(sk))
+    let orchard_sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(*sk))
         .ok_or_else(|| anyhow!("invalid Orchard spending key"))?;
     let fvk = FullViewingKey::from(&orchard_sk);
     let ufvk = crate::zcash_scanner::encode_orchard_ufvk(&fvk, net_type)
         .map_err(|e| anyhow!("encode Orchard UFVK: {e}"))?;
 
-    let split = split_orchard_sk_for_operators(sk, urls.len(), frost_threshold)
+    let split = split_orchard_sk_for_operators(*sk, urls.len(), frost_threshold)
         .map_err(|e| anyhow!("split Orchard sk: {e}"))?;
     sk.zeroize();
 
@@ -990,26 +947,14 @@ fn frost_round2_digest(
 }
 
 fn load_withdrawal_ledger(path: &Path) -> Result<BTreeMap<String, SignedWithdrawalRecord>> {
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(path)
-            .with_context(|| format!("stat custody withdrawal ledger {}", path.display()))?
-            .permissions()
-            .mode();
-        if (mode & 0o077) != 0 {
-            anyhow::bail!(
-                "custody withdrawal ledger {} has insecure permissions {:04o}; expected 0600",
-                path.display(),
-                mode & 0o777
-            );
+    let raw = match penumbra_pq_pool::read_private_file_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("read custody withdrawal ledger {}", path.display()));
         }
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read custody withdrawal ledger {}", path.display()))?;
+    };
     let map: BTreeMap<String, SignedWithdrawalRecord> = serde_json::from_str(&raw)
         .with_context(|| format!("parse custody withdrawal ledger {}", path.display()))?;
     Ok(map)

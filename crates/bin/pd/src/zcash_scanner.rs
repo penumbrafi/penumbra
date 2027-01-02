@@ -280,49 +280,35 @@ impl ZcashVaultRuntime {
         let path = data_dir.join(format!("zcash_custody_vault_{network_label}.json"));
 
         let (sk, last_scanned_height, routes_hex, seen_nullifiers, minted_notes) =
-            if path.exists() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let meta = std::fs::metadata(&path)
-                        .map_err(|e| format!("stat vault {}: {e}", path.display()))?;
-                    let mode = meta.permissions().mode() & 0o777;
-                    if (mode & 0o077) != 0 {
-                        return Err(format!(
-                            "refusing to load vault {} with overly permissive mode {:o}; expected 0600",
-                            path.display(),
-                            mode
-                        ));
-                    }
+            match penumbra_pq_pool::read_private_file_string(&path) {
+                Ok(raw) => {
+                    let persisted: PersistedZcashVault = serde_json::from_str(&raw)
+                        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+                    let sk_hex = persisted
+                        .sk_hex
+                        .as_deref()
+                        .ok_or_else(|| "persisted vault is watch-only (missing sk_hex)".to_string())?;
+                    let sk_vec = zeroize::Zeroizing::new(
+                        hex::decode(sk_hex.trim())
+                            .map_err(|e| format!("decode vault sk_hex: {e}"))?,
+                    );
+                    let sk = zeroize::Zeroizing::new(
+                        <[u8; 32]>::try_from(sk_vec.as_slice())
+                            .map_err(|_| "vault sk_hex must be 32 bytes".to_string())?,
+                    );
+                    (
+                        *sk,
+                        persisted.last_scanned_height,
+                        persisted.routes,
+                        persisted.seen_nullifiers,
+                        persisted.minted_notes,
+                    )
                 }
-                let raw = zeroize::Zeroizing::new(
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("read {}: {e}", path.display()))?,
-                );
-                let persisted: PersistedZcashVault = serde_json::from_str(&raw)
-                    .map_err(|e| format!("parse {}: {e}", path.display()))?;
-                let sk_hex = persisted
-                    .sk_hex
-                    .as_deref()
-                    .ok_or_else(|| "persisted vault is watch-only (missing sk_hex)".to_string())?;
-                let sk_vec = zeroize::Zeroizing::new(
-                    hex::decode(sk_hex.trim())
-                        .map_err(|e| format!("decode vault sk_hex: {e}"))?,
-                );
-                let sk = zeroize::Zeroizing::new(
-                    <[u8; 32]>::try_from(sk_vec.as_slice())
-                        .map_err(|_| "vault sk_hex must be 32 bytes".to_string())?,
-                );
-                (
-                    *sk,
-                    persisted.last_scanned_height,
-                    persisted.routes,
-                    persisted.seen_nullifiers,
-                    persisted.minted_notes,
-                )
-            } else {
-                let sk = generate_valid_orchard_sk();
-                (sk, 0u32, BTreeMap::new(), BTreeSet::new(), Vec::new())
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let sk = generate_valid_orchard_sk();
+                    (sk, 0u32, BTreeMap::new(), BTreeSet::new(), Vec::new())
+                }
+                Err(e) => return Err(format!("read {}: {e}", path.display())),
             };
 
         let orchard_sk = Option::<SpendingKey>::from(SpendingKey::from_bytes(sk))
@@ -377,44 +363,32 @@ impl ZcashVaultRuntime {
         let ufvk = encode_orchard_ufvk(&fvk, network)?;
         let path = data_dir.join(format!("zcash_watch_vault_{network_label}.json"));
 
-        let (last_scanned_height, routes_hex, seen_nullifiers, minted_notes) = if path.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = std::fs::metadata(&path)
-                    .map_err(|e| format!("stat {}: {e}", path.display()))?
-                    .permissions()
-                    .mode();
-                if (mode & 0o077) != 0 {
-                    return Err(format!(
-                        "watch-only vault {} has insecure permissions {:04o}; expected 0600",
-                        path.display(),
-                        mode & 0o777
-                    ));
+        let (last_scanned_height, routes_hex, seen_nullifiers, minted_notes) =
+            match penumbra_pq_pool::read_private_file_string(&path) {
+                Ok(raw) => {
+                    let persisted: PersistedZcashVault = serde_json::from_str(&raw)
+                        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+                    match persisted.ufvk.as_deref().map(str::trim) {
+                        Some(saved_ufvk) if saved_ufvk == ufvk => {}
+                        _ => {
+                            return Err(
+                                "watch-only vault UFVK missing or mismatch; refusing to overwrite existing scanner state"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    (
+                        persisted.last_scanned_height,
+                        persisted.routes,
+                        persisted.seen_nullifiers,
+                        persisted.minted_notes,
+                    )
                 }
-            }
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| format!("read {}: {e}", path.display()))?;
-            let persisted: PersistedZcashVault = serde_json::from_str(&raw)
-                .map_err(|e| format!("parse {}: {e}", path.display()))?;
-            match persisted.ufvk.as_deref().map(str::trim) {
-                Some(saved_ufvk) if saved_ufvk == ufvk => {}
-                _ => {
-                    return Err(
-                        "watch-only vault UFVK missing or mismatch; refusing to overwrite existing scanner state"
-                            .to_string(),
-                    );
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    (0u32, BTreeMap::new(), BTreeSet::new(), Vec::new())
                 }
-            }
-            (
-                persisted.last_scanned_height,
-                persisted.routes,
-                persisted.seen_nullifiers,
-                persisted.minted_notes,
-            )
-        } else {
-            (0u32, BTreeMap::new(), BTreeSet::new(), Vec::new())
-        };
+                Err(e) => return Err(format!("read {}: {e}", path.display())),
+            };
 
         let ivk_ext = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External));
         let default_addr = fvk.address_at(0u32, Scope::External);
@@ -492,11 +466,9 @@ impl ZcashVaultRuntime {
             drop(file);
             std::fs::rename(&tmp, &self.path)
                 .map_err(|e| format!("rename {}: {e}", self.path.display()))?;
-            if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
+            #[cfg(unix)]
+            penumbra_pq_pool::sync_parent_dir(&self.path)
+                .map_err(|e| format!("fsync parent dir of {}: {e}", self.path.display()))?;
             Ok(())
         })();
         if write_res.is_err() {

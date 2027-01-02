@@ -270,7 +270,7 @@ impl DexCandleStore {
         let Ok(bytes) = std::fs::read(path) else {
             return Self::new();
         };
-        match postcard::from_bytes::<Self>(&bytes) {
+        match penumbra_pq_pool::postcard_from_bytes_exact::<Self>(&bytes) {
             Ok(store) if store.version == DEX_CANDLE_ARCHIVE_VERSION => store,
             Ok(store) => {
                 tracing::warn!(
@@ -523,11 +523,9 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+    #[cfg(unix)]
+    penumbra_pq_pool::sync_parent_dir(path)
+        .with_context(|| format!("fsync parent dir of {}", path.display()))?;
     Ok(())
 }
 

@@ -208,35 +208,28 @@ impl DexIntentStore {
 
     /// Strictly load from disk; returns an empty store only when the file does not exist.
     pub fn load_strict(path: &Path) -> Result<Self, DexIntentError> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            match std::fs::metadata(path) {
-                Ok(meta) => {
-                    let mode = meta.permissions().mode() & 0o777;
-                    if (mode & 0o077) != 0 {
-                        return Err(DexIntentError::Io(format!(
-                            "refusing to load {} with overly permissive mode {:o}; expected 0600",
-                            path.display(),
-                            mode
-                        )));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-                Err(e) => {
-                    return Err(DexIntentError::Io(format!(
-                        "stat dex_intents at {}: {e}",
-                        path.display()
-                    )));
-                }
+        let bytes = match penumbra_pq_pool::read_private_file_bytes(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(DexIntentError::Io(format!(
+                    "read dex_intents at {}: {e}",
+                    path.display()
+                )));
             }
-        }
-        match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map_err(|e| DexIntentError::Io(format!("corrupt dex_intents at {}: {e}", path.display()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(DexIntentError::Io(format!("read dex_intents at {}: {e}", path.display()))),
-        }
+        };
+        let raw = std::str::from_utf8(&bytes).map_err(|e| {
+            DexIntentError::Io(format!(
+                "invalid utf-8 dex_intents at {}: {e}",
+                path.display()
+            ))
+        })?;
+        serde_json::from_str(raw).map_err(|e| {
+            DexIntentError::Io(format!(
+                "corrupt dex_intents at {}: {e}",
+                path.display()
+            ))
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), DexIntentError> {

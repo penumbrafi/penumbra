@@ -95,19 +95,7 @@ struct FillerState {
 
 impl FillerState {
     fn load(path: &Path) -> Self {
-        #[cfg(unix)]
-        if let Ok(meta) = std::fs::metadata(path) {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = meta.permissions().mode();
-            if (mode & 0o077) != 0 {
-                panic!(
-                    "filler state {} has insecure permissions {:04o}; expected 0600",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
-        }
-        match std::fs::read_to_string(path) {
+        match penumbra_pq_pool::read_private_file_string(path) {
             Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
                 panic!("failed to parse filler state {}: {e}", path.display());
             }),
@@ -138,11 +126,8 @@ impl FillerState {
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, path)?;
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if let Ok(dir) = std::fs::File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
+            #[cfg(unix)]
+            penumbra_pq_pool::sync_parent_dir(path)?;
             Ok(())
         })();
         if res.is_err() {
@@ -180,44 +165,8 @@ fn encrypt_note_memo(key: &[u8; 32], denom: &str, note: &PqNote) -> Result<Strin
 }
 
 fn load_or_create_seed(path: &Path) -> Result<[u8; 32]> {
-    use std::io::Read as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    match opts.open(path) {
-        Ok(mut file) => {
-            let meta = file
-                .metadata()
-                .with_context(|| format!("stat seed file {}", path.display()))?;
-            if !meta.file_type().is_file() {
-                return Err(anyhow::anyhow!(
-                    "refusing to load non-regular seed file {}",
-                    path.display()
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let mode = meta.permissions().mode();
-                if (mode & 0o077) != 0 {
-                    return Err(anyhow::anyhow!(
-                        "seed file {} has insecure permissions {:04o}; expected 0600",
-                        path.display(),
-                        mode & 0o777
-                    ));
-                }
-            }
-            let mut raw = zeroize::Zeroizing::new(String::new());
-            file.read_to_string(&mut raw)
-                .with_context(|| format!("read seed file {}", path.display()))?;
+    match penumbra_pq_pool::read_private_file_string(path) {
+        Ok(raw) => {
             let bytes = zeroize::Zeroizing::new(
                 hex_to_bytes(raw.trim()).map_err(|_| anyhow::anyhow!("invalid seed file hex"))?,
             );
@@ -229,7 +178,7 @@ fn load_or_create_seed(path: &Path) -> Result<[u8; 32]> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(e).with_context(|| format!("open seed file {}", path.display()));
+            return Err(e).with_context(|| format!("read seed file {}", path.display()));
         }
     }
     if let Some(parent) = path.parent() {
@@ -327,7 +276,7 @@ async fn scan_inbox_notes(
             let Ok(memo_bytes) = hex_to_bytes(memo_hex) else {
                 continue;
             };
-            let Ok(memo) = postcard::from_bytes::<PqEncryptedMemo>(&memo_bytes) else {
+            let Ok(memo) = penumbra_pq_pool::postcard_from_bytes_exact::<PqEncryptedMemo>(&memo_bytes) else {
                 continue;
             };
             for key in &candidate_keys {
@@ -340,7 +289,7 @@ async fn scan_inbox_notes(
                 let Ok(note_raw) = hex_to_bytes(&payload.note_hex) else {
                     continue;
                 };
-                let Ok(note) = postcard::from_bytes::<PqNote>(&note_raw) else {
+                let Ok(note) = penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&note_raw) else {
                     continue;
                 };
                 // Cross-asset spoofing protection: verify payload.denom hashes to note.asset_id!
@@ -617,7 +566,7 @@ async fn try_fill_intent(
         let Ok(raw) = hex_to_bytes(&cand.note_hex) else {
             continue;
         };
-        let Ok(note) = postcard::from_bytes::<PqNote>(&raw) else {
+        let Ok(note) = penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&raw) else {
             continue;
         };
         total_in = total_in.saturating_add(note.amount);
@@ -659,7 +608,7 @@ async fn try_fill_intent(
                 .and_then(|v| v.as_str())
                 .context("witness missing path_hex")?,
         )?;
-        let path: MerklePath = postcard::from_bytes(&path_bytes)
+        let path: MerklePath = penumbra_pq_pool::postcard_from_bytes_exact(&path_bytes)
             .map_err(|e| anyhow::anyhow!("decode MerklePath: {e:?}"))?;
         if let Some(prev_e) = tx_epoch {
             if prev_e != epoch {

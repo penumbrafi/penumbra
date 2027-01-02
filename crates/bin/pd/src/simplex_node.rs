@@ -1481,11 +1481,13 @@ fn remove_wal_durable(wp: &std::path::Path) {
             tracing::error!(path = %wp.display(), error = %e, "failed to remove WAL file");
         }
     }
-    if let Some(parent) = wp.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            if let Err(e) = dir.sync_all() {
-                tracing::warn!(dir = %parent.display(), error = %e, "failed to fsync WAL parent dir after unlink");
-            }
+    let parent = wp
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    if let Ok(dir) = std::fs::File::open(parent) {
+        if let Err(e) = dir.sync_all() {
+            tracing::warn!(dir = %parent.display(), error = %e, "failed to fsync WAL parent dir after unlink");
         }
     }
 }
@@ -1499,7 +1501,7 @@ fn reconcile_pending_qmdb_batch(
     if wal_path.exists() {
         let raw = std::fs::read(&wal_path)
             .with_context(|| format!("read {}", wal_path.display()))?;
-        let wal: PendingQmdbBatch = postcard::from_bytes(&raw)
+        let wal: PendingQmdbBatch = penumbra_pq_pool::postcard_from_bytes_exact(&raw)
             .map_err(|e| anyhow!("corrupt {}: {e:?}", wal_path.display()))?;
         if current_height > 0 && wal.height == current_height {
             let mut qmdb = penumbra_consensus_simplex::QmdbStore::open(data_dir.join("evm_qmdb"))
@@ -2435,23 +2437,9 @@ fn load_v1_validators(data_dir: &std::path::Path, n: usize, create: bool) -> Res
     let mut out = Vec::new();
     for i in 0..n {
         let path = dir.join(format!("validator-{i}.seed"));
-        #[cfg(unix)]
-        if path.exists() {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path)
-                .with_context(|| format!("stat {}", path.display()))?
-                .permissions()
-                .mode();
-            if (mode & 0o077) != 0 {
-                anyhow::bail!(
-                    "validator seed file {} has insecure permissions {:04o}; expected 0600",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
-        }
-        let phrase: SeedPhrase = std::fs::read_to_string(&path)
-            .with_context(|| format!("read {}", path.display()))?
+        let raw = penumbra_pq_pool::read_private_file_string(&path)
+            .with_context(|| format!("read {}", path.display()))?;
+        let phrase: SeedPhrase = raw
             .trim()
             .parse()
             .with_context(|| format!("parse {}", path.display()))?;
@@ -3369,7 +3357,7 @@ async fn handle_pq_submit_tx(
     let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
     // Check canonical + active nullifiers in CheckTx before caching/gossiping!
     let tx_bytes_check = tx_bytes.clone();
-    let decoded_tx = postcard::from_bytes::<PqTransaction>(&tx_bytes_check)
+    let decoded_tx = penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&tx_bytes_check)
         .map_err(|e| format!("decode PqTransaction: {e:?}"));
     let tx = match decoded_tx {
         Ok(t) => t,
@@ -3994,47 +3982,11 @@ fn derive_proxy_seed(
 fn load_proxy_signer_state(
     path: &std::path::Path,
 ) -> Result<Option<PersistedProxySignerState>, String> {
-    use std::io::Read as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    let mut file = match opts.open(path) {
-        Ok(f) => f,
+    let bytes = match penumbra_pq_pool::read_private_file_bytes(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("open proxy signer state {}: {e}", path.display())),
+        Err(e) => return Err(format!("read proxy signer state {}: {e}", path.display())),
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("stat proxy signer state {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing to load non-regular proxy signer state {}",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = meta.permissions().mode();
-        if (mode & 0o077) != 0 {
-            return Err(format!(
-                "refusing to load proxy signer state {} with insecure permissions {:04o}; require 0600",
-                path.display(),
-                mode & 0o777
-            ));
-        }
-    }
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("read proxy signer state {}: {e}", path.display()))?;
     let (state, trailing): (PersistedProxySignerState, _) =
         postcard::take_from_bytes(&bytes)
             .map_err(|e| format!("decode proxy signer state {}: {e:?}", path.display()))?;
@@ -6680,11 +6632,11 @@ fn load_gov_vote_snapshots(path: &std::path::Path) -> Result<PersistedGovVoteSna
         }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    if let Ok(v2) = postcard::from_bytes::<PersistedGovVoteSnapshotsV2>(&bytes) {
+    if let Ok(v2) = penumbra_pq_pool::postcard_from_bytes_exact::<PersistedGovVoteSnapshotsV2>(&bytes) {
         return Ok(v2);
     }
     // Backwards-compatible migration from legacy per-scope duplicated format.
-    if let Ok(legacy) = postcard::from_bytes::<BTreeMap<u64, PersistedGovVoteSnapshot>>(&bytes) {
+    if let Ok(legacy) = penumbra_pq_pool::postcard_from_bytes_exact::<BTreeMap<u64, PersistedGovVoteSnapshot>>(&bytes) {
         let mut shared: Vec<[u8; 32]> = Vec::new();
         let mut scopes = BTreeMap::new();
         for (scope, snap) in legacy {
@@ -11206,7 +11158,7 @@ async fn handle_zcash_flyclient_submit(
         .map(|s| s.trim_start().to_ascii_lowercase().starts_with("application/octet-stream"))
         .unwrap_or(false);
     let proof: crate::zcash_intent_light_client::FlyClientProof = if is_binary {
-        postcard::from_bytes(&body).map_err(|e| {
+        penumbra_pq_pool::postcard_from_bytes_exact(&body).map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 format!("invalid postcard FlyClientProof: {e}"),
@@ -11465,11 +11417,11 @@ async fn handle_fast_bridge_fill(
     if tx_bytes.len() > 512 * 1024 {
         return Err((StatusCode::BAD_REQUEST, "PQ transaction exceeds 512 KB cap".to_string()));
     }
-    let pq_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+    let pq_tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(&tx_bytes)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode PqTransaction: {e:?}")))?;
     let note_bytes = hex::decode(req.recipient_note_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid recipient_note_hex: {e}")))?;
-    let recipient_note: penumbra_pq_pool::PqNote = postcard::from_bytes(&note_bytes)
+    let recipient_note: penumbra_pq_pool::PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&note_bytes)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode recipient note: {e:?}")))?;
 
     // Verify recipient note cryptographically matches the claimed output in the tx BEFORE reserving.
@@ -11563,7 +11515,7 @@ async fn handle_fast_bridge_fill(
     // Pre-verify Ligerito HVZK proof off the lock.
     let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
     let tx_bytes_check = tx_bytes.clone();
-    let tx = postcard::from_bytes::<PqTransaction>(&tx_bytes_check).map_err(|e| {
+    let tx = penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&tx_bytes_check).map_err(|e| {
         (StatusCode::BAD_REQUEST, format!("decode PqTransaction: {e:?}"))
     })?;
     crate::rpc_security::check_public_submit_tx_flows(&tx)
@@ -11780,26 +11732,8 @@ async fn handle_fast_bridge_fill(
 // ---------------------------------------------------------------------------
 
 fn load_or_create_dex_intent_escrow_seed(path: &std::path::Path) -> Result<[u8; 32], anyhow::Error> {
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(path)
-                .with_context(|| format!("stat {}", path.display()))?
-                .permissions()
-                .mode();
-            if (mode & 0o077) != 0 {
-                anyhow::bail!(
-                    "dex_intent_escrow.key {} has insecure permissions {:04o}; expected 0600",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
-        }
-    }
-    match std::fs::read(path) {
-        Ok(raw_bytes) => {
-            let bytes = zeroize::Zeroizing::new(raw_bytes);
+    match penumbra_pq_pool::read_private_file_bytes(path) {
+        Ok(bytes) => {
             if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
                 return Ok(arr);
             }
@@ -11894,7 +11828,7 @@ async fn submit_preverified_pq_tx(
 ) -> std::result::Result<(PqSubmitTxResponse, String), (StatusCode, String)> {
     validate_encrypted_memos(&encrypted_memos)?;
     let preverify_key = blake3_hash(b"penumbra2-pq-preverify", &tx_bytes);
-    let tx_peek = postcard::from_bytes::<PqTransaction>(&tx_bytes)
+    let tx_peek = penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&tx_bytes)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode PqTransaction: {e:?}")))?;
     let (anchor_ok, any_nf_spent, snap_min_profile) = match st.bridge.lock() {
         Ok(g) => (
@@ -12032,7 +11966,7 @@ async fn release_keyed_escrow_note_to(
 ) -> std::result::Result<(String, u64, String, u64), (StatusCode, String)> {
     let escrow_raw = hex::decode(escrow_note_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("bad escrow_note_hex: {e}")))?;
-    let escrow_note: PqNote = postcard::from_bytes(&escrow_raw)
+    let escrow_note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&escrow_raw)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode escrow note: {e:?}")))?;
     let recipient_addr = penumbra_pq_pool::PqAddress::from_penumbra2_string(recipient_pq_addr.trim())
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "invalid recipient_pq_addr".to_string()))?;
@@ -12172,11 +12106,11 @@ async fn handle_dex_intent_submit(
             "PQ transaction exceeds 512 KB cap".to_string(),
         ));
     }
-    let escrow_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+    let escrow_tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(&tx_bytes)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode escrow_tx: {e:?}")))?;
     let note_raw = hex::decode(req.escrow_note_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid escrow_note_hex: {e}")))?;
-    let escrow_note: PqNote = postcard::from_bytes(&note_raw)
+    let escrow_note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&note_raw)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode escrow_note: {e:?}")))?;
 
     let escrow_addr = {
@@ -12318,11 +12252,11 @@ async fn handle_dex_intent_fill(
             "PQ transaction exceeds 512 KB cap".to_string(),
         ));
     }
-    let fill_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+    let fill_tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(&tx_bytes)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode fill_tx: {e:?}")))?;
     let maker_note_raw = hex::decode(req.maker_output_note_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid maker_output_note_hex: {e}")))?;
-    let maker_note: PqNote = postcard::from_bytes(&maker_note_raw)
+    let maker_note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&maker_note_raw)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode maker_note: {e:?}")))?;
 
     let reserved = {
@@ -13219,9 +13153,9 @@ async fn handle_syndicate_rollup_deposit(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid deposit_tx_hex: {e}")))?;
     let note_bytes = hex::decode(req.deposit_note_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid deposit_note_hex: {e}")))?;
-    let dep_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+    let dep_tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(&tx_bytes)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode deposit_tx: {e:?}")))?;
-    let dep_note: PqNote = postcard::from_bytes(&note_bytes)
+    let dep_note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&note_bytes)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode deposit_note: {e:?}")))?;
     let nonce_hex = req.user_nonce_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
         (
@@ -13455,9 +13389,9 @@ async fn handle_syndicate_rollup_add_collator(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid bond_tx_hex: {e}")))?;
         let note_raw = hex::decode(note_hex.trim())
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid bond_note_hex: {e}")))?;
-        let bond_tx: PqTransaction = postcard::from_bytes(&tx_bytes)
+        let bond_tx: PqTransaction = penumbra_pq_pool::postcard_from_bytes_exact(&tx_bytes)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode bond_tx: {e:?}")))?;
-        let bond_note: PqNote = postcard::from_bytes(&note_raw)
+        let bond_note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(&note_raw)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode bond_note: {e:?}")))?;
         if !bond_tx.body.external_flows.is_empty() || !bond_tx.body.swaps.is_empty() {
             return Err((StatusCode::BAD_REQUEST, "bond_tx cannot carry external_flows or swaps".to_string()));
@@ -13788,7 +13722,7 @@ async fn handle_syndicate_rollup_submit_block(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid zk_proof_b64: {e}")))?;
     // Pre-verify statement + full ZK proof before gossiping into Simplex P2P mempool.
     {
-        let parsed: RollupZkProof = postcard::from_bytes(&decoded)
+        let parsed: RollupZkProof = penumbra_pq_pool::postcard_from_bytes_exact(&decoded)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid RollupZkProof: {e:?}")))?;
         let RollupZkProof::LigeritoRv32i(ref p) = parsed;
         let ctx_check = RollupZkVerifyContext {
@@ -16390,7 +16324,7 @@ async fn handle_margin_respond(
     })?;
     let raw = hex::decode(proof_hex.trim())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid r1cs_proof_hex: {e}")))?;
-    let proof: penumbra_pq_pool::r1cs_proof::R1csProof = postcard::from_bytes(&raw)
+    let proof: penumbra_pq_pool::r1cs_proof::R1csProof = penumbra_pq_pool::postcard_from_bytes_exact(&raw)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("decode R1csProof: {e:?}")))?;
     let mut g = st
         .bridge
@@ -18043,7 +17977,7 @@ pub async fn run_simplex_node(
         load_compute_market_legacy_file(&compute_state_path)?
     };
     let loaded_da_pins: Option<penumbra_pq_pool::DaPinRegistry> = match jmt_da_pins_bytes {
-        Some(bytes) => match postcard::from_bytes::<penumbra_pq_pool::DaPinRegistry>(&bytes) {
+        Some(bytes) => match penumbra_pq_pool::postcard_from_bytes_exact::<penumbra_pq_pool::DaPinRegistry>(&bytes) {
             Ok(pins) => Some(pins),
             Err(e) => anyhow::bail!("cannot decode Cnidarium pq_pool/da_pins_snapshot: {e}"),
         },
@@ -18052,7 +17986,7 @@ pub async fn run_simplex_node(
     let loaded_gov_registry: Option<penumbra_pq_pool::GovProposalRegistry> =
         match jmt_gov_registry_bytes {
             Some(bytes) => {
-                match postcard::from_bytes::<penumbra_pq_pool::GovProposalRegistry>(&bytes) {
+                match penumbra_pq_pool::postcard_from_bytes_exact::<penumbra_pq_pool::GovProposalRegistry>(&bytes) {
                     Ok(reg) => Some(reg),
                     Err(e) => {
                         anyhow::bail!("cannot decode Cnidarium pq_pool/gov_registry_snapshot: {e}")
@@ -19075,24 +19009,8 @@ pub async fn run_simplex_node(
 
     let tm_checkpoint_path = data_dir.join("simplex_ibc_checkpoint.json");
     let mut tm_bridge = if let Ok(key_file) = std::env::var("PENUMBRA_VALIDATOR_KEYS_FILE") {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&key_file)
-                .with_context(|| format!("stat PENUMBRA_VALIDATOR_KEYS_FILE {key_file}"))?
-                .permissions()
-                .mode();
-            if (mode & 0o077) != 0 {
-                anyhow::bail!(
-                    "PENUMBRA_VALIDATOR_KEYS_FILE {key_file} has insecure permissions {:04o}; expected 0600",
-                    mode & 0o777
-                );
-            }
-        }
-        let raw = zeroize::Zeroizing::new(
-            std::fs::read_to_string(&key_file)
-                .with_context(|| format!("read PENUMBRA_VALIDATOR_KEYS_FILE {key_file}"))?,
-        );
+        let raw = penumbra_pq_pool::read_private_file_string(std::path::Path::new(&key_file))
+            .with_context(|| format!("read PENUMBRA_VALIDATOR_KEYS_FILE {key_file}"))?;
         #[derive(serde::Deserialize)]
         struct ValKeySpec {
             #[serde(default)]
@@ -20210,11 +20128,11 @@ pub async fn run_simplex_node(
                                                 continue;
                                             };
                                             let Ok(nonce) = decode_hex_32(nonce_hex) else { continue };
-                                            let Ok(dep_tx) = postcard::from_bytes::<PqTransaction>(&deposit_pq_tx_bytes) else { continue };
+                                            let Ok(dep_tx) = penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&deposit_pq_tx_bytes) else { continue };
                                             if !dep_tx.body.external_flows.is_empty() || !dep_tx.body.swaps.is_empty() {
                                                 continue;
                                             }
-                                            let Ok(dep_note) = postcard::from_bytes::<PqNote>(&deposit_note_bytes) else { continue };
+                                            let Ok(dep_note) = penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&deposit_note_bytes) else { continue };
                                             let rid = rollup_id.trim();
                                             let Ok(sender_ek_clean) = penumbra_consensus_simplex::syndicate_rollup::validate_optional_mlkem_ek_hex(sender_ek_hex) else {
                                                 continue;
@@ -20275,8 +20193,8 @@ pub async fn run_simplex_node(
                                                 };
                                                 let bond_addr = penumbra_consensus_simplex::syndicate_rollup::rollup_bond_vault_address(&bg.chain_id, &rid);
                                                 let (Ok(btx), Ok(bnote)) = (
-                                                    postcard::from_bytes::<PqTransaction>(&txb),
-                                                    postcard::from_bytes::<PqNote>(&nb),
+                                                    penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(&txb),
+                                                    penumbra_pq_pool::postcard_from_bytes_exact::<PqNote>(&nb),
                                                 ) else {
                                                     continue;
                                                 };
@@ -21028,7 +20946,7 @@ pub async fn run_simplex_node(
                                                             match decoded_rtx {
                                                                 Ok(rtx) => match &rtx {
                                                                     penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx::DepositInbox { deposit_pq_tx_bytes, .. } => {
-                                                                        match postcard::from_bytes::<PqTransaction>(deposit_pq_tx_bytes) {
+                                                                        match penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(deposit_pq_tx_bytes) {
                                                                             Ok(dtx) => penumbra_pq_pool::verify_tx_independent_with_min_profile(
                                                                                 &dtx,
                                                                                 anchors,
@@ -21041,7 +20959,7 @@ pub async fn run_simplex_node(
                                                                         }
                                                                     }
                                                                     penumbra_consensus_simplex::syndicate_rollup::RollupConsensusTx::AddCollator { bond_pq_tx_bytes: Some(btx_bytes), .. } => {
-                                                                        match postcard::from_bytes::<PqTransaction>(btx_bytes) {
+                                                                        match penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(btx_bytes) {
                                                                             Ok(btx) => penumbra_pq_pool::verify_tx_independent_with_min_profile(
                                                                                 &btx,
                                                                                 anchors,
@@ -21061,7 +20979,7 @@ pub async fn run_simplex_node(
                                                     } else if bytes.len() > 512 * 1024 {
                                                         Err("PQ transaction exceeds 512 KB byte cap".to_string())
                                                     } else {
-                                                        match postcard::from_bytes::<PqTransaction>(bytes) {
+                                                        match penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(bytes) {
                                                             Ok(tx) => penumbra_pq_pool::verify_tx_independent_with_min_profile(
                                                                 &tx,
                                                                 anchors,
@@ -21256,7 +21174,7 @@ pub async fn run_simplex_node(
                                             }
                                             crate::rpc_security::check_public_submit_tx_flows(&dep_tx)?;
                                             let dep_note: PqNote =
-                                                postcard::from_bytes(&deposit_note_bytes)
+                                                penumbra_pq_pool::postcard_from_bytes_exact(&deposit_note_bytes)
                                                     .map_err(|e| format!("decode deposit_note: {e:?}"))?;
                                             let nonce_hex = user_nonce_hex
                                                 .as_deref()
@@ -21844,7 +21762,7 @@ pub async fn run_simplex_node(
                                                     return Err("bond_tx cannot carry external_flows or swaps".to_string());
                                                 }
                                                 crate::rpc_security::check_public_submit_tx_flows(&btx)?;
-                                                let bond_note: PqNote = postcard::from_bytes(nb)
+                                                let bond_note: PqNote = penumbra_pq_pool::postcard_from_bytes_exact(nb)
                                                     .map_err(|e| format!("decode bond_note: {e:?}"))?;
                                                 let bond_vault = penumbra_consensus_simplex::syndicate_rollup::rollup_bond_vault_address(
                                                     &g.chain_id,
@@ -22966,7 +22884,7 @@ pub async fn run_simplex_node(
                     let fees_burned_um: u64 = included_pq_txs
                         .iter()
                         .filter(|b| !b.starts_with(&penumbra_consensus_simplex::syndicate_rollup::ROLLUP_CONSENSUS_TX_MAGIC))
-                        .filter_map(|b| postcard::from_bytes::<PqTransaction>(b).ok())
+                        .filter_map(|b| penumbra_pq_pool::postcard_from_bytes_exact::<PqTransaction>(b).ok())
                         .map(|tx| penumbra_pq_pool::pq_tx_fee_um(&tx, um_asset))
                         .fold(0u64, u64::saturating_add);
                     bg.pool.step_fee_market_block(

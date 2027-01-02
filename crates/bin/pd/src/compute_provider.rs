@@ -271,11 +271,7 @@ fn save_book_atomic_impl(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.mode(0o600).custom_flags(O_NOFOLLOW);
+        opts.mode(0o600).custom_flags(penumbra_pq_pool::UNIX_O_NOFOLLOW);
     }
     let mut file = opts.open(&tmp)?;
     let write_res = (|| -> std::io::Result<()> {

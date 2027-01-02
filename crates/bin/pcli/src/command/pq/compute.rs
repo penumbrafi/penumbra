@@ -193,29 +193,15 @@ pub(super) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            const O_NOFOLLOW: i32 = 0o400000;
-            #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-            const O_NOFOLLOW: i32 = 0x0100;
-            #[cfg(not(any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                target_os = "freebsd",
-                target_os = "openbsd",
-                target_os = "netbsd"
-            )))]
-            const O_NOFOLLOW: i32 = 0;
-            opts.mode(0o600).custom_flags(O_NOFOLLOW);
+            opts.mode(0o600)
+                .custom_flags(penumbra_pq_pool::UNIX_O_NOFOLLOW);
         }
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        penumbra_pq_pool::sync_parent_dir(path)?;
         Ok(())
     })();
     if res.is_err() {

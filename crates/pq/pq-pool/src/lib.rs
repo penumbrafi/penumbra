@@ -91,6 +91,122 @@ pub fn postcard_from_bytes_exact<'a, T: serde::Deserialize<'a>>(
     Ok(val)
 }
 
+/// Platform `O_NOFOLLOW` open flag matching target OS/architecture UAPI values.
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+pub const UNIX_O_NOFOLLOW: i32 = 0o100000;
+
+/// Platform `O_NOFOLLOW` open flag matching target OS/architecture UAPI values.
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64")
+))]
+pub const UNIX_O_NOFOLLOW: i32 = 0x20000;
+
+/// Platform `O_NOFOLLOW` open flag matching target OS/architecture UAPI values.
+#[cfg(all(
+    unix,
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64"
+    ))
+))]
+pub const UNIX_O_NOFOLLOW: i32 = 0o400000;
+
+/// Platform `O_NOFOLLOW` open flag matching target OS/architecture UAPI values.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+pub const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+/// Open a private file once without following symlinks, verify it is a regular file with no
+/// group/other permissions on Unix, and read its contents into a zeroizing buffer.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_private_file_bytes(
+    path: &std::path::Path,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read private file: not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to read private file with insecure permissions {:04o} (expected no group/other access)",
+                    mode & 0o777
+                ),
+            ));
+        }
+    }
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Read a UTF-8 private file into a zeroizing `String` without leaking raw bytes on UTF-8 errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_private_file_string(
+    path: &std::path::Path,
+) -> std::io::Result<zeroize::Zeroizing<String>> {
+    let mut bytes = read_private_file_bytes(path)?;
+    let raw = std::mem::take(&mut *bytes);
+    match String::from_utf8(raw) {
+        Ok(s) => Ok(zeroize::Zeroizing::new(s)),
+        Err(e) => {
+            let _discard = zeroize::Zeroizing::new(e.into_bytes());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "private file is not valid UTF-8",
+            ))
+        }
+    }
+}
+
+/// Sync the parent directory of `path` so atomic renames are durable across crashes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

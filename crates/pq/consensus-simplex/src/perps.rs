@@ -551,6 +551,14 @@ impl ShieldedPerpEngine {
         } else {
             0
         };
+        let funding_debit_to_ins: u64 = if funding_owed > 0 {
+            if funding_owed > u64::MAX as i128 {
+                return Err(PerpError::InvalidParams("funding overflow".into()));
+            }
+            funding_owed as u64
+        } else {
+            0
+        };
         let new_margin_i128 = (cur_margin as i128)
             .saturating_sub(funding_owed)
             .saturating_add(added_margin_micro as i128);
@@ -598,9 +606,15 @@ impl ShieldedPerpEngine {
         self.total_prove_ms += proof.prove_ms;
         self.total_verify_ms += proof.verify_ms;
 
-        if funding_credit > 0 {
+        if funding_credit > 0 || funding_debit_to_ins > 0 {
             if let Some(m) = self.markets.get_mut(&market_id) {
-                m.insurance_fund_micro = m.insurance_fund_micro.saturating_sub(funding_credit);
+                if funding_credit > 0 {
+                    m.insurance_fund_micro = m.insurance_fund_micro.saturating_sub(funding_credit);
+                }
+                if funding_debit_to_ins > 0 {
+                    m.insurance_fund_micro =
+                        m.insurance_fund_micro.saturating_add(funding_debit_to_ins);
+                }
             }
         }
         let pos = &mut self.positions[idx];
@@ -683,24 +697,29 @@ impl ShieldedPerpEngine {
                 .ok_or_else(|| PerpError::MarketNotFound(market_id.clone()))?;
             (m.max_leverage, m.insurance_fund_micro)
         };
+        let pre_funding_equity: i128 = (pos.margin_micro as i128) + price_pnl;
         let funding_owed: i128 = if pos.is_long { raw_funding } else { -raw_funding };
-        let (effective_funding_owed, insurance_debit, uncovered_rebate, collected_funding): (
-            i128,
-            u64,
-            u64,
-            u64,
-        ) = if funding_owed < 0 {
+        let (
+            effective_funding_owed,
+            insurance_debit,
+            uncovered_rebate,
+            collected_funding,
+            price_bad_debt,
+        ): (i128, u64, u64, u64, u64) = if funding_owed < 0 {
             let rebate = (-funding_owed).unsigned_abs().min(u64::MAX as u128) as u64;
             let paid = rebate.min(insurance_avail);
             let uncovered = rebate.saturating_sub(paid);
-            (-(paid as i128), paid, uncovered, 0)
+            (-(paid as i128), paid, uncovered, 0, 0)
         } else {
-            let avail_for_funding = ((pos.margin_micro as i128) + price_pnl).max(0);
             let collected = funding_owed
-                .min(avail_for_funding)
+                .min(pre_funding_equity.max(0))
                 .unsigned_abs()
                 .min(u64::MAX as u128) as u64;
-            (funding_owed, 0, 0, collected)
+            let pbd = (-pre_funding_equity)
+                .max(0)
+                .unsigned_abs()
+                .min(u64::MAX as u128) as u64;
+            (collected as i128, 0, 0, collected, pbd)
         };
         let max_loss = -(pos.margin_micro as i128);
         let raw_pnl = price_pnl - effective_funding_owed;
@@ -740,7 +759,7 @@ impl ShieldedPerpEngine {
             .funding_paid_micro
             .saturating_add(effective_funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
         pos.payout_micro = payout;
-        pos.status = if clamped_pnl <= max_loss && raw_pnl < max_loss {
+        pos.status = if (funding_owed >= 0 && pre_funding_equity < 0) || raw_pnl < max_loss {
             "liquidated".to_string()
         } else {
             "closed".to_string()
@@ -755,23 +774,35 @@ impl ShieldedPerpEngine {
         let result = pos.clone();
 
         if let Some(mkt) = self.markets.get_mut(&market_id) {
-            if insurance_debit > 0 {
-                mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_sub(insurance_debit);
-            }
-            if uncovered_rebate > 0 {
-                mkt.bad_debt_micro = mkt.bad_debt_micro.saturating_add(uncovered_rebate);
-            }
-            if collected_funding > 0 {
-                mkt.insurance_fund_micro =
-                    mkt.insurance_fund_micro.saturating_add(collected_funding);
-            }
-            if raw_pnl < max_loss {
-                let bad_debt = (max_loss - raw_pnl).unsigned_abs().min(u64::MAX as u128) as u64;
-                let prev_insurance = mkt.insurance_fund_micro;
-                mkt.insurance_fund_micro = prev_insurance.saturating_sub(bad_debt);
-                let uncovered = bad_debt.saturating_sub(prev_insurance);
-                if uncovered > 0 {
-                    mkt.bad_debt_micro = mkt.bad_debt_micro.saturating_add(uncovered);
+            if funding_owed >= 0 {
+                if collected_funding > 0 {
+                    mkt.insurance_fund_micro =
+                        mkt.insurance_fund_micro.saturating_add(collected_funding);
+                }
+                if price_bad_debt > 0 {
+                    let prev_insurance = mkt.insurance_fund_micro;
+                    mkt.insurance_fund_micro = prev_insurance.saturating_sub(price_bad_debt);
+                    let uncovered = price_bad_debt.saturating_sub(prev_insurance);
+                    if uncovered > 0 {
+                        mkt.bad_debt_micro = mkt.bad_debt_micro.saturating_add(uncovered);
+                    }
+                }
+            } else {
+                if insurance_debit > 0 {
+                    mkt.insurance_fund_micro =
+                        mkt.insurance_fund_micro.saturating_sub(insurance_debit);
+                }
+                if uncovered_rebate > 0 {
+                    mkt.bad_debt_micro = mkt.bad_debt_micro.saturating_add(uncovered_rebate);
+                }
+                if raw_pnl < max_loss {
+                    let bad_debt = (max_loss - raw_pnl).unsigned_abs().min(u64::MAX as u128) as u64;
+                    let prev_insurance = mkt.insurance_fund_micro;
+                    mkt.insurance_fund_micro = prev_insurance.saturating_sub(bad_debt);
+                    let uncovered = bad_debt.saturating_sub(prev_insurance);
+                    if uncovered > 0 {
+                        mkt.bad_debt_micro = mkt.bad_debt_micro.saturating_add(uncovered);
+                    }
                 }
             }
             if was_long {
@@ -879,22 +910,35 @@ impl ShieldedPerpEngine {
                     }
                 });
             let funding_owed: i128 = if pos.is_long { raw_funding } else { -raw_funding };
-            let equity: i128 = (pos.margin_micro as i128) + price_pnl - funding_owed;
+            let pre_funding_equity: i128 = (pos.margin_micro as i128) + price_pnl;
+            let trigger_equity: i128 = if funding_owed < 0 {
+                let paid = (-funding_owed)
+                    .unsigned_abs()
+                    .min(mkt.insurance_fund_micro as u128) as i128;
+                pre_funding_equity + paid
+            } else {
+                pre_funding_equity - funding_owed
+            };
             let maint: i128 = ((pos.notional_micro as u128) * (MAINTENANCE_MARGIN_BPS as u128) / 10_000) as i128;
-            if equity <= maint {
+            if trigger_equity <= maint {
                 pos.status = "liquidated".to_string();
                 pos.realized_pnl_micro = -(pos.margin_micro.min(i64::MAX as u64) as i64);
+                let effective_funding_owed: i128 = if funding_owed < 0 {
+                    0
+                } else {
+                    funding_owed.min(pre_funding_equity.max(0))
+                };
                 pos.funding_paid_micro = pos
                     .funding_paid_micro
-                    .saturating_add(funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+                    .saturating_add(effective_funding_owed.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
                 pos.payout_micro = 0;
-                // Compute actual equity at mark price; debit bad debt from insurance fund and record
-                // any uncovered deficit in `bad_debt_micro` instead of silently discarding it.
-                if equity > 0 {
-                    let residual = equity.min(u64::MAX as i128) as u64;
+                // Settle insurance fund strictly from pre-funding equity (no phantom minting from
+                // unbacked negative funding rebates or double-debiting uncollected positive funding).
+                if pre_funding_equity > 0 {
+                    let residual = pre_funding_equity.min(u64::MAX as i128) as u64;
                     mkt.insurance_fund_micro = mkt.insurance_fund_micro.saturating_add(residual);
-                } else {
-                    let bad_debt = equity.unsigned_abs().min(u64::MAX as u128) as u64;
+                } else if pre_funding_equity < 0 {
+                    let bad_debt = pre_funding_equity.unsigned_abs().min(u64::MAX as u128) as u64;
                     let prev_insurance = mkt.insurance_fund_micro;
                     mkt.insurance_fund_micro = prev_insurance.saturating_sub(bad_debt);
                     let uncovered = bad_debt.saturating_sub(prev_insurance);
@@ -1255,5 +1299,88 @@ mod tests {
         assert_eq!(closed.payout_micro, rx_pos.margin_micro + 500);
         assert_eq!(eng.markets["BD-USDC"].insurance_fund_micro, 0);
         assert_eq!(eng.markets["BD-USDC"].bad_debt_micro, 9_999_500);
+    }
+
+    #[test]
+    fn test_perps_funding_conservation_no_double_debit_or_phantom_insurance() {
+        // (a) Underwater positive-funding close_position_at must NOT double-debit insurance_fund_micro
+        //     or add uncollected funding to bad_debt_micro, and must record only collected_funding.
+        let mut eng = ShieldedPerpEngine::new();
+        eng.register_market("PF1-USDC", "PF1", "USDC", 1_000_000, 10, None);
+        let (pos, _) = eng
+            .open_position_at("PF1-USDC", true, 10_000_000, 5.0, 1, 1_000)
+            .unwrap();
+        // Force solvent-at-open 2x long (margin=100M, notional=200M, size=200M, entry=1M),
+        // underwater at mark=250k (price_pnl=-150M), funding_owed=+80M, insurance=200M.
+        {
+            let p = eng.positions.iter_mut().find(|p| p.id == pos.id).unwrap();
+            p.margin_micro = 100_000_000;
+            p.size_base_micro = 200_000_000;
+            p.notional_micro = 200_000_000;
+            p.entry_price_micro = 1_000_000;
+            p.liq_price_bucket_micro =
+                compute_liq_bucket(true, 1_000_000, 200_000_000, 100_000_000);
+            p.entry_funding_micro = 0;
+            p.funding_paid_micro = 0;
+            let m = eng.markets.get_mut("PF1-USDC").unwrap();
+            m.mark_price_micro = 250_000; // delta_p = -750k -> price_pnl = -150M
+            m.cumulative_funding_micro = 400_000; // raw_funding = 200M * 400k / 1M = +80M
+            m.insurance_fund_micro = 200_000_000;
+            m.bad_debt_micro = 0;
+        }
+        let closed = eng.close_position_at(pos.id, 1_000).unwrap();
+        assert_eq!(closed.status, "liquidated");
+        assert_eq!(closed.payout_micro, 0);
+        assert_eq!(closed.funding_paid_micro, 0);
+        // Only price bad debt (50M) is debited from insurance (200M -> 150M), NOT 50M + 80M = 130M.
+        assert_eq!(eng.markets["PF1-USDC"].insurance_fund_micro, 150_000_000);
+        assert_eq!(eng.markets["PF1-USDC"].bad_debt_micro, 0);
+
+        // (b) add_margin_at with positive funding_owed credits mkt.insurance_fund_micro.
+        let mut eng2 = ShieldedPerpEngine::new();
+        eng2.register_market("PF2-USDC", "PF2", "USDC", 1_000_000, 10, None);
+        let (pos2, _) = eng2
+            .open_position_at("PF2-USDC", true, 10_000_000, 5.0, 1, 1_000)
+            .unwrap();
+        let expected_funding = ((pos2.notional_micro as i128) * 10_000 / MICRO) as u64;
+        let ins_before = {
+            let m = eng2.markets.get_mut("PF2-USDC").unwrap();
+            m.cumulative_funding_micro = 10_000;
+            m.insurance_fund_micro
+        };
+        let updated = eng2.add_margin_at(pos2.id, 5_000_000, 1_000).unwrap();
+        assert_eq!(updated.funding_paid_micro, expected_funding as i64);
+        assert_eq!(
+            eng2.markets["PF2-USDC"].insurance_fund_micro,
+            ins_before + expected_funding
+        );
+
+        // (c) update_mark_and_sweep_at with unbacked negative funding
+        //     (margin=100, price_pnl=-150, funding_owed=-100, insurance=0)
+        //     liquidates without minting phantom insurance_fund_micro.
+        let mut eng3 = ShieldedPerpEngine::new();
+        eng3.register_market("PF3-USDC", "PF3", "USDC", 1_000_000, 10, None);
+        let (pos3, _) = eng3
+            .open_position_at("PF3-USDC", false, 10_000_000, 5.0, 1, 1_000)
+            .unwrap();
+        {
+            let p = eng3.positions.iter_mut().find(|p| p.id == pos3.id).unwrap();
+            p.margin_micro = 100;
+            p.size_base_micro = 150_000_000;
+            p.notional_micro = 100_000;
+            p.entry_price_micro = 1_000_000;
+            p.entry_funding_micro = 0;
+            p.funding_paid_micro = 0;
+            let m = eng3.markets.get_mut("PF3-USDC").unwrap();
+            m.cumulative_funding_micro = 1_000; // short -> funding_owed = -100
+            m.insurance_fund_micro = 0;
+            m.bad_debt_micro = 0;
+        }
+        let liqs = eng3
+            .update_mark_and_sweep_at("PF3-USDC", 1_000_001, 1_000)
+            .unwrap();
+        assert_eq!(liqs, vec![pos3.id]);
+        assert_eq!(eng3.markets["PF3-USDC"].insurance_fund_micro, 0);
+        assert_eq!(eng3.markets["PF3-USDC"].bad_debt_micro, 50);
     }
 }

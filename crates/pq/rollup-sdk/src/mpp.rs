@@ -836,9 +836,7 @@ impl MppServer {
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, path)?;
-            if let Ok(dir) = std::fs::File::open(parent_dir) {
-                let _ = dir.sync_all();
-            }
+            penumbra_pq_pool::sync_parent_dir(path)?;
             Ok(())
         })();
         if let Err(e) = write_res {

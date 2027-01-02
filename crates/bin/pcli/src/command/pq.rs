@@ -291,7 +291,8 @@ async fn get_witness(
         .context("parse /witness")?;
     let anchor = hex_decode_32(&w.anchor_root).map_err(|e| anyhow!("{e}"))?;
     let bytes = hex::decode(&w.path_hex).context("decode witness hex")?;
-    let path: MerklePath = postcard::from_bytes(&bytes).map_err(|e| anyhow!("{e:?}"))?;
+    let path: MerklePath =
+        penumbra_pq_pool::postcard_from_bytes_exact(&bytes).map_err(|e| anyhow!("{e:?}"))?;
     Ok((anchor, w.epoch, path))
 }
 

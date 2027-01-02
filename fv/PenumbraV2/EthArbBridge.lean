@@ -50,7 +50,8 @@ def BeaconSyncInv (s : BeaconSyncState) : Prop :=
 
 inductive BeaconSyncStep : BeaconSyncState → BeaconSyncState → Prop where
   | advanceSlot (s : BeaconSyncState) (newSlot : Nat)
-      (hadv : newSlot > s.finalizedSlot) :
+      (hadv : newSlot > s.finalizedSlot)
+      (hsamePeriod : newSlot / SLOTS_PER_PERIOD = s.currentPeriod) :
       BeaconSyncStep s { s with
         finalizedSlot := newSlot
         currentPeriod := newSlot / SLOTS_PER_PERIOD }
@@ -73,7 +74,7 @@ theorem beacon_sync_step_preserves_inv {s s' : BeaconSyncState}
     (hinv : BeaconSyncInv s) (hstep : BeaconSyncStep s s') :
     BeaconSyncInv s' ∧ s.finalizedSlot ≤ s'.finalizedSlot ∧ s'.budgetEpoch = s.budgetEpoch := by
   cases hstep with
-  | advanceSlot newSlot hadv =>
+  | advanceSlot newSlot hadv _ =>
     exact ⟨rfl, Nat.le_of_lt hadv, rfl⟩
   | installNextCommittee _ _ _ _ _ _ =>
     exact ⟨hinv, Nat.le_refl _, rfl⟩
@@ -95,14 +96,18 @@ theorem beacon_sync_install_next_preserves_slot_and_committee
   exact ⟨BeaconSyncStep.installNextCommittee s finSlot attSlot sigSlot hnoNext hperiod hle,
          hinv, rfl, rfl⟩
 
-/-- Rotating across a period boundary strictly requires `hasNextCommittee = true`. -/
+/-- Rotating across a period boundary strictly requires `hasNextCommittee = true`:
+    advancing `currentPeriod` while `hasNextCommittee = false` is impossible. -/
 theorem beacon_sync_rotate_requires_next_committee {s s' : BeaconSyncState}
     (hstep : BeaconSyncStep s s')
     (hrot : s'.currentPeriod = s.currentPeriod + 1)
     (hnoNext : s.hasNextCommittee = false) :
-    s'.finalizedSlot > s.finalizedSlot := by
+    False := by
   cases hstep with
-  | advanceSlot _ hadv => exact hadv
+  | advanceSlot _ _ hsamePeriod =>
+    dsimp only at hrot
+    rw [hsamePeriod] at hrot
+    omega
   | installNextCommittee _ _ _ _ _ _ =>
     dsimp only at hrot
     omega

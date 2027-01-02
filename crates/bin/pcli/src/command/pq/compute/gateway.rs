@@ -208,9 +208,9 @@ fn is_loopback_host_header(host: &str) -> bool {
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff = core::hint::black_box(diff | (a[i] ^ b[i]));
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 fn check_gateway_request_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bool {

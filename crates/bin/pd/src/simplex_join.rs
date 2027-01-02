@@ -256,9 +256,9 @@ fn write_secret_file(path: &Path, content: &str) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e).with_context(|| format!("rename secret file {}", path.display()));
     }
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    #[cfg(unix)]
+    penumbra_pq_pool::sync_parent_dir(path)
+        .with_context(|| format!("fsync parent dir of {}", path.display()))?;
     Ok(())
 }
 
@@ -352,45 +352,32 @@ pub async fn run_simplex_join(opts: SimplexJoinOptions) -> Result<ValidatorPubli
     // 3. KMS bearer token & systemd EnvironmentFile (never overwrite existing token!).
     let kms_token_path = opts.home.join(KMS_TOKEN_FILENAME);
     let kms_env_path = opts.home.join(KMS_ENV_FILENAME);
-    let token_hex = if kms_token_path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&kms_token_path)
-                .with_context(|| format!("stat {}", kms_token_path.display()))?
-                .permissions()
-                .mode();
-            if (mode & 0o077) != 0 {
-                anyhow::bail!(
-                    "KMS token {} has insecure permissions {:04o}; expected 0600",
-                    kms_token_path.display(),
-                    mode & 0o777
-                );
+    let token_hex = match penumbra_pq_pool::read_private_file_string(&kms_token_path) {
+        Ok(raw) => {
+            let trimmed = zeroize::Zeroizing::new(raw.trim().to_string());
+            if trimmed.is_empty() {
+                let mut t = zeroize::Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(&mut *t);
+                let h = zeroize::Zeroizing::new(hex::encode(*t));
+                let content = zeroize::Zeroizing::new(format!("{}\n", *h));
+                write_secret_file(&kms_token_path, &content)?;
+                h
+            } else {
+                set_mode(&kms_token_path, 0o600)?;
+                trimmed
             }
         }
-        let raw = zeroize::Zeroizing::new(
-            std::fs::read_to_string(&kms_token_path)
-                .with_context(|| format!("read {}", kms_token_path.display()))?,
-        );
-        let trimmed = zeroize::Zeroizing::new(raw.trim().to_string());
-        if trimmed.is_empty() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut t = zeroize::Zeroizing::new([0u8; 32]);
             OsRng.fill_bytes(&mut *t);
             let h = zeroize::Zeroizing::new(hex::encode(*t));
             let content = zeroize::Zeroizing::new(format!("{}\n", *h));
             write_secret_file(&kms_token_path, &content)?;
             h
-        } else {
-            set_mode(&kms_token_path, 0o600)?;
-            trimmed
         }
-    } else {
-        let mut t = zeroize::Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *t);
-        let h = zeroize::Zeroizing::new(hex::encode(*t));
-        let content = zeroize::Zeroizing::new(format!("{}\n", *h));
-        write_secret_file(&kms_token_path, &content)?;
-        h
+        Err(e) => {
+            return Err(e).with_context(|| format!("read {}", kms_token_path.display()));
+        }
     };
     let env_content = zeroize::Zeroizing::new(format!("PENUMBRA_KMS_RPC_TOKEN={}\n", *token_hex));
     write_secret_file(&kms_env_path, &env_content)?;

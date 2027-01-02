@@ -263,11 +263,9 @@ impl InteropTurnstile {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.to_string());
         }
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
+        #[cfg(unix)]
+        penumbra_pq_pool::sync_parent_dir(path)
+            .map_err(|e| format!("sync parent dir for {}: {e}", path.display()))?;
         Ok(())
     }
 

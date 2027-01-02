@@ -128,11 +128,9 @@ async fn put_manifest(State(h): State<Hub>, UrlPath(id): UrlPath<String>, body: 
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
-    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
+    #[cfg(unix)]
+    penumbra_pq_pool::sync_parent_dir(&p)
+        .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     h.index(&m).await;
     Ok(StatusCode::CREATED)
 }

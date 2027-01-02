@@ -407,35 +407,23 @@ fn check_bearer_auth(headers: &HeaderMap, expected_token: &Option<String>) -> bo
 }
 
 fn load_or_create_ed25519_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let meta = std::fs::metadata(path)
-                .with_context(|| format!("stat KMS key file {}", path.display()))?;
-            let mode = meta.permissions().mode() & 0o777;
-            if (mode & 0o077) != 0 {
-                return Err(anyhow!(
-                    "refusing to load KMS key file {} with overly permissive mode {:o}; expected 0600",
-                    path.display(),
-                    mode
-                ));
+    match penumbra_pq_pool::read_private_file_string(path) {
+        Ok(raw) => {
+            let bytes = Zeroizing::new(
+                hex::decode(raw.trim())
+                    .with_context(|| format!("decode hex Ed25519 seed in {}", path.display()))?,
+            );
+            if bytes.len() != 32 {
+                return Err(anyhow!("KMS Ed25519 seed must be exactly 32 bytes"));
             }
+            let mut arr = Zeroizing::new([0u8; 32]);
+            arr.copy_from_slice(bytes.as_slice());
+            return Ok(arr);
         }
-        let raw = Zeroizing::new(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read KMS key file {}", path.display()))?,
-        );
-        let bytes = Zeroizing::new(
-            hex::decode(raw.trim())
-                .with_context(|| format!("decode hex Ed25519 seed in {}", path.display()))?,
-        );
-        if bytes.len() != 32 {
-            return Err(anyhow!("KMS Ed25519 seed must be exactly 32 bytes"));
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("read KMS key file {}", path.display()));
         }
-        let mut arr = Zeroizing::new([0u8; 32]);
-        arr.copy_from_slice(bytes.as_slice());
-        return Ok(arr);
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -451,26 +439,13 @@ fn load_or_create_ed25519_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 fn load_watermark(path: &Path) -> Result<Option<KmsWatermark>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(path)
-            .with_context(|| format!("stat KMS watermark {}", path.display()))?
-            .permissions()
-            .mode();
-        if (mode & 0o077) != 0 {
-            anyhow::bail!(
-                "KMS watermark {} has insecure permissions {:04o}; expected 0600",
-                path.display(),
-                mode & 0o777
-            );
+    let raw = match penumbra_pq_pool::read_private_file_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e).with_context(|| format!("read KMS watermark {}", path.display()));
         }
-    }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read KMS watermark {}", path.display()))?;
+    };
     let wm: KmsWatermark = serde_json::from_str(&raw)
         .with_context(|| format!("parse KMS watermark {}", path.display()))?;
     Ok(Some(wm))

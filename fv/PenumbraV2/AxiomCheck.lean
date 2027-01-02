@@ -92,6 +92,9 @@ import PenumbraV2
 #print axioms PenumbraV2.PerpsSolvency.perp_fixed_open_solvency
 #print axioms PenumbraV2.PerpsSolvency.perp_fee_conservation
 #print axioms PenumbraV2.PerpsSolvency.perp_add_margin_atomic_on_proof_fail
+#print axioms PenumbraV2.PerpsSolvency.perp_add_margin_negative_funding_backed
+#print axioms PenumbraV2.PerpsSolvency.perp_close_position_funding_conserved
+#print axioms PenumbraV2.PerpsSolvency.perp_liquidate_no_phantom_insurance
 #print axioms PenumbraV2.PerpsSolvency.perp_limited_liability_payout_bounds
 #print axioms PenumbraV2.PerpsSolvency.perp_liq_bucket_conservative
 #print axioms PenumbraV2.ProxyCapability.proxy_buggy_expiry_bypass

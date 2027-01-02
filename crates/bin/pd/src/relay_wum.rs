@@ -163,11 +163,7 @@ fn load_signing_key(path: &Path) -> Result<SigningKey> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(penumbra_pq_pool::UNIX_O_NOFOLLOW);
     }
     let mut file = opts
         .open(path)
@@ -603,7 +599,7 @@ fn verify_withdrawal_mmr_locally(w: &EvmWithdrawalItem) -> Result<([u8; 32], [u8
     let expected_payload = format!("{}:UM:{}:{}", w.chain_id, w.amount_micro, clean_recip);
     let qmdb_root = parse_hex_32(&w.qmdb_root)?;
     let proof_bytes = hex_to_bytes(&w.mmr_proof_hex)?;
-    let proof: QmdbInclusionProof = postcard::from_bytes(&proof_bytes)
+    let proof: QmdbInclusionProof = penumbra_pq_pool::postcard_from_bytes_exact(&proof_bytes)
         .map_err(|e| anyhow!("decode QmdbInclusionProof for #{}: {e:?}", w.sequence))?;
     if !verify_qmdb_inclusion(
         &qmdb_root,
@@ -752,7 +748,7 @@ pub async fn relay_wum_once(
                     w.recipient_evm_addr.trim().to_lowercase()
                 );
                 let pkt_proof: penumbra_pq_bridge_verifier::BridgePacketProof =
-                    postcard::from_bytes(&packet_proof_bytes)
+                    penumbra_pq_pool::postcard_from_bytes_exact(&packet_proof_bytes)
                         .map_err(|e| anyhow!("decode BridgePacketProof for #{}: {e:?}", w.sequence))?;
                 if pkt_proof.key != w.qmdb_key.as_bytes()
                     || pkt_proof.value != expected_payload.as_bytes()
@@ -786,7 +782,7 @@ pub async fn relay_wum_once(
                 let raw = std::fs::read(&vfile)
                     .with_context(|| format!("read PENUMBRA_PASEO_VALIDATORS_FILE {vfile}"))?;
                 let pinned_vals: Vec<penumbra_pq_bridge_verifier::ValidatorEntry> =
-                    postcard::from_bytes(&raw).map_err(|e| {
+                    penumbra_pq_pool::postcard_from_bytes_exact(&raw).map_err(|e| {
                         anyhow!("decode PENUMBRA_PASEO_VALIDATORS_FILE {vfile}: {e:?}")
                     })?;
                 let penumbra_chain_id = std::env::var("PENUMBRA_CHAIN_ID")
@@ -802,17 +798,6 @@ pub async fn relay_wum_once(
                     b"penumbra2-chain-id-v1",
                     penumbra_chain_id.as_bytes(),
                 );
-                penumbra_pq_bridge_verifier::verify_bridge_packet_bytes(
-                    &packet_proof_bytes,
-                    &pinned_vals,
-                    &penumbra_chain_id_hash,
-                )
-                .map_err(|e| {
-                    anyhow!(
-                        "pinned validator set rejected Paseo BridgePacketProof #{}: {e:?}",
-                        w.sequence
-                    )
-                })?;
 
                 let info_bytes = eth_call_bytes(client, rpc_url, verifier_hex, &[0x04]).await?;
                 let (v_chain_id, mut verifier_epoch, _n_val, _processed, v_paused) =
@@ -938,6 +923,20 @@ pub async fn relay_wum_once(
                     current_vals = next_vals;
                     verifier_epoch = next_epoch;
                 }
+
+                // Verify the withdrawal packet proof against the post-rotation active validator set
+                // (not the stale pre-rotation pinned set) before relaying 0x03 on-chain.
+                penumbra_pq_bridge_verifier::verify_bridge_packet_bytes(
+                    &packet_proof_bytes,
+                    &current_vals,
+                    &penumbra_chain_id_hash,
+                )
+                .map_err(|e| {
+                    anyhow!(
+                        "active validator set (epoch {verifier_epoch}) rejected Paseo BridgePacketProof #{}: {e:?}",
+                        w.sequence
+                    )
+                })?;
 
                 let settle_calldata =
                     encode_polkavm_settle_and_mint_call(&wum_addr_bytes, &packet_proof_bytes);

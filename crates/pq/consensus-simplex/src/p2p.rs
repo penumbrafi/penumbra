@@ -1896,6 +1896,19 @@ impl SimplexP2pActor {
             return;
         }
         let header_digest = header.digest_for_chain(&self.chain_id_hash);
+        if let Some(&seen) = self.seen_compact_digest_by_view.get(&header.view) {
+            if seen != header_digest
+                || !self
+                    .pending_compact
+                    .get(&header.view)
+                    .is_some_and(|p| p.header_digest == header_digest)
+            {
+                return;
+            }
+        } else {
+            self.seen_compact_digest_by_view
+                .insert(header.view, header_digest);
+        }
         self.received_shards
             .insert((header.view, header_digest), shard.clone());
         self.finish_assembled_proposal(header, tx_blobs, shard, Instant::now());
@@ -2472,7 +2485,16 @@ mod tests {
         assert_eq!(commit.height, 1);
         assert_eq!(commit.view, 0);
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < sync_deadline {
+            if handles
+                .iter()
+                .all(|h| h.snapshot().map(|s| s.height >= 1).unwrap_or(false))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let expected_state_root = handles[0].snapshot().expect("snap0").state_root;
         let expected_zoda_root = handles[0].snapshot().expect("snap0").last_zoda_root;
         for (i, h) in handles.iter().enumerate() {
@@ -3042,5 +3064,154 @@ mod tests {
         // ESCROW_VIEW_BIT must be rejected by handle_notarize/finalize/nullify.
         actor.handle_notarize(ESCROW_VIEW_BIT | 0, 0, [0u8; 32], vec![], [0u8; 16], vec![]);
         assert!(actor.notarizes.is_empty());
+    }
+
+    #[test]
+    fn test_handle_propose_rejects_conflicting_digest_for_same_view() {
+        let mut peer_outboxes = Vec::new();
+        let mut _rxs = Vec::new();
+        for _ in 0..4 {
+            let (tx, rx) = mpsc::channel(8);
+            peer_outboxes.push(Some(tx));
+            _rxs.push(rx);
+        }
+        let peers: Vec<SocketAddr> = (0..4)
+            .map(|i| SocketAddr::from(([127, 0, 0, 1], 19200 + i as u16)))
+            .collect();
+        let node = SimplexValidatorNode::new(1, default_validator_seed(1), 0, EPOCH_UPPER_DEPTH);
+        let identities: Vec<_> = (0..4)
+            .map(|i| {
+                SimplexValidatorNode::new(i, default_validator_seed(i), 0, EPOCH_UPPER_DEPTH)
+                    .public_identity()
+            })
+            .collect();
+        let app = PqPoolApp::new(PqShieldedPool::new(), 4);
+        let snap = Arc::new(RwLock::new(P2pNodeSnapshot {
+            validator_index: 1,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            slot_ms: 0,
+            genesis_unix_ms: 0,
+            last_block_time_ms: 0,
+            last_block_tx_count: 0,
+            nullified_slots: 0,
+            mempool_len: 0,
+            validators: 4,
+            frost_threshold: 3,
+            zoda_k: 2,
+            zoda_n: 4,
+            anchor_root: app.pool.state_tree.root(),
+            state_root: app.pool.state_root(),
+            qmdb_root: [0u8; 32],
+            qmdb_log_bytes: 0,
+            last_zoda_root: [0u8; 32],
+            note_count: 0,
+            active_nullifiers: 0,
+            pruned_nullifiers: 0,
+            last_notarize_bytes: 0,
+            last_finalize_bytes: 0,
+            last_block_ms: 0.0,
+            pending_withdrawals: Vec::new(),
+            last_shard: None,
+        }));
+        let mut actor = SimplexP2pActor {
+            my_index: 1,
+            peers,
+            peer_outboxes,
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: true,
+            chain_id_hash: [0x55u8; 32],
+            quorum: 3,
+            quorum_power: 3,
+            slot_ms: 0,
+            genesis_unix_ms: 0,
+            nullify_timeout_ms: 3000,
+            zoda_retain_blocks: 8,
+            node,
+            identities,
+            app,
+            qmdb: None,
+            wal_path: None,
+            height: 0,
+            view: 0,
+            last_header_digest: [0u8; 32],
+            last_zoda_root: [0u8; 32],
+            last_block_time_ms: 0,
+            last_block_tx_count: 0,
+            nullified_slots: 0,
+            last_notarize_bytes: 0,
+            last_finalize_bytes: 0,
+            last_block_ms: 0.0,
+            last_shard: None,
+            mempool: Vec::new(),
+            mempool_seen: HashSet::new(),
+            view_tx_pending_since_ms: None,
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            proposal_tx_ids: BTreeMap::new(),
+            seen_compact_digest_by_view: BTreeMap::new(),
+            pull_limiters: (0..4).map(|_| PeerRateLimiter::new(8, 4096)).collect(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            tx_waiters: HashMap::new(),
+            snapshot: snap,
+        };
+
+        let tx_a = b"propose-tx-a".to_vec();
+        let key_a = tx_waiter_key(&tx_a);
+        let da_payload = postcard::to_allocvec(&vec![tx_a.clone()]).unwrap();
+        let da = encode_block_da(&da_payload, ZodaConfig { k: 2, n: 4 }).unwrap();
+        let hdr_d1 = SimplexBlockHeader {
+            height: 1,
+            view: 0,
+            parent_hash: [0u8; 32],
+            app_state_root: [1u8; 32],
+            zoda_root: da.zoda_root,
+            da_payload_bytes: da_payload.len() as u64,
+            tx_count: 1,
+        };
+        let mut hdr_d2 = hdr_d1.clone();
+        hdr_d2.app_state_root = [2u8; 32];
+        let d1 = hdr_d1.digest_for_chain(&actor.chain_id_hash);
+        let d2 = hdr_d2.digest_for_chain(&actor.chain_id_hash);
+        assert_ne!(d1, d2);
+
+        // First ProposeCompact pins D1 for view 0; conflicting Propose(0, D2) must NOT insert D2.
+        actor.handle_propose_compact(Some(0), hdr_d1, vec![key_a], da.shards[1].clone());
+        actor.handle_propose(Some(0), hdr_d2.clone(), vec![tx_a.clone()], da.shards[1].clone());
+        assert!(actor.received_shards.contains_key(&(0, d1)));
+        assert!(
+            !actor.received_shards.contains_key(&(0, d2)),
+            "conflicting Propose(v, D2) after ProposeCompact(v, D1) must not insert D2 shard"
+        );
+
+        // Direct Propose(1, D1) followed by conflicting Propose(1, D2) must reject D2 without inserting shard.
+        actor.view = 1;
+        actor.height = 1;
+        let mut hdr_v1_d1 = hdr_d2;
+        hdr_v1_d1.view = 1;
+        hdr_v1_d1.height = 2;
+        hdr_v1_d1.app_state_root = [3u8; 32];
+        let mut hdr_v1_d2 = hdr_v1_d1.clone();
+        hdr_v1_d2.app_state_root = [4u8; 32];
+        let v1_d1 = hdr_v1_d1.digest_for_chain(&actor.chain_id_hash);
+        let v1_d2 = hdr_v1_d2.digest_for_chain(&actor.chain_id_hash);
+        actor.handle_propose(Some(1), hdr_v1_d1, vec![tx_a.clone()], da.shards[1].clone());
+        actor.handle_propose(Some(1), hdr_v1_d2, vec![tx_a], da.shards[1].clone());
+        assert_eq!(actor.seen_compact_digest_by_view.get(&1), Some(&v1_d1));
+        assert!(actor.received_shards.contains_key(&(1, v1_d1)));
+        assert!(
+            !actor.received_shards.contains_key(&(1, v1_d2)),
+            "conflicting Propose(v, D2) after Propose(v, D1) must not insert D2 shard"
+        );
     }
 }
