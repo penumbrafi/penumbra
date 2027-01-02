@@ -76,6 +76,26 @@ wallets never emit unique fee fingerprints:
 - Persisted atomically in Cnidarium JMT under `pq_pool/fee_market_snapshot` (JSON), keeping
   the positional postcard layout of `pq_pool/snapshot` untouched.
 
+## Mempool Discrete-Tier Selection
+
+During `lead_proposal`, PQ mempool batch selection delegates to the pure, deterministic
+helper `select_pq_mempool_batch` in `crates/pq/consensus-simplex/src/replicated.rs`:
+
+- **Legacy pass-through:** When `fee_market` is `None` or `config.enabled == false`,
+  candidates are selected in exact legacy FIFO order.
+- **Enabled mode (`fee_market.config.enabled == true`):**
+  - Candidates are bucketed into the three discrete `PqFeeTier` queues (`High`, `Medium`,
+    `Low`) via `FeeMarket2dState::check_tx_fee`.
+  - Strict FIFO insertion order is preserved **within** each tier; raw fee amounts are
+    never used for intra-tier sorting so wallets never leak unique bid fingerprints.
+  - Non-`P2RL` entries that fail to decode as `PqTransaction` or pay below the current 2D
+    base fee are skipped/dropped.
+  - `P2RL` (`ROLLUP_CONSENSUS_TX_MAGIC`) rollup consensus envelopes are **not** decoded as
+    `PqTransaction` and are routed directly into the `Medium` tier so normal rollups are
+    neither starved behind `Low` spam nor able to outrank `High` fee emergencies.
+  - Buckets drain in order `High` → `Medium` → `Low` while enforcing `max_pq_txs`,
+    `max_pq_bytes`, and `max_combined_bytes` (preserving the single-oversize-tx skip rule).
+
 ## HTTP Inspection (`GET /fee_market`)
 
 Returns live pricing, utilization, cumulative burned fees, active config, and reference

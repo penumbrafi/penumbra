@@ -1184,6 +1184,96 @@ pub fn tx_dedup_key(kind: u8, bytes: &[u8]) -> Hash32 {
     blake3_hash(b"penumbra2-replicated-tx-key-v1", &pre)
 }
 
+/// Pure, deterministic PQ mempool batch selector with privacy-preserving discrete-tier priority.
+///
+/// - When `fee_market` is `None` or `!fm.config.enabled`, preserves exact legacy FIFO order
+///   while enforcing `max_pq_txs`, `max_pq_bytes`, and `max_combined_bytes` (with the existing
+///   single-oversize-tx skip rule).
+/// - When `fee_market` is `Some(fm)` and `fm.config.enabled`:
+///   - Buckets candidates into discrete [`penumbra_pq_pool::PqFeeTier`] queues (`High`, `Medium`,
+///     `Low`), preserving strict FIFO insertion order **within** each bucket. Raw fee amounts are
+///     never used to sort within a tier so wallets do not leak unique bid fingerprints.
+///   - Routes [`crate::syndicate_rollup::ROLLUP_CONSENSUS_TX_MAGIC`] (`P2RL`) rollup consensus
+///     envelopes straight into `Medium` without decoding them as `PqTransaction`, so normal
+///     rollups are neither starved behind `Low` spam nor able to outrank `High` fee emergencies.
+///   - Drops/skips non-`P2RL` entries that fail to decode as `PqTransaction` or fail
+///     `fm.check_tx_fee(&tx, b.len(), um_asset_id)`.
+///   - Drains `High` -> `Medium` -> `Low` respecting `max_pq_txs`, `max_pq_bytes`, and
+///     `max_combined_bytes` with the same single-oversize-tx skip rule.
+///
+/// Returns `(selected_pq_txs, updated_combined_bytes)`.
+pub fn select_pq_mempool_batch(
+    mempool: &[(Hash32, Vec<u8>)],
+    max_pq_txs: usize,
+    max_pq_bytes: usize,
+    max_combined_bytes: usize,
+    initial_combined_bytes: usize,
+    fee_market: Option<&penumbra_pq_pool::FeeMarket2dState>,
+) -> (Vec<Vec<u8>>, usize) {
+    let mut pq_txs: Vec<Vec<u8>> = Vec::with_capacity(mempool.len().min(max_pq_txs));
+    let mut pq_bytes = 0usize;
+    let mut combined_bytes = initial_combined_bytes;
+
+    let mut try_push = |b: &[u8]| -> bool {
+        if pq_txs.len() >= max_pq_txs {
+            return false;
+        }
+        if !pq_txs.is_empty() && pq_bytes.saturating_add(b.len()) > max_pq_bytes {
+            return false;
+        }
+        if b.len() > max_pq_bytes
+            || combined_bytes.saturating_add(b.len()) > max_combined_bytes
+        {
+            return true;
+        }
+        pq_bytes = pq_bytes.saturating_add(b.len());
+        combined_bytes = combined_bytes.saturating_add(b.len());
+        pq_txs.push(b.to_vec());
+        true
+    };
+
+    let Some(fm) = fee_market.filter(|fm| fm.config.enabled) else {
+        for (_, b) in mempool {
+            if !try_push(b.as_slice()) {
+                break;
+            }
+        }
+        return (pq_txs, combined_bytes);
+    };
+
+    let mut high: Vec<&[u8]> = Vec::new();
+    let mut medium: Vec<&[u8]> = Vec::new();
+    let mut low: Vec<&[u8]> = Vec::new();
+    let um_asset_id = penumbra_pq_pool::asset_id_from_denom("upenumbra");
+
+    for (_, b) in mempool {
+        // P2RL rollup consensus envelopes are not PqTransactions; route to Medium so normal
+        // rollups aren't starved behind Low spam and can't outrank High fee emergencies.
+        if b.starts_with(&crate::syndicate_rollup::ROLLUP_CONSENSUS_TX_MAGIC) {
+            medium.push(b.as_slice());
+            continue;
+        }
+        let Ok(tx) = postcard::from_bytes::<penumbra_pq_pool::PqTransaction>(b) else {
+            continue;
+        };
+        let Ok(tier) = fm.check_tx_fee(&tx, b.len(), um_asset_id) else {
+            continue;
+        };
+        match tier {
+            penumbra_pq_pool::PqFeeTier::High => high.push(b.as_slice()),
+            penumbra_pq_pool::PqFeeTier::Medium => medium.push(b.as_slice()),
+            penumbra_pq_pool::PqFeeTier::Low => low.push(b.as_slice()),
+        }
+    }
+
+    for b in high.into_iter().chain(medium).chain(low) {
+        if !try_push(b) {
+            break;
+        }
+    }
+    (pq_txs, combined_bytes)
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3991,24 +4081,14 @@ impl ReplicatedSimplexActor {
         }
         let max_pq_txs = effective_max_block_pq_txs();
         let max_pq_bytes = effective_max_block_pq_bytes();
-        let mut pq_txs: Vec<Vec<u8>> = Vec::with_capacity(self.pq_mempool.len().min(max_pq_txs));
-        let mut pq_bytes = 0usize;
-        for (_, b) in &self.pq_mempool {
-            if pq_txs.len() >= max_pq_txs {
-                break;
-            }
-            if !pq_txs.is_empty() && pq_bytes.saturating_add(b.len()) > max_pq_bytes {
-                break;
-            }
-            if b.len() > max_pq_bytes
-                || combined_bytes.saturating_add(b.len()) > max_combined_bytes
-            {
-                continue;
-            }
-            pq_bytes = pq_bytes.saturating_add(b.len());
-            combined_bytes = combined_bytes.saturating_add(b.len());
-            pq_txs.push(b.clone());
-        }
+        let (mut pq_txs, _combined_bytes) = select_pq_mempool_batch(
+            &self.pq_mempool,
+            max_pq_txs,
+            max_pq_bytes,
+            max_combined_bytes,
+            combined_bytes,
+            None,
+        );
         // Track proposal inclusion attempts so txs that stall in repeated uncommitted proposals
         // are dropped from the local mempool without permanently quarantining valid txs in
         // `rejected_seen`, and filter stale txs OUT before encoding `da_payload`.
@@ -7961,5 +8041,239 @@ mod tests {
         for h in handles {
             h.shutdown();
         }
+    }
+
+    fn mk_pq_tx_bytes(fee_um: u64, tag: u8) -> Vec<u8> {
+        let um = penumbra_pq_pool::asset_id_from_denom("upenumbra");
+        let external_flows = if fee_um > 0 {
+            vec![penumbra_pq_pool::ExternalValueFlow::Fee {
+                asset_id: um,
+                amount: fee_um,
+            }]
+        } else {
+            vec![]
+        };
+        let tx = penumbra_pq_pool::PqTransaction {
+            body: penumbra_pq_pool::PqTransactionBody {
+                profile: penumbra_pq_pool::SecurityProfile::Classical100,
+                anchor_root: [tag; 32],
+                epoch: 0,
+                nullifiers: vec![],
+                output_commitments: vec![],
+                swaps: vec![],
+                external_flows,
+                visible_balance: vec![],
+                balance_slots: 0,
+                spend_auth_comms: vec![],
+            },
+            spend_auths: vec![],
+            proof: penumbra_pq_pool::r1cs_proof::R1csProof {
+                log_size: 0,
+                queries: 0,
+                rounds: vec![],
+                a_r: 0,
+                b_r: 0,
+                c_r: 0,
+                eval_mask: 0,
+                grind_bits: 0,
+                grind_nonces: vec![],
+                log_inv_rate: 3,
+                pcs: vec![],
+            },
+            spend_auth_proof: None,
+        };
+        postcard::to_allocvec(&tx).expect("encode PqTransaction")
+    }
+
+    fn mk_p2rl_bytes(id: &str) -> Vec<u8> {
+        crate::syndicate_rollup::encode_rollup_consensus_tx(
+            &crate::syndicate_rollup::RollupConsensusTx::ClaimUnbond {
+                rollup_id: id.to_string(),
+                collator_id: "col-0".into(),
+            },
+        )
+        .expect("encode P2RL")
+    }
+
+    fn mempool_entry(bytes: Vec<u8>) -> (Hash32, Vec<u8>) {
+        (tx_dedup_key(2, &bytes), bytes)
+    }
+
+    #[test]
+    fn test_select_pq_mempool_batch_disabled_and_none_match_legacy_fifo() {
+        let low = mk_pq_tx_bytes(1_100, 1);
+        let high = mk_pq_tx_bytes(5_000, 2);
+        let underpaid = mk_pq_tx_bytes(10, 3);
+        let garbage = vec![0xFFu8; 40];
+        let mempool = vec![
+            mempool_entry(low.clone()),
+            mempool_entry(underpaid.clone()),
+            mempool_entry(high.clone()),
+            mempool_entry(garbage.clone()),
+        ];
+
+        let expected = vec![low, underpaid, high, garbage];
+        let expected_bytes: usize = 100 + expected.iter().map(|b| b.len()).sum::<usize>();
+
+        let (sel_none, cb_none) =
+            select_pq_mempool_batch(&mempool, 64, 1_000_000, 2_000_000, 100, None);
+        assert_eq!(sel_none, expected);
+        assert_eq!(cb_none, expected_bytes);
+
+        let disabled = penumbra_pq_pool::FeeMarket2dState::default();
+        assert!(!disabled.config.enabled);
+        let (sel_dis, cb_dis) =
+            select_pq_mempool_batch(&mempool, 64, 1_000_000, 2_000_000, 100, Some(&disabled));
+        assert_eq!(sel_dis, expected);
+        assert_eq!(cb_dis, expected_bytes);
+    }
+
+    #[test]
+    fn test_select_pq_mempool_batch_tier_priority_and_strict_fifo_within_tier() {
+        let fm = penumbra_pq_pool::FeeMarket2dState::new_enabled(
+            penumbra_pq_pool::FeeMarket2dConfig::mainnet_default(),
+        )
+        .unwrap();
+        // Default mainnet floors: 1_000 per prove slot + 100 per KiB.
+        // Tiny PqTransaction is < 1 KiB -> base fee = 1_100, Medium >= 1_210, High >= 1_375.
+        let low_1 = mk_pq_tx_bytes(1_100, 1);
+        let med_1 = mk_pq_tx_bytes(1_210, 2); // lower raw fee than med_2, inserted earlier
+        let high_1 = mk_pq_tx_bytes(1_375, 3); // lower raw fee than high_2, inserted earlier
+        let med_2 = mk_pq_tx_bytes(1_374, 4); // still Medium (just below High), inserted later
+        let low_2 = mk_pq_tx_bytes(1_209, 5); // still Low (just below Medium), inserted later
+        let high_2 = mk_pq_tx_bytes(99_999, 6);
+
+        assert!(low_1.len() <= 1024);
+        assert_eq!(fm.base_fee_um(1, low_1.len()), 1_100);
+        assert_eq!(fm.quote_fee_um(1, med_1.len(), penumbra_pq_pool::PqFeeTier::Medium), 1_210);
+        assert_eq!(fm.quote_fee_um(1, high_1.len(), penumbra_pq_pool::PqFeeTier::High), 1_375);
+
+        let mempool = vec![
+            mempool_entry(low_1.clone()),
+            mempool_entry(med_1.clone()),
+            mempool_entry(high_1.clone()),
+            mempool_entry(med_2.clone()),
+            mempool_entry(low_2.clone()),
+            mempool_entry(high_2.clone()),
+        ];
+        let (sel, cb) =
+            select_pq_mempool_batch(&mempool, 64, 1_000_000, 2_000_000, 50, Some(&fm));
+        assert_eq!(sel, vec![high_1, high_2, med_1, med_2, low_1, low_2]);
+        let expected_bytes: usize = 50 + sel.iter().map(|b| b.len()).sum::<usize>();
+        assert_eq!(cb, expected_bytes);
+    }
+
+    #[test]
+    fn test_select_pq_mempool_batch_drops_underpaid_and_undecodable_non_p2rl() {
+        let fm = penumbra_pq_pool::FeeMarket2dState::new_enabled(
+            penumbra_pq_pool::FeeMarket2dConfig::mainnet_default(),
+        )
+        .unwrap();
+        let underpaid_zero = mk_pq_tx_bytes(0, 1);
+        let underpaid_one_short = mk_pq_tx_bytes(1_099, 2);
+        let garbage = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02];
+        let valid_low = mk_pq_tx_bytes(1_100, 3);
+        let mempool = vec![
+            mempool_entry(underpaid_zero),
+            mempool_entry(garbage),
+            mempool_entry(underpaid_one_short),
+            mempool_entry(valid_low.clone()),
+        ];
+        let (sel, cb) =
+            select_pq_mempool_batch(&mempool, 64, 1_000_000, 2_000_000, 0, Some(&fm));
+        assert_eq!(sel, vec![valid_low.clone()]);
+        assert_eq!(cb, valid_low.len());
+    }
+
+    #[test]
+    fn test_select_pq_mempool_batch_p2rl_routed_to_medium_without_pq_decode() {
+        let fm = penumbra_pq_pool::FeeMarket2dState::new_enabled(
+            penumbra_pq_pool::FeeMarket2dConfig::mainnet_default(),
+        )
+        .unwrap();
+        let low = mk_pq_tx_bytes(1_100, 1);
+        let med_before = mk_pq_tx_bytes(1_250, 2);
+        let p2rl = mk_p2rl_bytes("rollup-alpha");
+        let med_after = mk_pq_tx_bytes(1_300, 3);
+        let high = mk_pq_tx_bytes(2_000, 4);
+
+        let mempool = vec![
+            mempool_entry(low.clone()),
+            mempool_entry(med_before.clone()),
+            mempool_entry(p2rl.clone()),
+            mempool_entry(med_after.clone()),
+            mempool_entry(high.clone()),
+        ];
+        let (sel, _) =
+            select_pq_mempool_batch(&mempool, 64, 1_000_000, 2_000_000, 0, Some(&fm));
+        assert_eq!(sel, vec![high, med_before, p2rl, med_after, low]);
+    }
+
+    #[test]
+    fn test_select_pq_mempool_batch_enforces_tx_pq_bytes_and_combined_caps() {
+        let fm = penumbra_pq_pool::FeeMarket2dState::new_enabled(
+            penumbra_pq_pool::FeeMarket2dConfig::mainnet_default(),
+        )
+        .unwrap();
+        let high_1 = mk_pq_tx_bytes(5_000, 1);
+        let high_2 = mk_pq_tx_bytes(5_000, 2);
+        let med_1 = mk_pq_tx_bytes(1_250, 3);
+        let low_1 = mk_pq_tx_bytes(1_100, 4);
+        assert_eq!(high_1.len(), high_2.len());
+        let unit_len = high_1.len();
+
+        // 1. max_pq_txs = 2 selects only the top 2 (High) txs.
+        let mempool = vec![
+            mempool_entry(low_1.clone()),
+            mempool_entry(med_1.clone()),
+            mempool_entry(high_1.clone()),
+            mempool_entry(high_2.clone()),
+        ];
+        let (sel_txs, cb_txs) =
+            select_pq_mempool_batch(&mempool, 2, 1_000_000, 2_000_000, 10, Some(&fm));
+        assert_eq!(sel_txs, vec![high_1.clone(), high_2.clone()]);
+        assert_eq!(cb_txs, 10 + 2 * unit_len);
+
+        // 2. max_pq_bytes fits 2 txs, stops before 3rd.
+        let (sel_pqb, cb_pqb) = select_pq_mempool_batch(
+            &mempool,
+            10,
+            2 * unit_len,
+            2_000_000,
+            0,
+            Some(&fm),
+        );
+        assert_eq!(sel_pqb, vec![high_1.clone(), high_2.clone()]);
+        assert_eq!(cb_pqb, 2 * unit_len);
+
+        // 3. Single oversize tx (> max_pq_bytes) is skipped so a smaller following tx is admitted.
+        let oversize_p2rl = mk_p2rl_bytes(&"x".repeat(512));
+        assert!(oversize_p2rl.len() > unit_len);
+        let mempool_oversize = vec![
+            mempool_entry(oversize_p2rl.clone()),
+            mempool_entry(low_1.clone()),
+        ];
+        let (sel_ov, _) = select_pq_mempool_batch(
+            &mempool_oversize,
+            10,
+            unit_len,
+            2_000_000,
+            0,
+            Some(&fm),
+        );
+        assert_eq!(sel_ov, vec![low_1.clone()]);
+
+        // 4. max_combined_bytes accounting for initial_combined_bytes.
+        let init = 500;
+        let (sel_comb, cb_comb) = select_pq_mempool_batch(
+            &mempool,
+            10,
+            1_000_000,
+            init + unit_len,
+            init,
+            Some(&fm),
+        );
+        assert_eq!(sel_comb, vec![high_1.clone()]);
+        assert_eq!(cb_comb, init + unit_len);
     }
 }
