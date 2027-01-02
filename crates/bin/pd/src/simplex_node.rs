@@ -3289,6 +3289,26 @@ async fn handle_pq_submit_tx(
             swap_output_notes: Vec::new(),
         });
     }
+    let fee_check = match st.bridge.lock() {
+        Ok(g) => g.pool.check_tx_fee_2d(&tx, tx_bytes.len()),
+        Err(_) => Ok(penumbra_pq_pool::PqFeeTier::Low),
+    };
+    if let Err(e) = fee_check {
+        return Json(PqSubmitTxResponse {
+            ok: false,
+            height: 0,
+            view: 0,
+            epoch: 0,
+            first_output_pos: 0,
+            output_count: 0,
+            block_ms: 0.0,
+            zoda_root: String::new(),
+            notarize_bytes: 0,
+            finalize_bytes: 0,
+            error: Some(e.to_string()),
+            swap_output_notes: Vec::new(),
+        });
+    }
     for flow in &tx.body.external_flows {
         if let penumbra_pq_pool::ExternalValueFlow::IbcV2EvmBurn {
             evm_chain_id,
@@ -4516,6 +4536,41 @@ async fn handle_block_proof_by_height(
         )
     })?;
     Ok(format_block_proof_response(&env))
+}
+
+async fn handle_fee_market(
+    State(st): State<PqHttpState>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let fm = {
+        let g = st
+            .bridge
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned".to_string()))?;
+        g.pool.fee_market.clone()
+    };
+    Ok(Json(serde_json::json!({
+        "enabled": fm.config.enabled,
+        "config_version": fm.config_version,
+        "prove_slot_price_um": fm.prove_slot_price_um,
+        "da_kib_price_um": fm.da_kib_price_um,
+        "last_block_prove_slots": fm.last_block_prove_slots,
+        "last_block_da_bytes": fm.last_block_da_bytes,
+        "total_fees_burned_um": fm.total_fees_burned_um.to_string(),
+        "last_updated_height": fm.last_updated_height,
+        "config": fm.config,
+        "quotes": {
+            "swap_4kib": {
+                "low": fm.quote_fee_um(1, 4_096, penumbra_pq_pool::PqFeeTier::Low),
+                "medium": fm.quote_fee_um(1, 4_096, penumbra_pq_pool::PqFeeTier::Medium),
+                "high": fm.quote_fee_um(1, 4_096, penumbra_pq_pool::PqFeeTier::High),
+            },
+            "rollup_64kib": {
+                "low": fm.quote_fee_um(1, 65_536, penumbra_pq_pool::PqFeeTier::Low),
+                "medium": fm.quote_fee_um(1, 65_536, penumbra_pq_pool::PqFeeTier::Medium),
+                "high": fm.quote_fee_um(1, 65_536, penumbra_pq_pool::PqFeeTier::High),
+            },
+        },
+    })))
 }
 
 async fn handle_epoch_rotation_proof(
@@ -17425,6 +17480,11 @@ pub async fn run_simplex_node(
         .await
         .ok()
         .flatten();
+    let jmt_fee_market_bytes = jmt_snap
+        .nonverifiable_get_raw(b"pq_pool/fee_market_snapshot")
+        .await
+        .ok()
+        .flatten();
     let jmt_rollups_bytes = jmt_snap
         .nonverifiable_get_raw(b"pq_pool/syndicate_rollups_snapshot")
         .await
@@ -17482,6 +17542,29 @@ pub async fn run_simplex_node(
             }
             None => None,
         };
+    let loaded_fee_market: Option<penumbra_pq_pool::FeeMarket2dState> =
+        match jmt_fee_market_bytes {
+            Some(bytes) => {
+                match serde_json::from_slice::<penumbra_pq_pool::FeeMarket2dState>(&bytes) {
+                    Ok(fm) => Some(fm),
+                    Err(e) => {
+                        anyhow::bail!("cannot decode Cnidarium pq_pool/fee_market_snapshot: {e}")
+                    }
+                }
+            }
+            None => {
+                if std::env::var("PENUMBRA_FEE_MARKET_2D").ok().as_deref() == Some("1") {
+                    Some(
+                        penumbra_pq_pool::FeeMarket2dState::new_enabled(
+                            penumbra_pq_pool::FeeMarket2dConfig::mainnet_default(),
+                        )
+                        .map_err(|e| anyhow::anyhow!("invalid default 2D fee market config: {e}"))?,
+                    )
+                } else {
+                    None
+                }
+            }
+        };
     let mut pq_pool = if let Some(bytes) = jmt_pool_bytes {
         let mut restored = PqShieldedPool::from_postcard_compat(&bytes)
             .ok_or_else(|| anyhow!("corrupt Cnidarium pq_pool/snapshot"))?;
@@ -17493,6 +17576,9 @@ pub async fn run_simplex_node(
         }
         if let Some(ref reg) = loaded_gov_registry {
             restored.gov_registry = reg.clone();
+        }
+        if let Some(ref fm) = loaded_fee_market {
+            restored.fee_market = fm.clone();
         }
         if let Some(expected_root) = jmt_root_bytes.as_deref() {
             let actual_root = restored.state_commitment();
@@ -17509,6 +17595,9 @@ pub async fn run_simplex_node(
                         }
                         if let Some(ref reg) = loaded_gov_registry {
                             disk.gov_registry = reg.clone();
+                        }
+                        if let Some(ref fm) = loaded_fee_market {
+                            disk.fee_market = fm.clone();
                         }
                         disk
                     })
@@ -17559,6 +17648,9 @@ pub async fn run_simplex_node(
                 if let Some(ref reg) = loaded_gov_registry {
                     restored.gov_registry = reg.clone();
                 }
+                if let Some(ref fm) = loaded_fee_market {
+                    restored.fee_market = fm.clone();
+                }
                 tracing::info!(
                     path = %pq_state_path.display(),
                     notes = restored.state_tree.len(),
@@ -17577,6 +17669,9 @@ pub async fn run_simplex_node(
                 }
                 if let Some(ref reg) = loaded_gov_registry {
                     fresh.gov_registry = reg.clone();
+                }
+                if let Some(ref fm) = loaded_fee_market {
+                    fresh.fee_market = fm.clone();
                 }
                 fresh
             }
@@ -22283,6 +22378,7 @@ pub async fn run_simplex_node(
             let mut compute_snapshot: Option<Vec<u8>> = None;
             let mut da_pins_snapshot: Option<Vec<u8>> = None;
             let mut gov_registry_snapshot: Option<Vec<u8>> = None;
+            let mut fee_market_snapshot: Option<Vec<u8>> = None;
             if let Ok(mut bg) = driver_bridge.lock() {
                 bg.pool.set_block_height(next_height);
                 let mut epoch_rolled = false;
@@ -22290,6 +22386,26 @@ pub async fn run_simplex_node(
                 if next_height % pq_epoch_blocks == 0 {
                     bg.pool.advance_epoch();
                     epoch_rolled = true;
+                }
+                {
+                    let used_prove_slots = included_pq_txs.len() as u64;
+                    let used_da_bytes: u64 = included_pq_txs
+                        .iter()
+                        .map(|b| b.len() as u64)
+                        .fold(0u64, u64::saturating_add);
+                    let um_asset = penumbra_pq_pool::asset_id_from_denom("upenumbra");
+                    let fees_burned_um: u64 = included_pq_txs
+                        .iter()
+                        .filter(|b| !b.starts_with(&penumbra_consensus_simplex::syndicate_rollup::ROLLUP_CONSENSUS_TX_MAGIC))
+                        .filter_map(|b| postcard::from_bytes::<PqTransaction>(b).ok())
+                        .map(|tx| penumbra_pq_pool::pq_tx_fee_um(&tx, um_asset))
+                        .fold(0u64, u64::saturating_add);
+                    bg.pool.step_fee_market_block(
+                        next_height,
+                        used_prove_slots,
+                        used_da_bytes,
+                        fees_burned_um,
+                    );
                 }
                 let pq_root = bg.pool.state_commitment();
                 let mut pending_pq_root: Option<Hash32> = None;
@@ -22312,6 +22428,9 @@ pub async fn run_simplex_node(
                     da_pins_snapshot = postcard::to_allocvec(&bg.pool.da_pins).ok();
                     if bg.pool.gov_registry.commitment().is_some() {
                         gov_registry_snapshot = postcard::to_allocvec(&bg.pool.gov_registry).ok();
+                    }
+                    if bg.pool.fee_market.commitment().is_some() {
+                        fee_market_snapshot = serde_json::to_vec(&bg.pool.fee_market).ok();
                     }
                 }
                 let mut syndicate_rollups_snapshot: Option<Vec<u8>> = None;
@@ -22338,6 +22457,7 @@ pub async fn run_simplex_node(
                     compute_snapshot.clone(),
                     da_pins_snapshot,
                     gov_registry_snapshot,
+                    fee_market_snapshot,
                     Some(rollups_root),
                     syndicate_rollups_snapshot,
                 ) {
@@ -23567,6 +23687,7 @@ pub async fn run_simplex_node(
         .route("/consensus/epoch-rotation/:epoch/proof", get(handle_epoch_rotation_proof))
         .route("/block_proof/latest", get(handle_block_proof_latest))
         .route("/block_proof/:height", get(handle_block_proof_by_height))
+        .route("/fee_market", get(handle_fee_market))
         .route("/consensus/faults", get(handle_consensus_faults))
         .route("/witness/:pos", get(handle_pq_witness))
         .route("/submit_tx", post(handle_pq_submit_tx))

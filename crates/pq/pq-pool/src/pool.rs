@@ -551,6 +551,9 @@ pub struct PqShieldedPool {
     /// Depth-32 Vision-4 indexed nullifier Merkle tree backing unlinkable snapshot voting.
     #[serde(skip)]
     pub spent_nf_tree: crate::tree::IndexedNullifierTree,
+    /// Consensus-tracked 2D dynamic fee market (`prove_slots` × `da_kib`).
+    #[serde(skip)]
+    pub fee_market: crate::fee_market::FeeMarket2dState,
 }
 
 impl Default for PqShieldedPool {
@@ -746,6 +749,7 @@ impl PqShieldedPool {
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
+            fee_market: crate::fee_market::FeeMarket2dState::default(),
         }
     }
 
@@ -929,6 +933,7 @@ impl PqShieldedPool {
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
+            fee_market: crate::fee_market::FeeMarket2dState::default(),
             });
         }
         #[derive(Deserialize)]
@@ -1012,6 +1017,7 @@ impl PqShieldedPool {
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
+            fee_market: crate::fee_market::FeeMarket2dState::default(),
             });
         }
         #[derive(Deserialize)]
@@ -1089,6 +1095,7 @@ impl PqShieldedPool {
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
+            fee_market: crate::fee_market::FeeMarket2dState::default(),
             });
         }
         #[derive(Deserialize)]
@@ -1161,6 +1168,7 @@ impl PqShieldedPool {
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
+            fee_market: crate::fee_market::FeeMarket2dState::default(),
             });
         }
         #[derive(Deserialize)]
@@ -1226,6 +1234,7 @@ impl PqShieldedPool {
             authorized_relayer_proofs: Default::default(),
             gov_registry: Default::default(),
             spent_nf_tree: crate::tree::IndexedNullifierTree::new(),
+            fee_market: crate::fee_market::FeeMarket2dState::default(),
             })
     }
 
@@ -1254,6 +1263,9 @@ impl PqShieldedPool {
         if let Some(c) = self.gov_registry.commitment() {
             buf.extend_from_slice(&c);
         }
+        if let Some(c) = self.fee_market.commitment() {
+            buf.extend_from_slice(&c);
+        }
         crate::keys::blake3_hash(b"penumbra2-pq-pool-state-root-v1", &buf)
     }
 
@@ -1262,6 +1274,29 @@ impl PqShieldedPool {
     pub fn set_block_height(&mut self, height: u64) {
         self.gov_registry.current_height = height;
         self.compute.height = height;
+    }
+
+    /// Check that `tx` satisfies the active 2D dynamic fee market (`prove_slots` × `da_kib`).
+    /// Always returns `Ok(PqFeeTier::Low)` while the fee market is disabled.
+    pub fn check_tx_fee_2d(
+        &self,
+        tx: &PqTransaction,
+        tx_bytes: usize,
+    ) -> Result<crate::fee_market::PqFeeTier, PqPoolError> {
+        self.fee_market
+            .check_tx_fee(tx, tx_bytes, crate::keys::asset_id_from_denom("upenumbra"))
+    }
+
+    /// Advance the 2D dynamic fee market after a finalized block and accumulate burned fees.
+    pub fn step_fee_market_block(
+        &mut self,
+        height: u64,
+        used_prove_slots: u64,
+        used_da_bytes: u64,
+        fees_burned_um: u64,
+    ) {
+        self.fee_market
+            .step_block(height, used_prove_slots, used_da_bytes, fees_burned_um);
     }
 
     /// Monotonically advance the consensus block height, rejecting any regression.

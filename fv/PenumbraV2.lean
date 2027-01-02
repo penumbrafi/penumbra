@@ -21,5 +21,6 @@ import PenumbraV2.TransportAndReplicated
 import PenumbraV2.JoinAndMpc
 import PenumbraV2.SimplexBft
 import PenumbraV2.AccidentalComputer
+import PenumbraV2.FeeMarket2d
 import PenumbraV2.PoolTurnstile
 import PenumbraV2.CrossCheck

@@ -121,6 +121,8 @@ pub enum PqPoolError {
     },
     #[error("DexSwapClaim references an unrecorded batch swap output")]
     UnknownSwapOutput,
+    #[error("insufficient PQ 2D fee: required {required} uUM, paid {paid} uUM")]
+    InsufficientFee { required: u64, paid: u64 },
     #[error("{0}")]
     ComputeRejected(String),
 }

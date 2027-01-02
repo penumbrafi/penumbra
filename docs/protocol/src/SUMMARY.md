@@ -7,6 +7,7 @@
   - [Migration & Rolling Turnstile](./v2/migration_turnstile.md)
   - [Permanent Capital & Token Factory](./v2/token_factory.md)
   - [Minimal Kernel & Syndicate Rollups](./v2/minimal_kernel_rollups.md)
+  - [2D Dynamic Fee Market](./v2/fee_market_2d.md)
   - [Syndicate ZK Rollups (SDK)](./v2/syndicate_rollups.md)
   - [Post-Quantum Flow Encryption (eddy-v2)](./v2/eddy_v2.md)
   - [Protocol Roadmap (v2.0 → v2.1+)](./v2/roadmap.md)

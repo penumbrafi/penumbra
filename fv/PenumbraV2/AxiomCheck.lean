@@ -202,3 +202,9 @@ import PenumbraV2
 #print axioms PenumbraV2.AccidentalComputer.ac_epoch_activation_split_free_and_fallback_safe
 #print axioms PenumbraV2.AccidentalComputer.block_fee_sum_72bit_no_overflow
 #print axioms PenumbraV2.AccidentalComputer.ac_unified_statement_digest_binds_batch_fields
+#print axioms PenumbraV2.FeeMarket2d.stepAxisPrice_ge_min
+#print axioms PenumbraV2.FeeMarket2d.stepAxisPrice_le_max
+#print axioms PenumbraV2.FeeMarket2d.stepAxisPrice_monotone_up
+#print axioms PenumbraV2.FeeMarket2d.stepAxisPrice_monotone_down
+#print axioms PenumbraV2.FeeMarket2d.stepBlock_axes_decoupled
+#print axioms PenumbraV2.FeeMarket2d.tier_quotes_ordered

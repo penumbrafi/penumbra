@@ -922,6 +922,7 @@ impl App {
         compute_snapshot_bytes: Option<Vec<u8>>,
         da_pins_snapshot_bytes: Option<Vec<u8>>,
         gov_registry_snapshot_bytes: Option<Vec<u8>>,
+        fee_market_snapshot_bytes: Option<Vec<u8>>,
         syndicate_rollups_root: Option<[u8; 32]>,
         syndicate_rollups_snapshot_bytes: Option<Vec<u8>>,
     ) -> Result<()> {
@@ -946,6 +947,9 @@ impl App {
         }
         if let Some(bytes) = gov_registry_snapshot_bytes {
             state_tx.nonverifiable_put_raw(b"pq_pool/gov_registry_snapshot".to_vec(), bytes);
+        }
+        if let Some(bytes) = fee_market_snapshot_bytes {
+            state_tx.nonverifiable_put_raw(b"pq_pool/fee_market_snapshot".to_vec(), bytes);
         }
         if let Some(root) = syndicate_rollups_root {
             state_tx.put_raw("pq_pool/syndicate_rollups_root".to_string(), root.to_vec());

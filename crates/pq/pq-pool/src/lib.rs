@@ -3,6 +3,7 @@
 pub mod compute;
 pub mod epoch_ivc;
 pub mod faucet_pow;
+pub mod fee_market;
 pub mod hub;
 pub mod keys;
 pub mod memo;
@@ -29,6 +30,9 @@ pub use keys::{
     Nullifier, PqAddress, PqFullViewingKey, PqNote, PqSpendKey,
 };
 pub use compute::{ComputeChannel, ComputeError, ComputeMarket, ComputeProvider, ComputeSku, ModelRecord};
+pub use fee_market::{
+    da_kib, pq_tx_fee_um, step_axis_price, FeeMarket2dConfig, FeeMarket2dState, PqFeeTier,
+};
 pub use memo::{
     mlkem768_encapsulation_key_from_ivk_diversified, DaMemoTier, MemoError, PqEncryptedMemo,
     PqKemEncryptedMemo, MEMO_BUCKET_EXTENDED, MEMO_BUCKET_STANDARD, MLKEM768_CT_BYTES,
