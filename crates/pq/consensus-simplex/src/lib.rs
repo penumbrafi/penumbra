@@ -48,11 +48,12 @@ pub use block_proof_prover::{
     D_BATCH_TX, LIGERITO_PQ_BATCH_V1_DOMAIN, MAX_LIGERITO_PQ_BATCH_V1_BYTES,
 };
 pub use accidental_computer::{
-    accidental_computer_queries, decide_propose_mode, prove_accidental_computer, state_diff_root,
-    verify_accidental_computer, verify_accidental_computer_fast_path, verify_state_diff_sidecar,
-    AccidentalComputerEpochConfig, AccidentalComputerError, AccidentalComputerProof,
-    AccidentalComputerStatement, ProposeFallbackOutcome, ZodaTranscriptBinding,
-    ACCIDENTAL_COMPUTER_DOMAIN, ACCIDENTAL_COMPUTER_GRIND_BITS, ACCIDENTAL_COMPUTER_LOG_INV_RATE,
+    accidental_computer_queries, decide_propose_mode, prove_accidental_computer,
+    prove_accidental_computer_with_pq_txs, state_diff_root, verify_accidental_computer,
+    verify_accidental_computer_fast_path, verify_state_diff_sidecar, AccidentalComputerEpochConfig,
+    AccidentalComputerError, AccidentalComputerProof, AccidentalComputerStatement,
+    ProposeFallbackOutcome, ZodaTranscriptBinding, ACCIDENTAL_COMPUTER_DOMAIN,
+    ACCIDENTAL_COMPUTER_GRIND_BITS, ACCIDENTAL_COMPUTER_LOG_INV_RATE,
     ACCIDENTAL_COMPUTER_STATE_DIFF_DOMAIN, MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
 };
 pub use chat::{

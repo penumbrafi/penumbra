@@ -64,19 +64,19 @@ pub struct LigeritoPqBatchV1Proof {
 }
 
 #[derive(Clone, Debug)]
-struct TxBatchWitnessRow {
-    tx_key: Hash32,
-    effect_hash: Hash32,
-    anchor_root: Hash32,
-    nf_root: Hash32,
-    cm_root: Hash32,
-    inflow: u64,
-    outflow: u64,
-    fee: u64,
+pub(crate) struct TxBatchWitnessRow {
+    pub(crate) tx_key: Hash32,
+    pub(crate) effect_hash: Hash32,
+    pub(crate) anchor_root: Hash32,
+    pub(crate) nf_root: Hash32,
+    pub(crate) cm_root: Hash32,
+    pub(crate) inflow: u64,
+    pub(crate) outflow: u64,
+    pub(crate) fee: u64,
 }
 
 impl TxBatchWitnessRow {
-    fn zero() -> Self {
+    pub(crate) fn zero() -> Self {
         Self {
             tx_key: [0u8; 32],
             effect_hash: [0u8; 32],
@@ -170,7 +170,7 @@ fn extract_tx_flows(tx: &PqTransaction) -> Result<(u64, u64, u64), BlockProofErr
     Ok((inflow_u64, outflow_u64, fee_u64))
 }
 
-fn extract_witness_row(tx_bytes: &[u8]) -> Result<TxBatchWitnessRow, BlockProofError> {
+pub(crate) fn extract_witness_row(tx_bytes: &[u8]) -> Result<TxBatchWitnessRow, BlockProofError> {
     let tx_key = tx_dedup_key(2, tx_bytes);
     if decode_rollup_consensus_tx(tx_bytes).is_some() {
         return Ok(TxBatchWitnessRow {
@@ -211,22 +211,11 @@ fn extract_witness_row(tx_bytes: &[u8]) -> Result<TxBatchWitnessRow, BlockProofE
     })
 }
 
-fn compute_native_batch(
-    stmt: &BlockProofStatement,
+pub(crate) fn compute_native_batch_from_init(
+    init_elems: &[ligerito_binary_fields::BinaryElem128; 10],
     rows: &[TxBatchWitnessRow],
 ) -> Result<([u128; 2], u64), BlockProofError> {
-    let sd = vision::digest_from_bytes(&stmt.statement_digest());
-    let zr = vision::digest_from_bytes(&stmt.zoda_root);
-    let prev = vision::digest_from_bytes(&stmt.prev_app_hash);
-    let post = vision::digest_from_bytes(&stmt.post_app_hash);
-    let pqr = vision::digest_from_bytes(&stmt.pq_txs_root);
-
-    let mut acc = vision::hash_elems(
-        D_BATCH_INIT,
-        &[
-            sd[0], sd[1], zr[0], zr[1], prev[0], prev[1], post[0], post[1], pqr[0], pqr[1],
-        ],
-    );
+    let mut acc = vision::hash_elems(D_BATCH_INIT, init_elems);
     let mut total_fees: u64 = 0;
 
     for row in rows {
@@ -260,6 +249,21 @@ fn compute_native_batch(
     }
 
     Ok(([vision::val(acc[0]), vision::val(acc[1])], total_fees))
+}
+
+fn compute_native_batch(
+    stmt: &BlockProofStatement,
+    rows: &[TxBatchWitnessRow],
+) -> Result<([u128; 2], u64), BlockProofError> {
+    let sd = vision::digest_from_bytes(&stmt.statement_digest());
+    let zr = vision::digest_from_bytes(&stmt.zoda_root);
+    let prev = vision::digest_from_bytes(&stmt.prev_app_hash);
+    let post = vision::digest_from_bytes(&stmt.post_app_hash);
+    let pqr = vision::digest_from_bytes(&stmt.pq_txs_root);
+    let init = [
+        sd[0], sd[1], zr[0], zr[1], prev[0], prev[1], post[0], post[1], pqr[0], pqr[1],
+    ];
+    compute_native_batch_from_init(&init, rows)
 }
 
 fn proof_context(stmt_digest: &Hash32, batch_vision_root: &[u128; 2], total_fees: u64) -> Hash32 {
@@ -307,41 +311,15 @@ fn batch_pub_values(
     ]
 }
 
-fn synthesize_batch_prefix(
+pub(crate) fn synthesize_pq_batch_rows(
     cs: &mut Cs,
+    init_elems: &[Lc; 10],
     pq_tx_count: usize,
-    pub_vals: [ligerito_binary_fields::BinaryElem128; 14],
     rows: Option<&[TxBatchWitnessRow]>,
-) -> (Vec<Lc>, Lc) {
-    // 1. Public inputs ONLY (all allocated before any witness variable!).
-    let pubs: [Lc; 14] = core::array::from_fn(|i| Lc::var(cs.public_input(pub_vals[i])));
-    let stmt_digest_pub: DigestLc = [pubs[0].clone(), pubs[1].clone()];
-    let zoda_root_pub: DigestLc = [pubs[2].clone(), pubs[3].clone()];
-    let prev_app_pub: DigestLc = [pubs[4].clone(), pubs[5].clone()];
-    let post_app_pub: DigestLc = [pubs[6].clone(), pubs[7].clone()];
-    let pq_txs_root_pub: DigestLc = [pubs[8].clone(), pubs[9].clone()];
-    let batch_root_pub: DigestLc = [pubs[11].clone(), pubs[12].clone()];
-    let total_fees_pub = pubs[13].clone();
+) -> (DigestLc, Vec<Lc>) {
+    let mut acc = gadgets::hash_elems(cs, D_BATCH_INIT, init_elems);
 
-    // 2. Initialize Vision-4 accumulator over block statement commitments.
-    let mut acc = gadgets::hash_elems(
-        cs,
-        D_BATCH_INIT,
-        &[
-            stmt_digest_pub[0].clone(),
-            stmt_digest_pub[1].clone(),
-            zoda_root_pub[0].clone(),
-            zoda_root_pub[1].clone(),
-            prev_app_pub[0].clone(),
-            prev_app_pub[1].clone(),
-            post_app_pub[0].clone(),
-            post_app_pub[1].clone(),
-            pq_txs_root_pub[0].clone(),
-            pq_txs_root_pub[1].clone(),
-        ],
-    );
-
-    // 3. Running 72-bit fee accumulator (64 * u64::MAX < 2^70 < 2^72).
+    // Running 72-bit fee accumulator (64 * u64::MAX < 2^70 < 2^72).
     let mut fee_sum_bits: Vec<Lc> = gadgets::const_bits(0, 72);
     let fallback_zero = TxBatchWitnessRow::zero();
 
@@ -394,6 +372,23 @@ fn synthesize_batch_prefix(
         acc = gadgets::compress(cs, &acc, &tx_leaf);
     }
 
+    (acc, fee_sum_bits)
+}
+
+fn synthesize_batch_prefix(
+    cs: &mut Cs,
+    pq_tx_count: usize,
+    pub_vals: [ligerito_binary_fields::BinaryElem128; 14],
+    rows: Option<&[TxBatchWitnessRow]>,
+) -> (Vec<Lc>, Lc) {
+    // 1. Public inputs ONLY (all allocated before any witness variable!).
+    let pubs: [Lc; 14] = core::array::from_fn(|i| Lc::var(cs.public_input(pub_vals[i])));
+    let init_elems: [Lc; 10] = core::array::from_fn(|i| pubs[i].clone());
+    let batch_root_pub: DigestLc = [pubs[11].clone(), pubs[12].clone()];
+    let total_fees_pub = pubs[13].clone();
+
+    let (acc, fee_sum_bits) = synthesize_pq_batch_rows(cs, &init_elems, pq_tx_count, rows);
+
     // 4. Enforce accumulator matches public `batch_vision_root`.
     cs.enforce_eq(acc[0].clone(), batch_root_pub[0].clone());
     cs.enforce_eq(acc[1].clone(), batch_root_pub[1].clone());
@@ -401,7 +396,7 @@ fn synthesize_batch_prefix(
     (fee_sum_bits, total_fees_pub)
 }
 
-fn finish_batch_circuit(cs: &mut Cs, fee_sum_bits: &[Lc], total_fees_pub: Lc, total_fees: u64) {
+pub(crate) fn finish_batch_circuit(cs: &mut Cs, fee_sum_bits: &[Lc], total_fees_pub: Lc, total_fees: u64) {
     // 5. Enforce 72-bit `fee_sum` matches public `total_fees` bitwise and as packed field element.
     // Note: pack from the integer-adder output bits (never XOR field elements directly in GF(2^128)).
     let total_fees_bits = gadgets::const_bits(total_fees as u128, 72);

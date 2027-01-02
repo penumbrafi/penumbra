@@ -14,15 +14,25 @@
 //! `--release` benchmark Go/No-Go gate clears. See `docs/design/accidental-computer-soundness.md`
 //! for the full soundness reduction and the path to a full shared-codeword Ligerito opening proof.
 
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
 use ligerito::AdmissionPolicy;
+use ligerito_binary_fields::BinaryElem128;
 use penumbra_pq_pool::gadgets;
 use penumbra_pq_pool::r1cs::{Cs, Lc};
 use penumbra_pq_pool::r1cs_proof::{self, R1csProof};
-use penumbra_pq_pool::vision;
+use penumbra_pq_pool::vision::{self, fe};
 use penumbra_pq_pool::{blake3_hash, Hash32};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::block_proof::{tx_list_root, PQ_TX_LIST_ROOT_DOMAIN};
+use crate::block_proof_prover::{
+    compute_native_batch_from_init, extract_witness_row, finish_batch_circuit,
+    synthesize_pq_batch_rows, TxBatchWitnessRow,
+};
+use crate::replicated::MAX_BLOCK_PQ_TXS;
 use crate::simplex::SimplexBlockHeader;
 use crate::zoda::{
     verify_shard_for_config, zoda_da_root, zoda_meta_root, ZodaConfig, ZodaShard,
@@ -127,6 +137,10 @@ pub enum AccidentalComputerError {
     ProofVerificationFailed,
     #[error("authenticated state-diff sidecar digest does not match proof state_diff_root")]
     StateDiffRootMismatch,
+    #[error("PQ transaction count {count} exceeds MAX_BLOCK_PQ_TXS ({max})")]
+    TooManyPqTxs { count: usize, max: usize },
+    #[error("invalid PQ transaction witness in Accidental Computer batch: {0}")]
+    InvalidPqTxWitness(String),
 }
 
 /// Deterministic epoch-boundary activation configuration for Accidental Computer mode.
@@ -295,13 +309,20 @@ pub struct AccidentalComputerStatement {
     pub post_app_hash: Hash32,
     pub tx_count: u32,
     pub state_diff_root: Hash32,
+    /// Number of PQ transactions covered by the unified `LigeritoPqBatchV1` batch constraints.
+    pub pq_tx_count: u32,
+    /// Order-sensitive `tx_list_root(PQ_TX_LIST_ROOT_DOMAIN, 2, pq_txs)`.
+    pub pq_txs_root: Hash32,
+    /// Vision-4 batch chain commitment produced by folding every PQ tx slot `0..pq_tx_count`.
+    pub batch_vision_root: [u128; 2],
+    /// Exact sum of PQ transaction fees verified by the 72-bit ripple-carry accumulator.
+    pub total_fees: u64,
 }
 
 impl AccidentalComputerStatement {
-    /// Domain-separated BLAKE3 digest over all statement fields.
+    /// Domain-separated BLAKE3 digest over all statement fields (including PQ batch commitments).
     pub fn statement_digest(&self) -> Hash32 {
-        let mut buf = [0u8; 32 * 6 + 8 * 3 + 4];
-        let mut off = 0usize;
+        let mut full = Vec::with_capacity(32 * 8 + 8 * 4 + 4 * 2 + 32);
         for h in [
             &self.chain_id_hash,
             &self.parent_hash,
@@ -309,25 +330,20 @@ impl AccidentalComputerStatement {
             &self.zoda_root,
             &self.prev_app_hash,
             &self.post_app_hash,
+            &self.state_diff_root,
+            &self.pq_txs_root,
         ] {
-            buf[off..off + 32].copy_from_slice(h);
-            off += 32;
+            full.extend_from_slice(h);
         }
-        buf[off..off + 8].copy_from_slice(&self.height.to_le_bytes());
-        off += 8;
-        buf[off..off + 8].copy_from_slice(&self.view.to_le_bytes());
-        off += 8;
-        buf[off..off + 8].copy_from_slice(&self.slot_time_ms.to_le_bytes());
-        off += 8;
-        buf[off..off + 4].copy_from_slice(&self.tx_count.to_le_bytes());
-        off += 4;
-        // Hash state_diff_root alongside the fixed header fields via a second slice to keep
-        // the buffer layout explicit and unambiguous.
-        debug_assert_eq!(off, buf.len());
-        let mut full = Vec::with_capacity(buf.len() + 32);
-        full.extend_from_slice(&buf);
-        full.extend_from_slice(&self.state_diff_root);
-        blake3_hash(b"penumbra2-ac-statement-v1", &full)
+        full.extend_from_slice(&self.height.to_le_bytes());
+        full.extend_from_slice(&self.view.to_le_bytes());
+        full.extend_from_slice(&self.slot_time_ms.to_le_bytes());
+        full.extend_from_slice(&self.tx_count.to_le_bytes());
+        full.extend_from_slice(&self.pq_tx_count.to_le_bytes());
+        full.extend_from_slice(&self.batch_vision_root[0].to_le_bytes());
+        full.extend_from_slice(&self.batch_vision_root[1].to_le_bytes());
+        full.extend_from_slice(&self.total_fees.to_le_bytes());
+        blake3_hash(b"penumbra2-ac-statement-v2", &full)
     }
 
     /// 96-byte Fiat-Shamir context committing `(statement_digest, binding_digest, state_diff_root)`.
@@ -395,111 +411,199 @@ pub fn accidental_computer_queries() -> Result<usize, AccidentalComputerError> {
     .ok_or(AccidentalComputerError::NoAdmissibleParams)
 }
 
-/// Synthesize the Accidental Computer Vision-4 binding R1CS circuit.
-///
-/// Invariant: ALL `cs.public_input(...)` calls are executed strictly BEFORE any `cs.witness(...)`
-/// allocation (including witness allocations inside `gadgets::hash_elems`).
-fn synthesize_accidental_computer_cs(
-    cs: &mut Cs,
+fn ac_batch_init_elems(stmt: &AccidentalComputerStatement) -> [BinaryElem128; 10] {
+    // Uses non-circular pre-batch commitments so `batch_vision_root` can itself be bound inside
+    // `statement_digest()` without any hash cycle.
+    let pqr = vision::digest_from_bytes(&stmt.pq_txs_root);
+    let zr = vision::digest_from_bytes(&stmt.zoda_root);
+    let prev = vision::digest_from_bytes(&stmt.prev_app_hash);
+    let post = vision::digest_from_bytes(&stmt.post_app_hash);
+    let diff = vision::digest_from_bytes(&stmt.state_diff_root);
+    [
+        pqr[0], pqr[1], zr[0], zr[1], prev[0], prev[1], post[0], post[1], diff[0], diff[1],
+    ]
+}
+
+fn ac_pub_values(
     stmt: &AccidentalComputerStatement,
     zoda_binding: &ZodaTranscriptBinding,
-) {
-    let stmt_d = vision::digest_from_bytes(&stmt.statement_digest());
-    let bind_d = vision::digest_from_bytes(&zoda_binding.binding_digest());
-    let zoda_r = vision::digest_from_bytes(&stmt.zoda_root);
-    let prev_h = vision::digest_from_bytes(&stmt.prev_app_hash);
-    let post_h = vision::digest_from_bytes(&stmt.post_app_hash);
-    let diff_r = vision::digest_from_bytes(&stmt.state_diff_root);
+) -> [BinaryElem128; 22] {
+    let sd = vision::digest_from_bytes(&stmt.statement_digest());
+    let bd = vision::digest_from_bytes(&zoda_binding.binding_digest());
+    let zr = vision::digest_from_bytes(&stmt.zoda_root);
+    let prev = vision::digest_from_bytes(&stmt.prev_app_hash);
+    let post = vision::digest_from_bytes(&stmt.post_app_hash);
+    let diff = vision::digest_from_bytes(&stmt.state_diff_root);
+    let pqr = vision::digest_from_bytes(&stmt.pq_txs_root);
+    let meta = vision::digest_from_bytes(&zoda_binding.meta_root);
+    let chk = vision::digest_from_bytes(&zoda_binding.check_polys_digest);
+    [
+        sd[0],
+        sd[1],
+        bd[0],
+        bd[1],
+        zr[0],
+        zr[1],
+        prev[0],
+        prev[1],
+        post[0],
+        post[1],
+        diff[0],
+        diff[1],
+        pqr[0],
+        pqr[1],
+        fe(stmt.pq_tx_count as u128),
+        fe(stmt.batch_vision_root[0]),
+        fe(stmt.batch_vision_root[1]),
+        fe(stmt.total_fees as u128),
+        meta[0],
+        meta[1],
+        chk[0],
+        chk[1],
+    ]
+}
 
-    // 1. Allocate ALL 12 public inputs (6 Vision-4 digests) before any witness variable.
-    let stmt_d_pub = [cs.public_input(stmt_d[0]), cs.public_input(stmt_d[1])];
-    let bind_d_pub = [cs.public_input(bind_d[0]), cs.public_input(bind_d[1])];
-    let zoda_r_pub = [cs.public_input(zoda_r[0]), cs.public_input(zoda_r[1])];
-    let prev_pub = [cs.public_input(prev_h[0]), cs.public_input(prev_h[1])];
-    let post_pub = [cs.public_input(post_h[0]), cs.public_input(post_h[1])];
-    let diff_pub = [cs.public_input(diff_r[0]), cs.public_input(diff_r[1])];
+/// Synthesize the unified Accidental Computer + `LigeritoPqBatchV1` prefix circuit.
+///
+/// Critical invariant: ALL 22 public inputs are allocated strictly before any witness variable.
+fn synthesize_ac_unified_prefix(
+    cs: &mut Cs,
+    pub_vals: [BinaryElem128; 22],
+    pq_tx_count: usize,
+    rows: Option<&[TxBatchWitnessRow]>,
+) -> (Vec<Lc>, Lc) {
+    let pubs: [Lc; 22] = core::array::from_fn(|i| Lc::var(cs.public_input(pub_vals[i])));
 
-    // 2. Compute witness values (used only in prover mode).
-    let meta_d = vision::digest_from_bytes(&zoda_binding.meta_root);
-    let check_d = vision::digest_from_bytes(&zoda_binding.check_polys_digest);
-    let zoda_link_val = vision::hash_elems(
-        AC_ZODA_LINK_VISION_DOMAIN,
-        &[meta_d[0], meta_d[1], check_d[0], check_d[1], zoda_r[0], zoda_r[1]],
-    );
-    let codeword_digest_val = vision::hash_elems(
-        AC_CODEWORD_VISION_DOMAIN,
-        &[
-            stmt_d[0],
-            stmt_d[1],
-            bind_d[0],
-            bind_d[1],
-            prev_h[0],
-            prev_h[1],
-            post_h[0],
-            post_h[1],
-            diff_r[0],
-            diff_r[1],
-            zoda_link_val[0],
-            zoda_link_val[1],
-        ],
-    );
-
-    // 3. Allocate witness variables strictly after all public inputs.
-    let meta_wit = [cs.witness(|| meta_d[0]), cs.witness(|| meta_d[1])];
-    let check_wit = [cs.witness(|| check_d[0]), cs.witness(|| check_d[1])];
-    let codeword_wit = [
-        cs.witness(|| codeword_digest_val[0]),
-        cs.witness(|| codeword_digest_val[1]),
-    ];
-
-    // 4. Enforce witness equality for meta_root and check_polys_digest against zoda_binding.
-    cs.enforce_eq(Lc::var(meta_wit[0]), Lc::constant(meta_d[0]));
-    cs.enforce_eq(Lc::var(meta_wit[1]), Lc::constant(meta_d[1]));
-    cs.enforce_eq(Lc::var(check_wit[0]), Lc::constant(check_d[0]));
-    cs.enforce_eq(Lc::var(check_wit[1]), Lc::constant(check_d[1]));
-
-    // 5. Prove Vision-4 binding from (meta_root, check_polys_digest, zoda_root) -> zoda_link,
-    //    and from (stmt_digest, zoda_binding_digest, prev_app_hash, post_app_hash,
-    //    state_diff_root, zoda_link) -> codeword_digest.
+    // 1. ZODA transcript binding + codeword_digest constraints.
     let zoda_link_lc = gadgets::hash_elems(
         cs,
         AC_ZODA_LINK_VISION_DOMAIN,
         &[
-            Lc::var(meta_wit[0]),
-            Lc::var(meta_wit[1]),
-            Lc::var(check_wit[0]),
-            Lc::var(check_wit[1]),
-            Lc::var(zoda_r_pub[0]),
-            Lc::var(zoda_r_pub[1]),
+            pubs[18].clone(),
+            pubs[19].clone(),
+            pubs[20].clone(),
+            pubs[21].clone(),
+            pubs[4].clone(),
+            pubs[5].clone(),
         ],
     );
     let codeword_lc = gadgets::hash_elems(
         cs,
         AC_CODEWORD_VISION_DOMAIN,
         &[
-            Lc::var(stmt_d_pub[0]),
-            Lc::var(stmt_d_pub[1]),
-            Lc::var(bind_d_pub[0]),
-            Lc::var(bind_d_pub[1]),
-            Lc::var(prev_pub[0]),
-            Lc::var(prev_pub[1]),
-            Lc::var(post_pub[0]),
-            Lc::var(post_pub[1]),
-            Lc::var(diff_pub[0]),
-            Lc::var(diff_pub[1]),
+            pubs[0].clone(),
+            pubs[1].clone(),
+            pubs[2].clone(),
+            pubs[3].clone(),
+            pubs[6].clone(),
+            pubs[7].clone(),
+            pubs[8].clone(),
+            pubs[9].clone(),
+            pubs[10].clone(),
+            pubs[11].clone(),
             zoda_link_lc[0].clone(),
             zoda_link_lc[1].clone(),
         ],
     );
-    cs.enforce_eq(Lc::var(codeword_wit[0]), codeword_lc[0].clone());
-    cs.enforce_eq(Lc::var(codeword_wit[1]), codeword_lc[1].clone());
+    let cw0_val = cs.eval(&codeword_lc[0]);
+    let cw1_val = cs.eval(&codeword_lc[1]);
+    let cw0_wit = cs.witness(|| cw0_val);
+    let cw1_wit = cs.witness(|| cw1_val);
+    cs.enforce_eq(Lc::var(cw0_wit), codeword_lc[0].clone());
+    cs.enforce_eq(Lc::var(cw1_wit), codeword_lc[1].clone());
+
+    // 2. Unified `LigeritoPqBatchV1` Vision-4 + 65-bit balance + 72-bit fee-sum constraints.
+    let init_elems: [Lc; 10] = [
+        pubs[12].clone(), // pq_txs_root[0]
+        pubs[13].clone(), // pq_txs_root[1]
+        pubs[4].clone(),  // zoda_root[0]
+        pubs[5].clone(),  // zoda_root[1]
+        pubs[6].clone(),  // prev_app_hash[0]
+        pubs[7].clone(),  // prev_app_hash[1]
+        pubs[8].clone(),  // post_app_hash[0]
+        pubs[9].clone(),  // post_app_hash[1]
+        pubs[10].clone(), // state_diff_root[0]
+        pubs[11].clone(), // state_diff_root[1]
+    ];
+    let (acc, fee_sum_bits) = synthesize_pq_batch_rows(cs, &init_elems, pq_tx_count, rows);
+    cs.enforce_eq(acc[0].clone(), pubs[15].clone());
+    cs.enforce_eq(acc[1].clone(), pubs[16].clone());
+
+    (fee_sum_bits, pubs[17].clone())
 }
 
-/// Prove an [`AccidentalComputerProof`] strictly under `ligerito::AdmissionPolicy::Release128`
-/// (`log_inv_rate = 3`, `grind_bits = 0`).
-pub fn prove_accidental_computer(
-    statement: AccidentalComputerStatement,
+fn cached_ac_verifier_cs_and_shape(
+    pq_count: usize,
+    pub_vals: [BinaryElem128; 22],
+    total_fees: u64,
+) -> (Cs, [u8; 32]) {
+    type Skeleton = (Cs, Vec<Lc>, Lc);
+    static SKEL_CACHE: OnceLock<RwLock<HashMap<usize, Arc<Skeleton>>>> = OnceLock::new();
+    static SHAPE_CACHE: OnceLock<RwLock<HashMap<(usize, u64), [u8; 32]>>> = OnceLock::new();
+    let skel_cache = SKEL_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let skel = if let Some(hit) = skel_cache.read().ok().and_then(|g| g.get(&pq_count).cloned()) {
+        hit
+    } else {
+        let mut skel_cs = Cs::new_verifier();
+        let (fee_bits, fee_pub) =
+            synthesize_ac_unified_prefix(&mut skel_cs, [fe(0); 22], pq_count, None);
+        let built = Arc::new((skel_cs, fee_bits, fee_pub));
+        if let Ok(mut g) = skel_cache.write() {
+            if g.len() <= MAX_BLOCK_PQ_TXS {
+                g.insert(pq_count, built.clone());
+            }
+        }
+        built
+    };
+    let mut vcs = skel.0.clone();
+    assert_eq!(vcs.public.len(), 22);
+    vcs.public.copy_from_slice(&pub_vals);
+    finish_batch_circuit(&mut vcs, &skel.1, skel.2.clone(), total_fees);
+
+    let shape_cache = SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let shape = if let Some(sd) = shape_cache
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(pq_count, total_fees)).copied())
+    {
+        sd
+    } else {
+        let sd = vcs.shape_digest();
+        if let Ok(mut g) = shape_cache.write() {
+            if g.len() < 1024 {
+                g.insert((pq_count, total_fees), sd);
+            }
+        }
+        sd
+    };
+    (vcs, shape)
+}
+
+fn cached_ac_prover_shape(pq_count: usize, total_fees: u64, cs: &Cs) -> [u8; 32] {
+    static SHAPE_CACHE: OnceLock<RwLock<HashMap<(usize, u64), [u8; 32]>>> = OnceLock::new();
+    let shape_cache = SHAPE_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(sd) = shape_cache
+        .read()
+        .ok()
+        .and_then(|g| g.get(&(pq_count, total_fees)).copied())
+    {
+        return sd;
+    }
+    let sd = cs.shape_digest();
+    if let Ok(mut g) = shape_cache.write() {
+        if g.len() < 1024 {
+            g.insert((pq_count, total_fees), sd);
+        }
+    }
+    sd
+}
+
+/// Prove a unified Accidental Computer + `LigeritoPqBatchV1` proof covering both
+/// `zoda_binding` and every PQ transaction in `pq_txs` under `AdmissionPolicy::Release128`.
+pub fn prove_accidental_computer_with_pq_txs(
+    mut statement: AccidentalComputerStatement,
     zoda_binding: ZodaTranscriptBinding,
+    pq_txs: &[Vec<u8>],
 ) -> Result<AccidentalComputerProof, AccidentalComputerError> {
     if statement.zoda_root != zoda_binding.zoda_root {
         return Err(AccidentalComputerError::ZodaRootMismatch);
@@ -511,20 +615,46 @@ pub fn prove_accidental_computer(
     {
         return Err(AccidentalComputerError::InvalidShardParams);
     }
+    if pq_txs.len() > MAX_BLOCK_PQ_TXS {
+        return Err(AccidentalComputerError::TooManyPqTxs {
+            count: pq_txs.len(),
+            max: MAX_BLOCK_PQ_TXS,
+        });
+    }
 
+    let mut rows = Vec::with_capacity(pq_txs.len());
+    for tx_bytes in pq_txs {
+        rows.push(
+            extract_witness_row(tx_bytes)
+                .map_err(|e| AccidentalComputerError::InvalidPqTxWitness(e.to_string()))?,
+        );
+    }
+
+    statement.pq_tx_count = pq_txs.len() as u32;
+    statement.pq_txs_root = tx_list_root(PQ_TX_LIST_ROOT_DOMAIN, 2, pq_txs);
+    let init_vals = ac_batch_init_elems(&statement);
+    let (batch_vision_root, total_fees) = compute_native_batch_from_init(&init_vals, &rows)
+        .map_err(|e| AccidentalComputerError::InvalidPqTxWitness(e.to_string()))?;
+    statement.batch_vision_root = batch_vision_root;
+    statement.total_fees = total_fees;
+
+    let pub_vals = ac_pub_values(&statement, &zoda_binding);
     let queries = accidental_computer_queries()?;
     let mut cs = Cs::new_prover();
-    synthesize_accidental_computer_cs(&mut cs, &statement, &zoda_binding);
-    debug_assert!(cs.is_satisfied(), "accidental computer CS must be satisfied");
+    let (fee_bits, fee_pub) =
+        synthesize_ac_unified_prefix(&mut cs, pub_vals, pq_txs.len(), Some(&rows));
+    finish_batch_circuit(&mut cs, &fee_bits, fee_pub, total_fees);
 
+    let shape = cached_ac_prover_shape(pq_txs.len(), total_fees, &cs);
     let ctx = statement.fiat_shamir_context(&zoda_binding);
-    let r1cs_proof = r1cs_proof::prove_grinded_with_rate(
+    let r1cs_proof = r1cs_proof::prove_grinded_with_rate_and_shape(
         &cs,
         ACCIDENTAL_COMPUTER_DOMAIN,
         &ctx,
         queries,
         ACCIDENTAL_COMPUTER_GRIND_BITS,
         ACCIDENTAL_COMPUTER_LOG_INV_RATE,
+        shape,
     )
     .map_err(|e| AccidentalComputerError::ProveFailed(format!("{e:?}")))?;
 
@@ -533,6 +663,15 @@ pub fn prove_accidental_computer(
         zoda_binding,
         r1cs_proof,
     })
+}
+
+/// Prove an [`AccidentalComputerProof`] for a block with zero PQ transactions (wrapper around
+/// [`prove_accidental_computer_with_pq_txs`]).
+pub fn prove_accidental_computer(
+    statement: AccidentalComputerStatement,
+    zoda_binding: ZodaTranscriptBinding,
+) -> Result<AccidentalComputerProof, AccidentalComputerError> {
+    prove_accidental_computer_with_pq_txs(statement, zoda_binding, &[])
 }
 
 /// Verify an [`AccidentalComputerProof`] strictly under `ligerito::AdmissionPolicy::Release128`
@@ -550,6 +689,13 @@ pub fn verify_accidental_computer(
     {
         return Err(AccidentalComputerError::InvalidShardParams);
     }
+    let pq_count = proof.statement.pq_tx_count as usize;
+    if pq_count > MAX_BLOCK_PQ_TXS {
+        return Err(AccidentalComputerError::TooManyPqTxs {
+            count: pq_count,
+            max: MAX_BLOCK_PQ_TXS,
+        });
+    }
 
     let min_queries = accidental_computer_queries()?;
     if proof.r1cs_proof.log_inv_rate != ACCIDENTAL_COMPUTER_LOG_INV_RATE
@@ -560,16 +706,18 @@ pub fn verify_accidental_computer(
         return Err(AccidentalComputerError::InvalidProofParameters);
     }
 
-    let mut cs = Cs::new_verifier();
-    synthesize_accidental_computer_cs(&mut cs, &proof.statement, &proof.zoda_binding);
+    let pub_vals = ac_pub_values(&proof.statement, &proof.zoda_binding);
+    let (cs, shape) =
+        cached_ac_verifier_cs_and_shape(pq_count, pub_vals, proof.statement.total_fees);
 
     let ctx = proof.statement.fiat_shamir_context(&proof.zoda_binding);
-    let ok = r1cs_proof::verify_with_policy(
+    let ok = r1cs_proof::verify_with_policy_and_shape(
         &cs,
         ACCIDENTAL_COMPUTER_DOMAIN,
         &ctx,
         &proof.r1cs_proof,
         AdmissionPolicy::Release128,
+        shape,
     );
     if !ok {
         return Err(AccidentalComputerError::ProofVerificationFailed);
@@ -705,6 +853,10 @@ mod tests {
             post_app_hash,
             tx_count,
             state_diff_root,
+            pq_tx_count: 0,
+            pq_txs_root: tx_list_root(PQ_TX_LIST_ROOT_DOMAIN, 2, &[]),
+            batch_vision_root: [0, 0],
+            total_fees: 0,
         };
         (encoded, header, binding, stmt)
     }
@@ -1078,5 +1230,104 @@ mod tests {
             AccidentalComputerProof::from_bytes_bounded(&trunc),
             Err(AccidentalComputerError::DecodeFailed(_))
         ));
+    }
+
+    #[test]
+    fn test_unified_ac_proof_with_real_pq_txs_and_mutation_rejection() {
+        use penumbra_pq_pool::{
+            asset_id_from_denom, ExternalValueFlow, PqNote, PqShieldedPool, PqSpendKey,
+            PqTransactionPlan, PqTxProver, SpendPlan,
+        };
+
+        let um = asset_id_from_denom("upenumbra");
+        let alice = PqSpendKey::from_seed([0x5au8; 32]);
+        let prover = PqTxProver::new();
+        let mut pool = PqShieldedPool::new();
+        pool.set_turnstile_cap(um, 10_000_000);
+        let note = PqNote::new(um, 1000, alice.address(0), [0x5bu8; 32]);
+        let pos = pool.state_tree.insert(note.commitment());
+        pool.valid_anchors.insert(pool.state_tree.root());
+        let plan = PqTransactionPlan {
+            epoch: 0,
+            spends: vec![SpendPlan {
+                note,
+                position: pos,
+            }],
+            outputs: vec![PqNote::new(um, 990, alice.address(1), [0x5cu8; 32])],
+            swaps: vec![],
+            external_flows: vec![ExternalValueFlow::Fee {
+                asset_id: um,
+                amount: 10,
+            }],
+        };
+        let (tx, _) = prover
+            .prove_tx(&plan, &pool.state_tree, &alice)
+            .expect("prove real PqTransaction");
+        let tx_bytes = postcard::to_allocvec(&tx).expect("encode PqTransaction");
+
+        let cfg = ZodaConfig::validators_7();
+        let chain_id = blake3_hash(b"ac-unified-chain", b"v2");
+        let (enc, hdr, bind, stmt) = make_header_and_statement(
+            &tx_bytes,
+            cfg,
+            chain_id,
+            5,
+            9,
+            [0x11; 32],
+            [0x22; 32],
+            [0x33; 32],
+            1_700_000_005_000,
+            1,
+            [0x44; 32],
+        );
+
+        let proof = prove_accidental_computer_with_pq_txs(stmt, bind, &[tx_bytes.clone()])
+            .expect("prove unified AC + LigeritoPqBatchV1");
+        assert_eq!(proof.statement.pq_tx_count, 1);
+        assert_eq!(proof.statement.total_fees, 10);
+        assert_eq!(
+            proof.statement.pq_txs_root,
+            tx_list_root(PQ_TX_LIST_ROOT_DOMAIN, 2, &[tx_bytes])
+        );
+
+        // Cold and warm verifier cache paths both pass.
+        assert_eq!(
+            verify_accidental_computer_fast_path(
+                &hdr,
+                &enc.shards[0],
+                cfg,
+                &proof,
+                [0x22; 32],
+                [0x11; 32],
+                1_700_000_005_000,
+            ),
+            Ok([0x33; 32])
+        );
+        assert!(verify_accidental_computer(&proof).is_ok());
+
+        // Mutating any batch field MUST fail Release128 verification.
+        let mut bad_fee = proof.clone();
+        bad_fee.statement.total_fees ^= 1;
+        assert!(verify_accidental_computer(&bad_fee).is_err());
+
+        let mut bad_root = proof.clone();
+        bad_root.statement.batch_vision_root[0] ^= 1;
+        assert!(verify_accidental_computer(&bad_root).is_err());
+
+        let mut bad_txs_root = proof.clone();
+        bad_txs_root.statement.pq_txs_root[0] ^= 1;
+        assert!(verify_accidental_computer(&bad_txs_root).is_err());
+
+        let mut bad_cnt = proof.clone();
+        bad_cnt.statement.pq_tx_count = 2;
+        assert!(verify_accidental_computer(&bad_cnt).is_err());
+
+        // Malformed PQ tx witness MUST fail cleanly at prove time.
+        let err = prove_accidental_computer_with_pq_txs(
+            proof.statement.clone(),
+            proof.zoda_binding.clone(),
+            &[vec![0xDE, 0xAD, 0xBE, 0xEF]],
+        );
+        assert!(matches!(err, Err(AccidentalComputerError::InvalidPqTxWitness(_))));
     }
 }

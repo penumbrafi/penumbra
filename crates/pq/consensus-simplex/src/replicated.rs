@@ -43,7 +43,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 use crate::accidental_computer::{
-    decide_propose_mode, prove_accidental_computer, state_diff_root,
+    decide_propose_mode, prove_accidental_computer_with_pq_txs, state_diff_root,
     verify_accidental_computer_fast_path, verify_state_diff_sidecar,
     AccidentalComputerEpochConfig, AccidentalComputerProof, AccidentalComputerStatement,
     ProposeFallbackOutcome, ZodaTranscriptBinding, MAX_ACCIDENTAL_COMPUTER_PROOF_BYTES,
@@ -4126,8 +4126,12 @@ impl ReplicatedSimplexActor {
                             post_app_hash,
                             tx_count: header.tx_count,
                             state_diff_root: sd_root,
+                            pq_tx_count: pq_txs.len() as u32,
+                            pq_txs_root: [0u8; 32],
+                            batch_vision_root: [0, 0],
+                            total_fees: 0,
                         };
-                        prove_accidental_computer(stmt, binding)
+                        prove_accidental_computer_with_pq_txs(stmt, binding, &pq_txs)
                     });
                     let elapsed_ms = prove_start.elapsed().as_millis() as u64;
                     let decision = decide_propose_mode(
@@ -4621,6 +4625,16 @@ impl ReplicatedSimplexActor {
                 validator = self.my_index,
                 view = header.view,
                 "rejecting ProposeAccidentalComputer: chain_id_hash mismatch"
+            );
+            return;
+        }
+        if proof.statement.pq_tx_count != pq_tx_ids.len() as u32 {
+            tracing::warn!(
+                validator = self.my_index,
+                view = header.view,
+                proof_pq = proof.statement.pq_tx_count,
+                msg_pq = pq_tx_ids.len(),
+                "rejecting ProposeAccidentalComputer: pq_tx_count mismatch"
             );
             return;
         }
@@ -7614,8 +7628,12 @@ mod tests {
             post_app_hash,
             tx_count: 1,
             state_diff_root: sd_root,
+            pq_tx_count: 0,
+            pq_txs_root: [0u8; 32],
+            batch_vision_root: [0, 0],
+            total_fees: 0,
         };
-        let proof = prove_accidental_computer(stmt, binding).expect("prove AC");
+        let proof = prove_accidental_computer_with_pq_txs(stmt, binding, &pq_txs).expect("prove AC");
         (
             header,
             slot_time_ms,
