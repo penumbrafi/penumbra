@@ -211,3 +211,6 @@ import PenumbraV2
 #print axioms PenumbraV2.GovRuntimeCaps.default_caps_valid
 #print axioms PenumbraV2.GovRuntimeCaps.validate_caps_implies_bounds
 #print axioms PenumbraV2.GovRuntimeCaps.apply_config_bumps_version
+#print axioms PenumbraV2.RollupPacing.on_activity_no_empty_blocks
+#print axioms PenumbraV2.RollupPacing.on_activity_bounded_latency
+#print axioms PenumbraV2.RollupPacing.on_activity_fee_defer_only_below_idle

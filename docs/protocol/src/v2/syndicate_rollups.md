@@ -271,7 +271,45 @@ accounts, zero API keys, and zero L1 consensus changes:
 
 ---
 
-## 10. HTTP API Reference
+## 10. Activity-Gated Settlement Pacing
+
+Off-chain collators use the pure, deterministic `SettlementPolicy` evaluator
+(`evaluate_settlement_policy` in `crates/pq/consensus-simplex/src/syndicate_rollup.rs`)
+to decide when to settle pending L2 transactions into an L1 `SubmitBlock` without
+wasting proof slots on empty blocks or stalling under fee spikes.
+
+### Policies (`SettlementPolicy`)
+
+| Mode | Behavior |
+|---|---|
+| `EveryBlock` | Settle every L1 block (`SettleActivity` when `pending_l2_txs > 0`, otherwise `SettleHeartbeat`). |
+| `EveryNBlocks { interval }` | Settle once `elapsed >= interval` L1 blocks since `last_settled_l1_height` (or immediately if `interval == 0`); otherwise `SkipIntervalWait`. |
+| `OnActivity { min_interval_blocks, max_idle_blocks }` | Activity-gated pacing with minimum spacing, amortized fee deferral, and bounded-latency heartbeat override. **Default for `stitches-rsi`: `OnActivity { min_interval_blocks: 3, max_idle_blocks: 30 }`.** |
+
+`SettlementPolicy::validate()` rejects `EveryNBlocks { interval: 0 }`,
+`OnActivity { min_interval_blocks: 0, .. }`, and inverted idle bounds
+(`max_idle_blocks < min_interval_blocks`).
+
+### Decisions (`SettlementDecision`)
+
+- `SkipNoActivity` — no pending L2 transactions (`pending_l2_txs == 0`); prevents empty L1 settlement blocks under `OnActivity`.
+- `SkipIntervalWait` — fewer than the configured interval / `min_interval_blocks` have elapsed (`elapsed = l1_height.saturating_sub(last_settled_l1_height)`).
+- `SkipFeeDeferred` — proving slot price exceeds the amortized per-tx budget (`current_prove_slot_price_um as u128 > (max_fee_per_l2_tx_um as u128).saturating_mul(pending_l2_txs as u128)`) while `max_fee_per_l2_tx_um > 0` and `elapsed < max_idle_blocks`.
+- `SettleActivity` — settle pending L2 activity immediately.
+- `SettleHeartbeat` — settle on periodic cadence (`EveryBlock` / `EveryNBlocks`) or as a bounded-latency override under `OnActivity` once `elapsed >= max_idle_blocks` (overriding fee deferral).
+
+### Formal Verification
+
+The pacing state machine is mirrored in Lean 4 at `fv/PenumbraV2/RollupPacing.lean`
+(`PenumbraV2.RollupPacing`) with three axiom-clean theorems:
+
+- `on_activity_no_empty_blocks` — `pending = 0` always yields `skipNoActivity`.
+- `on_activity_bounded_latency` — `pending > 0` and `l1Height - lastSettled ≥ maxIdle` always yield `settleHeartbeat`.
+- `on_activity_fee_defer_only_below_idle` — `skipFeeDeferred` implies `l1Height - lastSettled < maxIdle`.
+
+---
+
+## 11. HTTP API Reference
 
 All routes are served exclusively under `/syndicates/rollups/*`:
 

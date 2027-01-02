@@ -33,6 +33,10 @@ pub mod tempo_light_client;
 pub mod tournament;
 pub mod syndicate_rollup;
 pub mod syndicate_rollup_zk;
+pub use syndicate_rollup::{
+    evaluate_settlement_policy, SettlementDecision, SettlementPolicy,
+    DEFAULT_ON_ACTIVITY_MAX_IDLE_BLOCKS, DEFAULT_ON_ACTIVITY_MIN_INTERVAL_BLOCKS,
+};
 pub mod watcher;
 pub mod zcash_pq_custody;
 pub mod zoda;

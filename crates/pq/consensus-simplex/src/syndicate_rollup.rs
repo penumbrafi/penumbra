@@ -45,6 +45,137 @@ pub const DEFAULT_ESCAPE_HATCH_DELAY_BLOCKS: u64 = 100;
 pub const MAX_RECENT_DA_BATCHES: usize = 256;
 /// Default L1 idle window before anyone can advance a ZK rollup permissionlessly.
 pub const DEFAULT_PERMISSIONLESS_FALLBACK_BLOCKS: u64 = 16;
+/// Default minimum L1 block spacing between `OnActivity` rollup settlements (`stitches-rsi`).
+pub const DEFAULT_ON_ACTIVITY_MIN_INTERVAL_BLOCKS: u64 = 3;
+/// Default maximum L1 idle blocks before an `OnActivity` heartbeat overrides fee deferral (`stitches-rsi`).
+pub const DEFAULT_ON_ACTIVITY_MAX_IDLE_BLOCKS: u64 = 30;
+
+/// Pure, deterministic L1 settlement pacing policy for a Syndicate Rollup.
+///
+/// Decides whether an off-chain collator should settle pending L2 transactions into an L1
+/// `SubmitBlock`, wait to amortize proving fees / pace blocks, or stay silent.
+/// Note: kept out of `SyndicateRollupRecord` to preserve the existing snapshot serde/postcard layout.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SettlementPolicy {
+    /// Settle every L1 block (activity when `pending_l2_txs > 0`, otherwise heartbeat).
+    EveryBlock,
+    /// Settle once at least `interval` L1 blocks have elapsed since `last_settled_l1_height`.
+    EveryNBlocks { interval: u64 },
+    /// Activity-gated pacing with minimum spacing, amortized fee deferral, and bounded-latency
+    /// heartbeat override when `pending_l2_txs > 0`. Never emits empty blocks when idle.
+    OnActivity {
+        min_interval_blocks: u64,
+        max_idle_blocks: u64,
+    },
+}
+
+impl Default for SettlementPolicy {
+    /// Default policy for `stitches-rsi`: `OnActivity { min_interval_blocks: 3, max_idle_blocks: 30 }`.
+    fn default() -> Self {
+        Self::OnActivity {
+            min_interval_blocks: DEFAULT_ON_ACTIVITY_MIN_INTERVAL_BLOCKS,
+            max_idle_blocks: DEFAULT_ON_ACTIVITY_MAX_IDLE_BLOCKS,
+        }
+    }
+}
+
+impl SettlementPolicy {
+    /// Validate policy parameters, rejecting zero intervals and inverted idle bounds.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        match *self {
+            Self::EveryBlock => Ok(()),
+            Self::EveryNBlocks { interval } => {
+                if interval == 0 {
+                    return Err("EveryNBlocks interval must be > 0");
+                }
+                Ok(())
+            }
+            Self::OnActivity {
+                min_interval_blocks,
+                max_idle_blocks,
+            } => {
+                if min_interval_blocks == 0 {
+                    return Err("OnActivity min_interval_blocks must be > 0");
+                }
+                if max_idle_blocks < min_interval_blocks {
+                    return Err("OnActivity max_idle_blocks must be >= min_interval_blocks");
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Deterministic decision returned by [`evaluate_settlement_policy`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SettlementDecision {
+    /// Skip settlement because there are no pending L2 transactions (no empty L1 blocks).
+    SkipNoActivity,
+    /// Skip settlement because fewer than the configured interval blocks have elapsed.
+    SkipIntervalWait,
+    /// Skip settlement to wait for more L2 txs or lower proving fees to amortize cost.
+    SkipFeeDeferred,
+    /// Settle pending L2 activity now.
+    SettleActivity,
+    /// Settle as a heartbeat (periodic cadence or bounded-latency override during fee spikes).
+    SettleHeartbeat,
+}
+
+/// Evaluate whether a Syndicate Rollup should settle at `l1_height` under `policy`.
+///
+/// Uses saturating elapsed-block arithmetic and `u128` fee amortization so extreme `u64` inputs
+/// never overflow or panic.
+pub fn evaluate_settlement_policy(
+    policy: SettlementPolicy,
+    l1_height: u64,
+    last_settled_l1_height: u64,
+    pending_l2_txs: u64,
+    current_prove_slot_price_um: u64,
+    max_fee_per_l2_tx_um: u64,
+) -> SettlementDecision {
+    let elapsed = l1_height.saturating_sub(last_settled_l1_height);
+    match policy {
+        SettlementPolicy::EveryBlock => {
+            if pending_l2_txs > 0 {
+                SettlementDecision::SettleActivity
+            } else {
+                SettlementDecision::SettleHeartbeat
+            }
+        }
+        SettlementPolicy::EveryNBlocks { interval } => {
+            if interval == 0 || elapsed >= interval {
+                if pending_l2_txs > 0 {
+                    SettlementDecision::SettleActivity
+                } else {
+                    SettlementDecision::SettleHeartbeat
+                }
+            } else {
+                SettlementDecision::SkipIntervalWait
+            }
+        }
+        SettlementPolicy::OnActivity {
+            min_interval_blocks,
+            max_idle_blocks,
+        } => {
+            if pending_l2_txs == 0 {
+                return SettlementDecision::SkipNoActivity;
+            }
+            if elapsed >= max_idle_blocks {
+                return SettlementDecision::SettleHeartbeat;
+            }
+            if elapsed < min_interval_blocks {
+                return SettlementDecision::SkipIntervalWait;
+            }
+            if max_fee_per_l2_tx_um > 0
+                && (current_prove_slot_price_um as u128)
+                    > (max_fee_per_l2_tx_um as u128).saturating_mul(pending_l2_txs as u128)
+            {
+                return SettlementDecision::SkipFeeDeferred;
+            }
+            SettlementDecision::SettleActivity
+        }
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -4412,5 +4543,209 @@ mod tests {
         }
         let (c_over, _) = mk_collator("col-over-cap", 0xB7, 999, 10_000_000);
         assert!(store.add_collator("bond-cap", c_over).is_err());
+    }
+
+    #[test]
+    fn settlement_policy_validate_cases() {
+        assert_eq!(
+            SettlementPolicy::default(),
+            SettlementPolicy::OnActivity {
+                min_interval_blocks: 3,
+                max_idle_blocks: 30,
+            }
+        );
+        assert!(SettlementPolicy::default().validate().is_ok());
+        assert!(SettlementPolicy::EveryBlock.validate().is_ok());
+        assert!(SettlementPolicy::EveryNBlocks { interval: 1 }.validate().is_ok());
+        assert!(SettlementPolicy::EveryNBlocks { interval: 0 }.validate().is_err());
+        assert!(SettlementPolicy::OnActivity {
+            min_interval_blocks: 0,
+            max_idle_blocks: 10,
+        }
+        .validate()
+        .is_err());
+        assert!(SettlementPolicy::OnActivity {
+            min_interval_blocks: 5,
+            max_idle_blocks: 4,
+        }
+        .validate()
+        .is_err());
+        assert!(SettlementPolicy::OnActivity {
+            min_interval_blocks: 5,
+            max_idle_blocks: 5,
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn settlement_policy_every_block_and_every_n_blocks() {
+        assert_eq!(
+            evaluate_settlement_policy(SettlementPolicy::EveryBlock, 10, 10, 0, 1_000, 10),
+            SettlementDecision::SettleHeartbeat
+        );
+        assert_eq!(
+            evaluate_settlement_policy(SettlementPolicy::EveryBlock, 10, 10, 3, 1_000, 10),
+            SettlementDecision::SettleActivity
+        );
+
+        let every3 = SettlementPolicy::EveryNBlocks { interval: 3 };
+        assert_eq!(
+            evaluate_settlement_policy(every3, 10, 10, 5, 0, 0),
+            SettlementDecision::SkipIntervalWait
+        );
+        assert_eq!(
+            evaluate_settlement_policy(every3, 12, 10, 0, 0, 0),
+            SettlementDecision::SkipIntervalWait
+        );
+        assert_eq!(
+            evaluate_settlement_policy(every3, 13, 10, 0, 0, 0),
+            SettlementDecision::SettleHeartbeat
+        );
+        assert_eq!(
+            evaluate_settlement_policy(every3, 13, 10, 1, 9_999, 1),
+            SettlementDecision::SettleActivity
+        );
+        // Defensive handling when interval == 0 bypasses validation.
+        let every0 = SettlementPolicy::EveryNBlocks { interval: 0 };
+        assert_eq!(
+            evaluate_settlement_policy(every0, 10, 10, 0, 0, 0),
+            SettlementDecision::SettleHeartbeat
+        );
+        assert_eq!(
+            evaluate_settlement_policy(every0, 10, 10, 2, 0, 0),
+            SettlementDecision::SettleActivity
+        );
+    }
+
+    #[test]
+    fn settlement_policy_on_activity_pacing_fees_and_liveness() {
+        let policy = SettlementPolicy::default(); // min=3, max=30
+
+        // Zero pending L2 txs ALWAYS skips (never emits empty L1 blocks), even past max_idle_blocks.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 10, 10, 0, 0, 0),
+            SettlementDecision::SkipNoActivity
+        );
+        assert_eq!(
+            evaluate_settlement_policy(policy, 100, 10, 0, 0, 1_000),
+            SettlementDecision::SkipNoActivity
+        );
+        assert_eq!(
+            evaluate_settlement_policy(policy, 100, 10, 0, u64::MAX, 1),
+            SettlementDecision::SkipNoActivity
+        );
+
+        // Min interval pacing before max_idle_blocks.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 10, 10, 4, 100, 1_000),
+            SettlementDecision::SkipIntervalWait
+        );
+        assert_eq!(
+            evaluate_settlement_policy(policy, 12, 10, 4, 100, 1_000),
+            SettlementDecision::SkipIntervalWait
+        );
+
+        // Fee-spike deferral & batch-size amortization at elapsed >= min_interval_blocks.
+        // Slot price 1_000 um, max fee 250 um/tx:
+        //   3 txs -> budget 750 < 1_000 -> defer
+        //   4 txs -> budget 1_000 == 1_000 -> settle
+        //   10 txs -> budget 2_500 >= 1_000 -> settle
+        assert_eq!(
+            evaluate_settlement_policy(policy, 13, 10, 3, 1_000, 250),
+            SettlementDecision::SkipFeeDeferred
+        );
+        assert_eq!(
+            evaluate_settlement_policy(policy, 13, 10, 4, 1_000, 250),
+            SettlementDecision::SettleActivity
+        );
+        assert_eq!(
+            evaluate_settlement_policy(policy, 13, 10, 10, 1_000, 250),
+            SettlementDecision::SettleActivity
+        );
+        // max_fee_per_l2_tx_um == 0 disables fee deferral.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 13, 10, 1, u64::MAX, 0),
+            SettlementDecision::SettleActivity
+        );
+
+        // max_idle_blocks heartbeat overrides severe fee spikes for bounded liveness.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 39, 10, 1, 1_000_000, 1),
+            SettlementDecision::SkipFeeDeferred
+        );
+        assert_eq!(
+            evaluate_settlement_policy(policy, 40, 10, 1, 1_000_000, 1),
+            SettlementDecision::SettleHeartbeat
+        );
+        // When min_interval_blocks == max_idle_blocks, heartbeat takes precedence over interval wait.
+        let tight = SettlementPolicy::OnActivity {
+            min_interval_blocks: 5,
+            max_idle_blocks: 5,
+        };
+        assert_eq!(
+            evaluate_settlement_policy(tight, 15, 10, 2, 1_000, 1),
+            SettlementDecision::SettleHeartbeat
+        );
+    }
+
+    #[test]
+    fn settlement_policy_overflow_free_extremes_and_serde() {
+        let policy = SettlementPolicy::OnActivity {
+            min_interval_blocks: 3,
+            max_idle_blocks: 30,
+        };
+
+        // l1_height < last_settled_l1_height saturates elapsed to 0.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 5, 10, 1, 100, 100),
+            SettlementDecision::SkipIntervalWait
+        );
+        // u64::MAX * u64::MAX fits in u128 without overflow and covers u64::MAX slot price.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 15, 10, u64::MAX, u64::MAX, u64::MAX),
+            SettlementDecision::SettleActivity
+        );
+        // u64::MAX * 1 == u64::MAX settles exactly.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 15, 10, 1, u64::MAX, u64::MAX),
+            SettlementDecision::SettleActivity
+        );
+        // u64::MAX > (u64::MAX - 1) * 1 defers.
+        assert_eq!(
+            evaluate_settlement_policy(policy, 15, 10, 1, u64::MAX, u64::MAX - 1),
+            SettlementDecision::SkipFeeDeferred
+        );
+        // u64::MAX elapsed hits heartbeat override.
+        assert_eq!(
+            evaluate_settlement_policy(policy, u64::MAX, 0, 1, u64::MAX, 1),
+            SettlementDecision::SettleHeartbeat
+        );
+        // Max-idle = u64::MAX with elapsed < u64::MAX does not trigger heartbeat.
+        let extreme_policy = SettlementPolicy::OnActivity {
+            min_interval_blocks: 1,
+            max_idle_blocks: u64::MAX,
+        };
+        assert_eq!(
+            evaluate_settlement_policy(extreme_policy, u64::MAX - 1, 0, 1, u64::MAX, 1),
+            SettlementDecision::SkipFeeDeferred
+        );
+
+        // Serde JSON round-trip check.
+        let policy_json = serde_json::to_string(&policy).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SettlementPolicy>(&policy_json).unwrap(),
+            policy
+        );
+        for d in [
+            SettlementDecision::SkipNoActivity,
+            SettlementDecision::SkipIntervalWait,
+            SettlementDecision::SkipFeeDeferred,
+            SettlementDecision::SettleActivity,
+            SettlementDecision::SettleHeartbeat,
+        ] {
+            let j = serde_json::to_string(&d).unwrap();
+            assert_eq!(serde_json::from_str::<SettlementDecision>(&j).unwrap(), d);
+        }
     }
 }
