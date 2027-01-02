@@ -240,3 +240,7 @@ import PenumbraV2
 #print axioms PenumbraV2.EddyV2Mlwe.threshold_additive_shares_exact
 #print axioms PenumbraV2.EddyV2Mlwe.threshold_additive_shares_exact_qMod
 #print axioms PenumbraV2.EddyV2Mlwe.threshold_decrypt_with_smudge
+#print axioms PenumbraV2.ComputeOpenRouter.bpe_token_bound_caps_overbilling
+#print axioms PenumbraV2.ComputeOpenRouter.failover_terminates_within_budget
+#print axioms PenumbraV2.ComputeOpenRouter.inflight_guard_release_conserves
+#print axioms PenumbraV2.ComputeOpenRouter.inflight_guard_settle_conserves_cap
