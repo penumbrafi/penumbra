@@ -5,15 +5,22 @@
 
 use ligerito_wots::bonsai::BonsaiKeyPair;
 use penumbra_consensus_simplex::{
-    run_simplex_block_round, ConsensusApp, QmdbStore, SimplexBlockHeader, SimplexValidatorNode,
-    ValidatorIdentity, ZodaConfig,
+    run_simplex_block_round, tx_list_root, BlockProofEnvelope as HostBlockProofEnvelope,
+    BlockProofKind as HostBlockProofKind, BlockProofStatement as HostBlockProofStatement,
+    ConsensusApp, QmdbStore, SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity,
+    ZodaConfig, BLOCK_PROOF_STATEMENT_DOMAIN as HOST_BLOCK_PROOF_STATEMENT_DOMAIN,
+    MAX_BLOCK_PROOF_BYTES as HOST_MAX_BLOCK_PROOF_BYTES, PQ_TX_LIST_ROOT_DOMAIN,
+    V1_TX_LIST_ROOT_DOMAIN,
 };
 use penumbra_pq_bridge_verifier::{
-    blake3_hash as bridge_blake3_hash, verify_bonsai_quorum, verify_bridge_packet_bytes,
-    verify_bridge_packet_with_qmdb_root, verify_qmdb_inclusion, verify_qmdb_inclusion_bytes,
-    verify_simplex_finality, BonsaiOperator, BridgePacketProof,
+    blake3_hash as bridge_blake3_hash, decode_block_proof_envelope_bytes, verify_bonsai_quorum,
+    verify_bridge_packet_bytes, verify_bridge_packet_with_qmdb_root, verify_qmdb_inclusion,
+    verify_qmdb_inclusion_bytes, verify_simplex_finality,
+    BlockProofEnvelope as BridgeBlockProofEnvelope, BlockProofKind as BridgeBlockProofKind,
+    BlockProofStatement as BridgeBlockProofStatement, BonsaiOperator, BridgePacketProof,
     QmdbInclusionProof as BridgeQmdbProof, SimplexFinalityProof, SimplexHeader, ValidatorEntry,
-    VerifyError,
+    VerifyError, BLOCK_PROOF_STATEMENT_DOMAIN as BRIDGE_BLOCK_PROOF_STATEMENT_DOMAIN,
+    MAX_BLOCK_PROOF_BYTES as BRIDGE_MAX_BLOCK_PROOF_BYTES,
 };
 use penumbra_pq_pool::{blake3_hash as pool_blake3_hash, Hash32};
 
@@ -383,4 +390,144 @@ fn bonsai_quorum_verification_and_rejection() {
         ),
         Err(VerifyError::InvalidBonsaiSignature)
     );
+}
+
+#[test]
+fn block_proof_statement_digest_interop_and_bounds() {
+    assert_eq!(
+        HOST_BLOCK_PROOF_STATEMENT_DOMAIN,
+        BRIDGE_BLOCK_PROOF_STATEMENT_DOMAIN
+    );
+    assert_eq!(HOST_MAX_BLOCK_PROOF_BYTES, BRIDGE_MAX_BLOCK_PROOF_BYTES);
+
+    let cases = [
+        (HostBlockProofKind::None, BridgeBlockProofKind::None),
+        (
+            HostBlockProofKind::LigeritoPqBatchV1,
+            BridgeBlockProofKind::LigeritoPqBatchV1,
+        ),
+        (
+            HostBlockProofKind::LigeritoFullBlockV1,
+            BridgeBlockProofKind::LigeritoFullBlockV1,
+        ),
+    ];
+
+    for (host_kind, bridge_kind) in cases {
+        let host_stmt = HostBlockProofStatement {
+            chain_id_hash: [0x11; 32],
+            height: 123,
+            view: 129,
+            parent_hash: [0x22; 32],
+            header_digest: [0x33; 32],
+            zoda_root: [0x44; 32],
+            slot_time_ms: 1_700_000_123_456,
+            prev_app_hash: [0x55; 32],
+            post_app_hash: [0x66; 32],
+            v1_tx_count: 2,
+            pq_tx_count: 3,
+            v1_txs_root: [0x77; 32],
+            pq_txs_root: [0x88; 32],
+            proof_kind: host_kind,
+        };
+        let bridge_stmt = BridgeBlockProofStatement {
+            chain_id_hash: host_stmt.chain_id_hash,
+            height: host_stmt.height,
+            view: host_stmt.view,
+            parent_hash: host_stmt.parent_hash,
+            header_digest: host_stmt.header_digest,
+            zoda_root: host_stmt.zoda_root,
+            slot_time_ms: host_stmt.slot_time_ms,
+            prev_app_hash: host_stmt.prev_app_hash,
+            post_app_hash: host_stmt.post_app_hash,
+            v1_tx_count: host_stmt.v1_tx_count,
+            pq_tx_count: host_stmt.pq_tx_count,
+            v1_txs_root: host_stmt.v1_txs_root,
+            pq_txs_root: host_stmt.pq_txs_root,
+            proof_kind: bridge_kind,
+        };
+
+        // Byte-identical statement_digest across all BlockProofKind variants.
+        assert_eq!(
+            host_stmt.statement_digest(),
+            bridge_stmt.statement_digest().expect("bridge digest"),
+            "statement_digest mismatch for proof_kind={host_kind:?}"
+        );
+
+        // Valid envelope round-trips across both crates.
+        let host_env = HostBlockProofEnvelope {
+            statement: host_stmt.clone(),
+            proof_bytes: if host_kind == HostBlockProofKind::None {
+                Vec::new()
+            } else {
+                vec![0xAB; 64]
+            },
+        };
+        let encoded = postcard::to_allocvec(&host_env).expect("encode host envelope");
+        let decoded_host =
+            HostBlockProofEnvelope::from_bytes_bounded(&encoded).expect("host bounded decode");
+        let decoded_bridge =
+            decode_block_proof_envelope_bytes(&encoded).expect("bridge bounded decode");
+        assert_eq!(decoded_host, host_env);
+        assert_eq!(
+            decoded_bridge,
+            BridgeBlockProofEnvelope {
+                statement: bridge_stmt,
+                proof_bytes: host_env.proof_bytes,
+            }
+        );
+    }
+
+    // Oversized BlockProofEnvelope (> MAX_BLOCK_PROOF_BYTES) MUST be rejected pre-decode in both crates.
+    let oversized_env = HostBlockProofEnvelope {
+        statement: HostBlockProofStatement {
+            chain_id_hash: [0x11; 32],
+            height: 1,
+            view: 1,
+            parent_hash: [0x22; 32],
+            header_digest: [0x33; 32],
+            zoda_root: [0x44; 32],
+            slot_time_ms: 1,
+            prev_app_hash: [0x55; 32],
+            post_app_hash: [0x66; 32],
+            v1_tx_count: 0,
+            pq_tx_count: 0,
+            v1_txs_root: [0x77; 32],
+            pq_txs_root: [0x88; 32],
+            proof_kind: HostBlockProofKind::LigeritoFullBlockV1,
+        },
+        proof_bytes: vec![0xCD; HOST_MAX_BLOCK_PROOF_BYTES + 1],
+    };
+    let oversized_encoded = postcard::to_allocvec(&oversized_env).expect("encode oversized");
+    assert!(HostBlockProofEnvelope::from_bytes_bounded(&oversized_encoded).is_err());
+    assert_eq!(
+        decode_block_proof_envelope_bytes(&oversized_encoded),
+        Err(VerifyError::PayloadTooLarge)
+    );
+
+    let oversized_raw = vec![0xFF; HOST_MAX_BLOCK_PROOF_BYTES + 4096 + 1];
+    assert!(HostBlockProofEnvelope::from_bytes_bounded(&oversized_raw).is_err());
+    assert_eq!(
+        decode_block_proof_envelope_bytes(&oversized_raw),
+        Err(VerifyError::PayloadTooLarge)
+    );
+}
+
+#[test]
+fn tx_list_root_distinguishes_empty_singleton_empty_and_order() {
+    let a = b"alpha".to_vec();
+    let b = b"beta".to_vec();
+
+    for (domain, kind) in [(V1_TX_LIST_ROOT_DOMAIN, 1u8), (PQ_TX_LIST_ROOT_DOMAIN, 2u8)] {
+        let r_empty = tx_list_root(domain, kind, &[]);
+        let r_one_empty = tx_list_root(domain, kind, &[Vec::new()]);
+        let r_ab = tx_list_root(domain, kind, &[a.clone(), b.clone()]);
+        let r_ba = tx_list_root(domain, kind, &[b.clone(), a.clone()]);
+
+        assert_ne!(r_empty, r_one_empty);
+        assert_ne!(r_empty, r_ab);
+        assert_ne!(r_empty, r_ba);
+        assert_ne!(r_one_empty, r_ab);
+        assert_ne!(r_one_empty, r_ba);
+        assert_ne!(r_ab, r_ba);
+    }
 }

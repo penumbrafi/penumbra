@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
+use crate::block_proof::{BlockProofKind, BlockProofStatement};
 use crate::p2p::EPOCH_UPPER_DEPTH;
 use crate::pq_transport::{PeerRateLimiter, PqAuthSession};
 use crate::simplex::{SimplexBlockHeader, SimplexValidatorNode, ValidatorIdentity};
@@ -89,6 +90,8 @@ pub fn effective_max_block_pq_bytes() -> usize {
 const MAX_CLOCK_SKEW_MS: u64 = 500;
 const MAX_SYNC_BATCH_BLOCKS: usize = 32;
 const MAX_INMEM_ARCHIVE_BLOCKS: usize = 512;
+const MAX_RETAINED_POST_APP_HASHES: usize = 1024;
+const COMMITTED_BLOCK_BROADCAST_CAP: usize = 64;
 const MAX_HWM_RETAINED_VIEWS: usize = 1024;
 const MAX_CONCURRENT_HANDSHAKES: usize = 32;
 const MAX_FRAMES_PER_SEC_PER_PEER: u32 = 500;
@@ -599,6 +602,8 @@ pub struct ReplicatedConsensusHandle {
     nullify_timeout_ms: u64,
     epoch_upper_depth: usize,
     shared_archive: Arc<RwLock<BTreeMap<u64, ArchivedReplicatedBlock>>>,
+    shared_post_app_hashes: Arc<RwLock<BTreeMap<u64, Hash32>>>,
+    committed_block_tx: tokio::sync::broadcast::Sender<(ArchivedReplicatedBlock, Hash32)>,
     shared_epoch_announces: Arc<RwLock<Vec<EpochAnnouncePayload>>>,
     shared_pending_schedules: Arc<RwLock<Vec<EpochValidatorSetSchedule>>>,
     compact_metrics: Arc<CompactProposalCounters>,
@@ -729,6 +734,40 @@ impl ReplicatedConsensusHandle {
             .map(|(_, b)| b.clone())
             .collect();
         (earliest, blocks)
+    }
+
+    /// Return the post-execution `post_app_hash` delivered on `commit_ack` for `height`, if retained.
+    pub fn post_app_hash_for_height(&self, height: u64) -> Option<Hash32> {
+        self.shared_post_app_hashes
+            .read()
+            .ok()
+            .and_then(|g| g.get(&height).copied())
+    }
+
+    /// Subscribe to `(archived_block, post_app_hash)` pairs emitted when `commit_ack` resolves.
+    pub fn subscribe_committed_blocks(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(ArchivedReplicatedBlock, Hash32)> {
+        self.committed_block_tx.subscribe()
+    }
+
+    /// Build a [`BlockProofStatement`] for `height` when both its archived block and
+    /// post-execution `post_app_hash` are retained in memory.
+    pub fn block_proof_statement_for_height(
+        &self,
+        chain_id_hash: Hash32,
+        height: u64,
+        proof_kind: BlockProofKind,
+    ) -> Option<BlockProofStatement> {
+        let post_app_hash = self.post_app_hash_for_height(height)?;
+        let guard = self.shared_archive.read().ok()?;
+        let blk = guard.get(&height)?;
+        Some(BlockProofStatement::from_archived_replicated(
+            chain_id_hash,
+            blk,
+            post_app_hash,
+            proof_kind,
+        ))
     }
 
     pub fn zoda_cfg(&self) -> ZodaConfig {
@@ -1570,6 +1609,8 @@ pub async fn spawn_replicated_simplex_driver(
     let shared_current_identities = Arc::new(RwLock::new(active_identities.clone()));
     let shared_peers = Arc::new(cfg.peers.clone());
     let shared_archive = Arc::new(RwLock::new(block_archive.clone()));
+    let shared_post_app_hashes = Arc::new(RwLock::new(BTreeMap::new()));
+    let (committed_block_tx, _) = tokio::sync::broadcast::channel(COMMITTED_BLOCK_BROADCAST_CAP);
     let shared_epoch_announces = Arc::new(RwLock::new(Vec::new()));
     let shared_pending_schedules = Arc::new(RwLock::new(Vec::new()));
     let initial_voting_powers: Vec<u64> = if hwm.voting_powers.len() == n {
@@ -1827,6 +1868,8 @@ pub async fn spawn_replicated_simplex_driver(
         proposed_views: restored_proposed_views,
         block_archive,
         shared_archive: shared_archive.clone(),
+        shared_post_app_hashes: shared_post_app_hashes.clone(),
+        committed_block_tx: committed_block_tx.clone(),
         sync_queue: VecDeque::new(),
         peer_verified_views: BTreeMap::new(),
         sync_grace_until_ms,
@@ -1864,6 +1907,8 @@ pub async fn spawn_replicated_simplex_driver(
             nullify_timeout_ms: handle_nullify_timeout_ms,
             epoch_upper_depth: upper_depth,
             shared_archive,
+            shared_post_app_hashes,
+            committed_block_tx,
             shared_epoch_announces,
             shared_pending_schedules,
             compact_metrics,
@@ -1977,6 +2022,8 @@ struct ReplicatedSimplexActor {
     proposed_views: BTreeMap<u64, bool>,
     block_archive: BTreeMap<u64, ArchivedReplicatedBlock>,
     shared_archive: Arc<RwLock<BTreeMap<u64, ArchivedReplicatedBlock>>>,
+    shared_post_app_hashes: Arc<RwLock<BTreeMap<u64, Hash32>>>,
+    committed_block_tx: tokio::sync::broadcast::Sender<(ArchivedReplicatedBlock, Hash32)>,
     sync_queue: VecDeque<ArchivedReplicatedBlock>,
     /// Highest cryptographically verified view observed per authenticated validator index.
     peer_verified_views: BTreeMap<usize, u64>,
@@ -2219,7 +2266,21 @@ impl ReplicatedSimplexActor {
                     self.hwm.last_header_digest = self.last_header_digest;
                     self.hwm.last_slot_time_ms = self.last_slot_time_ms;
                     self.hwm.nullified_slots = self.nullified_slots;
+                    let archived_for_notify = pending.archived.clone();
                     self.persist_archived_block(pending.archived);
+                    if let Ok(mut hashes) = self.shared_post_app_hashes.write() {
+                        hashes.insert(self.height, new_app_hash);
+                        while hashes.len() > MAX_RETAINED_POST_APP_HASHES {
+                            if let Some(&oldest) = hashes.keys().next() {
+                                hashes.remove(&oldest);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = self
+                        .committed_block_tx
+                        .send((archived_for_notify, new_app_hash));
                     self.maybe_rollover_epoch();
                     self.hwm.epoch_index = self.epoch_index;
                     if let Err(e) = self.persist_hwm_fsync() {
@@ -6109,6 +6170,8 @@ mod tests {
             proposed_views: BTreeMap::new(),
             block_archive: BTreeMap::new(),
             shared_archive: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_post_app_hashes: Arc::new(RwLock::new(BTreeMap::new())),
+            committed_block_tx: tokio::sync::broadcast::channel(COMMITTED_BLOCK_BROADCAST_CAP).0,
             sync_queue: VecDeque::new(),
             peer_verified_views: BTreeMap::new(),
             sync_grace_until_ms: 0,
@@ -6397,6 +6460,8 @@ mod tests {
             proposed_views: BTreeMap::new(),
             block_archive: BTreeMap::new(),
             shared_archive: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_post_app_hashes: Arc::new(RwLock::new(BTreeMap::new())),
+            committed_block_tx: tokio::sync::broadcast::channel(COMMITTED_BLOCK_BROADCAST_CAP).0,
             sync_queue: VecDeque::new(),
             peer_verified_views: BTreeMap::new(),
             sync_grace_until_ms: 0,
@@ -6571,6 +6636,8 @@ mod tests {
             proposed_views: BTreeMap::new(),
             block_archive: BTreeMap::new(),
             shared_archive: Arc::new(RwLock::new(BTreeMap::new())),
+            shared_post_app_hashes: Arc::new(RwLock::new(BTreeMap::new())),
+            committed_block_tx: tokio::sync::broadcast::channel(COMMITTED_BLOCK_BROADCAST_CAP).0,
             sync_queue: VecDeque::new(),
             peer_verified_views: BTreeMap::new(),
             sync_grace_until_ms: 0,
@@ -6627,5 +6694,208 @@ mod tests {
         );
         assert_eq!(actor.hwm.signed_notarizes.get(&0), Some(&digest));
         assert_eq!(actor.proposals.get(&0).unwrap().v1_txs, vec![tx_missing]);
+    }
+
+
+    #[tokio::test]
+    async fn test_commit_ack_surfaces_post_app_hash_and_block_proof_statement() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let (block_tx, _block_rx) = mpsc::channel(4);
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let (seeds, public_ids, bonsai_pks) = mk_4_isolated_validators(EPOCH_UPPER_DEPTH);
+        let shared_archive = Arc::new(RwLock::new(BTreeMap::new()));
+        let shared_post_app_hashes = Arc::new(RwLock::new(BTreeMap::new()));
+        let (committed_block_tx, _) =
+            tokio::sync::broadcast::channel(COMMITTED_BLOCK_BROADCAST_CAP);
+        let handle = ReplicatedConsensusHandle {
+            tx: cmd_tx.clone(),
+            nullified_slots: Arc::new(AtomicU64::new(0)),
+            current_epoch: Arc::new(AtomicU64::new(0)),
+            detected_faults: Arc::new(RwLock::new(Vec::new())),
+            identities: Arc::new(public_ids.clone()),
+            shared_current_identities: Arc::new(RwLock::new(public_ids.clone())),
+            bonsai_pks: Arc::new(bonsai_pks.clone()),
+            voting_powers: Arc::new(RwLock::new(vec![1; 4])),
+            peers: Arc::new(vec!["127.0.0.1:0".parse().unwrap(); 4]),
+            slot_ms: 100,
+            genesis_unix_ms: 0,
+            nullify_timeout_ms: 300,
+            epoch_upper_depth: EPOCH_UPPER_DEPTH,
+            shared_archive: shared_archive.clone(),
+            shared_post_app_hashes: shared_post_app_hashes.clone(),
+            committed_block_tx: committed_block_tx.clone(),
+            shared_epoch_announces: Arc::new(RwLock::new(Vec::new())),
+            shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
+            compact_metrics: Arc::new(CompactProposalCounters::default()),
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+        };
+        let mut sub = handle.subscribe_committed_blocks();
+
+        let prev_app_hash = [0xAA; 32];
+        let post_app_hash = [0xBB; 32];
+        let chain_id_hash = [0xCC; 32];
+        let hdr = SimplexBlockHeader {
+            height: 1,
+            view: 2,
+            parent_hash: [0x11; 32],
+            app_state_root: prev_app_hash,
+            zoda_root: [0x22; 32],
+            da_payload_bytes: 64,
+            tx_count: 2,
+        };
+        let archived = ArchivedReplicatedBlock {
+            header: hdr.clone(),
+            slot_time_ms: 1_700_000_002_000,
+            v1_txs: vec![b"v1-tx".to_vec()],
+            pq_txs: vec![b"pq-tx".to_vec()],
+            notarize_votes: Vec::new(),
+            finalize_votes: Vec::new(),
+            faults: Vec::new(),
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let node = SimplexValidatorNode::new(0, seeds[0], 0, EPOCH_UPPER_DEPTH);
+        let my_bonsai_kp = validator_bonsai_keypair_from_seed(&seeds[0]);
+        let peer_pool = PeerOutboxPool::spawn(0, &[], &my_bonsai_kp, &bonsai_pks, &cmd_tx);
+        let mut actor = ReplicatedSimplexActor {
+            my_index: 0,
+            my_seed: seeds[0],
+            my_bonsai_kp,
+            peers: vec!["127.0.0.1:0".parse().unwrap(); 4],
+            peer_pool,
+            bonsai_pks,
+            zoda_cfg: ZodaConfig { k: 2, n: 4 },
+            compact_proposals: false,
+            compact_metrics: Arc::new(CompactProposalCounters::default()),
+            quorum: 3,
+            voting_powers: vec![1; 4],
+            shared_voting_powers: Arc::new(RwLock::new(vec![1; 4])),
+            slot_ms: 100,
+            genesis_unix_ms: 0,
+            nullify_timeout_ms: 300,
+            upper_depth: EPOCH_UPPER_DEPTH,
+            views_per_epoch: (VIEWS_PER_SUBTREE as u64) << EPOCH_UPPER_DEPTH,
+            epoch_index: 0,
+            node,
+            next_epoch_node: None,
+            next_epoch_announce: None,
+            next_epoch_preparing: None,
+            self_cmd_tx: cmd_tx,
+            identities: public_ids.clone(),
+            shared_current_identities: Arc::new(RwLock::new(public_ids)),
+            epoch_registrations: BTreeMap::new(),
+            verified_epoch_announces: BTreeMap::new(),
+            shared_epoch_announces: Arc::new(RwLock::new(Vec::new())),
+            pending_epoch_schedules: BTreeMap::new(),
+            shared_pending_schedules: Arc::new(RwLock::new(Vec::new())),
+            hwm_path: None,
+            blocks_dir: None,
+            hwm: PersistedReplicatedHwm::default(),
+            height: 0,
+            view: 2,
+            view_entered_at_ms: 0,
+            last_header_digest: [0x11; 32],
+            last_app_hash: prev_app_hash,
+            last_slot_time_ms: 0,
+            last_persisted_block: None,
+            nullified_slots: 0,
+            nullified_counter: Arc::new(AtomicU64::new(0)),
+            epoch_counter: Arc::new(AtomicU64::new(0)),
+            detected_faults: Arc::new(RwLock::new(Vec::new())),
+            seen_fault_keys: HashSet::new(),
+            pending_block_faults: Vec::new(),
+            v1_mempool: Vec::new(),
+            v1_mempool_bytes: 0,
+            v1_seen: HashSet::new(),
+            pq_mempool: Vec::new(),
+            pq_mempool_bytes: 0,
+            pq_seen: HashSet::new(),
+            rejected_seen: HashSet::new(),
+            rejected_order: std::collections::VecDeque::new(),
+            proposal_attempts: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            buffered_proposals: BTreeMap::new(),
+            pending_compact: BTreeMap::new(),
+            recent_v1_txs: VecDeque::new(),
+            recent_pq_txs: VecDeque::new(),
+            received_shards: BTreeMap::new(),
+            pull_limiters: (0..4)
+                .map(|_| {
+                    PeerRateLimiter::new(
+                        MAX_PULL_REQS_PER_SEC_PER_PEER,
+                        MAX_PULL_BYTES_PER_SEC_PER_PEER,
+                    )
+                })
+                .collect(),
+            notarizes: BTreeMap::new(),
+            finalizes: BTreeMap::new(),
+            nullifies: BTreeMap::new(),
+            nullify_certs: BTreeMap::new(),
+            notarized_views: BTreeMap::new(),
+            finalized_views: BTreeMap::new(),
+            nullified_views: BTreeMap::new(),
+            proposed_views: BTreeMap::new(),
+            block_archive: BTreeMap::new(),
+            shared_archive,
+            shared_post_app_hashes,
+            committed_block_tx,
+            sync_queue: VecDeque::new(),
+            peer_verified_views: BTreeMap::new(),
+            sync_grace_until_ms: 0,
+            last_sync_request_ms: 0,
+            last_stall_rebroadcast_ms: 0,
+            last_epoch_broadcast_ms: 0,
+            pending_commit: Some(PendingCommitState {
+                height: 1,
+                view: 2,
+                slot_time_ms: 1_700_000_002_000,
+                header_digest: hdr.digest(),
+                archived: archived.clone(),
+                ack_rx,
+            }),
+            block_tx,
+            shutdown_listener: Some(shutdown_tx),
+        };
+
+        assert_eq!(handle.post_app_hash_for_height(1), None);
+        assert_eq!(
+            handle.block_proof_statement_for_height(
+                chain_id_hash,
+                1,
+                BlockProofKind::LigeritoPqBatchV1
+            ),
+            None
+        );
+
+        ack_tx.send(post_app_hash).expect("send commit_ack");
+        actor.poll_pending_commit();
+
+        assert_eq!(handle.post_app_hash_for_height(1), Some(post_app_hash));
+        let (notified_blk, notified_post) = sub.try_recv().expect("broadcast received");
+        assert_eq!(notified_blk.header, hdr);
+        assert_eq!(notified_post, post_app_hash);
+
+        let stmt = handle
+            .block_proof_statement_for_height(
+                chain_id_hash,
+                1,
+                BlockProofKind::LigeritoPqBatchV1,
+            )
+            .expect("statement available");
+        assert_eq!(stmt.chain_id_hash, chain_id_hash);
+        assert_eq!(stmt.height, 1);
+        assert_eq!(stmt.view, 2);
+        assert_eq!(stmt.header_digest, hdr.digest());
+        assert_eq!(stmt.prev_app_hash, prev_app_hash);
+        assert_eq!(stmt.post_app_hash, post_app_hash);
+        assert_eq!(stmt.proof_kind, BlockProofKind::LigeritoPqBatchV1);
+        assert_eq!(
+            stmt,
+            BlockProofStatement::from_archived_replicated(
+                chain_id_hash,
+                &archived,
+                post_app_hash,
+                BlockProofKind::LigeritoPqBatchV1
+            )
+        );
     }
 }

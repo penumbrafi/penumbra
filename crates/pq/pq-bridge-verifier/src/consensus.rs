@@ -21,6 +21,71 @@ use crate::VerifyError;
 /// Hard pre-decode size cap on serialized [`BridgePacketProof`] payloads (512 KiB).
 pub const MAX_BRIDGE_PACKET_PROOF_BYTES: usize = 512 * 1024;
 
+/// Hard cap on raw proof bytes carried inside a [`BlockProofEnvelope`] (1 MiB).
+pub const MAX_BLOCK_PROOF_BYTES: usize = 1_048_576;
+
+/// Hard pre-decode size cap on serialized [`BlockProofEnvelope`] payloads.
+const MAX_BLOCK_PROOF_ENVELOPE_BYTES: usize = MAX_BLOCK_PROOF_BYTES + 4096;
+
+/// Domain separation tag for [`BlockProofStatement::statement_digest`].
+pub const BLOCK_PROOF_STATEMENT_DOMAIN: &[u8] = b"penumbra2-block-proof-stmt-v1";
+
+/// Wire-compatible mirror of `penumbra_consensus_simplex::BlockProofKind`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockProofKind {
+    None = 0,
+    LigeritoPqBatchV1 = 1,
+    LigeritoFullBlockV1 = 2,
+}
+
+/// Wire-compatible mirror of `penumbra_consensus_simplex::BlockProofStatement` (exact field order).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockProofStatement {
+    pub chain_id_hash: Hash32,
+    pub height: u64,
+    pub view: u64,
+    pub parent_hash: Hash32,
+    pub header_digest: Hash32,
+    pub zoda_root: Hash32,
+    pub slot_time_ms: u64,
+    pub prev_app_hash: Hash32,
+    pub post_app_hash: Hash32,
+    pub v1_tx_count: u32,
+    pub pq_tx_count: u32,
+    pub v1_txs_root: Hash32,
+    pub pq_txs_root: Hash32,
+    pub proof_kind: BlockProofKind,
+}
+
+impl BlockProofStatement {
+    /// Compute the exact 32-byte domain-separated BLAKE3 digest over the postcard-encoded statement.
+    pub fn statement_digest(&self) -> Result<Hash32, VerifyError> {
+        let bytes = postcard::to_allocvec(self).map_err(|_| VerifyError::CodecError)?;
+        Ok(blake3_hash(BLOCK_PROOF_STATEMENT_DOMAIN, &bytes))
+    }
+}
+
+/// Wire-compatible mirror of `penumbra_consensus_simplex::BlockProofEnvelope`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockProofEnvelope {
+    pub statement: BlockProofStatement,
+    pub proof_bytes: Vec<u8>,
+}
+
+/// Decode a bounded [`BlockProofEnvelope`] enforcing hard pre-decode and post-decode size caps.
+pub fn decode_block_proof_envelope_bytes(raw: &[u8]) -> Result<BlockProofEnvelope, VerifyError> {
+    if raw.len() > MAX_BLOCK_PROOF_ENVELOPE_BYTES {
+        return Err(VerifyError::PayloadTooLarge);
+    }
+    let env: BlockProofEnvelope =
+        postcard::from_bytes(raw).map_err(|_| VerifyError::CodecError)?;
+    if env.proof_bytes.len() > MAX_BLOCK_PROOF_BYTES {
+        return Err(VerifyError::PayloadTooLarge);
+    }
+    Ok(env)
+}
+
 /// Wire-compatible mirror of `penumbra_consensus_simplex::SimplexBlockHeader` (exact field order).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimplexHeader {

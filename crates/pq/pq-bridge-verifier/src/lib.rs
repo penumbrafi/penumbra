@@ -15,10 +15,11 @@ pub mod hash;
 pub mod qmdb;
 
 pub use consensus::{
-    verify_bonsai_quorum, verify_bridge_packet_against_app_root, verify_bridge_packet_bytes,
-    verify_bridge_packet_with_qmdb_root, verify_simplex_finality, BonsaiOperator,
-    BridgePacketProof, SimplexFinalityProof, SimplexHeader, ValidatorEntry,
-    MAX_BRIDGE_PACKET_PROOF_BYTES,
+    decode_block_proof_envelope_bytes, verify_bonsai_quorum, verify_bridge_packet_against_app_root,
+    verify_bridge_packet_bytes, verify_bridge_packet_with_qmdb_root, verify_simplex_finality,
+    BlockProofEnvelope, BlockProofKind, BlockProofStatement, BonsaiOperator, BridgePacketProof,
+    SimplexFinalityProof, SimplexHeader, ValidatorEntry, BLOCK_PROOF_STATEMENT_DOMAIN,
+    MAX_BLOCK_PROOF_BYTES, MAX_BRIDGE_PACKET_PROOF_BYTES,
 };
 pub use hash::{blake3_hash, Hash32};
 pub use qmdb::{

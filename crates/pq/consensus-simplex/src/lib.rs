@@ -1,6 +1,7 @@
 //! `penumbra-consensus-simplex`: In-process Commonware-style Simplex BFT + `ligerito-wots` PQ
 //! consensus + binary-field ZODA DA engine replacing Go CometBFT / `tower-abci`.
 
+pub mod block_proof;
 pub mod bsc_light_client;
 pub mod chat;
 pub mod cometbft_light_client;
@@ -34,6 +35,11 @@ pub mod watcher;
 pub mod zcash_pq_custody;
 pub mod zoda;
 
+pub use block_proof::{
+    tx_list_root, BlockProofBackend, BlockProofEnvelope, BlockProofError, BlockProofKind,
+    BlockProofStatement, BlockProofWitness, NoopBlockProofBackend, BLOCK_PROOF_STATEMENT_DOMAIN,
+    MAX_BLOCK_PROOF_BYTES, PQ_TX_LIST_ROOT_DOMAIN, V1_TX_LIST_ROOT_DOMAIN,
+};
 pub use chat::{
     ChannelSnapshot, ChatError, ChatMessageView, OwnershipTierProof, TieredSyndicateChat,
     CHAT_TIERS_BPS,
