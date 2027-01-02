@@ -21,7 +21,16 @@ chain:
 2. **Governance-bounded numeric knobs:** Operational limits such as block
    transaction/byte caps, epoch length, and bridge turnstile velocity breakers
    move to clamped on-chain governance parameters so capacity can scale cleanly
-   without hard-forking consensus code.
+   without hard-forking consensus code. In `PqGovernanceConfig`, four live
+   runtime fields are exposed with enforced safety bounds:
+   - `max_block_pq_txs: u32` (default `64`, valid `16..=512`)
+   - `max_block_pq_bytes: u64` (default `8 * 1024 * 1024` / `8 MiB`, valid `1_048_576..=33_554_432` / `1 MiB..=32 MiB`)
+   - `ac_activation_epoch: Option<u64>` (default `None`)
+   - `fee_market_2d_enabled: bool` (default `false`)
+
+   `config_version` increments monotonically on every validated update, and
+   `GovProposalRegistry::commitment()` commits these fields whenever
+   `config_version > 0`.
 3. **Strict pool isolation:** `penumbra-1` remains feature-frozen and
    drain-only through the rolling turnstile; zero new Groth16 circuits are added
    to `penumbra-1`. All new protocol capabilities land exclusively in

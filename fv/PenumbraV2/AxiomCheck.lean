@@ -208,3 +208,6 @@ import PenumbraV2
 #print axioms PenumbraV2.FeeMarket2d.stepAxisPrice_monotone_down
 #print axioms PenumbraV2.FeeMarket2d.stepBlock_axes_decoupled
 #print axioms PenumbraV2.FeeMarket2d.tier_quotes_ordered
+#print axioms PenumbraV2.GovRuntimeCaps.default_caps_valid
+#print axioms PenumbraV2.GovRuntimeCaps.validate_caps_implies_bounds
+#print axioms PenumbraV2.GovRuntimeCaps.apply_config_bumps_version

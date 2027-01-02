@@ -260,6 +260,14 @@ pub struct GovProposalSnapshot {
     pub eligible_asset: Option<AssetId>,
 }
 
+fn default_max_block_pq_txs() -> u32 {
+    64
+}
+
+fn default_max_block_pq_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+
 /// Governance-controlled per-module activation flags and bounded compute risk parameters.
 /// All module flags default to `false` for a minimal, fail-closed mainnet launch surface.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +286,14 @@ pub struct PqGovernanceConfig {
     pub compute_q4_max_drift_ppm: u32,
     pub token_factory_create_fee_um: u64,
     pub token_factory_max_epoch_spend_bps: u64,
+    #[serde(default = "default_max_block_pq_txs")]
+    pub max_block_pq_txs: u32,
+    #[serde(default = "default_max_block_pq_bytes")]
+    pub max_block_pq_bytes: u64,
+    #[serde(default)]
+    pub ac_activation_epoch: Option<u64>,
+    #[serde(default)]
+    pub fee_market_2d_enabled: bool,
     pub config_version: u64,
 }
 
@@ -298,6 +314,10 @@ impl Default for PqGovernanceConfig {
             compute_q4_max_drift_ppm: 250_000,
             token_factory_create_fee_um: 10_000_000,
             token_factory_max_epoch_spend_bps: 2_500,
+            max_block_pq_txs: default_max_block_pq_txs(),
+            max_block_pq_bytes: default_max_block_pq_bytes(),
+            ac_activation_epoch: None,
+            fee_market_2d_enabled: false,
             config_version: 0,
         }
     }
@@ -333,6 +353,12 @@ impl PqGovernanceConfig {
             || self.token_factory_max_drift_guard()
         {
             return Err("token_factory_max_epoch_spend_bps must be in 1..=2500");
+        }
+        if !(16..=512).contains(&self.max_block_pq_txs) {
+            return Err("max_block_pq_txs must be in 16..=512");
+        }
+        if !(1_048_576..=33_554_432).contains(&self.max_block_pq_bytes) {
+            return Err("max_block_pq_bytes must be in 1 MiB..=32 MiB");
         }
         Ok(())
     }
@@ -429,6 +455,16 @@ impl GovProposalRegistry {
             buf.extend_from_slice(&c.compute_q4_max_drift_ppm.to_le_bytes());
             buf.extend_from_slice(&c.token_factory_create_fee_um.to_le_bytes());
             buf.extend_from_slice(&c.token_factory_max_epoch_spend_bps.to_le_bytes());
+            buf.extend_from_slice(&c.max_block_pq_txs.to_le_bytes());
+            buf.extend_from_slice(&c.max_block_pq_bytes.to_le_bytes());
+            match c.ac_activation_epoch {
+                Some(ep) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&ep.to_le_bytes());
+                }
+                None => buf.push(0),
+            }
+            buf.push(c.fee_market_2d_enabled as u8);
             buf.extend_from_slice(&c.config_version.to_le_bytes());
         }
         Some(crate::keys::blake3_hash(b"penumbra2-gov-registry-root-v1", &buf))
@@ -2941,6 +2977,110 @@ impl PqShieldedPool {
             self.closed_margin_positions.insert(*position_id);
         }
         Some(rem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gov_runtime_caps_defaults_and_legacy_commitment() {
+        let reg = GovProposalRegistry::default();
+        assert_eq!(reg.config.config_version, 0);
+        assert_eq!(reg.config.max_block_pq_txs, 64);
+        assert_eq!(reg.config.max_block_pq_bytes, 8 * 1024 * 1024);
+        assert_eq!(reg.config.ac_activation_epoch, None);
+        assert!(!reg.config.fee_market_2d_enabled);
+        assert!(reg.config.validate().is_ok());
+        assert_eq!(reg.commitment(), None);
+
+        // Legacy serialized JSON without the 4 new runtime fields must deserialize to defaults.
+        let mut val = serde_json::to_value(&reg.config).expect("serialize config");
+        let obj = val.as_object_mut().expect("json object");
+        obj.remove("max_block_pq_txs");
+        obj.remove("max_block_pq_bytes");
+        obj.remove("ac_activation_epoch");
+        obj.remove("fee_market_2d_enabled");
+        let decoded: PqGovernanceConfig =
+            serde_json::from_value(val).expect("legacy deserialize");
+        assert_eq!(decoded, PqGovernanceConfig::default());
+    }
+
+    #[test]
+    fn test_gov_runtime_caps_validation_bounds() {
+        let mut reg = GovProposalRegistry::default();
+
+        for bad_txs in [15u32, 513u32] {
+            let mut cfg = reg.config.clone();
+            cfg.max_block_pq_txs = bad_txs;
+            assert!(cfg.validate().is_err(), "expected {bad_txs} to fail validate");
+            assert!(reg.apply_governance_config(cfg).is_err());
+            assert_eq!(reg.config.config_version, 0);
+        }
+
+        for bad_bytes in [1_048_575u64, 33_554_433u64] {
+            let mut cfg = reg.config.clone();
+            cfg.max_block_pq_bytes = bad_bytes;
+            assert!(cfg.validate().is_err(), "expected {bad_bytes} to fail validate");
+            assert!(reg.apply_governance_config(cfg).is_err());
+            assert_eq!(reg.config.config_version, 0);
+        }
+
+        for ok_txs in [16u32, 512u32] {
+            let mut cfg = PqGovernanceConfig::default();
+            cfg.max_block_pq_txs = ok_txs;
+            assert!(cfg.validate().is_ok(), "expected {ok_txs} to pass validate");
+        }
+        for ok_bytes in [1_048_576u64, 33_554_432u64] {
+            let mut cfg = PqGovernanceConfig::default();
+            cfg.max_block_pq_bytes = ok_bytes;
+            assert!(cfg.validate().is_ok(), "expected {ok_bytes} to pass validate");
+        }
+    }
+
+    #[test]
+    fn test_gov_runtime_caps_apply_bumps_version_and_changes_commitment() {
+        let mut reg = GovProposalRegistry::default();
+        assert_eq!(reg.commitment(), None);
+
+        // Apply baseline config: version 0 -> 1, commitment becomes Some.
+        reg.apply_governance_config(PqGovernanceConfig::default())
+            .expect("apply baseline");
+        assert_eq!(reg.config.config_version, 1);
+        let c1 = reg.commitment().expect("commitment present at v1");
+
+        // Change max_block_pq_txs: version 1 -> 2, commitment changes.
+        let mut cfg2 = reg.config.clone();
+        cfg2.max_block_pq_txs = 128;
+        reg.apply_governance_config(cfg2).expect("apply max_block_pq_txs");
+        assert_eq!(reg.config.config_version, 2);
+        let c2 = reg.commitment().expect("commitment present at v2");
+        assert_ne!(c2, c1);
+
+        // Change max_block_pq_bytes: version 2 -> 3, commitment changes.
+        let mut cfg3 = reg.config.clone();
+        cfg3.max_block_pq_bytes = 16 * 1024 * 1024;
+        reg.apply_governance_config(cfg3).expect("apply max_block_pq_bytes");
+        assert_eq!(reg.config.config_version, 3);
+        let c3 = reg.commitment().expect("commitment present at v3");
+        assert_ne!(c3, c2);
+
+        // Change ac_activation_epoch: version 3 -> 4, commitment changes.
+        let mut cfg4 = reg.config.clone();
+        cfg4.ac_activation_epoch = Some(42);
+        reg.apply_governance_config(cfg4).expect("apply ac_activation_epoch");
+        assert_eq!(reg.config.config_version, 4);
+        let c4 = reg.commitment().expect("commitment present at v4");
+        assert_ne!(c4, c3);
+
+        // Change fee_market_2d_enabled: version 4 -> 5, commitment changes.
+        let mut cfg5 = reg.config.clone();
+        cfg5.fee_market_2d_enabled = true;
+        reg.apply_governance_config(cfg5).expect("apply fee_market_2d_enabled");
+        assert_eq!(reg.config.config_version, 5);
+        let c5 = reg.commitment().expect("commitment present at v5");
+        assert_ne!(c5, c4);
     }
 }
 
